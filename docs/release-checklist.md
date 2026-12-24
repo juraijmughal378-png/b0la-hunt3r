@@ -1,6 +1,18 @@
 # Release-readiness checklist (local, honest)
 
-State as of 2026-12-22 (daily build, local-only). This is a
+State as of 2026-12-23 evening (local-only, not pushed;
+recount 17:27 UTC: 8,453 Go test functions, 187 fuzz
+targets, 101 benchmarks, CLI 197, 214 internal packages,
+181 example JSON — grep counts only, other lanes were
+still landing, and **no Go toolchain in this lane, so
+no suite-pass claim for the current tree**; the parent
+session verifies before any push). Update 2026-12-24:
+CLI 198 (`menu`, added 2026-12-23 evening, registered
+2026-12-24), Ed25519 pack signing, multi-leg
+`replay.sh`, bound GraphQL/BFLA second runs and
+optional per-run timestamps landed (items below);
+the counts above remain the 2026-12-23 recount, not
+re-run in this docs lane. This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
@@ -53,10 +65,45 @@ decision are the remaining v1.0 blockers.
       SHA-256 hash-chain over all pack files;
       `verify-pack` (CLI 195) verifies a pack against
       it or seals one with `--write-manifest`
-      (`--force` to re-seal). The manifest is
-      **unsigned** — integrity against the sealed
-      bytes, not authenticity against a full directory
-      rewrite and re-seal.
+      (`--force` to re-seal). Unsigned, the manifest is
+      integrity against the sealed bytes, not
+      authenticity against a full directory rewrite and
+      re-seal; since 2026-12-24 `verify-pack` can also
+      sign it (Ed25519 detached signature over the chain
+      hash, `--keygen`/`--sign`/`--signature --pubkey`,
+      private key env-only), authentic only under an
+      out-of-band public key.
+- [x] Proof-contract schema v2 + bound reproduction
+      (2026-12-23, `docs/week4-oracle-audit.md`):
+      optional `generated_at`, `proof {kind, field,
+      value_sha256}` (private-value-only proof now binds
+      a pack, hash-only) and `write` (owner pre/post
+      state hashes, `cleanup_verified` explicit even
+      when false) sections; v2 fields under a v1 label
+      rejected, legacy v1 packs still validate (and
+      carry none of the v2 bindings — check
+      `schema_version`). Real reproduction count
+      recorded (understating refused). Read paths use
+      `ConfirmTwiceBound` (same object URL + same
+      proof-value hash across both runs); write/delete
+      keep plain `ConfirmTwice` by design. Since
+      2026-12-24 the second run is also bound for
+      GraphQL (operation + object IDs) and BFLA (method
+      + function URL), and packs may record optional
+      per-run `reproduction.run_timestamps`.
+- [x] False-CONFIRMED hardening (2026-12-23):
+      shared-by-design declarations downgrade
+      read/write/markerless proof (bounded shares,
+      deny/revoked vetoes; `stateverify` refuses the
+      write against a shared/public canary at all);
+      systematic-refusal shapes are INCONCLUSIVE, not
+      "confirmed enforced"; pack seal/verify hardened
+      (anchored directory, artefact allowlist,
+      hardlink refusal, bounded listing, no secret
+      echo). These recognisers are spelling heuristics
+      — an unrecognised sharing/refusal spelling can
+      still mislead; controls remain the primary
+      defence. Unit/lab-proven only; no new live proof.
 - [ ] Live GraphQL confirmation on a third-party lab.
       Engine half closed 2026-12-19, extended
       2026-12-20 evening: `gql-live` (CLI 188) proves 14 read
@@ -73,7 +120,10 @@ decision are the remaining v1.0 blockers.
       `docs/graphql-confirmation-prep.md`) but **pending
       operator approval** — not run, no third-party
       GraphQL claim until it is; the preflight is
-      preparation, not proof.
+      preparation, not proof. Operator runbook added
+      2026-12-23 (`docs/dvga-operator-runbook.md`:
+      hard gate, 12-item preflight, anonymous-leg
+      labelling examples) — documentation, not a run.
 
 Live claims may cover exactly the confirmed proofs
 above (read, write, delete, BFLA), labelled as local-lab
@@ -106,6 +156,12 @@ has run.
       ground truth from the sealed manifest and verifies
       the seal. Preparation only, no result — parsing a
       verdict format is not running Autorize.
+      Extended 2026-12-23: CSV dialects (incl.
+      Windows-1252 transcode, Excel `sep=`), pre-
+      registered uncertain-bucket sensitivity rows on
+      every score, and `--truth-seal`/`--manifest-seal`
+      verification before any score prints (mismatch =
+      exit 2, no score). Still preparation only.
 - [ ] Live crAPI/Juice benchmark against Autorize
       itself (the named comparator) on the same seeded
       cases — **pending Burp**: not run, no Burp in
@@ -127,7 +183,10 @@ has run.
       products; the decision is the user's and has not
       been made. Do not relicense, add a commercial tier,
       or promise exclusivity before it is.
-- [ ] Dependency licence audit for the Go module tree.
+- [ ] Dependency licence audit for the Go module tree
+      (small tree — `go.mod` has one require,
+      `gopkg.in/yaml.v3` — but the audit has not been
+      done; do not claim it from the size).
 - [ ] Trademark/name check for any commercial offering.
 
 ## Install & distribution — missing
@@ -135,7 +194,10 @@ has run.
 - [ ] One-command install (release binaries or
       `go install` path verified on a clean machine).
 - [ ] Versioned releases with changelog entries per tag
-      (today: version string `0.1.0`, no release process).
+      (today: version is ldflags-stampable since
+      2026-12-24 — `evidence.ToolVersion`/`main.version`
+      — but unstamped builds still say the pre-release
+      `0.1.0`, and there is no release process).
 - [ ] Windows/macOS build verification (developed and
       tested on Linux only).
 - [ ] Upgrade/rollback story for the signals JSON schema
@@ -144,8 +206,14 @@ has run.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (196 named
-      subcommands), architecture and usage docs.
+- [x] README quickstart, CLI catalogue (198 named
+      subcommands — `menu` (CLI 198) added 2026-12-23
+      evening, registered 2026-12-24; `round2-plan`
+      (CLI 197) added 2026-12-23 —
+      mutation round-2 verb/content-type planning,
+      redacted; planning only, no round-2 entry
+      executed against a live lab), architecture and
+      usage docs.
 - [x] Runnable 5-minute demo script
       (`docs/demo-script.md`, updated 2026-12-22 with
       the client-deliverables add-on and re-checked the
@@ -156,6 +224,12 @@ has run.
       `--sarif`; offline add-on commands run against
       the bundled samples/temp dirs, live segments
       still labelled by their recorded proof dates).
+      Re-verified 2026-12-23 (fresh binary, every
+      offline demo command dry-run and matched,
+      incl. `round2-plan` sample and
+      `client-report --taxonomy`); the live core flow
+      was NOT re-run that day (lab ports not
+      listening), so no live claim was refreshed.
 - [x] Client-grade report aggregation (`client-report`,
       183rd CLI): confirmed-only findings from
       evidence packs + optional matrix coverage,
@@ -178,8 +252,16 @@ has run.
       `profile-diff` (CLI 196, content-type
       normalisation triage over `differ.DiffAs`;
       equality is triage only, never proof).
-      Calibration corpora: `differcorpus` (60 pairs)
-      and `soft200corpus` (80 cases), synthetic/offline.
+      Calibration corpora: `differcorpus` (86 pairs
+      since 2026-12-23, was 60) and `soft200corpus`
+      (80 cases), synthetic/offline — author-labelled
+      calibration, not field precision; a 42-pair
+      held-out differ set was added 2026-12-24.
+      `client-report --taxonomy` wired 2026-12-23
+      (opt-in, off by default; unclassifiable findings
+      render unclassified with the reason, never
+      guessed — on the recorded 2026-12-16 pack it
+      honestly classifies 0 of 1).
       Bundled samples:
       `examples/taxonomy-findings-sample.json`,
       `examples/negtest-findings-sample.json`,
@@ -191,7 +273,11 @@ has run.
       symlink/FIFO-safe pack opens and the evidence-
       manifest artefact allowlist, DVGA preflight and
       Autorize-import preparation above — none of it
-      upgrades any unproven claim.
+      upgrades any unproven claim. 2026-12-23
+      identities/methodmix adversarial review closed
+      same-principal-across-carriers and encoded-secret
+      bypasses (12 new tests; no suite-pass claim in
+      that lane).
 - [x] Bundled examples verified by test (every
       `examples/*.json` parses; every documented example
       command runs).
@@ -321,7 +407,64 @@ jwtalg 98.3% → 99.4%, loginthrottle 98.5% →
 100%, main CLI 98.2% → 99.1% (full table in
 README). Every package ≥ 97.0%.
 
-## Honest limits (2026-12-22)
+## Later 2026-12-24 — hardening and honesty pass
+
+- [x] Matrix `shared_with` declaration: a check naming
+      the accessed-as identity as a legitimate sharee
+      downgrades to INCONCLUSIVE/`shared_baseline`
+      with no traffic sent; unknown labels refuse the
+      plan before traffic, and naming only other
+      identities changes nothing. The declaration is
+      operator attestation — a wrong declaration can
+      hide a real finding, so the lint warning and
+      row detail state it loudly. `draft-plan` never
+      invents it from recorded metadata.
+- [x] `verify-action` shared/public downgrade: a
+      shared-with-the-low-identity or public proof
+      object no longer confirms a function finding
+      from response proof; state proof is untouched,
+      since sharing an object does not grant the
+      privileged function.
+- [x] `replay.sh` execution hardening: legs run with
+      `--noproxy '*'` and a per-leg timeout, CR/LF in
+      auth environment values is refused before any
+      leg, transport failures are tallied and exit
+      non-zero (HTTP error statuses remain data),
+      NUL-bearing legs are comment-only, and
+      body-less HEAD legs do not hang.
+- [x] Honesty labels across outputs: SARIF
+      (evidence/signals/analyze), client-report,
+      evidence-index, matrix-report, evidence pack
+      reports, generated `negtest` artefacts and
+      bench-manifest/`autorize-import` now state on
+      their face what was not verified — pack
+      authenticity, signature presence vs
+      verification, labels-only benchmark scoring
+      (seal is a hash, not a signature), and
+      timestamps as tool attestation. Rule-
+      interpreting surfaces demote hand-edited
+      CONFIRMED rows carrying a known non-confirming
+      rule instead of counting them as findings.
+- [ ] Canary alignment check (pending lane BE):
+      verify base64/hex/percent/entity spellings of
+      the canary marker are masked at every alignment
+      and prefix variant before release; do not
+      claim this closed until that lane reports and
+      its tests are in the tree.
+- [x] Staticcheck sweep: unused declarations removed
+      across the tree with no behaviour change;
+      remaining findings are style or intentional
+      hostile fixtures, recorded in the lane report
+      rather than silently fixed.
+- [x] Allocation wins in differ/jsonx, client-report
+      and evidence rendering (exact-gate and
+      hoisted-renderer changes, behaviour pinned by
+      equivalence tests; see `docs/benchmarks.md`).
+      Allocation counts are quoted there with method
+      caveats; no wall-clock claim is made from
+      loaded-machine timings.
+
+## Honest limits (2026-12-24)
 
 - DVGA real run pending operator approval: no
   third-party GraphQL claim until it runs; GraphQL
@@ -329,13 +472,32 @@ README). Every package ≥ 97.0%.
 - Autorize real run pending Burp: no benchmark claim
   against Autorize until Autorize itself has run; the
   similarity baseline is a reimplementation.
-- Evidence-pack `manifest.json` is unsigned:
+- An unsigned evidence-pack `manifest.json` is
   integrity against the sealed bytes, not authenticity
-  against a full directory rewrite and re-seal.
+  against a full directory rewrite and re-seal;
+  signing is optional (above) and authentic only
+  under an out-of-band public key.
 - Taxonomy/severity hints are triage aids, not CVSS
   scores; generated `negtest` suites prove tested
   paths stay enforced, not that untested endpoints
   are safe.
+- Exchange hashes in a pack attest, they do not prove
+  offline (bodies deliberately absent); `replay.sh` is
+  multi-leg since 2026-12-24 (baseline opt-in, both
+  runs, unauthenticated control; one auto-leg for
+  state-changing findings). Unsigned packs are
+  integrity, not authenticity, and unstamped builds
+  still report tool version `0.1.0` (stampable via
+  ldflags since 2026-12-24); a low-entropy private
+  value is dictionary-guessable from its SHA-256.
+- Mutation round 2 and the Week 5 FP-killers
+  (`docs/week5-fp-audit.md`) are plan/triage-proven,
+  not live-executed; profile normalisation cannot
+  confirm, and soft200's narrower proof normaliser
+  still breaks equality on `duration_ms`-style keys
+  (safe direction).
+- No first client, no revenue, no production
+  deployment; licensing undecided (MIT/public today).
 
 ## Release gate
 

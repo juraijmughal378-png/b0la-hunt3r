@@ -10,7 +10,7 @@
     {
       "module": "bizflow",
       "verdict": "bizflow_client_priced",
-      "subject": "POST transfer /quay/api/wallet/transfer",
+      "subject": "POST transfer /quay/api/wallet/transfer @127.0.0.1:4200",
       "loud": true
     },
     {
@@ -256,13 +256,13 @@
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "GET password-reset /quay/reset",
+      "subject": "GET password-reset /quay/reset @127.0.0.1:4200",
       "loud": false
     },
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "POST transfer /quay/api/wallet/transfer",
+      "subject": "POST transfer /quay/api/wallet/transfer @127.0.0.1:4200",
       "loud": false
     },
     {

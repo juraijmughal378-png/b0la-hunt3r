@@ -719,6 +719,19 @@ sequential (default 1) or parallel writes corrupt each
 other's pre/post state. The shared rate limiter still
 bounds traffic either way.
 
+If the canary object (or function) is legitimately
+shared with the accessed-as identity, declare it per
+check with `"shared_with": ["bob"]`. When the list
+names the accessed-as identity (function checks: the
+low-privilege identity), the row downgrades to
+INCONCLUSIVE/`shared_baseline`, never reportable, and
+no traffic is sent for that check — a sharee's
+legitimate access is indistinguishable from BOLA/BFLA
+by response alone. Naming only other identities
+changes nothing, and a label not in the identities
+file refuses the whole plan before traffic (a typo
+must not silently leave the false positive in place).
+
 ### 18.1 Function checks inside the matrix
 
 A plan check with `"kind": "function"` runs the §19
@@ -1232,10 +1245,30 @@ sha256 and size mismatch. Verification also re-runs
 the proof contract on `evidence-pack.json`, so a pack
 must be internally consistent *and* byte-identical to
 what was sealed. Honest limit, printed by the tool
-itself: the manifest is **unsigned** — it proves
-integrity against the sealed bytes, not authenticity
-against someone who can rewrite the whole directory
-and re-seal it.
+itself for an unsigned pack: the manifest proves integrity
+against the sealed bytes, not authenticity against
+someone who can rewrite the whole directory and
+re-seal it. Since 2026-12-24 the chain hash can be
+signed (Ed25519, detached signature outside the pack):
+
+```sh
+/tmp/b0la-hunt3r verify-pack --keygen --key-out /tmp/pack-signing.key
+B0LA_PACK_SIGNING_KEY=$(cat /tmp/pack-signing.key) \
+  /tmp/b0la-hunt3r verify-pack --sign \
+  --signature-out /tmp/tutorial-pack.sig.json /tmp/tutorial-pack
+/tmp/b0la-hunt3r verify-pack --signature /tmp/tutorial-pack.sig.json \
+  --pubkey <public-key-hex-from-keygen> /tmp/tutorial-pack
+```
+
+The private key is read from the environment only
+(never argv, never printed); signing first verifies
+the pack, so an invalid pack cannot be laundered by a
+signature. Authenticity holds only if the public key
+reached the reviewer out of band. `replay.sh` in a
+fresh pack is multi-leg (owner/admin baseline opt-in,
+both runs, unauthenticated control), runs legs with
+`--noproxy '*' --max-time 30`, refuses CR/LF in auth env
+values, and exits 1 if any auto-run leg fails transport.
 
 One triage helper sits beside the chain:
 `profile-diff` (CLI 196; usage:
@@ -1282,8 +1315,9 @@ drifting silently. They are test fixtures
 (`go test ./internal/differcorpus/ ./internal/soft200corpus/`),
 not CLI commands and not field results:
 
-- `internal/differcorpus` — 60 body pairs, 12 per
-  profile (JSON, HTML, XML, form, text), half
+- `internal/differcorpus` — 86 body pairs (JSON 20, HTML 24,
+  XML 12, form 18, text 12), plus a 42-pair held-out
+  set added 2026-12-24; of the 86, half
   dynamic-only (must compare equal; a miss is
   false-positive noise) and half private-difference
   (must compare different; a miss is the dangerous
@@ -1348,6 +1382,63 @@ operator-gated, requires cleanup, and confirms only on
 owner-side absence) and a per-entry oracle binding.
 Without `--allowlisted` the planner refuses and names
 the refusal; the path itself is never echoed.
+
+## 27. Interactive launcher: `menu` (2026-12-24)
+
+`menu` (CLI 198) is a single-shot interactive launcher
+for operators who do not remember subcommand names:
+
+```sh
+/tmp/b0la-hunt3r menu
+```
+
+It prints options `[1]`–`[8]` plus `[0]` Exit, reads
+one choice from stdin, and routes it: `[1]` Analyze
+recordings and `[2]` Validate config prompt for a file
+path and run that command; `[3]` Replay cross-identity,
+`[4]` Report (`client-report`), `[5]` Coverage,
+`[6]` Exposure and `[7]` Signals print that
+subcommand's usage (there is no bare `report`
+subcommand, so `[4]` shows the `client-report` usage);
+`[8]` About prints the motto; `[0]` exits 0. It does
+not loop — after the routed command finishes, the
+process exits with that command's exit code. An
+unrecognised choice prints `Invalid choice. Please
+enter between 1 to 8 (0 to exit).` and exits 1.
+`menu` takes no arguments: any extra arg (including
+`--help`) is a usage error, `usage: b0la-hunt3r menu`
+on stderr, exit 2, and the menu does not start. EOF
+on stdin does not hang or re-prompt: EOF at the choice
+prompt is an empty (invalid) choice, exit 1; EOF at a
+`[1]`/`[2]` file prompt hands an empty path to the
+routed command, which exits 2; a choice typed without
+a trailing newline still works. For scripts and CI,
+call the subcommands directly — `menu` is a launcher,
+not an interface.
+
+## 28. Indexing a packs directory: `evidence-index`
+
+`evidence-index [--out <index.md>] <packs-dir>` scans a
+directory of evidence packs and renders one Markdown
+table row per pack (dir, title, severity, OWASP, CWE,
+owner, accessed-as, verdict, rule, marker SHA-256,
+valid, problems). Each row also carries the pack's
+`generated_at`, its reproduction run count, and how
+many per-run timestamps (`run_timestamps`) it records
+— a count only; the timestamps themselves stay in the
+pack. The Signature column reports presence only:
+`signature file present (not verified — verify-pack
+--signature with out-of-band key)` when a regular
+`manifest.sig.json` sits inside the pack dir or beside
+it, otherwise `no signature file present`. The index
+never opens or verifies a signature (it has no key),
+and presence does not affect the row's Valid flag —
+authenticity is established only by `verify-pack
+--signature` with a public key obtained out of band
+(§25). A signature in a shared parent directory is
+attributed to every pack under it, so presence says a
+signature document is there, never that it covers that
+pack.
 
 ## Where next
 

@@ -51,6 +51,39 @@ Read top-down; it answers four questions in order:
    correspondence is not recorded, so it does not prove
    each reportable row maps to a supplied pack.
 
+## Words used in this report / taxonomy
+
+Every report ends its reading matter with a plain-English
+glossary ("Words used in this report": confirmed vs
+candidate, BOLA/BFLA, canary, oracle, evidence pack,
+SHA-256 hash, OWASP/CWE) and prints booleans as `yes`/`no`,
+never `true`/`false`. The taxonomy section is opt-in:
+`client-report --taxonomy` (library:
+`clientreport.Input.IncludeTaxonomy`) inserts it after
+the fix-recommendations table and before Methodology, in
+both Markdown and HTML; without the flag the report is
+unchanged. Its descriptors are completed only from what
+each evidence pack proves (accessed method/path, derived
+action, privilege direction) — identifier location and
+shared-by-design are never guessed, so a horizontal
+finding whose pack records no identifier location shows
+as unclassified with the reason, not forced into a
+family; a function-level (vertical) finding classifies
+from the pack alone. For full family labelling, supply
+complete descriptors to the `taxonomy` command (or
+`RenderTaxonomySection` / `RenderTaxonomySectionHTML`,
+same counted model in both formats), which groups confirmed
+findings by the shape of the broken check in plain English
+with the machine code kept (e.g. "Direct object — another
+identity's object reached by naming its ID
+(direct-object)"). It classifies only packs whose verdict
+is confirmed — a refused/inconclusive input is listed as
+excluded, never counted — counts exact duplicates once
+(stated on the face of the section), labels shares as
+"Share of confirmed supplied", and states that the
+families are B0LA-HUNT3R's own operational grouping, not
+the published research's exact scheme.
+
 ## Fix recommendations
 
 Each finding carries two layers:
@@ -121,6 +154,37 @@ numbers as `V5SyntheticAUC` / `V5CalibrationMethod` /
 `client-report` has no ML flag yet, so do not demo or
 promise one.
 
+## Pack integrity labelling
+
+Every finding (and every excluded pack) carries one
+honest integrity sentence about its evidence pack, in
+both Markdown and HTML. The manifest half reads one
+of: "manifest verified by the caller (hash-chain
+integrity of the pack files only; the manifest is
+unsigned)", "manifest supplied but FAILED
+verification — treat the pack contents as untrusted",
+"no manifest.json supplied with the pack", or
+"manifest status not supplied to this report" (the
+library default when the caller supplies no integrity
+facts; the `client-report` command checks for a
+sibling `manifest.json` and verifies it). The
+signature half reads "signature file present but NOT
+verified (no key supplied to this report)" or "no
+signature file". Duplicate copies of a pack that
+disagree on either half render as conflicting, never
+resolved towards the flattering copy. Every label
+ends the same way: **"pack authenticity is not
+verified by this report."** There is deliberately no
+"signature verified" state — no key reaches the
+report, so it can state hash-chain integrity of the
+files as supplied and signature-file presence, never
+who produced a pack. Authenticity is checked
+separately with `verify-pack --signature` and a
+public key obtained out of band. Per-finding
+`generated_at` / `run_timestamps` are likewise shown
+as the generating tool's attestation inside the pack,
+not independently verified.
+
 ## Proof and redaction
 
 Proof is hash-only: proof-value and response SHA-256s
@@ -134,9 +198,10 @@ so an unlabelled phone number or address in free text
 can pass through — read the report before sending it
 ([`security.md`](security.md), "Redaction and hash-only
 proof"). Reviewers
-who need content re-run the pack's `replay.sh` against
-an authorised target with the credential supplied via
-environment placeholder.
+who need content re-run the pack's multi-leg
+`replay.sh` (baseline opt-in, both runs,
+unauthenticated control) against an authorised target
+with credentials supplied via environment placeholders.
 
 Matrix rows carry the oracle rule that decided each
 check (`rule` in matrix JSON, rendered in findings),

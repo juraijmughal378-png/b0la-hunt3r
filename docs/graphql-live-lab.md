@@ -448,6 +448,12 @@ third-party GraphQL claim is made until then.
 
 ### Operator runbook for the real DVGA run
 
+The full operator page is
+[`docs/dvga-operator-runbook.md`](dvga-operator-runbook.md)
+(preflight checklist item-by-item, anonymous-leg
+labelling table and worked examples, exit codes,
+recording template). Summary:
+
 1. Start DVGA bound to loopback only (its own docs;
    never expose it — command injection by design).
 2. Provision two accounts in DVGA (owner + attacker);

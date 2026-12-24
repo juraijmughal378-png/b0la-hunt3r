@@ -52,19 +52,19 @@
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "GET export /harbor/api/exports/quarterly-link",
+      "subject": "GET export /harbor/api/exports/quarterly-link @127.0.0.1:4100",
       "loud": false
     },
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "GET export /harbor/api/exports/receipt-link",
+      "subject": "GET export /harbor/api/exports/receipt-link @127.0.0.1:4100",
       "loud": false
     },
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
-      "subject": "POST registration /harbor/api/partner-hooks/register",
+      "subject": "POST registration /harbor/api/partner-hooks/register @127.0.0.1:4100",
       "loud": false
     },
     {

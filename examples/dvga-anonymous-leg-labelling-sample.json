@@ -1,0 +1,66 @@
+[
+  {
+    "anonymous_verdict": "CONFIRMED",
+    "class": "unauthenticated_read",
+    "classification": "unauthenticated_disclosure",
+    "cleanup_verified": true,
+    "cross_account_verdict": "CONFIRMED",
+    "path": "paste(id) read",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 unauthenticated disclosure (no account needed), not cross-account BOLA; cross-account access also confirmed but is subsumed by the anonymous exposure",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "anonymous_verdict": "NOT_CONFIRMED",
+    "class": "object_read",
+    "classification": "cross_account_bola",
+    "cleanup_verified": true,
+    "cross_account_verdict": "CONFIRMED",
+    "path": "pastes(public:false) listing",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 cross-account BOLA (anonymous leg refused)",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "anonymous_verdict": "NOT_CONFIRMED",
+    "classification": "defended",
+    "cleanup_verified": true,
+    "cross_account_verdict": "NOT_CONFIRMED",
+    "path": "pastes default listing",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 defended (both legs refused)",
+    "reportable": false,
+    "verdict": "NOT_CONFIRMED"
+  },
+  {
+    "anonymous_verdict": "CONFIRMED",
+    "class": "unauthenticated_write",
+    "classification": "unauthenticated_disclosure",
+    "cleanup_verified": true,
+    "cross_account_verdict": "NOT_CONFIRMED",
+    "path": "editPaste write",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 unauthenticated disclosure (no account needed), not cross-account BOLA",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  },
+  {
+    "anonymous_verdict": "INCONCLUSIVE",
+    "classification": "candidate_inconclusive",
+    "cleanup_verified": true,
+    "cross_account_verdict": "CONFIRMED",
+    "path": "deletePaste delete",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 candidate only: anonymous control unjudgeable, BOLA label withheld",
+    "reportable": false,
+    "verdict": "INCONCLUSIVE"
+  },
+  {
+    "anonymous_verdict": "CONFIRMED",
+    "class": "unauthenticated_delete",
+    "classification": "unauthenticated_disclosure",
+    "cleanup_verified": true,
+    "cross_account_verdict": "CONFIRMED",
+    "path": "deletePaste delete",
+    "reason": "cross-account leg: illustrative fixture row, not a run; anonymous leg: illustrative fixture row, not a run \u2014 unauthenticated disclosure (no account needed), not cross-account BOLA; cross-account access also confirmed but is subsumed by the anonymous exposure",
+    "reportable": true,
+    "verdict": "CONFIRMED"
+  }
+]

@@ -1,5 +1,156 @@
 # Changelog
 
+## 2026-12-24 (Week 4 Oracle day 2, local-only) — second run bound everywhere, packs signable
+
+- **GraphQL second-run binding** (`oracle.ConfirmTwiceGraphQL`):
+  endpoint + operation + object IDs from variables/literals/
+  input objects/batch, hash-only, typed IDs, credential values
+  never hashed. Wired into all gqllab judged paths.
+- **BFLA second-run binding** (`oracle.ConfirmTwiceFunction`):
+  method + function URL across both low-privilege legs; wired
+  into internal/bfla.
+- **Multi-leg replay.sh**: baseline + both runs + unauthenticated
+  control; state-changing findings auto-replay one leg only.
+- **Pack signing** (`internal/packsign`, verify-pack
+  --keygen/--sign/--signature --pubkey): Ed25519 detached
+  signature over the manifest chain; env-only private key.
+- **Per-run timestamps** `reproduction.run_timestamps`;
+  tool version ldflags-stampable.
+- Counts/full-suite: 8,678 Go test functions, 192 fuzz targets, 112 benchmarks, CLI 198 (`menu`), 215 internal packages, 2,210 Go files (1,796 `*_test.go`), 27 `docs/*.md`, 181/181 examples JSON parse, 153 sample exports, signals 153 Analyze calls, 158 Python tests. Full suite `go test ./... -count=1` PASS (216 packages ok, exit 0, 2m53s; first run failed only TestSignalsSARIFGolden, golden regenerated after hand-review — diff was exactly the new `isFinding:false`/`authenticatedFinding:false` properties).
+- Honest limits: no live third-party target today; real DVGA,
+  real Autorize, first client still open; signed_at is signer
+  clock; exchange hashes attest, not prove, offline.
+
+### Later 2026-12-24 — shared handling, honesty labels, canary, speed
+
+- **REST second run bound harder**: method + exact request-body
+  hash join object URL + proof; same-object write paths
+  (verify-write, authz-matrix write) move from plain
+  `ConfirmTwice` to the bound combine. Delete-lab/markerless
+  stay deliberately fresh-object (marker/controls/cleanup bind).
+- **Shared-object handling closed**: matrix plan gains optional
+  `"shared_with": ["bob"]` — accessed-as sharee downgrades to
+  INCONCLUSIVE/`shared_baseline` with no traffic sent, unknown
+  label refuses the plan pre-traffic, other identities unchanged;
+  `draft-plan` never invents it (operator attestation only).
+  `verify-action` shared/public proof object downgrades response
+  proof (state proof untouched). Sharing-declaration review:
+  public-read no longer downgrades write/delete (public-write
+  does), capability deny/revoked vetoes, entry bounds
+  (can_edit/active/expiry) honoured, numeric snowflake IDs exact,
+  stateverify pre-traffic gate follows the public-write split.
+- **Rule demotion everywhere**: hand-edited CONFIRMED+reportable
+  beside a known non-confirming rule (binding mismatch, shared,
+  refusal, …) no longer counts/renders as a finding on any
+  interpreting surface — proofcontract, packnegtest, matrix
+  report, client report, evidence index, evidence SARIF,
+  taxonomy, negtest, report-lint (new rule field + gate). One
+  shared rule set in proofcontract (drift fixed:
+  `systematic_refusal` was missing from packnegtest); spelling
+  variants bind; unknown free-text rules still bind nothing.
+- **Honesty labels on every surface**: fixed not-verified labels
+  — client report per-finding pack integrity (no
+  signature-verified state exists), evidence index signature
+  presence-only column, evidence pack md/html integrity section,
+  matrix report, SARIF evidence/signals/analyze/report-lint
+  (`packAuthenticity`, `isFinding: false`,
+  `authenticatedFinding: false`, forced at marshal), negtest
+  artefact provenance/exclusions/re-seed notes, taxonomy
+  classification-only, bench-manifest/autorize-import seal-is-a-
+  hash + provenance + labels-only (`autorize_run_by_this_tool:
+  false`). Timestamps labelled tool attestation, not verified.
+- **replay.sh execution hardening**: `--noproxy '*'` (proxy env
+  cannot steer a leg with its Authorization header),
+  `--max-time 30`, CR/LF in auth env refused exit 2 before any
+  leg, transport failures tallied → exit 1 (HTTP errors remain
+  data), NUL legs comment-only, body-less HEAD uses `--head`.
+- **Canary masking**: encoded echoes masked at every base64
+  alignment/prefix variant (alignment-2 signature hole closed),
+  hex upper/lower, glued/wrapped/percent/entity/fullwidth/
+  zero-width spellings, introducer-glued literal marker
+  (`%b0la-canary-…` fuzz corpus kept); central exact mask gate
+  (0 allocs on short fields). Known-spelling list, not proof
+  against novel encodings.
+- **Differ FP band closed item by item**: held-out corpus 42
+  pairs; ad/rotation/session containers no longer collapse
+  wholesale over private content; pagination cursors, cloud
+  request IDs, utm, A/B attrs, ETags (profiles only),
+  HTML-in-JSON masked narrowly; feature-flag bools, display
+  timestamps (unkeyed), analytics measurement IDs kept on
+  evidence. soft200 timing keys kept unmasked on evidence.
+- **menu CLI 198** registered in usage/catalogue/architecture
+  with tests; [4] routes to `client-report`; extra args are a
+  usage error; EOF never hangs.
+- **Allocation wins** (allocs quoted, ns directional under load;
+  docs/benchmarks.md): differ/jsonx NormalizeBody allocs
+  8,629 → 7,726 (−10.5%, bytes −16%); client-report Build100Packs
+  37,310 → 20,848 (−44%); evidence BuildPack 4,982 → 367 allocs
+  cumulative (−87.5% at the credential-gate step); signals
+  Collect10k allocs −3.2% (JWT segment gate). Shared-parse
+  design recorded, not built.
+- **Staticcheck sweep**: 80 unused declarations removed across
+  53 files / 47 packages (~868 lines), no behaviour change;
+  remainder style/intentional fixtures recorded.
+
+## 2026-12-23 (scratch-probe cleanup + recount + manifest regen, local-only) — probe files deleted, deletions must ship
+
+- **Scratch probes deleted**: all 7 `zz_probe*`/`probe_ak*` test files removed from the local tree — `go/internal/deserial/zz_probe_test.go`, `go/internal/existoracle/probe_ak_test.go`, `go/internal/pageable/probe_ak_test.go`, `go/internal/searchfilter/probe_ak_test.go` (changed in the pending-push window, previously excluded from the manifest) and `go/internal/matrixreport/zz_probe_test.go`, `go/internal/matrixreport/zz_probe2_test.go`, `go/internal/findingstore/zz_probe_test.go`. Safety check before deletion: all 10 probe test functions were print/log-only with no assertions, and no file outside the probes referenced their test/helper names. Copies kept outside the repo in the goal `hidden_files/runs/probe-scratch-backup-2026-12-23/` for recovery. **All 7 paths appear in today's pushed sync record (commits `43a6c03`..`3a01af4`), so the remote tree has them: the deletions are listed explicitly in the regenerated pending-push manifest and must ship with that push — an mtime scan alone would never surface a deletion, and without it the remote keeps the scratch files while README counts 8,456.**
+- **Recount (2026-12-23 17:48 UTC, grep-verifiable)**: 8,456 Go test functions, 187 fuzz targets, 105 benchmarks, CLI 197 (`round2-plan`; 198 catalogue usage lines incl. `<target-url>`), 214 internal packages (215 with `cmd`), 158 Python test functions, 2,126 Go files (1,725 `*_test.go`), 26 `docs/*.md`, 181/181 `examples/**/*.json` parse, 152 `*-sample-export.json` fixtures, signals roll-up 153 `Analyze` calls. Supersedes the 17:41 UTC snapshot below (8,466 / 187 / 105 / CLI 197): -10 tests and -7 Go files, exactly the deleted probes; every other count unchanged. Recount: `grep -rhoE '^func Test[A-Za-z0-9_]*\(' --include='*_test.go' go | wc -l` (likewise `Fuzz`/`Benchmark`), `ls -d go/internal/*/ | wc -l`, `grep -rhoE '^[[:space:]]*def test_' --include='test_*.py' tests | wc -l`, `grep -c '^  b0la-hunt3r' docs/cli-catalogue.md`, `find go -name '*.go' | wc -l`. README badge + Tests bullet brought to these numbers; dated historical snapshots left untouched. The 6 touched packages (deserial, existoracle, pageable, searchfilter, matrixreport, findingstore) pass `go test -count=1` (go1.23.12); no full-suite pass claim — parent verifies the suite and the landed ledger before pushing.
+- **Pending-push manifest regenerated** (goal `hidden_files/runs/pending-push-2026-12-23-evening.md`, 9 pieces, cutoff mtime after 2026-12-23 15:58 UTC, last recorded pushed head `3a01af4`): `*.test` binaries excluded, no scratch probe files remain to exclude, and a "Deletions to ship" section lists the 7 probe paths above. Local only — not pushed.
+
+## 2026-12-23 (final recount + pending-push manifest, local-only) — counts frozen for the evening push window
+
+- **Final recount (2026-12-23 17:41 UTC, grep-verifiable)**: 8,466 Go test functions, 187 fuzz targets, 105 benchmarks, CLI 197 (`round2-plan`; 198 catalogue usage lines incl. `<target-url>`), 214 internal packages (215 with `cmd`), 158 Python test functions, 2,133 Go files (1,732 `*_test.go`), 26 `docs/*.md`, 181/181 `examples/**/*.json` parse, 152 `*-sample-export.json` fixtures, signals roll-up 153 `Analyze` calls. Supersedes the 17:28 UTC snapshot below (8,453 / 187 / 101 / CLI 197): +13 tests and +4 benchmarks net (28 new test functions in `proofcontract_binding_20261223_test.go` and the clipboardguard wave44/56/57 + fetchguard wave54/55 hardening tests, minus the deleted clipboardguard/fetchguard `zz_probe_test.go` scratch files; benchmarks +2 clipboardguard, +2 fetchguard), +3 Go files net; fuzz, CLI, package, Python, docs, example and signals counts unchanged. Recount: `grep -rhoE '^func Test[A-Za-z0-9_]*\(' --include='*_test.go' go | wc -l` (likewise `Fuzz`/`Benchmark`), `ls -d go/internal/*/ | wc -l`, `grep -rhoE '^[[:space:]]*def test_' --include='test_*.py' tests | wc -l`, `grep -c '^  b0la-hunt3r' docs/cli-catalogue.md`, `find go -name '*.go' | wc -l`. README badge + Tests bullet brought to these numbers; dated historical snapshots left untouched (DESIGN/release-checklist snapshots still carry the 17:28 numbers).
+- **Pending-push manifest regenerated** (goal `hidden_files/runs/pending-push-2026-12-23-evening.md`, 9 pieces, cutoff mtime after 2026-12-23 15:58 UTC, last recorded pushed head `3a01af4`): `*.test` binaries and scratch probe files (`zz_probe*`/`probe_ak*`) are excluded — 4 probe files changed in the window (deserial, existoracle, pageable, searchfilter; 5 test functions, still counted in the local-tree total above) do not ship in this push. Touched packages `clipboardguard`/`fetchguard`/`proofcontract` pass `go test -count=1` (go1.23.4); no full-suite pass claim — parent verifies the suite and the landed ledger before pushing. Local only — not pushed.
+
+## 2026-12-23 (memo-cache hardening + recount, local-only) — caches no longer retain secrets verbatim
+
+- **Memo caches hardened (adversarial review)**: the process-lifetime memoisation caches capped entry count only, so (a) a folded/token/ID path segment, sensitive field name or detail word was retained verbatim as a map key — the redaction boundary defeated in memory — and distinct values could fill the cap ahead of the repeatable vocabulary the caches exist for, and (b) 50,000 hostile keys of unbounded length were not a memory bound. Shared helpers in `internal/models/template.go` now govern every cache (`models` fold, `signals` word, `fieldvis`/`secondpath` sensitive-name): `MemoKeySafe` (≤256 bytes, not token/email/UUID/ObjectId/numeric-shaped) keys store verbatim via `MemoStore` (atomic slot reservation, so the cap is hard under concurrency; key cloned so a substring cannot pin its parent URL/body); unsafe/oversize keys memoise only their verdict under a truncated SHA-256 hash key (`MemoHashStore`/`MemoHashLoad`, 16 fixed bytes, verdict/sentinel values only, never the key itself). `filepickerguard`'s shadow-regexp cache, previously unbounded on the assumption every caller passed a constant, now caches only the fixed picker names; any other name compiles uncached.
+- **Tests**: 14 new memo-cache tests (`memo_cache_20261223_test.go` in `models` (8), `signals` (3), `fieldvis`, `secondpath`, `filepickerguard` (1 each)) pinning: secret/ID/oversize keys never retained verbatim, hash-memoised verdicts still served, ordinary vocabulary still memoised (perf fix kept), and the hard cap under concurrency.
+- **Recount (2026-12-23 17:28 UTC, grep-verifiable)**: 8,453 Go test functions, 187 fuzz targets, 101 benchmarks, CLI 197 (`round2-plan`; 198 catalogue usage lines incl. `<target-url>`), 214 internal packages (215 with `cmd`), 158 Python test functions, 2,130 Go files (1,729 `*_test.go`), 26 `docs/*.md`, 181/181 `examples/**/*.json` parse, 152 `*-sample-export.json` fixtures, signals roll-up 153 `Analyze` calls. Supersedes the 16:48 UTC snapshot below (8,423 / 187 / 101 / CLI 197): +30 tests (14 memo-cache + 12 identities/methodmix review + 4 evidence/signals race-sweep), +9 Go files (all test files); fuzz, benchmark, CLI, package, Python, docs, example and signals counts unchanged. Recount: `grep -rhoE '^func Test[A-Za-z0-9_]*\(' --include='*_test.go' go | wc -l` (likewise `Fuzz`/`Benchmark`), `ls -d go/internal/*/ | wc -l`, `grep -rhoE '^[[:space:]]*def test_' --include='test_*.py' tests | wc -l`, `grep -c '^  b0la-hunt3r' docs/cli-catalogue.md`, `find go -name '*.go' | wc -l`. README badge + Tests bullet and the DESIGN counts snapshot brought to these numbers; dated historical snapshots left untouched. No Go toolchain in this lane, so no suite-"passing" claim is made — parent session verifies the suite before push. Local only — not pushed.
+
+## 2026-12-23 (release-checklist + Week 5 audit update, local-only) — honest status refresh, no claim upgraded
+
+- **`docs/release-checklist.md`** brought from 2026-12-22 to 2026-12-23 evening: proof-contract schema v2 + `ConfirmTwiceBound` read binding, shared-by-design/systematic-refusal/pack-seal hardening, DVGA operator runbook, Autorize harness dialects/uncertain-sensitivity/seal verification, CLI 197 (`round2-plan`, planning only), demo offline dry-run re-verification (live core NOT re-run — lab ports down), `differcorpus` 60→86 pairs, `client-report --taxonomy` wiring, identities/methodmix review. Blockers stay unchecked: real DVGA, real Autorize, held-out calibration, licensing, install/distribution, demo video, pre-release safety review, first client. Recount 17:27 UTC (8,453 Go test functions / 187 fuzz / 101 benchmarks / CLI 197 / 214 internal packages) is grep-only with other lanes still landing; no Go toolchain in this lane, no suite-pass claim — parent verifies/recounts before push.
+- **`docs/week5-fp-audit.md`** updated 2026-12-23: residual HTML/form-`;` normalisation, corpus 86 pairs (author-labelled synthetic, not field precision; stale "60 pairs" quotes remain in README/`docs/client-deliverables.md`), mutation round 2 planning-complete but **not live-executed**, profile wiring verified unchanged (`similarity`/`existoracle` still legacy `NormalizeBody`, deliberate), still open: HTML-in-JSON-strings, analytics measurement IDs as content, soft200 `duration_ms` keys (safe direction), multipart → Auto. Every FP-killer is triage-only or downgrades toward INCONCLUSIVE; none exercised against a live third-party target today.
+- Docs only, no code, no new CLI. Local only — not pushed.
+
+## 2026-12-23 (adversarial review of Lane AA/AI, local-only) — identities/methodmix bypasses closed
+
+- **Identities — same principal across carriers**: the distinct-credentials check keyed on the whole name=value pair, so the same token as `Authorization` on one label and a session cookie (or `PHPSESSID`, `authToken`, `X-User-Token`, underscore/case/`__Secure-` spellings, bare/`Token`-scheme Authorization, attribute-tail/percent-encoded/padding cookie spellings) on the other loaded as two accounts. Principal sharing now keys on the credential value under any principal carrier; principal cookie/header name detection widened (`*-token` headers, token/auth/remember/logged-in cookies; CSRF and `token_type`-style metadata excluded, shared app API key still allowed, one identity carrying its own token twice still loads).
+- **Identities — containment exact at any count**: the 128-owner per-pair cap could be saturated with filler identities so a contained pair was never compared; replaced with representative-pair + rarest-pair candidate indexes (exact, no cap; 140 distinct principals sharing one app key still load). Empty/scheme-only credentials refuse at load and in `CheckFunctionRoles` (material-less or empty-label hand-built sides too; role-test helpers now carry fake material). Unread-auth fields refuse in plural/separator/camelCase/compound spellings (`tokens:`, `api-key:`, `session_cookie:`, `client_secret:`) and the YAML merge key `<<` refuses instead of silently dropping merged material. Styled-letter labels (math bold, circled, small caps, long s, dotless i) refuse/fold as duplicates. Non-ASCII and cookie quote/backslash values refuse (Go's cookie writer strips those bytes, so sent != configured).
+- **Methodmix — encoded secrets and route folding**: secret-shape detection now normalises percent-encoding (bounded), fullwidth and zero-width splices before the prefix check (double-encoded/fullwidth `sk-live-…` segments printed verbatim before), prefix list widened (`whsec_`, `pk_live`, `xapp-`, …), long digit/underscore "verbs" and bare auth words (`TOKEN <secret>`) are not inventoried, unicode line separators/format chars strip from templates, and a hand-built asymmetry/open entry with no unusual success no longer prints the served-method sentence. Single-trailing-digit route segments (`oauth2`, `phase1`, `v2beta`) no longer fold to `{id}` and merge distinct routes (separator IDs like `cust_1` still fold); version segments pair across case (`V2.0`/`v2.0`).
+- **Tests**: 12 new tests (`identities_review_20261223_test.go`, `methodmix_review_20261223_test.go`; fake canaries assembled at runtime). Containment algorithm cross-checked against brute force in a Python simulation (3,000 random cases) and the cap-saturation construction. No Go toolchain in this lane, so no suite-pass claim — parent verifies; counts snapshots above predate these tests. Local only — not pushed.
+
+## 2026-12-23 (final recount, local-only) — counts snapshot superseding Lane H
+
+- **Final counts recount (docs only, no code, 2026-12-23 16:48 UTC, grep-verifiable)**: 8,423 Go test functions, 187 fuzz targets, 101 benchmarks, CLI 197 (`round2-plan`; 198 catalogue usage lines incl. `<target-url>`, dispatch-table named cases == catalogue names == 197, no drift either way), 214 internal packages (215 with `cmd`), 158 Python test functions, 2,121 Go files (1,720 `*_test.go`), 26 `docs/*.md` (index lists the other 25), 181/181 `examples/**/*.json` parse, 152 `*-sample-export.json` fixtures, signals roll-up 153 `Analyze` calls. Supersedes the Lane H 16:05 UTC snapshot below (8,367 / 186 / 99 / CLI 197; +56 tests, +1 fuzz target, +2 benchmarks, +23 Go files, +1 docs page and +1 example JSON since — the DVGA operator runbook and its anonymous-leg sample; CLI, package, Python, sample-export and signals counts unchanged). Recount: `grep -rhoE '^func Test[A-Za-z0-9_]*\(' --include='*_test.go' go | wc -l` (likewise `Fuzz`/`Benchmark`), `ls -d go/internal/*/ | wc -l`, `grep -rhoE '^[[:space:]]*def test_' --include='test_*.py' tests | wc -l`, `grep -c '^  b0la-hunt3r' docs/cli-catalogue.md`, `find go -name '*.go' | wc -l`, `ls docs/*.md | wc -l`, `find examples -name '*.json' | wc -l`. README badge + Tests bullet (and its stale "full list of all 196" command-line intro, now 197) and the DESIGN counts snapshot brought to these numbers; every `examples/` file is named in `examples/README.md`. Dated historical snapshots (Lane H, wave-21D/13D and earlier) left untouched as history. No Go toolchain in this lane, so no suite-"passing" claim is made — parent session verifies the suite before push. Local only — not pushed.
+
+## 2026-12-23 (Autorize harness, local-only) — CSV dialects, uncertain sensitivity, sealed-truth CLI verification
+
+- **CSV dialects**: Windows-1252 verdict sheets (Excel Western-locale smart quotes/NBSP/accented notes) now transcode and import identically to UTF-8 (`internal/autorizeimport/dialect.go` `transcodeCSVText`; undefined cp1252 bytes refuse; JSON and sealed ground truth stay strict UTF-8, kept columns still pass strict ASCII/vocabulary checks, credential columns still refuse), and an Excel `sep=` directive after leading blank lines is honoured with exact error line numbers.
+- **Uncertain bucket**: every `ScoreVerdicts` result now carries the protocol-§4 sensitivity rows (`UncertainSensitivity`: `triage_flag` primary with triage-flag count + flags-per-TP, `excluded`, `as_negative`; Markdown section + `uncertain_sensitivity` JSON; undefined metrics stay null, missing stays missing in all rows) so the headline treatment is pre-registered in the output, not chosen after seeing numbers. Primary TP/FP/TN/FN/uncertain counts unchanged.
+- **Sealed truth**: `autorize-import --truth-seal <sha256>` / `--manifest-seal <sha256>` verify the recorded pre-run seal before any score prints (either truth source; manifest seal also gates `--emit-truth`); mismatch/malformed seal = exit 2, no score, supplied value never echoed. Usage updated in binary help, package header and `docs/cli-catalogue.md`. No new CLI.
+- **Tests**: 5 new tests (`harness_20261223_test.go`, `autorize_seal_cmd_20261223_test.go`). No Go toolchain in this lane, so no suite-pass claim — parent verifies. **Real Autorize still not run (no Burp on this VM); preparation only, no benchmark result.** Local only — not pushed.
+
+## 2026-12-23 (DVGA operator prep, local-only) — runbook, anonymous-leg examples, preflight checklist
+
+- **DVGA operator runbook** (`docs/dvga-operator-runbook.md`, new; docs/examples only, no code, no DVGA downloaded or run): single operator page consolidating the scattered prep — hard gate (no download/build/start without the operator's explicit go-ahead; command injection by design, tool never starts it), the five judged paths and their proof shapes, the twelve-item preflight checklist item-by-item (7 config-derived + 5 operator-attested, IDs verified against `internal/dvgaprobe/preflight.go`), operator-side prep the probe cannot check (gitignored `0600` identities, marker handling, stop conditions), exit codes (1 reportable / 0 none / 2 setup refusal, no judging traffic), and the `labs/verification/` record required before any third-party GraphQL claim, with defended/candidate paths at equal prominence.
+- **Anonymous-leg labelling examples**: full cross-account × anonymous truth table (anonymous CONFIRMED is `unauthenticated_disclosure`/`unauthenticated_*`, never BOLA, even beside a cross-account confirmation; BOLA requires a clean anonymous refusal; unjudgeable anonymous leg = candidate, label withheld; both refused = defended) plus `examples/dvga-anonymous-leg-labelling-sample.json` — 6 illustrative rows in the exact `gql-live --dvga-url --json` shape covering every classification and all three unauthenticated classes, machine-checked against the `classifyLegs` truth table. Fixtures, not a run.
+- **Wiring**: `docs/index.md` lists the runbook (26 `docs/*.md`), `docs/graphql-live-lab.md` runbook section and `docs/graphql-confirmation-prep.md` point to it, `examples/README.md` names the sample (181 `examples/**/*.json` parse). Counts snapshots elsewhere predate this page/sample — parent recounts before push. Real DVGA still not run; third-party GraphQL proof still open. Local only — not pushed.
+
+## 2026-12-23 (demo/pitch verification, local-only) — claims re-checked, offline demo dry-run
+
+- **Demo script + pitch verified against the current tree (docs only, no code)**: fresh binary built; every offline demo command dry-run as written and matched its documented expected output/exit code — `validate-config` (both lab files), `taxonomy` (5 findings, 4 classified), `soft200-judge` (enforced, exit 0), `negtest --workflow` (2 cases, 4 files mode 0600), `report-lint` + `--sarif` (PASS, exit 0), `verify-pack` seal/verify/tamper (5 files, exit 0/0/1), `client-report` on the recorded 2026-12-16 pack (1 confirmed, 2 matrix checks), `evidence-index`, `gql-paths`, `bench-manifest`, `profile-diff`, `gql-live --mode partial` (7 read CONFIRMED / 7 NOT_CONFIRMED / 2 mutations CONFIRMED of 16), `delete-live --all` (4/4/10 of 18, exit 0), `round2-plan` sample (17 entries, exit 0). Stale claims fixed: Juice identities file now lists 3 identities incl. the admin baseline (was described as alice/bob only); `client-report --taxonomy` (wired earlier today) added to demo + pitch with its honest recorded-pack result (0 of 1 classified — identifier location not in pack, never guessed); `round2-plan` (CLI 197) added as a planning-only demo add-on; gql/delete counts sharpened to the dry-run numbers. ML v5 figures (AUC 0.97462, ECE 0.00201, synthetic only) and "no ML flag on client-report" re-verified against the tree; DVGA/Autorize/licensing/first-client remain open per `docs/release-checklist.md`. Live core flow (plant-canary/replay/verify-write/verify-action) NOT re-run: no lab ports (3000/8888) listening at dry-run time, so the script's labelled-fallback path is the current truth — no live claim refreshed. Local only — not pushed.
+
+## 2026-12-23 (taxonomy wiring, local-only) — client-report --taxonomy opt-in
+
+- **Finding-taxonomy section wired into the report (was a library renderer with no caller)**: `client-report --taxonomy` (library `clientreport.Input.IncludeTaxonomy` / `Report.IncludeTaxonomy`, off by default — existing reports unchanged) inserts the taxonomy section after Fix recommendations and before Methodology in both Markdown (`RenderTaxonomySection`) and HTML (`RenderTaxonomySectionHTML`, same counted model). Inputs are the report's confirmed findings only, in severity order, with empty descriptors completed solely from pack-proven fields (`CompleteTaxonomyDescriptor`): identifier location and shared-by-design are never guessed, so a horizontal finding with no location in its pack renders unclassified with the reason shown (function-level/vertical classifies from the pack alone); excluded packs stay in Triage only, never double-listed or counted, and a hand-built Report cannot promote a refused pack (verdict re-checked at render). Full family labelling still needs complete descriptors via the `taxonomy` command. Duplicate `--taxonomy` / `--taxonomy=yes` are usage errors (exit 2). Usage updated in binary help, package header and `docs/cli-catalogue.md` (parity test green); reading guide in `docs/client-report.md`. 4 new tests (`taxonomy_wiring_20261223_test.go`, `client_report_taxonomy_cmd_20261223_test.go`). No new CLI. Local only — not pushed.
+
+## 2026-12-23 (Lane H, local-only) — docs/examples accuracy audit vs CLI 197
+
+- **Counts recount (docs only, no code, 2026-12-23 16:05 UTC, grep-verifiable)**: 8,367 Go test functions, 186 fuzz targets, 99 benchmarks, CLI 197 (`round2-plan`; 198 catalogue usage lines incl. `<target-url>`, dispatch-table named cases == catalogue names, no drift either way), 214 internal packages (215 with `cmd`), 158 Python test functions, 2,098 Go files (1,701 `*_test.go`), 25 `docs/*.md`, 180/180 `examples/**/*.json` parse, 152 `*-sample-export.json` fixtures, signals roll-up 153 `Analyze` calls. Supersedes the 2026-12-22 17:17 UTC wave-21D snapshot below (7,985 / 184 / 99 / CLI 196; package, Python, docs-page and signals counts unchanged). Recount: `grep -rhoE '^func Test[A-Za-z0-9_]*\(' --include='*_test.go' go | wc -l` (likewise `Fuzz`/`Benchmark`), `ls -d go/internal/*/ | wc -l`, `grep -rhoE '^[[:space:]]*def test_' --include='test_*.py' tests | wc -l`, `grep -c '^  b0la-hunt3r' docs/cli-catalogue.md`, `find go -name '*.go' | wc -l`. README badges + Tests bullet and the DESIGN counts snapshot brought to these numbers; `docs/architecture.md` 214-package / 197-command counts already matched (package count re-dated); `docs/pitch.md` claims table audited — evidence files exist, 16 GraphQL judged paths and 18 `DeleteLabModes` verified in code/docs, ML v5 figures consistent with `docs/demo-script.md`/`docs/client-report.md`, no stale CLI/test numbers there; every `examples/` file is named in `examples/README.md` and local Markdown links in README/pitch resolve. Dated historical snapshots (wave-13D/21D and earlier) left untouched as history. Snapshot only — other lanes were still landing when counted, so the parent recounts before push and these numbers must not be quoted as final; the test count moved 8,308 -> 8,362+ during this audit alone. No Go toolchain in this lane, so no suite-"passing" claim is made — parent session verifies the suite before push. Local only — not pushed.
+
 ## 2026-12-22 (evening waves, local-only) — hardening: client report, Autorize import, mutation operators, DVGA preflight, safefile
 
 - **Secret-scan literal fix (wave 21B, test fixtures only, no behaviour change)**: scanned every file touched in the last 36 hours (the unpushed evening tree; gitignored `labs/identities*.yaml` lab tokens and `REDACTED-…` example placeholders excluded as already-safe) for provider-shaped literals — GitHub/Slack/AWS/OpenAI-style prefixes, JWT segments, `ya29.` and PEM `BEGIN … PRIVATE KEY` headers. 32 fake fixture literals across 5 test files (`clientreport/scrub_gate_wave4c_20261222_test.go`, `differ/wave4c_perf_20261222_test.go`, `differ/wave13a_20261222_test.go`, `tenantid/tenantid_hardening_wave5a_test.go`, `sri/sri_hardening_20261219_test.go`) are now assembled at runtime by string concatenation (`"gh"+"p_…"`, `"ey"+"J…"`, `"-----BEGIN "+"…"`, …) with byte-identical runtime values, so no complete credential-shaped string sits in the evening diff for a secret scanner to flag. Re-scan of the same window: 0 hits. Affected packages vetted and tested (`clientreport`, `tenantid`, `sri` full packages pass; the touched `differ` tests pass — one unrelated timing-ratio perf test flaked under load). Older, already-pushed hardening fixtures still contain provider-shaped fakes (402 pattern hits / 103 files by the same scan, mostly `sk-live-FAKE…` canaries) — left untouched in this wave; a whole-tree sweep is a separate decision. Local only — not pushed.

@@ -1,4 +1,72 @@
-# Week 5 (false-positive killers) — gap audit, 2026-12-22
+# Week 5 (false-positive killers) — gap audit, 2026-12-22; updated 2026-12-23
+
+## Update 2026-12-23 — status after today's lanes (honest)
+
+Verified against the tree at 17:27 UTC (grep/code read; **no Go
+toolchain in this lane, so no suite-pass claim** — parent verifies
+before any push; local only, not pushed):
+
+- **Normalisation profiles (§3) grew, still triage-only.**
+  `profile.go` is now 921 lines plus
+  `profile_residual_20261223.go` (852 lines): residual HTML noise
+  (text-node whitespace, entity spellings canonicalised to entity
+  form — never raw, so `&lt;` cannot become markup;
+  `pre`/`textarea`/`script`/`style` protected), A/B-test /
+  feature-flag bucket and server/pod hostname fields
+  (whole-token classification), and the form `;` separator
+  (splits only before a plain `key=value` segment). Line numbers
+  quoted in §1/§3 below are the 2026-12-22 audit's and have
+  drifted (e.g. soft200 `volatileKeys` is now at
+  `soft200.go:1737`, 14 folded keys, unchanged in content).
+- **Calibration corpus (§4.1) is 86 pairs, not 60.**
+  `differcorpus.Corpus()` = 86 labelled pairs (JSON 20, HTML 24,
+  XML 12, form 18, text 12; half dynamic-only/equal, half
+  private-difference/different), including the 2026-12-23
+  residual pairs with still-different controls. `soft200corpus`
+  remains 80 cases. Both are synthetic/offline calibration —
+  **not field precision/recall**, and a corpus the author wrote
+  cannot certify the author's normaliser against real traffic.
+  Stale "60 pairs" quotes remain in `README.md` and
+  `docs/client-deliverables.md` (not edited in this lane).
+- **Mutation round 2 (§4.2) is planning-complete, execution-open.**
+  Exchange-level verb/content-type plans (incl. `QUERY`, refused
+  without a usable recorded content type), method-override
+  operators, shape-level `PlanShapeMutations` (safety tiers,
+  per-entry oracle binding, refusals as data), and `round2-plan`
+  (CLI 197, redacted plan; demo dry-run 2026-12-23: 17 entries
+  on the bundled sample, exit 0). **No round-2 entry has been
+  executed against a live lab** — verb/content-type swapping is
+  proven as a plan, not as a confirmation path.
+- **Wiring (§4.3) unchanged, verified:** `profile-diff`
+  (CLI 196) is still the only profile consumer
+  (`profilediff.go:357` `differ.DiffAs`); `similarity.Flag`
+  (`similarity.go:191-192`) and existoracle
+  (`existoracle.go:306`) still call legacy `NormalizeBody`.
+  Deliberate for the frozen Autorize-baseline comparison, but it
+  means the baseline still flags dynamic-content noise the
+  profiles would absorb — that is the baseline's known FP shape,
+  not a bug silently fixed.
+- **Still open (unchanged, §4.4–4.6):** HTML inside JSON string
+  values is not profile-normalised; analytics measurement IDs
+  stay content (site identity — masking them could hide a
+  cross-tenant leak); soft200 does not mask
+  `duration_ms`-style timing keys — reviewed 2026-12-24
+  and kept unmasked on evidence: `volatileKeys` is
+  triple-use (canonical mask, distinctiveness walk,
+  partial-leak scan), so masking would hide real proof,
+  and duration/elapsed are commonly object attributes,
+  not per-request noise; cost stays safe-direction
+  INCONCLUSIVE (pinned in
+  `soft200/timing_keys_20261224_test.go`); multipart
+  bodies map to `ProfileAuto`
+  (pinned in `profile_test.go`).
+- **FP-killer honesty:** every killer above either (a) is
+  triage-only and cannot confirm, or (b) downgrades toward
+  INCONCLUSIVE. None of today's work was exercised against a
+  live third-party target, and the live-proof set is unchanged
+  (crAPI read; Juice Shop write/BFLA/delete). Real DVGA, a real
+  Autorize run and held-out traffic remain the FP evidence that
+  does not exist yet.
 
 Week 5 in `PLAN.md` (30 Dec–5 Jan) asks for two things:
 
@@ -178,8 +246,8 @@ panic-free.
 ## 4. Still missing after this change
 
 1. ~~**Calibration corpus for normalisation (gap 8).**~~ DONE
-   2026-12-22: `go/internal/differcorpus` (60 synthetic body
-   pairs, 12 per profile) and `go/internal/soft200corpus`
+   2026-12-22: `go/internal/differcorpus` (86 synthetic body
+   pairs since 2026-12-23; 60 at first landing) and `go/internal/soft200corpus`
    (80 synthetic owner/cross/canary cases, 11 rule families)
    pin the two judges with named mismatches; calibration
    evidence only, not field precision (see
@@ -208,7 +276,8 @@ panic-free.
    entity-spelling variants, A/B-test variant and
    feature-flag bucket fields, server/pod hostnames~~
    DONE 2026-12-23 (differ profile path only, corpus
-   60→86 pairs, 86/86; structural entities canonicalise
+   60→86 pairs (author-labelled; no suite-pass claim
+   in this lane — parent verifies); structural entities canonicalise
    to entity spelling, never raw; pre/textarea/script/
    style protected; whole-token field classification).
    Still open: HTML inside JSON string values, analytics
@@ -220,3 +289,77 @@ panic-free.
 6. ~~**Form `;` separator**~~ DONE 2026-12-23 (splits only
    before a plain `key=value` segment); multipart bodies
    still map to Auto.
+
+## Update 2026-12-24 — held-out corpus + timing-key verdict
+
+- Held-out-style corpus added
+  (`differcorpus/heldout_20261224_test.go`, 42 pairs,
+  42/42; built-in still 86/86). Probing found 20
+  failing pairs kept out of the corpus, listed in the
+  lane report: pagination cursors (all formats), ETags,
+  feature-flag bools, A/B + utm outside JSON, non-ISO
+  display timestamps (false-different/FP noise), and
+  two false-equal cases where ad containers collapse
+  wholesale over differing private text (dangerous
+  direction; triage-only, but a fix lane is on it).
+- soft200 timing keys: reviewed, kept unmasked on
+  evidence (see §4 update above;
+  `soft200/timing_keys_20261224_test.go`).
+
+## Update 2026-12-24 (later) — held-out gaps closed or kept on evidence
+
+- **Ad containers (false-equal, dangerous): FIXED.** An ad
+  label no longer collapses content wholesale: only known
+  creative/metadata fields collapse, unrecognised fields
+  (`note`, `owner`, `balance`) and private-shaped text
+  (canary/email/private vocabulary/bare non-ad number) stay
+  visible in JSON/form/XML/HTML
+  (`differ/profile_ad_cursor_20261224.go`, 53 pairs).
+  `banner_ad{}` and object-shaped `sponsored{}` join under
+  the same guard; bool/string `sponsored` stays content.
+  Residual, stated plainly: plain creative prose with no
+  private marker inside a labelled ad container still
+  collapses — no rule separates it from an unmarked note.
+- **Pagination cursors: MASKED narrowly** — cursor-named
+  key/param (whole token; `cursor_notes`/`private_cursor`
+  refused) AND cursor-shaped value, all five formats.
+  Relay `after`/`before` deliberately not cursor-named.
+- **Cloud request IDs / utm / A-B attrs: MASKED narrowly**
+  — exact `x-amzn-requestid`/`cf-ray` names; `utm_*` in
+  query position in HTML/text; exact
+  `data-ab-test-variant`/`data-feature-flag-bucket` attrs.
+  `visitor_id` stays content.
+- **Feature-flag bools: KEPT unmasked on evidence** — a
+  flag true for one identity is entitlement/BFLA-shaped;
+  bucket/variant assignments mask, bool/string state never
+  will by name. Known FP source by design.
+- **Display timestamps: KEPT unkeyed** (appointment-shaped);
+  only keyword-bound (`generated`/`rendered`/`server time`/
+  `current time`) shapes mask in text/HTML, calendar-validated.
+- **Rotation/session containers: FIXED same day** —
+  request-ID/tracking/timing containers preserve
+  unrecognised/private-shaped content like ad containers;
+  session/secret containers in the base normaliser keep
+  identity/entitlement fields hashed-distinct (never echoed),
+  credential fields masked (`profile_containers_20261224.go`).
+- **ETags: MASKED narrowly in profiles, kept in
+  ProfileAuto/base** — exact/`_etag` name + validator shape,
+  weak-vs-strong preserved, numeric/plain-word/canary forms
+  stay (`profile_etag_20261224_test.go`). Residual: an item
+  whose only change is its ETag version compares equal
+  under a profile; ProfileAuto keeps the version signal.
+- **HTML inside JSON strings: MASKED narrowly same day**
+  — demonstrably-HTML fragments (matched known element)
+  get HTML markup masks in ProfileJSON, without UUID/ISO/
+  hex shape masking; plain `<`/`>` strings, entity-escaped
+  markup and ID/owner fields stay content
+  (`profile_htmljson_20261224.go`).
+- **Analytics measurement IDs: KEPT on evidence** — a
+  G-/GTM-/UA- id is a site constant (no rotation to kill)
+  and per-tenant properties make it tenant-context signal;
+  pinned in `profile_analytics_20261224_test.go`. The one
+  pre-existing exception (googletagmanager src/href URL
+  under the ad-network mask) is pinned as-is.
+- Week 5 FP list from the 2026-12-24 held-out probing is
+  now closed item by item: masked narrowly or kept on
+  evidence, each with private controls.

@@ -133,6 +133,17 @@ alice's thing 42 content).
   added to the confirmed count); see
   `docs/benchmarks.md` and
   `docs/autorize-benchmark-protocol.md`.
+- `dvga-anonymous-leg-labelling-sample.json` — DVGA
+  probe rows in the exact `gql-live --dvga-url --json`
+  shape, one per anonymous-leg labelling outcome
+  (illustrative fixtures, not a run; real DVGA not yet
+  run): both-legs CONFIRMED read and delete labelled
+  `unauthenticated_disclosure` (never BOLA),
+  cross-account-only listing `cross_account_bola`,
+  anonymous-only write `unauthenticated_write`,
+  defended default listing, and candidate delete with
+  an unjudgeable anonymous leg (label withheld). See
+  `docs/dvga-operator-runbook.md` §3.
 - `autorize-verdicts-sample.csv` — the
   `autorize-import` subcommand: Autorize-style verdicts
   (Bypassed! / Is Enforced??? — export spelling variant,

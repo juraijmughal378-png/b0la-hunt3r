@@ -1,0 +1,223 @@
+{
+ "experiment": "v7 adversarial evasion/mimicry",
+ "caveat": "All rows synthetic (source=synthetic-v2); numbers are an upper bound on learning the generator, not a field/client result. ML ranks only; deterministic oracle confirms. FULL features are post-probe (need cross-identity replay = the test itself); PRE/OWNER are not.",
+ "attacker_models": {
+  "blind": "observable-triggered, label never used (realistic)",
+  "oracle": "label-conditional upper bound; AUC may rise artefactually"
+ },
+ "clean": {
+  "full": {
+   "auc": 0.975727,
+   "average_precision": 0.938112,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6697
+  },
+  "pre_owner": {
+   "auc": 0.714888,
+   "average_precision": 0.43926,
+   "precision_at_100": 0.71,
+   "precision_at_1000": 0.655,
+   "recall_at_1000": 0.1197,
+   "ndcg_at_1000": 0.665897,
+   "tests_to_50pct_recall": 6453,
+   "tests_to_90pct_recall": 18959
+  }
+ },
+ "blind_evasion": {
+  "strip_private_keys_where_present": {
+   "auc": 0.925091,
+   "average_precision": 0.850376,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2737,
+   "tests_to_90pct_recall": 10698,
+   "top1000_overlap_vs_clean": 0.447,
+   "mean_score_confirmed": 0.603524,
+   "mean_score_negative": 0.025649
+  },
+  "pad_length_where_other_2xx(x1.8)": {
+   "auc": 0.930941,
+   "average_precision": 0.849458,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 9754,
+   "top1000_overlap_vs_clean": 0.775,
+   "mean_score_confirmed": 0.802208,
+   "mean_score_negative": 0.191183
+  },
+  "rename_keys_overlap_x0.5_where_other_2xx": {
+   "auc": 0.901155,
+   "average_precision": 0.800095,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 11592,
+   "top1000_overlap_vs_clean": 0.718,
+   "mean_score_confirmed": 0.774399,
+   "mean_score_negative": 0.224272
+  },
+  "existence_hiding_2xx_other_to_404_view": {
+   "auc": 0.938026,
+   "average_precision": 0.851149,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2739,
+   "tests_to_90pct_recall": 8753,
+   "top1000_overlap_vs_clean": 0.517,
+   "mean_score_confirmed": 0.973366,
+   "mean_score_negative": 0.369496
+  },
+  "compound_strip+pad+rename": {
+   "auc": 0.829634,
+   "average_precision": 0.57836,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.891,
+   "recall_at_1000": 0.162829,
+   "ndcg_at_1000": 0.906085,
+   "tests_to_50pct_recall": 5120,
+   "tests_to_90pct_recall": 12651,
+   "top1000_overlap_vs_clean": 0.334,
+   "mean_score_confirmed": 0.590993,
+   "mean_score_negative": 0.173987
+  },
+  "pre_owner_model_under_compound": {
+   "auc": 0.714888,
+   "average_precision": 0.43926,
+   "precision_at_100": 0.71,
+   "precision_at_1000": 0.655,
+   "recall_at_1000": 0.1197,
+   "ndcg_at_1000": 0.665897,
+   "tests_to_50pct_recall": 6453,
+   "tests_to_90pct_recall": 18959
+  }
+ },
+ "oracle_evasion_confirmed_masked": {
+  "0.1": {
+   "auc": 0.946145,
+   "average_precision": 0.896559,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 8143,
+   "top1000_overlap_vs_clean": 0.896,
+   "mean_score_confirmed": 0.719626,
+   "mean_score_negative": 0.060543
+  },
+  "0.3": {
+   "auc": 0.88872,
+   "average_precision": 0.809192,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2824,
+   "tests_to_90pct_recall": 11166,
+   "top1000_overlap_vs_clean": 0.704,
+   "mean_score_confirmed": 0.590792,
+   "mean_score_negative": 0.060543
+  },
+  "0.5": {
+   "auc": 0.822958,
+   "average_precision": 0.708228,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 3770,
+   "tests_to_90pct_recall": 19006,
+   "top1000_overlap_vs_clean": 0.492,
+   "mean_score_confirmed": 0.463661,
+   "mean_score_negative": 0.060543
+  },
+  "1.0": {
+   "auc": 0.671308,
+   "average_precision": 0.353626,
+   "precision_at_100": 0.13,
+   "precision_at_1000": 0.436,
+   "recall_at_1000": 0.079678,
+   "ndcg_at_1000": 0.403812,
+   "tests_to_50pct_recall": 7068,
+   "tests_to_90pct_recall": 20231,
+   "top1000_overlap_vs_clean": 0.118,
+   "mean_score_confirmed": 0.137415,
+   "mean_score_negative": 0.060543
+  }
+ },
+ "oracle_mimicry_negatives_dressed": {
+  "0.1": {
+   "auc": 0.972233,
+   "average_precision": 0.931424,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2737,
+   "tests_to_90pct_recall": 6877,
+   "top1000_overlap_vs_clean": 1.0,
+   "mean_score_confirmed": 0.784097,
+   "mean_score_negative": 0.069426
+  },
+  "0.3": {
+   "auc": 0.965411,
+   "average_precision": 0.919332,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2737,
+   "tests_to_90pct_recall": 7219,
+   "top1000_overlap_vs_clean": 1.0,
+   "mean_score_confirmed": 0.784097,
+   "mean_score_negative": 0.086668
+  },
+  "0.5": {
+   "auc": 0.958328,
+   "average_precision": 0.907193,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2739,
+   "tests_to_90pct_recall": 7552,
+   "top1000_overlap_vs_clean": 1.0,
+   "mean_score_confirmed": 0.784097,
+   "mean_score_negative": 0.104563
+  },
+  "1.0": {
+   "auc": 0.941351,
+   "average_precision": 0.884351,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2741,
+   "tests_to_90pct_recall": 8369,
+   "top1000_overlap_vs_clean": 1.0,
+   "mean_score_confirmed": 0.784097,
+   "mean_score_negative": 0.14767
+  }
+ },
+ "reading_guide": [
+  "Blind curves = plausible API/defender changes; quote these.",
+  "Oracle curves = worst-case bounds; if AUC rises under oracle masking, transformed positives formed a separable low cluster -- check top1000_overlap and mean_score_confirmed instead.",
+  "Mimicry cost is wasted inspection (precision@1000 collapse), not missed BOLA; evasion cost is recall/tests-to-recall.",
+  "Pre-probe model is invariant to post-probe evasion by construction, at the lower clean AUC from the leakage audit."
+ ],
+ "status": "complete",
+ "elapsed_s": 14.250899
+}

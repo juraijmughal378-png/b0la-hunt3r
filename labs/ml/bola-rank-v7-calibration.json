@@ -1,0 +1,293 @@
+{
+ "schema": "bola-rank-v7-calibration/v1",
+ "status": "complete",
+ "synthetic": true,
+ "caveat": "All rows synthetic (source=synthetic-v2); numbers are an upper bound on learning the generator, not a field/client result. ML ranks only; deterministic oracle confirms. FULL features are post-probe (need cross-identity replay = the test itself); PRE/OWNER are not.",
+ "improvement_over_v6": "calibration under prevalence shift to session-like 5%/1%/0.2% + prior-shift correction; v6 was natural 21.9% prevalence only",
+ "oracle_assumption": "prior-shift uses TRUE target prevalence pi' as if known; in field pi' must be estimated, error in pi' degrades correction -- sensitivity row included",
+ "config": {
+  "n_estimators": 200,
+  "learning_rate": 0.06,
+  "num_leaves": 31,
+  "min_child_samples": 20,
+  "feature_fraction": 0.9,
+  "subsample": 0.9,
+  "subsample_freq": 1,
+  "n_jobs": 1,
+  "verbose": -1,
+  "device": "cpu"
+ },
+ "fit_seconds": 5.921138,
+ "temperature_T_tune": 0.916261,
+ "pi_tune": 0.218864,
+ "n_tune": 49999,
+ "n_test": 50001,
+ "by_target_prevalence": {
+  "0.218876": {
+   "raw": {
+    "ece_width10_weighted": 0.005829,
+    "brier_weighted": 0.045889,
+    "nll_weighted": 0.148079,
+    "mean_pred_weighted": 0.219485,
+    "prevalence_weighted": 0.218876
+   },
+   "temperature": {
+    "ece_width10_weighted": 0.005237,
+    "brier_weighted": 0.045897,
+    "nll_weighted": 0.147377,
+    "mean_pred_weighted": 0.215315,
+    "prevalence_weighted": 0.218876
+   },
+   "platt": {
+    "ece_width10_weighted": 0.014999,
+    "brier_weighted": 0.048215,
+    "nll_weighted": 0.165835,
+    "mean_pred_weighted": 0.21906,
+    "prevalence_weighted": 0.218876
+   },
+   "isotonic": {
+    "ece_width10_weighted": 0.002012,
+    "brier_weighted": 0.04588,
+    "nll_weighted": 0.14639,
+    "mean_pred_weighted": 0.218742,
+    "prevalence_weighted": 0.218876
+   },
+   "prior_shift_raw": {
+    "ece_width10_weighted": 0.00583,
+    "brier_weighted": 0.045889,
+    "nll_weighted": 0.148079,
+    "mean_pred_weighted": 0.219489,
+    "prevalence_weighted": 0.218876
+   },
+   "prior_shift_temperature": {
+    "ece_width10_weighted": 0.005236,
+    "brier_weighted": 0.045897,
+    "nll_weighted": 0.147377,
+    "mean_pred_weighted": 0.215318,
+    "prevalence_weighted": 0.218876
+   },
+   "prior_shift_pi_x2": {
+    "ece_width10_weighted": 0.060541,
+    "brier_weighted": 0.056838,
+    "nll_weighted": 0.177761,
+    "mean_pred_weighted": 0.27935,
+    "prevalence_weighted": 0.218876
+   },
+   "prior_shift_pi_half": {
+    "ece_width10_weighted": 0.034121,
+    "brier_weighted": 0.050269,
+    "nll_weighted": 0.162701,
+    "mean_pred_weighted": 0.184755,
+    "prevalence_weighted": 0.218876
+   }
+  },
+  "0.05": {
+   "raw": {
+    "ece_width10_weighted": 0.048156,
+    "brier_weighted": 0.024333,
+    "nll_weighted": 0.09167,
+    "mean_pred_weighted": 0.097545,
+    "prevalence_weighted": 0.05
+   },
+   "temperature": {
+    "ece_width10_weighted": 0.042902,
+    "brier_weighted": 0.02342,
+    "nll_weighted": 0.086995,
+    "mean_pred_weighted": 0.092482,
+    "prevalence_weighted": 0.05
+   },
+   "platt": {
+    "ece_width10_weighted": 0.045801,
+    "brier_weighted": 0.024648,
+    "nll_weighted": 0.098455,
+    "mean_pred_weighted": 0.095801,
+    "prevalence_weighted": 0.05
+   },
+   "isotonic": {
+    "ece_width10_weighted": 0.045303,
+    "brier_weighted": 0.024153,
+    "nll_weighted": 0.089309,
+    "mean_pred_weighted": 0.095303,
+    "prevalence_weighted": 0.05
+   },
+   "prior_shift_raw": {
+    "ece_width10_weighted": 0.002637,
+    "brier_weighted": 0.014978,
+    "nll_weighted": 0.059525,
+    "mean_pred_weighted": 0.04884,
+    "prevalence_weighted": 0.05
+   },
+   "prior_shift_temperature": {
+    "ece_width10_weighted": 0.002323,
+    "brier_weighted": 0.014896,
+    "nll_weighted": 0.058997,
+    "mean_pred_weighted": 0.048182,
+    "prevalence_weighted": 0.05
+   },
+   "prior_shift_pi_x2": {
+    "ece_width10_weighted": 0.016324,
+    "brier_weighted": 0.015962,
+    "nll_weighted": 0.064139,
+    "mean_pred_weighted": 0.064781,
+    "prevalence_weighted": 0.05
+   },
+   "prior_shift_pi_half": {
+    "ece_width10_weighted": 0.010746,
+    "brier_weighted": 0.015881,
+    "nll_weighted": 0.064061,
+    "mean_pred_weighted": 0.039254,
+    "prevalence_weighted": 0.05
+   }
+  },
+  "0.01": {
+   "raw": {
+    "ece_width10_weighted": 0.058784,
+    "brier_weighted": 0.019227,
+    "nll_weighted": 0.078309,
+    "mean_pred_weighted": 0.068662,
+    "prevalence_weighted": 0.01
+   },
+   "temperature": {
+    "ece_width10_weighted": 0.053435,
+    "brier_weighted": 0.018096,
+    "nll_weighted": 0.072692,
+    "mean_pred_weighted": 0.063388,
+    "prevalence_weighted": 0.01
+   },
+   "platt": {
+    "ece_width10_weighted": 0.056605,
+    "brier_weighted": 0.019066,
+    "nll_weighted": 0.082496,
+    "mean_pred_weighted": 0.066605,
+    "prevalence_weighted": 0.01
+   },
+   "isotonic": {
+    "ece_width10_weighted": 0.056065,
+    "brier_weighted": 0.019007,
+    "nll_weighted": 0.075789,
+    "mean_pred_weighted": 0.066065,
+    "prevalence_weighted": 0.01
+   },
+   "prior_shift_raw": {
+    "ece_width10_weighted": 0.001217,
+    "brier_weighted": 0.003688,
+    "nll_weighted": 0.018392,
+    "mean_pred_weighted": 0.008977,
+    "prevalence_weighted": 0.01
+   },
+   "prior_shift_temperature": {
+    "ece_width10_weighted": 0.000966,
+    "brier_weighted": 0.003577,
+    "nll_weighted": 0.018022,
+    "mean_pred_weighted": 0.009034,
+    "prevalence_weighted": 0.01
+   },
+   "prior_shift_pi_x2": {
+    "ece_width10_weighted": 0.004055,
+    "brier_weighted": 0.003565,
+    "nll_weighted": 0.018885,
+    "mean_pred_weighted": 0.012759,
+    "prevalence_weighted": 0.01
+   },
+   "prior_shift_pi_half": {
+    "ece_width10_weighted": 0.003334,
+    "brier_weighted": 0.004069,
+    "nll_weighted": 0.01997,
+    "mean_pred_weighted": 0.006666,
+    "prevalence_weighted": 0.01
+   }
+  },
+  "0.002": {
+   "raw": {
+    "ece_width10_weighted": 0.06091,
+    "brier_weighted": 0.018206,
+    "nll_weighted": 0.075637,
+    "mean_pred_weighted": 0.062885,
+    "prevalence_weighted": 0.002
+   },
+   "temperature": {
+    "ece_width10_weighted": 0.055569,
+    "brier_weighted": 0.017031,
+    "nll_weighted": 0.069832,
+    "mean_pred_weighted": 0.057569,
+    "prevalence_weighted": 0.002
+   },
+   "platt": {
+    "ece_width10_weighted": 0.058766,
+    "brier_weighted": 0.017949,
+    "nll_weighted": 0.079304,
+    "mean_pred_weighted": 0.060766,
+    "prevalence_weighted": 0.002
+   },
+   "isotonic": {
+    "ece_width10_weighted": 0.058218,
+    "brier_weighted": 0.017977,
+    "nll_weighted": 0.073085,
+    "mean_pred_weighted": 0.060218,
+    "prevalence_weighted": 0.002
+   },
+   "prior_shift_raw": {
+    "ece_width10_weighted": 0.000519,
+    "brier_weighted": 0.000978,
+    "nll_weighted": 0.005365,
+    "mean_pred_weighted": 0.001481,
+    "prevalence_weighted": 0.002
+   },
+   "prior_shift_temperature": {
+    "ece_width10_weighted": 0.000454,
+    "brier_weighted": 0.000901,
+    "nll_weighted": 0.005163,
+    "mean_pred_weighted": 0.001546,
+    "prevalence_weighted": 0.002
+   },
+   "prior_shift_pi_x2": {
+    "ece_width10_weighted": 0.001071,
+    "brier_weighted": 0.000861,
+    "nll_weighted": 0.005272,
+    "mean_pred_weighted": 0.002327,
+    "prevalence_weighted": 0.002
+   },
+   "prior_shift_pi_half": {
+    "ece_width10_weighted": 0.001036,
+    "brier_weighted": 0.001139,
+    "nll_weighted": 0.005918,
+    "mean_pred_weighted": 0.000964,
+    "prevalence_weighted": 0.002
+   }
+  }
+ },
+ "selective_prediction_test": [
+  {
+   "coverage_top_fraction": 0.01,
+   "precision_in_band": 1.0,
+   "recall_in_band": 0.045687
+  },
+  {
+   "coverage_top_fraction": 0.05,
+   "precision_in_band": 1.0,
+   "recall_in_band": 0.228436
+  },
+  {
+   "coverage_top_fraction": 0.1,
+   "precision_in_band": 1.0,
+   "recall_in_band": 0.456871
+  },
+  {
+   "coverage_top_fraction": 0.25,
+   "precision_in_band": 0.77072,
+   "recall_in_band": 0.8803
+  },
+  {
+   "coverage_top_fraction": 0.5,
+   "precision_in_band": 0.4368,
+   "recall_in_band": 0.997807
+  }
+ ],
+ "ranking_note": "temperature/prior-shift are strictly monotonic: ranking/test order unchanged; only score meaning + fixed-threshold behaviour change",
+ "timing": {
+  "total_seconds": 14.700483,
+  "hard_cap_seconds": 600.0,
+  "device": "cpu",
+  "gpu_quota_used": 0
+ }
+}

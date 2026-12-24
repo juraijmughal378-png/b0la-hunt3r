@@ -423,3 +423,208 @@ snapshot:
   benchmarks alongside 7,985 Go test functions and
   184 fuzz targets — parent recounts before push if
   any lane lands after that snapshot.
+
+## Differ/jsonx allocation wins (2026-12-24)
+
+Two same-day lanes cut allocations on the differ
+normalise/diff path, behaviour unchanged (differ +
+differcorpus suites green, held-out corpus included).
+Method: `go test -bench -benchmem`, benchtime 200x, on
+this development VM while parallel lanes were running —
+allocation counts are deterministic and are the quoted
+figure; ns/op swung widely under that load (identical
+runs 1.2 ms → 5.0 ms in lane AI), so time is
+directional only and no time claim is made. Same
+machine-local caveat as the top of this page.
+
+- **Lane AI (differ):** the per-field key classifiers
+  (`isIDSnake` / `isSessionCredentialSnake` /
+  `isSecretSnake`) each materialised an
+  underscore-stripped copy of every underscored field
+  name (`strings.ReplaceAll`) just to run suffix /
+  equality checks. Allocation-free scanning helpers
+  (`compactHasSuffix` / `compactEquals` /
+  `compactEqualsAny`) replaced them; name lists and
+  semantics identical.
+- **Lane AM (jsonx):** `jsonx.Canonical` now renders
+  directly (`writeCanonical` + `writeJSONString`,
+  sorted keys, HTML escaping off, `encoding/json`
+  string rules replicated exactly) instead of building
+  a plain tree and reflect-encoding it. Byte-equality
+  against the old path is pinned by
+  `canonical_direct_20261224_test.go` (escapes, unicode,
+  big numbers, duplicates, nils, invalid UTF-8).
+
+Cumulative, before lane AI → after lane AM:
+
+| Benchmark (synthetic input) | Allocs/op before | Allocs/op after | Bytes/op |
+|---|---:|---:|---:|
+| differ `BenchmarkNormalizeBody` | 8,629 | 7,726 (−10.5%) | ~290 KB → ~244 KB (−16%) |
+| differ `BenchmarkDiff` | 17,257 | 15,453 (−10.5%) | ~578 KB → ~488 KB (−16%) |
+
+Intermediate step (after lane AI alone):
+`BenchmarkNormalizeBody` 8,428 allocs/op,
+`BenchmarkDiff` 16,856 allocs/op (−2.3% each); lane AM
+contributed the remaining −8.3%.
+
+Honest limit: JSON parsing still dominates — in the
+2000x `BenchmarkNormalizeBody` memprofile,
+`json.Decoder.Token` was 57.3% of allocation objects
+(`jsonx.parseValue` cumulative 67.9%). A bigger step
+needs a hand-written strict parser with its own
+adversarial review (duplicates, caps, trailing data,
+number-literal preservation); deliberately not
+attempted in these lanes. Reproduce on a quiet machine
+before quoting any ns/op figure.
+
+### Client-report + evidence allocation wins (2026-12-24, later)
+
+Two more same-day lanes, same method and caveats as
+above (`-benchmem`, parallel lanes running, allocation
+counts quoted, ns/op noisy under load so no time claim
+is made; behaviour unchanged, package suites green).
+
+- **Lane AU (clientreport):** `scrub` called
+  `canary.MaskCanaries` unconditionally on every short
+  field, and its encoded-marker scan lower-cased the
+  string plus seven signatures per call. A
+  necessary-condition gate now skips the call only when
+  a marker echo is impossible (under 59 chars and no
+  `%` / `&` / `\` introducer and no case-folded
+  "canary"); the skip is exact, not heuristic, and
+  equivalence against the ungated chain is pinned by
+  `scrub_mask_gate_20261224_test.go`. Benchtime 50x.
+- **Lane BB (evidence):** `mdText` / `mdRemediation`
+  built a fresh `strings.Replacer` (trie tables) on
+  every rendered field; both Markdown replacers are
+  now package-level vars, byte-identical output.
+  Benchtime 200x, count=2.
+
+| Benchmark (synthetic input) | Allocs/op before | Allocs/op after | Bytes/op |
+|---|---:|---:|---:|
+| clientreport `BenchmarkBuild100Packs` | 37,310 | 20,848 (−44.1%) | ~1.55 MB → ~1.28 MB (−17.4%) |
+| clientreport `BenchmarkMarkdown100Findings` | 52,608 | 36,820 (−30.0%) | ~4.14 MB → ~3.88 MB (−6.3%) |
+| clientreport `BenchmarkHTML100Findings` | 50,623 | 34,781 (−31.3%) | ~4.59 MB → ~4.33 MB (−5.6%) |
+| clientreport `BenchmarkRenderTaxonomySection100` | 13,187 | 10,579 (−19.8%) | ~1.16 MB → ~1.10 MB (−5.7%) |
+| evidence `BenchmarkBuildPack` | 4,982 | 4,554 (−8.6%) | ~468 KB → ~193 KB (−59%) |
+
+The evidence byte drop is the per-call replacer trie
+tables across ~40 field renders per pack. Honest
+limits: clientreport's remaining cost is still scrub /
+marker masking on fields that can carry an echo, and
+evidence's is regex redaction (`MaskMarkers` +
+credential scrubbers) plus builder growth — redaction
+fast paths need their own adversarial review, since a
+fast-path bug there leaks. Reproduce on a quiet
+machine before quoting any ns/op figure.
+
+### Evidence credential gates + signals JWT gate (2026-12-24, later still)
+
+Two more same-day lanes, same method and caveats as
+above (`-benchmem`, parallel lanes running, allocation
+counts quoted, ns/op noisy under load so no time claim
+is made; behaviour unchanged, package suites green).
+
+- **Lane BM (evidence):** `scrubCredentialText` ran its
+  four credential regexes (header / bearer / JSON /
+  form) ungated on every rendered field. They now sit
+  behind exact necessary-condition gates from one
+  allocation-free ASCII-fold scan (header keyword +
+  `:`, `bearer` / `basic`, sensitive keyword + `":` or
+  `=`); any non-ASCII byte opens all gates, since the
+  patterns' `(?i)` folding is Unicode. Equivalence
+  against the ungated chain is pinned by
+  `scrub_credential_gate_20261224_test.go`, including
+  Unicode-fold spellings; keyword-free fields now
+  scrub in 0 allocs. Benchtime 200x. Attribution was
+  checked by forcing the gates open and re-benching
+  (back to ~2,936 allocs/op), so the win is this
+  gate's, not a parallel lane's.
+- **Lane BG (signals / models):** `Collect` fans 153
+  `Analyze` calls over the same exchanges and no single
+  module dominates, but `models.isJWTShapedSegment`
+  was 3.88% of all allocation objects: it called
+  `strings.Split(segment, ".")` for every path segment,
+  so every dotless route segment paid a slice
+  allocation just to learn it is not a JWT. It now
+  slices on the two dot positions in place (exactly-
+  two-dots check, no `Split`); semantics identical,
+  equivalence pinned by
+  `template_jwt_gate_20261224_test.go`, whose dotless
+  benchmark is 0 B/op, 0 allocs/op. Benchtime 3x.
+
+| Benchmark (synthetic input) | Allocs/op before | Allocs/op after | Bytes/op |
+|---|---:|---:|---:|
+| evidence `BenchmarkBuildPack` | 2,938 | 367 (−87.5%) | ~166 KB → ~87 KB (−48%) |
+| signals `BenchmarkCollect10k` | 36,447,330 | 35,288,453 (−3.2%) | ~1.35 GB → ~1.33 GB (−1.4%) |
+| signals `BenchmarkCollectCrAPI` | 331,648 | 325,583 (−1.8%) | — |
+
+The evidence baseline here (2,938) is lane BM's own
+pre-gate measurement, after the lane BB / BF wins
+above, not the 4,982 the BB table started from.
+Honest limits: non-ASCII evidence text still runs all
+four credential regexes (conservative exactness
+trade-off), and the signals win is small by design —
+the real `Collect` cost is 153 analyzers each
+scanning/parsing the same exchanges (~36M allocs,
+~1.35 GB per `Collect10k`), with regexp backtracking
+~20% of CPU cumulative spread across guard modules.
+The next real step is shared body parsing / shared
+per-exchange precomputation across modules, which
+needs its own design and adversarial review (cache
+retention of secrets, mutation safety), not a
+drive-by. Reproduce on a quiet machine before quoting
+any ns/op figure.
+
+### Client-report tight scrub gates (2026-12-24, later still)
+
+One more same-day lane (BS), same method and caveats
+as above (`-benchmem`, parallel lanes running,
+allocation counts quoted, ns/op noisy under load so
+no time claim is made; behaviour unchanged, package
+suite green). Benchtime 50x.
+
+`scrub`'s remaining regexes sat behind word-anywhere
+gates: a labelled-secret pattern ran if a word like
+"private" or "auth" appeared anywhere in the field
+(prose titles included), the URL-credential pattern
+on any `://` with no `@` required, and so on. Each
+regex now sits behind an allocation-free
+point-of-use exact necessary-condition scan — a
+redactable label shape plus separator and value, a
+quoted JSON label plus colon and value,
+`authorization` / `cookie` plus `[:=]`,
+`bearer` / `basic` plus a token-shaped value,
+`://` plus userinfo `@`, and likewise for query
+secrets, email, JWT, marker-variant and token-shape
+patterns. Only ſ / K open the fold gates (the two
+non-ASCII runes that fold to ASCII under `(?i)`);
+other non-ASCII prose no longer disables every gate.
+Equivalence against the ungated chain is pinned by
+`scrub_gates_20261224_test.go`, including ſ / K
+spellings and leak assertions; ordinary fields and
+prose now scrub in 0 allocs. Attribution was checked
+by forcing all gates open (140,641 / 154,804 /
+154,710 allocs/op, the fully ungated chain).
+
+| Benchmark (synthetic input) | Allocs/op before | Allocs/op after | Bytes/op |
+|---|---:|---:|---:|
+| clientreport `BenchmarkBuild100Packs` | 13,242 | 9,038 (−31.7%) | ~1.24 MB → ~1.10 MB (−11.3%) |
+| clientreport `BenchmarkMarkdown100Findings` | 28,220 | 19,999 (−29.1%) | ~4.04 MB → ~3.45 MB (−14.8%) |
+| clientreport `BenchmarkHTML100Findings` | 24,502 | 12,039 (−50.9%) | ~4.44 MB → ~3.71 MB (−16.5%) |
+
+The baselines here are lane BS's own pre-gate
+measurements, taken after the lane AU clientreport
+gate and the lane BF central canary mask gate above,
+not the 37,310 / 52,608 / 50,623 the AU table started
+from — the three tables chain, they do not repeat
+each other. Honest limits: the `MaskCanaries` gate is
+untouched, so long strings (59+ chars) still call it
+(the BF gate already makes short / marker-free calls
+allocation-free in the bench prose); ſ / K anywhere
+opens all fold gates (rare, conservative); the label
+scan is O(n × shapes) CPU-wise though
+allocation-free, so no CPU win is claimed from loaded
+timings; and the summary / ML-section regexes outside
+`scrub` were not gated. Reproduce on a quiet machine
+before quoting any ns/op figure.

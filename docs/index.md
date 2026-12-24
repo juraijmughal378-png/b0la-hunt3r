@@ -68,6 +68,12 @@ and quickstart, then:
   why no timing module exists yet (recordings carry no
   timing fields) and the statistical rules a future one
   must meet; synthetic schema proposal alongside it.
+- [Signals shared-parse design](signals-shared-parse-design.md)
+  — design only (2026-12-24): per-`Collect` arena for
+  shared URL/header/JSON body facts across the 153
+  signals analyzers; cache key, secret retention,
+  mutation safety, memory bounds, invalidation, rollout
+  phases and benchmark plan. Nothing built.
 - [Examples](../examples/README.md) — sanitised fixtures
   for trying the CLI on a fresh clone.
 - [Client report](client-report.md) — how to read the
@@ -80,12 +86,20 @@ and quickstart, then:
 - [GraphQL confirmation prep](graphql-confirmation-prep.md)
   — preparation only; no third-party GraphQL
   confirmation has been run or claimed.
+- [DVGA operator runbook](dvga-operator-runbook.md) —
+  the operator-gated real-DVGA run: twelve-item
+  preflight checklist, anonymous-leg labelling table
+  with worked examples, exit codes and the record
+  required before any third-party GraphQL claim.
+  Preparation only; real DVGA not yet run.
 - [Benchmark readiness](benchmark-readiness.md) — Week 6
   Autorize benchmark readiness checklist; real Burp +
   Autorize has not been run.
 - [Week 4 oracle audit](week4-oracle-audit.md) and
   [Week 5 false-positive audit](week5-fp-audit.md) —
-  gap audits dated 2026-12-22.
+  gap audits dated 2026-12-22, updated 2026-12-24
+  (bound second runs, multi-leg replay, pack signing;
+  held-out differ corpus).
 
 ## Labs and calibration
 

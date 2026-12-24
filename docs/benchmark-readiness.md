@@ -159,6 +159,7 @@ Status words: **READY** = built and usable as-is;
   (`go/cmd/b0la-hunt3r/autorize_import_cmd.go`):
   `autorize-import [--json|--csv]
   [--truth <ground-truth.json>|--truth-from-manifest <manifest.json>]
+  [--truth-seal <sha256>] [--manifest-seal <sha256>]
   <verdicts.csv|verdicts.json>`, plus the `--emit-truth`
   form in §2. Sample pair:
   `examples/autorize-verdicts-sample.csv` +
@@ -197,11 +198,16 @@ Status words: **READY** = built and usable as-is;
   MissingVulnerable` (pinned by
   `go/internal/autorizeimport/reconcile_test.go`).
   Pick one scorer per published table and say which.
-- [ ] Operator: decide before the run how
-  indeterminate is reported in the headline
-  (protocol §4: primary = triage flag; sensitivity =
-  excluded, and as negative) — do not choose after
-  seeing numbers.
+- [x] READY (tooling, 2026-12-23): every score now
+  carries the protocol-§4 uncertain sensitivity rows
+  (`triage_flag` primary, `excluded`, `as_negative`;
+  Markdown + `uncertain_sensitivity` JSON), Windows-
+  1252 CSV exports import (JSON/sealed truth stay
+  strict UTF-8), and `--truth-seal`/`--manifest-seal`
+  verify the recorded pre-run seal before scoring
+  (mismatch: exit 2, no score). Operator still
+  pre-registers `triage_flag` as the headline
+  treatment — do not choose after seeing numbers.
 
 ## 5. Calibration corpora — READY as gates, NOT benchmark evidence
 
@@ -224,9 +230,9 @@ the package test suite.
 - [x] READY: `go/internal/differcorpus/` — labelled
   calibration corpus for `differ` content-type
   normalisation profiles (JSON/HTML/XML/Form/Text;
-  60 synthetic pairs: dynamic-only pairs must compare
-  equal, private-difference pairs must compare
-  different). `Score()`/`Corpus()` report the two
+  86 synthetic pairs, plus a 42-pair held-out set added
+  2026-12-24: dynamic-only pairs must compare equal,
+  private-difference pairs must compare different). `Score()`/`Corpus()` report the two
   failure directions separately (false-equal is the
   dangerous miss; false-different is FP noise),
   overall and per profile. Calibration/triage
@@ -266,8 +272,9 @@ the package test suite.
    2026-12-22, they exit 2 as unrecognised), and no Go
    toolchain was on PATH in the checking shell.
    Source dispatch has all three
-   (`go/cmd/b0la-hunt3r/main.go`; 196 named
-   subcommands in total, pinned by
+   (`go/cmd/b0la-hunt3r/main.go`; 198 named
+   subcommands in total since `menu` (CLI 198, added
+   2026-12-23 evening, registered 2026-12-24), pinned by
    `TestUsageListsEveryCommand`); the operator must
    rebuild from the frozen commit before any run:
    `cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r`.

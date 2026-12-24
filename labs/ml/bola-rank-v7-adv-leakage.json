@@ -1,0 +1,397 @@
+{
+ "experiment": "v7 adversarial leakage audit",
+ "caveat": "All rows synthetic (source=synthetic-v2); numbers are an upper bound on learning the generator, not a field/client result. ML ranks only; deterministic oracle confirms. FULL features are post-probe (need cross-identity replay = the test itself); PRE/OWNER are not.",
+ "taxonomy": {
+  "pre_probe": [
+   "method_write",
+   "method_delete",
+   "id_type",
+   "path_depth",
+   "path_user_token",
+   "path_admin_token",
+   "path_collection",
+   "graphql"
+  ],
+  "owner_baseline_added": [
+   "status_owner_2xx",
+   "private_keys_owner",
+   "owner_key_count"
+  ],
+  "post_probe_cross_identity": [
+   "status_other_2xx",
+   "status_anon_2xx",
+   "status_other_401_403",
+   "status_other_404",
+   "length_ratio_other",
+   "length_ratio_anon",
+   "key_overlap_other",
+   "key_overlap_anon",
+   "private_keys_other",
+   "private_keys_anon"
+  ],
+  "signal_count_separate": [
+   "signal_count"
+  ],
+  "signal_note": "mlrank.go calls signal_count 'heuristic signals fired pre-oracle', but generate.go draws it label-conditionally (confirmed 1-4, defended 0-1, public 0-2, shared 1-3) and generate_v2.go decorrelates it 50% (uniform 0-4). Treated as suspect, never as trusted pre-probe.",
+  "generator_note": "Label-first generation: pickLabelV2 -> genRow draws every feature conditional on label -> v2 transforms. Model therefore inverts P(features|label); separability is a generator property, not evidence about real APIs."
+ },
+ "rows": {
+  "train_full": 600000,
+  "holdout_full": 100000,
+  "train_prevalence": 0.220028,
+  "holdout_prevalence": 0.21887,
+  "label_mix_holdout": {
+   "defended": 0.3807,
+   "confirmed": 0.2189,
+   "shared": 0.2011,
+   "public": 0.1993
+  },
+  "sources": [
+   "synthetic-v2"
+  ]
+ },
+ "duplicate_audit": {
+  "train_unique_feature_vectors": 600000,
+  "holdout_unique_feature_vectors": 100000,
+  "holdout_rows_whose_vector_appears_in_train": 0,
+  "shared_unique_vectors": 0,
+  "holdout_vectors_with_conflicting_labels": 0,
+  "note": "Continuous ratios make exact collisions rare; absence rules out row memorisation, not distributional leakage."
+ },
+ "sample": {
+  "train": 60000,
+  "holdout": 25000,
+  "seed": 7
+ },
+ "single_feature_auc": {
+  "private_keys_other": {
+   "auc_raw": 0.74091,
+   "auc_oriented": 0.74091,
+   "stage": "post"
+  },
+  "length_ratio_other": {
+   "auc_raw": 0.678651,
+   "auc_oriented": 0.678651,
+   "stage": "post"
+  },
+  "key_overlap_other": {
+   "auc_raw": 0.677299,
+   "auc_oriented": 0.677299,
+   "stage": "post"
+  },
+  "signal_count": {
+   "auc_raw": 0.663774,
+   "auc_oriented": 0.663774,
+   "stage": "signal"
+  },
+  "status_other_2xx": {
+   "auc_raw": 0.656171,
+   "auc_oriented": 0.656171,
+   "stage": "post"
+  },
+  "length_ratio_anon": {
+   "auc_raw": 0.648671,
+   "auc_oriented": 0.648671,
+   "stage": "post"
+  },
+  "status_other_401_403": {
+   "auc_raw": 0.395867,
+   "auc_oriented": 0.604133,
+   "stage": "post"
+  },
+  "key_overlap_anon": {
+   "auc_raw": 0.599311,
+   "auc_oriented": 0.599311,
+   "stage": "post"
+  },
+  "method_write": {
+   "auc_raw": 0.58522,
+   "auc_oriented": 0.58522,
+   "stage": "pre"
+  },
+  "private_keys_anon": {
+   "auc_raw": 0.574951,
+   "auc_oriented": 0.574951,
+   "stage": "post"
+  },
+  "status_anon_2xx": {
+   "auc_raw": 0.565944,
+   "auc_oriented": 0.565944,
+   "stage": "post"
+  },
+  "graphql": {
+   "auc_raw": 0.561657,
+   "auc_oriented": 0.561657,
+   "stage": "pre"
+  },
+  "private_keys_owner": {
+   "auc_raw": 0.557604,
+   "auc_oriented": 0.557604,
+   "stage": "owner"
+  },
+  "path_collection": {
+   "auc_raw": 0.544076,
+   "auc_oriented": 0.544076,
+   "stage": "pre"
+  },
+  "status_other_404": {
+   "auc_raw": 0.45646,
+   "auc_oriented": 0.54354,
+   "stage": "post"
+  },
+  "id_type": {
+   "auc_raw": 0.528235,
+   "auc_oriented": 0.528235,
+   "stage": "pre"
+  },
+  "method_delete": {
+   "auc_raw": 0.519224,
+   "auc_oriented": 0.519224,
+   "stage": "pre"
+  },
+  "path_user_token": {
+   "auc_raw": 0.507587,
+   "auc_oriented": 0.507587,
+   "stage": "pre"
+  },
+  "owner_key_count": {
+   "auc_raw": 0.494391,
+   "auc_oriented": 0.505609,
+   "stage": "owner"
+  },
+  "path_depth": {
+   "auc_raw": 0.502451,
+   "auc_oriented": 0.502451,
+   "stage": "pre"
+  },
+  "path_admin_token": {
+   "auc_raw": 0.498053,
+   "auc_oriented": 0.501947,
+   "stage": "pre"
+  },
+  "status_owner_2xx": {
+   "auc_raw": 0.498403,
+   "auc_oriented": 0.501597,
+   "stage": "owner"
+  }
+ },
+ "rule_audit": [
+  {
+   "rule": "signal_count>=3",
+   "fires": 6936,
+   "precision": 0.350923,
+   "recall": 0.44481
+  },
+  {
+   "rule": "signal_count>=1",
+   "fires": 19165,
+   "precision": 0.256875,
+   "recall": 0.899671
+  },
+  {
+   "rule": "private_keys_other>0",
+   "fires": 10412,
+   "precision": 0.412985,
+   "recall": 0.785819
+  },
+  {
+   "rule": "status_other_2xx & private_keys_other>0",
+   "fires": 9905,
+   "precision": 0.417971,
+   "recall": 0.756579
+  },
+  {
+   "rule": "status_other_2xx & key_overlap_other>0.8 & anon refused",
+   "fires": 8387,
+   "precision": 0.327292,
+   "recall": 0.501645
+  },
+  {
+   "rule": "above & private_keys_other>0",
+   "fires": 5903,
+   "precision": 0.370828,
+   "recall": 0.400037
+  },
+  {
+   "rule": "id_type=global(3)",
+   "fires": 2136,
+   "precision": 0.532303,
+   "recall": 0.207785
+  },
+  {
+   "rule": "id_type=none/collection(0)",
+   "fires": 2493,
+   "precision": 0.368231,
+   "recall": 0.167763
+  }
+ ],
+ "prevalence_by_signal_count": {
+  "0": {
+   "n": 5835,
+   "prevalence": 0.094087
+  },
+  "1": {
+   "n": 7267,
+   "prevalence": 0.164992
+  },
+  "2": {
+   "n": 4962,
+   "prevalence": 0.259976
+  },
+  "3": {
+   "n": 3854,
+   "prevalence": 0.318371
+  },
+  "4": {
+   "n": 3082,
+   "prevalence": 0.391629
+  }
+ },
+ "feature_set_models": {
+  "pre_probe_only(8)": {
+   "auc": 0.701821,
+   "average_precision": 0.428485,
+   "precision_at_100": 0.69,
+   "precision_at_1000": 0.65,
+   "recall_at_1000": 0.118787,
+   "ndcg_at_1000": 0.661721,
+   "tests_to_50pct_recall": 6920,
+   "tests_to_90pct_recall": 19287
+  },
+  "pre+owner_baseline(11)": {
+   "auc": 0.714888,
+   "average_precision": 0.43926,
+   "precision_at_100": 0.71,
+   "precision_at_1000": 0.655,
+   "recall_at_1000": 0.1197,
+   "ndcg_at_1000": 0.665897,
+   "tests_to_50pct_recall": 6453,
+   "tests_to_90pct_recall": 18959
+  },
+  "pre+owner+signal(12)": {
+   "auc": 0.762945,
+   "average_precision": 0.499409,
+   "precision_at_100": 0.85,
+   "precision_at_1000": 0.713,
+   "recall_at_1000": 0.1303,
+   "ndcg_at_1000": 0.730655,
+   "tests_to_50pct_recall": 5700,
+   "tests_to_90pct_recall": 16811
+  },
+  "post_probe_only_no_signal(10)": {
+   "auc": 0.964048,
+   "average_precision": 0.913596,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 7773
+  },
+  "post_probe+signal(11)": {
+   "auc": 0.967183,
+   "average_precision": 0.919438,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 7585
+  },
+  "similarity_only(4)": {
+   "auc": 0.93613,
+   "average_precision": 0.86115,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 9744
+  },
+  "full_minus_signal(21)": {
+   "auc": 0.973986,
+   "average_precision": 0.934533,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6819
+  },
+  "full_minus_similarity(18)": {
+   "auc": 0.893013,
+   "average_precision": 0.718865,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.945,
+   "recall_at_1000": 0.172697,
+   "ndcg_at_1000": 0.953703,
+   "tests_to_50pct_recall": 3791,
+   "tests_to_90pct_recall": 10798
+  },
+  "full(22)": {
+   "auc": 0.975727,
+   "average_precision": 0.938112,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6697
+  }
+ },
+ "post_probe_premium": {
+  "auc_full_minus_pre": 0.273906,
+  "auc_full_minus_pre_owner": 0.260839,
+  "auc_post_only_minus_pre": 0.262227,
+  "interpretation": "Premium is ranking quality bought only AFTER spending the cross-identity replay on every candidate. Full/post models save inspection order, not probe cost. Pre(+owner) is the only tier that can prioritise which candidates to probe."
+ },
+ "block_permutation": {
+  "clean": {
+   "auc": 0.975727,
+   "average_precision": 0.938112,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6697
+  },
+  "permute_pre": {
+   "auc_mean": 0.962519,
+   "auc_drop": 0.013208
+  },
+  "permute_owner_added": {
+   "auc_mean": 0.963652,
+   "auc_drop": 0.012075
+  },
+  "permute_post_no_signal": {
+   "auc_mean": 0.532558,
+   "auc_drop": 0.443169
+  },
+  "permute_signal": {
+   "auc_mean": 0.972094,
+   "auc_drop": 0.003633
+  }
+ },
+ "label_shuffle_sanity": {
+  "aucs": [
+   0.515417,
+   0.493378,
+   0.466403,
+   0.510041,
+   0.528404
+  ],
+  "auc_mean": 0.502729,
+  "auc_std": 0.021357,
+  "expectation": "Mean AUC ~0.5 across shuffles; a mean materially above 0.55 would indicate pipeline/target leakage. Single draws vary widely (near-constant scores)."
+ },
+ "verdict": [
+  "No direct label column in features; label/source excluded.",
+  "Exact-duplicate memorisation: see duplicate_audit counts.",
+  "Availability (post-probe) leakage is the dominant issue: 10/22 features (+ suspect signal_count) need the replay itself.",
+  "Generator label-first reverse causality caps external validity regardless of AUC; synthetic separability != field separability.",
+  "signal_count must not be marketed as pre-probe until its real extraction path is shown label-independent."
+ ],
+ "status": "complete",
+ "elapsed_s": 34.290707
+}

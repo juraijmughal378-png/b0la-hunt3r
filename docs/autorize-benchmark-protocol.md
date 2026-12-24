@@ -286,3 +286,21 @@ including a public-by-design list-leak case. These are
 candidates for the sealed ground truth, authored from
 intended policy before any Autorize run — the sealing
 step itself is unchanged and still outstanding.
+
+## Version note 2026-12-23 (harness tooling, protocol unchanged)
+
+`autorize-import` now (a) imports Windows-1252 CSV
+exports (Excel Western-locale smart quotes/NBSP;
+JSON and sealed truth stay strict UTF-8) and an
+Excel `sep=` directive after leading blank lines;
+(b) reports the §4 uncertain sensitivity rows with
+every score (`triage_flag` primary, `excluded`,
+`as_negative`; Markdown + `uncertain_sensitivity`
+JSON), so the headline treatment is pre-registered
+in the output, not chosen after seeing numbers;
+and (c) verifies recorded seals before scoring via
+`--truth-seal <sha256>` / `--manifest-seal <sha256>`
+(mismatch or malformed seal: exit 2, no score).
+No rule, threshold or scoring definition above
+changes. Real Autorize still has NOT been run —
+no Burp on this VM — and no number here is a result.

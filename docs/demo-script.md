@@ -41,6 +41,7 @@ a client buys a decision they can trust, not a number.
 |---|---|---|
 | Proven live, third-party labs | Read BOLA (crAPI vehicle location, 2026-12-16); write BOLA + BFLA (Juice Shop, 2026-12-16/17); delete BOLA on Juice Shop feedback + basket-item (2026-12-21) | `labs/verification/live-proof-2026-12-16.md`, `live-proof-2026-12-17.md`, `live-proof-2026-12-21.md`; defended surfaces (address/card DELETE, crAPI video DELETE) stayed NOT_CONFIRMED and are said out loud |
 | Proven, controlled local lab only | GraphQL read/delete paths (16 judged paths) and 18 DELETE shapes in the self-built lab | `gql-live` / `delete-live`; **not** a third-party product result |
+| Proven, local unit/lab hardening (2026-12-24) | Bound second runs: REST (method + object URL + exact body hash + proof), GraphQL (endpoint + operation + resolved object IDs) and BFLA (method + function URL) — a swapped second run downgrades to INCONCLUSIVE; matrix `shared_with` downgrades with no traffic; shared/public BFLA proof downgrades; honesty labels on report/SARIF/index/matrix/negtest/bench outputs; `menu` launcher (CLI 198) | `docs/week4-oracle-audit.md`; local-only evidence, **not** a new live third-party proof, and not a DVGA/Autorize result |
 | Not proven yet — say so | Third-party GraphQL (DVGA run pending operator approval; the preflight attestation / `--dvga-operator-ack` gate is preparation only); head-to-head vs Autorize (Burp unavailable here; similarity baseline and `autorize-import` verdict parsing are not Autorize); any production/client deployment (no client engagement yet); licensing | `docs/release-checklist.md` |
 | Synthetic only | ML ranking numbers (v5 AUC 0.97462, ECE 0.00201) | Test-order only; oracle still confirms; not a field result |
 
@@ -91,8 +92,10 @@ b0la validate-config labs/identities.juice.lab.yaml
 b0la validate-config labs/identities.lab.yaml
 ```
 
-Both print `Config OK` with alice/bob and header names
-only — auth values are never printed. Labs must already
+Both print `Config OK` with header names only — auth
+values are never printed. The Juice file lists 3
+identities (alice/bob plus the seeded admin baseline
+used at 3:15); the crAPI file lists alice/bob. Labs must already
 be running and alice/bob provisioned (see
 `labs/README.md`; a VM restart wipes both lab
 databases, `labs/reprovision.py` recovers).
@@ -131,7 +134,10 @@ echo "exit: $?"
 
 Expected, per the 2026-12-16 live proof: **CONFIRMED**
 (`owner_private_value_match`, field `email`), reproduced
-on a second clean run, reflection/public/cache controls
+on a second clean run bound to the same method, object
+URL, request body and proof (a swapped-object second
+run would downgrade to INCONCLUSIVE, not confirm),
+reflection/public/cache controls
 passed, unauthenticated control 401, evidence pack in
 `/tmp/demo-evidence`, exit code 1 (= findings). Bob
 replaying alice's
@@ -167,7 +173,8 @@ echo "exit: $?"
 ```
 
 Expected, per the live proof: **CONFIRMED** on two
-clean runs with cleanup verified, exit 1. Bob's PUT
+clean runs bound to the same object/method/body, with
+cleanup verified, exit 1. Bob's PUT
 rewrote alice's `streetAddress` and transferred
 ownership (`UserId` became bob's); the proof is the
 owner's before/after view, never the bare 200. Say
@@ -190,8 +197,13 @@ echo "exit: $?"
 Expected, per the 2026-12-17 live proof: **CONFIRMED**
 `function_level`, exit 1 — bob, a regular user, receives
 the admin-only user list (proof value present on both
-clean runs; unauthenticated 401; reflection control
-clean). Say the history honestly: on 2026-12-16 this
+clean runs, bound to the same method + function URL;
+unauthenticated 401; reflection control clean). Say the
+shared-object boundary too: had the proof object been
+declared `shared_with:["bob"]` or public, the response
+proof would downgrade to INCONCLUSIVE instead of
+confirming — legitimate sharing is not BFLA. Say the
+history honestly: on 2026-12-16 this
 exact command refused before traffic (exit 2, no admin
 identity in the lab file) because the tool will not
 invent credentials or mislabel alice as admin; the
@@ -213,15 +225,26 @@ unauthenticated comparison matrix, response SHA-256s,
 and the fix (scoped lookup in the data layer, 404 for
 non-owned, two-user regression test). Point at
 `evidence-pack.json`, `report.md`, `report.sarif` and
-`replay.sh` (credential via the `B0LA_ACCESSED_AS_AUTH`
-environment placeholder — never stored). Since
+`replay.sh` (multi-leg since 2026-12-24: owner/admin
+baseline opt-in, both runs, unauthenticated control;
+credentials via environment placeholders such as
+`B0LA_ACCESSED_AS_AUTH` — never stored). Since
 2026-12-22 every pack also carries `manifest.json`: a
 SHA-256 hash-chain over all pack files, written last by
 the pack writer, so post-hoc edits are detectable with
-`verify-pack` (CLI 195, add-on below). The manifest is
-**unsigned** — integrity against the sealed bytes, not
-authenticity. Hashes only:
+`verify-pack` (CLI 195, add-on below). Unsigned, the
+manifest is integrity against the sealed bytes, not
+authenticity; since 2026-12-24 it can be Ed25519-signed
+(detached signature, env-only private key), authentic
+only under an out-of-band public key. Hashes only:
 the raw marker and private values are not in the pack.
+Point at the honesty labels while you are here: the
+pack report's Pack integrity section (unsigned by
+default, authenticity not verified by the report
+itself), the `evidence-index` Signature column
+(presence only — "not verified", never opened), and
+`report.sarif`'s not-authenticated labelling. No
+surface claims a signature it did not check.
 
 ## 4:30–5:00 — Client report close
 
@@ -237,7 +260,13 @@ b0la client-report \
 
 Expected: `client report written (1 confirmed
 finding(s), 2 matrix check(s))` (the output path is
-not echoed). Walk the executive summary top-down
+not echoed). Point at the per-finding pack-integrity
+label (manifest verified/absent/FAILED; signature
+present-but-NOT-verified or no signature file; every
+label ends "pack authenticity is not verified by this
+report" — there is no "signature verified" state,
+because no key reaches the report). Walk the
+executive summary top-down
 (reading guide: `docs/client-report.md`): only
 CONFIRMED, contract-valid packs count as findings;
 matrix rows are coverage, never added to the count.
@@ -251,6 +280,16 @@ change or an ML score never closes a finding). The same
 report renders as one standalone HTML file with
 `--format html` — same numbers, same honesty lines,
 including the ML section when one is supplied.
+Add `--taxonomy` to the same command (wired
+2026-12-23) to insert the finding-taxonomy section
+after Fix recommendations in both formats — and say
+the honest result on this recorded pack out loud:
+`0 of 1 classified (1 unclassified)`, because the pack
+does not record identifier location and the report
+never guesses it (the standalone `taxonomy` command
+with complete descriptors classifies 4 of its 5 sample
+findings; add-on below). Classification labels a
+confirmed finding; it never creates or re-grades one.
 Optional 30-second add-on (2026-12-18): `gql-paths`
 on the GraphQL sample (multi-path probe plan, aliased
 read query, planning only) and `bench-manifest` on the
@@ -262,10 +301,15 @@ direct resolver and its alias are fixed; forgotten
 `deleteDocument` and second-identifier `updateDocument`
 still CONFIRMED in the controlled local GraphQL lab
 (14 read paths + 2 mutations = 16 judged paths, each
-reproduced twice). Pair with `delete-live --all`
-(CLI 190): 18 controlled DELETE shapes — vulnerable/
-tombstone/async CONFIRMED, defended/lying-204
-NOT_CONFIRMED, systematic refusals INCONCLUSIVE.
+reproduced twice; in `--mode partial` that is 7 read
+CONFIRMED / 7 read NOT_CONFIRMED / both mutations
+CONFIRMED). Pair with `delete-live --all`
+(CLI 190): 18 controlled DELETE shapes — 4 CONFIRMED
+(vulnerable/tombstone/410/async-completed), 4
+NOT_CONFIRMED (defended/404/soft-200/lying-204), 10
+INCONCLUSIVE (shared/public/flaky/async-pending/
+access-loss/partial/resurrected/delayed/systematic
+refusals), exit 0.
 Optional: `gql-live --serve --mode partial` plus
 `authz-matrix` with
 `examples/authz-matrix-graphql-plan.json` shows the
@@ -389,11 +433,43 @@ exit 1 (`FAILED: 2 problem(s)`) naming `report.md`
 (hash and size mismatch). Pack opens refuse
 symlink/FIFO swaps and sealing refuses stray or
 incomplete packs (artefact allowlist).
-Say the honest limit out loud: the manifest is
-unsigned — it proves the pack is byte-identical to
-what was sealed, not authenticity against someone who
-rewrites the whole directory and re-seals it with
-`--write-manifest --force`.
+Say the honest limit out loud: an unsigned manifest
+proves the pack is byte-identical to what was sealed,
+not authenticity against someone who rewrites the whole
+directory and re-seals it with `--write-manifest
+--force` — that is what the optional Ed25519 signature
+(env-only private key, out-of-band public key) is for.
+
+Optional add-on (2026-12-24) — `menu` launcher and
+`shared_with`, offline: `printf '8\n' | b0la menu`
+shows the single-shot launcher (CLI 198, options
+[1]–[8] + [0] Exit; [8] About, exit 0; extra args are
+a usage error, EOF never hangs — scripts and CI call
+subcommands directly). Then show, do not run against a
+lab, a matrix plan check carrying
+`"shared_with": ["bob"]`: when the list names the
+accessed-as identity the row downgrades to
+INCONCLUSIVE/`shared_baseline` and **no traffic is
+sent** for that check, because a sharee's legitimate
+access is indistinguishable from BOLA/BFLA by response
+alone; naming only other identities changes nothing,
+an unknown label refuses the whole plan before
+traffic, and `draft-plan` never invents the
+declaration — only the operator adds it, by hand,
+after review. Say the risk with it: a wrong
+declaration suppresses a real check, so it is
+operator attestation, stated loudly on the row.
+
+Optional add-on (2026-12-23) — round-2 planning,
+offline: `b0la round2-plan
+examples/round2-plan-sample-export.json` (CLI 197)
+prints a mutation plan over the sample export
+(2 exchanges, 17 entries: 7 safe / 10 destructive,
+exit 0). Say the boundary in its own footer:
+planning only, no traffic sent; destructive entries
+still require the operator write gate and write-oracle
+judging, never status alone. A plan is coverage
+intent, not a result.
 
 ## Honest limits (say these, do not skip)
 
@@ -405,8 +481,20 @@ rewrites the whole directory and re-seals it with
   available in this environment); the similarity
   baseline and `bench-manifest`/`autorize-import`
   preparation do not substitute for it.
-- The evidence-pack `manifest.json` is unsigned:
-  integrity, not authenticity (above).
+- An unsigned evidence-pack `manifest.json` is
+  integrity, not authenticity (above); signing is
+  optional and only authentic under an out-of-band
+  public key. Report/SARIF/index/matrix/negtest/bench
+  honesty labels say the same on their face — a label
+  is a fixed honest statement, not a computed
+  verification.
+- Bound second runs bind the request that was sent
+  (REST exact body bytes, so a re-serialised body
+  downgrades safely; headers are not bound, since
+  identity headers differ by design). Fresh-object
+  delete proofs bind marker/controls/cleanup instead
+  of object identity. Binding never upgrades a
+  defended pair.
 - Taxonomy families and severity hints are triage
   aids, not CVSS scores; classification never creates
   or upgrades a finding.
@@ -447,6 +535,14 @@ rewrites the whole directory and re-seals it with
   every candidate is still tested and only the oracle
   confirms. A synthetic score is not a probability on
   a live API.
+- **"Could run two be a different object?"** That is
+  what bound second runs refuse: REST, GraphQL and
+  BFLA confirmations require run two to bind the same
+  object/operation/function as run one, and a swapped
+  second run downgrades to INCONCLUSIVE with the
+  binding rule named. Shared-by-design access is
+  handled the same way — declared `shared_with`
+  downgrades with no traffic, never a finding.
 - **"What do we get / what does closure mean?"** An
   evidence pack per confirmed finding (hash-only
   proof, comparison matrix, replay script with a

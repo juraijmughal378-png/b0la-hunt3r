@@ -1,0 +1,309 @@
+{
+ "experiment": "v7 adversarial drift/robustness",
+ "caveat": "All rows synthetic (source=synthetic-v2); numbers are an upper bound on learning the generator, not a field/client result. ML ranks only; deterministic oracle confirms. FULL features are post-probe (need cross-identity replay = the test itself); PRE/OWNER are not.",
+ "note": "All transforms label-blind unless explicitly named; magnitudes invented stress tests on synthetic data.",
+ "clean": {
+  "auc": 0.975727,
+  "average_precision": 0.938112,
+  "precision_at_100": 1.0,
+  "precision_at_1000": 1.0,
+  "recall_at_1000": 0.182749,
+  "ndcg_at_1000": 1.0,
+  "tests_to_50pct_recall": 2736,
+  "tests_to_90pct_recall": 6697,
+  "ece10": 0.004824,
+  "brier": 0.045637
+ },
+ "sample": {
+  "train": 60000,
+  "holdout": 25000
+ },
+ "psi_train_vs_holdout": {
+  "method_write": 9e-06,
+  "method_delete": 3e-06,
+  "id_type": 7.1e-05,
+  "path_depth": 6e-06,
+  "path_user_token": 2e-06,
+  "path_admin_token": 1e-06,
+  "path_collection": 2e-06,
+  "graphql": 3e-05,
+  "status_owner_2xx": 8e-06,
+  "status_other_2xx": 3e-06,
+  "status_anon_2xx": 1.3e-05,
+  "status_other_401_403": 7e-06,
+  "status_other_404": 2e-06,
+  "length_ratio_other": 5.5e-05,
+  "length_ratio_anon": 8.5e-05,
+  "key_overlap_other": 6.1e-05,
+  "key_overlap_anon": 0.000151,
+  "private_keys_owner": 3.8e-05,
+  "private_keys_other": 2.1e-05,
+  "private_keys_anon": 3.1e-05,
+  "owner_key_count": 0.000167,
+  "signal_count": 4.8e-05
+ },
+ "psi_max": [
+  "owner_key_count",
+  0.000167
+ ],
+ "prevalence_shift": {
+  "0.002": {
+   "auc": 0.9706,
+   "average_precision": 0.690008,
+   "precision_at_100": 0.27,
+   "precision_at_1000": 0.033,
+   "recall_at_1000": 0.846154,
+   "ndcg_at_1000": 0.843023,
+   "tests_to_50pct_recall": 20,
+   "tests_to_90pct_recall": 2830,
+   "ece10": 0.059963,
+   "brier": 0.017787,
+   "actual_prevalence": 0.001993
+  },
+  "0.01": {
+   "auc": 0.976086,
+   "average_precision": 0.77231,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.167,
+   "recall_at_1000": 0.847716,
+   "ndcg_at_1000": 0.865409,
+   "tests_to_50pct_recall": 99,
+   "tests_to_90pct_recall": 1949,
+   "ece10": 0.057909,
+   "brier": 0.018702,
+   "actual_prevalence": 0.009987
+  },
+  "0.05": {
+   "auc": 0.975943,
+   "average_precision": 0.853818,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.779,
+   "recall_at_1000": 0.75852,
+   "ndcg_at_1000": 0.81575,
+   "tests_to_50pct_recall": 514,
+   "tests_to_90pct_recall": 2571,
+   "ece10": 0.047709,
+   "brier": 0.023637,
+   "actual_prevalence": 0.049964
+  },
+  "0.22": {
+   "auc": 0.975613,
+   "average_precision": 0.937759,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.181587,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2754,
+   "tests_to_90pct_recall": 6825,
+   "ece10": 0.005792,
+   "brier": 0.046115,
+   "actual_prevalence": 0.219972
+  },
+  "0.5": {
+   "auc": 0.975754,
+   "average_precision": 0.977198,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.051209,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 9764,
+   "tests_to_90pct_recall": 19339,
+   "ece10": 0.079008,
+   "brier": 0.082575,
+   "actual_prevalence": 0.5
+  }
+ },
+ "covariate_reweight": {
+  "graphql_x5": {
+   "weighted_auc": 0.977403,
+   "effective_prevalence": 0.277444
+  },
+  "delete_x5": {
+   "weighted_auc": 0.97487,
+   "effective_prevalence": 0.239474
+  },
+  "global_id_x5": {
+   "weighted_auc": 0.977009,
+   "effective_prevalence": 0.298712
+  },
+  "read_only": {
+   "weighted_auc": 0.974582,
+   "effective_prevalence": 0.178996
+  },
+  "write_delete_only": {
+   "weighted_auc": 0.975438,
+   "effective_prevalence": 0.277954
+  }
+ },
+ "blind_drift": {
+  "strip_private_keys_all": {
+   "auc": 0.925091,
+   "average_precision": 0.850376,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2737,
+   "tests_to_90pct_recall": 10698,
+   "ece10": 0.067012,
+   "brier": 0.078611
+  },
+  "status_normalise_403_to_404": {
+   "auc": 0.975726,
+   "average_precision": 0.938094,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6696,
+   "ece10": 0.004644,
+   "brier": 0.045643
+  },
+  "length_padding_x1.5_other_anon": {
+   "auc": 0.872817,
+   "average_precision": 0.626843,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.837,
+   "recall_at_1000": 0.152961,
+   "ndcg_at_1000": 0.859558,
+   "tests_to_50pct_recall": 5358,
+   "tests_to_90pct_recall": 10030,
+   "ece10": 0.15991,
+   "brier": 0.175236
+  },
+  "key_overlap_capped_0.5": {
+   "auc": 0.897995,
+   "average_precision": 0.773085,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 3029,
+   "tests_to_90pct_recall": 11412,
+   "ece10": 0.164169,
+   "brier": 0.17279
+  },
+  "anon_always_refused_view": {
+   "auc": 0.849017,
+   "average_precision": 0.59895,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.825,
+   "recall_at_1000": 0.150768,
+   "ndcg_at_1000": 0.846659,
+   "tests_to_50pct_recall": 5045,
+   "tests_to_90pct_recall": 11514,
+   "ece10": 0.338957,
+   "brier": 0.325842
+  },
+  "signal_count_zeroed": {
+   "auc": 0.97327,
+   "average_precision": 0.933021,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 6838,
+   "ece10": 0.016423,
+   "brier": 0.048272
+  },
+  "graphql_gateway_renames_keys(overlap_x0.6_if_graphql)": {
+   "auc": 0.963439,
+   "average_precision": 0.911615,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.182749,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 2736,
+   "tests_to_90pct_recall": 7528,
+   "ece10": 0.012122,
+   "brier": 0.056982
+  }
+ },
+ "probe_missing_zero_fill": {
+  "0.1": {
+   "auc_mean": 0.890097,
+   "auc_std": 0.003067
+  },
+  "0.3": {
+   "auc_mean": 0.758687,
+   "auc_std": 0.002839
+  },
+  "0.5": {
+   "auc_mean": 0.655251,
+   "auc_std": 0.002891
+  },
+  "1.0": {
+   "auc_mean": 0.534422,
+   "auc_std": 0.0
+  }
+ },
+ "cell_corruption": {
+  "0.05": {
+   "auc_mean": 0.950879,
+   "auc_std": 0.000917
+  },
+  "0.1": {
+   "auc_mean": 0.925543,
+   "auc_std": 0.001253
+  },
+  "0.3": {
+   "auc_mean": 0.821327,
+   "auc_std": 0.000272
+  }
+ },
+ "retrain_recovery": {
+  "frozen_on_drifted_test": {
+   "auc": 0.829263,
+   "average_precision": 0.592883,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.678,
+   "recall_at_1000": 0.247536,
+   "ndcg_at_1000": 0.721977,
+   "tests_to_50pct_recall": 2541,
+   "tests_to_90pct_recall": 6625,
+   "ece10": 0.164211,
+   "brier": 0.182532
+  },
+  "retrained_on_1000_drifted": {
+   "auc": 0.918687,
+   "average_precision": 0.820179,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 0.992,
+   "recall_at_1000": 0.362176,
+   "ndcg_at_1000": 0.993284,
+   "tests_to_50pct_recall": 1491,
+   "tests_to_90pct_recall": 5206,
+   "ece10": 0.063181,
+   "brier": 0.091032
+  },
+  "retrained_on_5000_drifted": {
+   "auc": 0.952493,
+   "average_precision": 0.892529,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.365097,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 1371,
+   "tests_to_90pct_recall": 4277,
+   "ece10": 0.018662,
+   "brier": 0.062031
+  },
+  "retrained_on_12500_drifted": {
+   "auc": 0.960395,
+   "average_precision": 0.908568,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.365097,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 1370,
+   "tests_to_90pct_recall": 3932,
+   "ece10": 0.007961,
+   "brier": 0.056265
+  },
+  "note": "Adaptation labels are synthetic ground truth revealed free; real recovery needs oracle-confirmed labels, which cost the probes ranking was meant to save."
+ },
+ "status": "complete",
+ "elapsed_s": 16.660805
+}

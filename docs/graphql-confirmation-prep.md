@@ -223,3 +223,4 @@ candidate-only, and a preflight checklist
 (`ValidatePreflight`, CLI `--dvga-operator-ack`) gates
 the run before traffic. Fake-server verified only; the
 real DVGA run still needs the operator's go-ahead.
+Operator page: `docs/dvga-operator-runbook.md`.

@@ -171,9 +171,11 @@ two-user regression test per object endpoint.
   or parallel writes corrupt each other's pre/post
   state. The shared rate limiter still bounds traffic.
 - Evidence packs include `report.md`, `report.html`,
-  `report.sarif`, `evidence-pack.json` and `replay.sh`.
-  The replay script warns before re-running a
-  destructive write.
+  `report.sarif`, `evidence-pack.json`, `manifest.json`
+  and a multi-leg `replay.sh` (baseline opt-in, both
+  runs, unauthenticated control; a state-changing
+  finding auto-replays exactly one leg). The replay
+  script warns before re-running a destructive write.
 - `mutate-plan --owner-id <id> --other-id <id> export.json`
   drafts deterministic ID-swap mutations (path, query,
   header and JSON-body occurrences, boundary-checked,
@@ -234,6 +236,25 @@ Rules that never bend:
 - Proof visible **unauthenticated** is public access /
   broken authentication — INCONCLUSIVE here, reported
   as its own bug, not BFLA.
+- A proof object that **declares itself public or
+  shared with the low-privilege identity** (in the
+  admin baseline or the low-privilege response,
+  ancestor of the proof value) downgrades read proof
+  to INCONCLUSIVE (`function_public_access` /
+  `shared_baseline`), parity with `replay`/`gql-live`
+  reads (2026-12-24). Sharing an object does not grant
+  the privileged function, so state proof is
+  unaffected. No path accepts an operator
+  shared-object declaration flag: `replay` relies on
+  the response declaration plus the accessed-as
+  baseline (and warns loudly when no baseline was
+  supplied), `verify-write` on the owner pre-state
+  declaration (write-capable share only — a viewer
+  share does not legitimise a write/delete, and the
+  write is not sent), `gql-live` on the same two
+  judges. A share the responses never declare and no
+  baseline shows can still confirm — that is the
+  documented limit, not proof of enforcement.
 - A fixed effect value (`--expect-contains` /
   `--expect-absent`) requires a `--restore-*` reset
   leg verified by read-back; without it the probe

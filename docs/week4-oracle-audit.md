@@ -1,4 +1,4 @@
-# Week 4 (Oracle) — gap audit, 2026-12-22
+# Week 4 (Oracle) — gap audit, 2026-12-22; updated 2026-12-24
 
 Week 4 in `PLAN.md` (23–29 Dec) asks for three things:
 
@@ -13,6 +13,307 @@ write, delete and BFLA proofs already exist). This audit checks
 what is actually in the tree against those three lines — what
 exists, with file references, and what is still missing. Paths
 are relative to the repo root; Go code lives under `go/`.
+
+## Update 2026-12-24 — remaining gaps closed (local-only)
+
+- **GraphQL second-run binding** (`go/internal/oracle/
+  graphql_bound.go`, `ConfirmTwiceGraphQL`): both runs
+  must bind the same endpoint + operation + object IDs
+  resolved from variables/literals/input objects/batch
+  (hash-only; typed IDs never equated; credential-shaped
+  values placeholdered, never hashed). Wired into every
+  `gqllab` judged path (14 reads + delete + update).
+- **BFLA second-run binding** (`function_bound.go`,
+  `ConfirmTwiceFunction`): method + full function URL
+  must match across the two low-privilege legs
+  (cache-buster tolerated, templated marker folded to
+  its placeholder). Wired into `internal/bfla`.
+- **Multi-leg `replay.sh`** (gap 2): owner/admin baseline
+  (opt-in env credential), both cross-identity/
+  low-privilege runs and the unauthenticated control,
+  each labelled with its recorded status. A
+  state-changing finding still auto-replays exactly
+  one leg. Exchange hashes still attest rather than
+  prove offline — that half of gap 2 is inherent to
+  redacted packs and stays open, stated plainly.
+- **Pack authenticity** (gap 5): `internal/packsign`
+  Ed25519 detached signature over the manifest chain
+  hash; `verify-pack --keygen/--sign/--signature
+  --pubkey` (private key env-only, signature outside
+  the pack, sign only after the pack verifies).
+  Authenticity holds only under an out-of-band public
+  key; `signed_at` is the signer's clock, no timestamp
+  authority. Tool version is now ldflags-stampable
+  (`evidence.ToolVersion`, `main.version`); unstamped
+  builds still say the pre-release 0.1.0.
+- **Per-run timestamps**: optional
+  `reproduction.run_timestamps` (exact count, run
+  order, never after `generated_at`; v1 label rejected).
+
+Still open, honestly: exchange-hash attestation (above),
+shared-declaration/refusal heuristic limits, real DVGA,
+real Autorize benchmark, first client. No live
+third-party target was touched today; unit/lab proof
+only.
+
+### Later 2026-12-24 — bound-path reviews, integrity labelling
+
+Adversarial review lanes over the morning's wiring, plus
+the reporting surfaces catching up with signing. Still
+local-only; nothing pushed.
+
+- **REST bound review found two holes, fixed same day:**
+  the REST binder bound object URL + proof only, so a POST
+  read confirming on body object 1 then body object 2 (or
+  GET vs POST on one URL) reproduced as one finding; and
+  same-object write paths (`verify-write`, authz-matrix
+  write) used plain unbound `ConfirmTwice`. `BoundRun` now
+  also binds method + exact request-body hash
+  (`request_binding_mismatch`/`_unbound`), and both write
+  paths go through the bound combine. Delete-lab and
+  markerless delete stay deliberately unbound by object
+  (fresh object per run; marker hash, two-removal, control
+  and cleanup gates bind instead).
+
+- **gqllab per-path bound review**
+  (`go/internal/gqllab/bound_review_20261224_test.go`):
+  all 16 judged paths (14 reads + delete + update)
+  exercised through real `RunProofs` in vulnerable /
+  defended / partial modes — vulnerable CONFIRMED with
+  "GraphQL object binding matched", defended
+  NOT_CONFIRMED, partial fixed paths NOT_CONFIRMED and
+  forgotten paths CONFIRMED, no binding-downgrade rule
+  anywhere. Every path's real body is bindable, and a
+  swapped-object second body (ID 1→2, alias/list/batch
+  reorder, search term or connection `first` changed,
+  endpoint port changed, …) downgrades every path to
+  INCONCLUSIVE (`graphql_binding_mismatch`); unbindable
+  second bodies downgrade as `graphql_binding_unbound`;
+  equivalent spellings (literal ≡ variable, JSON key
+  order, directive default supplied) still bind, and
+  defended pairs never upgrade. One conservative
+  mismatch pinned as expected: a fragment-spread body
+  does not bind to the flat expanded selection
+  (`document{id title body owner}`) — unreachable in
+  `RunProofs`, which sends the identical body twice, and
+  it can only downgrade, never false-confirm.
+- **bfla bound review**
+  (`go/internal/bfla/bound_review_20261224_test.go`):
+  per-mode verdicts pinned through real `Run` (binding
+  attestation in the reason exactly when reportable);
+  swapped method/route/object/query/port second legs
+  downgrade to INCONCLUSIVE
+  (`function_binding_mismatch`), swapped proof to
+  `proof_value_mismatch`. One hole reproduced and
+  fixed: the verify read-back and restore legs had no
+  tunnel/override refusal, so `VerifyURL …?_method=DELETE`
+  ran traffic — `validate()` now refuses a verify-URL
+  tunnel naming ≠ GET, a restore URL/body tunnel naming
+  ≠ the restore method, and a restore override header,
+  all before traffic; same-verb tunnels stay valid,
+  mirroring the action leg.
+- **Integrity labelling in client-report +
+  evidence-index**: both surfaces now distinguish
+  signed-file presence from unsigned without claiming
+  verification. `evidence-index` rows gained
+  `generated_at`, reproduction runs, `run_timestamps`
+  count and a Signature column whose cell is exactly
+  "signature file present (not verified — verify-pack
+  --signature with out-of-band key)" or "no signature
+  file present" (Lstat-only, regular file inside or
+  beside the pack dir, never opened; presence does not
+  affect Valid). `client-report` labels each pack's
+  manifest (verified hash-chain / FAILED / absent) and
+  signature (present but NOT verified / no signature
+  file); there is deliberately no "signature verified"
+  state — no key reaches the report — and every label
+  ends "pack authenticity is not verified by this
+  report". `generated_at` / `run_timestamps` render as
+  the generating tool's attestation inside the pack,
+  not independently verified.
+- **`menu` is CLI 198**: the interactive launcher
+  ([1]–[8] + [0] Exit, added 2026-12-23 evening) was
+  registered in usage, `docs/cli-catalogue.md` and the
+  architecture command groups today, with tests
+  (banner/options, invalid choice exit 1, EOF never
+  hangs, extra args a usage error exit 2; [4] Report
+  now routes to `client-report`, there being no bare
+  `report` command).
+- **Shared-object handling closed on three paths**:
+  authz-matrix plans gained an optional per-check
+  `shared_with` declaration — naming the accessed-as
+  identity downgrades the row to INCONCLUSIVE /
+  `shared_baseline` with **no traffic sent** (sharee
+  access is indistinguishable from BOLA/BFLA by
+  response), unknown labels refuse the plan pre-traffic,
+  and naming only other identities changes nothing.
+  `verify-action` was the inconsistent path (a proof
+  object declared `shared_with:["bob"]` or
+  `visibility:"public"` still CONFIRMED); response proof
+  now downgrades to `shared_baseline` /
+  `function_public_access`, state proof untouched.
+  `draft-plan` never invents `shared_with` from recorded
+  metadata — only the operator may add it by hand, since
+  inferring it would silently suppress drafted checks.
+- **`replay.sh` execution hardening**: legs run with
+  `--noproxy '*'` (a reviewer-environment proxy no longer
+  receives the Authorization header) and `--max-time 30`;
+  auth env values containing CR/LF are refused with exit
+  2 before any leg (header injection via secret files);
+  transport failures are tallied and the script exits 1
+  if any auto-run leg failed (HTTP error statuses remain
+  data); NUL-bearing recorded legs are comment-only
+  rather than silently altered; body-less HEAD legs use
+  `--head` instead of hanging.
+- **Rule-interpreting surfaces demote relabelled rows**:
+  a hand-edited `CONFIRMED + reportable` beside a known
+  non-confirming rule (`graphql_binding_mismatch`,
+  `shared_baseline`, …) no longer renders or counts as a
+  finding in proofcontract pack validation, packnegtest
+  conversion or matrix-report. The confirming /
+  non-confirming rule sets are now one shared set in
+  proofcontract (the duplicated copies had already
+  drifted: `systematic_refusal` was missing from
+  packnegtest); unknown free-text rules still bind
+  nothing, by design.
+- **Honesty labels on the remaining outputs**: SARIF
+  (evidence-pack, signals and analyze) carries
+  machine-readable not-authenticated labelling
+  (`packAuthenticity` / `isFinding:false` /
+  `authenticatedFinding:false`, forced at marshal so a
+  hand-built log cannot claim otherwise); generated
+  negtest artefacts state source-pack authenticity is
+  not verified, shared/public exclusions and re-seed
+  cleanup ownership; bench-manifest / autorize-import
+  state the seal is a recomputable hash, not a
+  signature, with ground-truth provenance and
+  labels-only scoring (`autorize_run_by_this_tool:false`
+  forced in score JSON).
+- **Staticcheck dead-code sweep**: 80 unused
+  declarations removed across 53 files / 47 packages
+  (~868 lines, mostly copy-pasted guard helpers), no
+  behaviour change, all 47 packages green; remaining
+  findings are style or intentional test fixtures.
+
+Still open, honestly: exchange hashes still attest
+rather than prove offline; the shared-declaration /
+systematic-refusal recognisers remain spelling
+heuristics with the limits in section 1; real DVGA,
+a real Autorize benchmark and a first client remain
+open. And the binding reviews carry their own limit:
+in the labs, binding attests the constructed legs —
+`gqllab` sends the same body string for both runs and
+`bfla` binds its constructed leg URLs (templated
+marker folded, fresh cache-buster tolerated) — so a
+swapped pair cannot occur inside `RunProofs`/`Run`;
+the downgrade behaviour is proven by re-pairing real
+decisions with swapped bodies/legs, not by a swapped
+live run. Verify/restore URLs are refused for tunnels
+but are not themselves bound into the confirmation,
+and non-override identity headers / body semantics
+remain unbound.
+
+## Update 2026-12-23 — fixes
+
+Morning build (closing audit items below):
+
+- **Proof-contract schema v2** (`go/internal/proofcontract`):
+  optional `generated_at` (UTC RFC 3339), `proof
+  {kind, field, value_sha256}` and `write` (method, owner
+  pre/post canonical state hashes + statuses,
+  `cleanup_verified` serialised even when false,
+  `cleanup_detail`) sections. A pack carrying v2 fields must
+  declare `schema_version: 2`; v2 fields under a v1 label are
+  rejected, and legacy v1 packs still parse and validate.
+- **Private-value-only proof now binds a pack**
+  (`go/internal/evidence`): the proof value is bound by
+  SHA-256 (equal to the legacy canary slot, so v1 consumers
+  read the same binding) and labelled honestly via the v2
+  `proof` section. The raw value appears in no artefact.
+- **Real reproduction count + `generated_at`**: `Build`
+  records the actual confirmed run count (understating the
+  decision's count is refused) and stamps generation time
+  from an injectable clock, instead of hardcoding
+  `Reproduction{Runs: 2}` with no timestamp.
+- **Object-URL binding for the second clean run**
+  (`go/internal/oracle/bound.go`, `ConfirmTwiceBound` +
+  `BindObjectURL`): on top of `ConfirmTwice`, both read runs
+  must bind the same object identity (conservatively
+  normalised URL, hash only in outputs) and, for
+  private-value proof, the same proof-value hash — field-name
+  alone no longer reproduces a finding. Ambiguity resolves
+  to INCONCLUSIVE, never CONFIRMED. Wired into the read
+  paths via `go/cmd/b0la-hunt3r/bound_confirm.go` (replay
+  and matrix read checks). Write/delete paths deliberately
+  keep plain `ConfirmTwice`: their proof binds through
+  owner-side pre/post state hashes and cleanup, and a
+  re-planted object may legitimately carry a new ID.
+- The stale `proofcontract` package comment (Week 3/4 engine
+  described as not built) was refreshed.
+
+Evening adversarial lanes (false-CONFIRMED / false-enforced
+and pack-integrity hardening, each hole reproduced before
+the fix per the test-file headers):
+
+- **Shared-by-design declarations** (`go/internal/oracle/
+  shared.go`): an object declaring itself shared with the
+  accessed-as identity or public (`shared_with`,
+  `visibility`, `collaborators`, `allowed_users`,
+  `can_view`/`can_edit`, `public_read`, numeric IDs,
+  comma lists, GraphQL edges/node wrappers) downgrades
+  read/write/markerless proof instead of confirming
+  legitimate access as BOLA. Bounds are honoured: a
+  viewer/read-only share legitimises a read, not a delete;
+  none/revoked/pending/deny entries grant nothing and veto
+  a plain share; denied/blocked lists veto both. Only
+  declarations on an ancestor of the proof needle count.
+  `go/internal/stateverify` now refuses to send the write
+  at all against a shared/public canary object, markerless
+  path included.
+- **Systematic-refusal shapes**: a soft-200 session/token
+  refusal (`{"success":false,...}`, `{"message":"Please
+  log in"}`, login page, meta-wrapped expiry, …) with no
+  marker is INCONCLUSIVE (`systematic_refusal`), not
+  NOT_CONFIRMED — two such runs no longer "confirm
+  enforcement" of an endpoint that never judged
+  authorization. Read-side 401 and unchanged-beside-413
+  are systematic too, matching the write path. On the
+  write path, refusal spellings (`message`/`detail`/plain
+  text/XML/array/payload-wrapped) beside a changed state
+  are unattributed INCONCLUSIVE, and a post-state
+  soft-error shell carrying the marker no longer confirms
+  alteration on hash change alone.
+- **Stateverify cleanup honesty** (lane K): pre-state
+  shapes that merely echo the marker, volatile-only
+  stability moves, version-only settle flaps, and
+  single/flapping/partial (206) cleanup reads no longer
+  support a write or a verified-cleanup claim;
+  markerless cross-host and multi-ID tokens are refused.
+- **Pack sealing/verification hardening** (lanes D/H +
+  hardlink review): `verify-pack --write-manifest` now
+  seals through `evidence.SealManifest` — anchored
+  directory descriptor, artefact allowlist (stray files
+  refuse instead of being sealed then verified), 0600,
+  exclusive create without `--force`, symlinked pack
+  directory refused for writing. Hardlinked artefacts and
+  a hardlinked `manifest.json` are refused at seal and
+  verify time (an outside inode no longer verifies as the
+  sealed file), and a `link/..` pack path no longer seals
+  the lexical working directory. `packverify` caps
+  directory listing and `VerifyFiles` file/problem counts,
+  refuses Windows reserved device names, never echoes a
+  planted non-hash `chain_sha256` or secret/marker-shaped
+  entry names into results/errors, and reads through one
+  resolved directory so a mid-verify swap cannot redirect
+  reads. SARIF export no longer echoes a hand-mutated
+  pack's verdict into its error.
+- Minor: oracle `valueMatcher` caches email-shape verdicts
+  (perf sweep); boundary semantics pinned by test.
+
+Verification note: this update was written from the code
+and test files in the tree. No Go toolchain was available
+in the lane that wrote it, so no suite-pass claim is made
+here — the parent session verifies before any push.
 
 ## 1. Deterministic confirmation — EXISTS, ahead of plan
 
@@ -38,13 +339,21 @@ are relative to the repo root; Go code lives under `go/`.
 - `go/internal/oracle/markerless_delete.go` —
   `JudgeMarkerlessDelete` for owned objects with no plantable
   marker (composite object token + surviving control token).
+- `go/internal/oracle/shared.go` — shared-by-design
+  declaration downgrade (2026-12-23, above).
 - Finding classes stay separate (`object_read`,
   `field_stripped_read`, `object_write`, `object_delete`,
   `state_transition`, `cache_leak`, `function_level`), each
   decision carrying the deterministic `rule` that decided it.
 
 Gap: none against the PLAN line. This is the strongest part of
-the tree and the live proofs back it.
+the tree and the live proofs back it. Residual honesty: the
+shared-declaration and systematic-refusal recognisers are
+spelling heuristics over response bodies. A sharing spelling
+or refusal shape they do not recognise can still produce a
+false CONFIRMED or a false "enforced" respectively; the
+controls (baseline, unauthenticated, reflection) remain the
+primary defence, these recognisers are the second line.
 
 ## 2. Second clean-run reproduction — EXISTS, wired
 
@@ -54,6 +363,10 @@ the tree and the live proofs back it.
   private-value field). One confirmation is a candidate; any
   disagreement is INCONCLUSIVE. `CombineMarkerless` mirrors it
   for markerless delete.
+- `go/internal/oracle/bound.go` — `ConfirmTwiceBound`
+  (2026-12-23) adds same-object URL binding and
+  same-proof-value binding for the read paths (replay,
+  matrix read). See the update section.
 - Wired into the real paths, not just tests:
   `go/cmd/b0la-hunt3r/replay_cmd.go`, `matrix_cmd.go`,
   `write_cmd.go`, `go/internal/bfla`, `go/internal/gqllab`,
@@ -64,19 +377,27 @@ the tree and the live proofs back it.
   `Validate` rejects a confirmed pack with
   `reproduction.runs < 2` or `second_run_confirmed` false.
 
-Gaps (minor):
+Gaps (minor, updated 2026-12-23):
 
-- `evidence.Build` hardcodes `Reproduction{Runs: 2}` in the
-  pack. A finding reproduced three or more times, and when the
-  runs happened, is not recorded — the pack attests the
-  minimum, not the actual run history. There is no
-  generated-at timestamp anywhere in the pack either.
-- `ConfirmTwice` binds identity/class/rule/marker but not the
-  object URL. The unique canary marker makes this mostly moot
-  for marker proofs; for private-value proofs the binding is
-  only the field name, which is weaker.
+- ~~`evidence.Build` hardcodes `Reproduction{Runs: 2}` and
+  there is no generated-at timestamp.~~ FIXED 2026-12-23
+  (actual count, understating refused; `generated_at` UTC
+  RFC 3339, injectable clock). Residual: the count and
+  timestamp are still attestations by the generating tool —
+  no per-run timestamps are recorded, and `generated_at`
+  is only as honest as the local clock (packs are unsigned,
+  gap 5 below).
+- ~~`ConfirmTwice` binds identity/class/rule/marker but not
+  the object URL.~~ FIXED for read paths 2026-12-23
+  (`ConfirmTwiceBound`). Residual: write/delete, BFLA,
+  `gqllab` and `dvgaprobe` still combine with plain
+  `ConfirmTwice` (write/delete by design, above; BFLA and
+  the GraphQL paths have no equivalent binding yet — for
+  GraphQL the object ID usually rides in the request body,
+  not the URL, so URL binding alone would not distinguish
+  objects there).
 
-## 3. Evidence pack + replay script — EXISTS, with real gaps
+## 3. Evidence pack + replay script — EXISTS, gaps closing
 
 What exists:
 
@@ -91,9 +412,10 @@ What exists:
   recorded value, and warns before replaying a state-changing
   write. The writer is `go/cmd/b0la-hunt3r/replay_cmd.go`
   (`evidence-pack.json`, `report.md`, `report.html`,
-  `report.sarif`, `replay.sh`).
+  `report.sarif`, `replay.sh`, sealed by `manifest.json`).
 - `go/internal/proofcontract/proofcontract.go` — strict
-  offline contract: identity binding, marker hash only,
+  offline contract (schema v2 since 2026-12-23, v1 still
+  accepted): identity binding, marker/proof hash only,
   owner-baseline/accessed/reproduction exchanges with
   request/response SHA-256, oracle verdict + rule,
   reproduction bar, scope/methods/redaction attestations,
@@ -102,44 +424,67 @@ What exists:
 - `go/internal/evidenceindex` — indexes/validates a directory
   of packs (`evidence-index` CLI), with aggressive redaction
   of anything it renders.
+- `go/internal/packverify` — manifest integrity (below),
+  hardened 2026-12-23 (anchored reads, hardlink refusal,
+  bounded listing/problems, no secret echo).
 
-Gaps found by this audit, biggest first:
+Gaps found by this audit, biggest first (status updated):
 
-1. **No integrity binding between pack files (FIXED in part,
-   see below).** proofcontract validated
-   `evidence-pack.json` alone; nothing bound `report.md`,
-   `report.html`, `report.sarif` and `replay.sh` to it or to
-   each other. Any of them could be edited, swapped or
-   truncated after generation — `replay.sh` could be pointed
-   at a different request entirely — and every existing check
-   still passed.
+1. **No integrity binding between pack files — FIXED.**
+   `packverify` manifest (below) plus the pack writer
+   emitting `manifest.json` last and `verify-pack`
+   (CLI 195) verifying a pack directory, exiting non-zero
+   on any problem (see `docs/client-deliverables.md`).
+   2026-12-23 sealing/verify hardening above.
 2. **Exchange hashes are unverifiable offline.** The pack
    carries SHA-256 of the redacted request/response, but the
    bodies themselves are (deliberately) not in the pack, so a
    reviewer cannot recompute them; they attest, they do not
    prove. The only independent check is `replay.sh`, and it
    replays only the accessed leg — not the owner baseline,
-   reproduction or control legs.
-3. **Private-value-only proof cannot become a pack.**
-   `evidence.Build` errors when there is no canary marker hash
-   ("private-value-only proof cannot bind a pack yet"). A read
-   BOLA confirmed by the private-value rule alone is
-   reportable by the oracle but cannot ship as an evidence
-   pack. (BFLA works around this via `Function.ProofHash`.)
-4. **Write/delete proof is not in the machine-readable
-   pack.** Pre/post state hashes and cleanup verification
-   (`WriteEvidence`) render into Markdown/HTML only;
-   `proofcontract.Pack` has no write/cleanup fields, so a
-   JSON consumer cannot see that cleanup was verified. The
-   contract exchanges are also read-shaped
-   (baseline/accessed/reproduction) even for a delete.
+   reproduction or control legs. Still open.
+3. ~~**Private-value-only proof cannot become a pack.**~~
+   FIXED 2026-12-23 (schema v2 `proof` section, hash-bound;
+   raw value never in any artefact). Residual: a
+   low-entropy private value (e.g. an email address) is
+   dictionary-guessable from its SHA-256 by anyone holding
+   the pack — the hash hides the value from casual reading,
+   not from a targeted guess. Canary markers (128-bit) do
+   not have this problem.
+4. ~~**Write/delete proof is not in the machine-readable
+   pack.**~~ FIXED 2026-12-23 (schema v2 `write` section;
+   cleanup verified/unverified is explicit in JSON).
+   Residual: the contract exchanges are still read-shaped
+   (baseline/accessed/reproduction) even for a delete; the
+   write section supplements them, it does not replace
+   them with write-shaped legs.
 5. **No authenticity.** Nothing is signed and the tool
-   version in packs is the constant `0.1.0`. Integrity (gap 1)
-   is not authenticity: whoever can rewrite the whole pack
-   directory can rebuild every hash.
-6. Stale doc comment: `proofcontract`'s package comment still
-   describes the Week 3/4 engine as stopped/not built. It is
-   built and live-proven; the comment undersells reality.
+   version in packs is still the constant `0.1.0`
+   (`evidence.ToolVersion`). Integrity (gap 1) is not
+   authenticity: whoever can rewrite the whole pack
+   directory can rebuild every hash, the manifest chain
+   and `generated_at`. Still open. Publishing the chain
+   hash out of band (report, commit, client email) closes
+   most of that without key management.
+6. ~~Stale `proofcontract` package comment.~~ FIXED
+   2026-12-23.
+
+Further honest limits, 2026-12-23:
+
+- Legacy v1 packs still validate. That is deliberate
+  back-compat, but it means a v1 pack carries none of the
+  v2 bindings (no proof kind, no write record, no
+  `generated_at`) and a consumer must check
+  `schema_version` before assuming them.
+- Hardlink refusal is a trade-off: a pack copied with
+  hardlinks (`cp -al`, some backup tools) will refuse to
+  seal/verify until copied as real files. That is the safe
+  direction, but it will surprise an operator once.
+- None of today's fixes was exercised against a live
+  third-party target; they are unit/lab-proven only. The
+  live-proof set is unchanged (crAPI read, Juice Shop
+  write/BFLA/delete). Real DVGA, a real Autorize run and a
+  first client remain open, as elsewhere.
 
 ## Built in this wave: `go/internal/packverify`
 
@@ -167,7 +512,8 @@ existing was modified):
   same-size edit, missing/extra file, edited/reordered/
   duplicated manifest entries, bad names, strict manifest
   parsing, contract-invalid-but-intact packs, symlinks and
-  missing artefacts.
+  missing artefacts. 2026-12-23 added hardlink, anchored-
+  directory, cap/bound, reserved-name and no-echo cases.
 
 **Honest limit (at audit time):** this wave was new-files-only,
 so the pack writer did not emit `manifest.json` yet and there
@@ -201,9 +547,14 @@ management.
    `generated_at` UTC RFC 3339, injectable clock).
 5. ~~Refresh the stale `proofcontract` package comment (gap 6).~~
    DONE 2026-12-23.
+6. ~~`ConfirmTwice` object-URL binding (section 2).~~ DONE
+   for read paths 2026-12-23 (`ConfirmTwiceBound`, wired in
+   replay + matrix read); BFLA/GraphQL binding still open.
 
-Remaining from this audit: exchange hashes still attest
-rather than prove offline (gap 2), packs are unsigned
-(gap 5 — integrity, not authenticity), and `ConfirmTwice`
-object-URL binding (section 2) is being added additively
-2026-12-23.
+Remaining from this audit after 2026-12-24: exchange
+hashes still attest rather than prove offline (gap 2,
+inherent to redaction), and the heuristic limits of the
+shared-declaration / systematic-refusal recognisers.
+`replay.sh` multi-leg, pack signing, BFLA/GraphQL
+second-run binding and per-run timestamps landed
+2026-12-24 (update section at top).

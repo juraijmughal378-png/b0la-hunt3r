@@ -84,8 +84,11 @@ Recorded here rather than silently claimed as passing.
 
 ## Residual / not fixed (honest list)
 
-- **No localisation.** All chrome strings, booleans (`true`/`false`
-  from `%t`) and severity/class labels are English; there is no
+- **No localisation.** All chrome strings and
+  severity/class labels are English (booleans render as
+  plain-English `yes`/`no` in Markdown and HTML since
+  2026-12-23, Lane G — no raw `true`/`false` reaches a
+  client); there is no
   `Report.Lang` because labelling English chrome as another
   language would be wrong. A translated report needs translated
   chrome first, then `lang`/`dir` follow it.
@@ -103,5 +106,19 @@ Recorded here rather than silently claimed as passing.
 - The two 2-column summary tables have no scroll region; they fit
   narrow viewports, unlike the wide matrix tables that do.
 - Repeated `h4` names ("Remediation", "Comparison matrix", …)
-  repeat per finding; the enclosing `article` + `h3` give context,
-  but heading-only navigation still sees duplicates.
+  repeat per finding; since 2026-12-23 each finding `article`
+  is `aria-labelledby` its own `h3` (`finding-f<n>-heading`),
+  but heading-only navigation still sees duplicate `h4`s.
+- **Plain English (2026-12-23, Lane G).** Every report now
+  carries a "Words used in this report" glossary (Markdown
+  list / HTML `<dl>`) defining confirmed vs candidate,
+  BOLA/BFLA, canary, oracle, evidence pack, SHA-256 hash
+  and OWASP/CWE before Limitations. The taxonomy section
+  gained an HTML twin (`RenderTaxonomySectionHTML`, same
+  counted model as Markdown: captioned/scoped tables,
+  labelled regions, plain-English family names with the
+  machine code kept) and honesty enforcement: a pack whose
+  verdict is not confirmed is listed as excluded and never
+  classified or counted, exact duplicates are counted once
+  with the count stated, and shares are labelled "Share of
+  confirmed supplied".

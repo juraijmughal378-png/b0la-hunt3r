@@ -1,0 +1,395 @@
+{
+ "schema": "bola-rank-v7-ranked/v1",
+ "status": "complete",
+ "synthetic": true,
+ "caveat": "All rows synthetic (source=synthetic-v2); numbers are an upper bound on learning the generator, not a field/client result. ML ranks only; deterministic oracle confirms. FULL features are post-probe (need cross-identity replay = the test itself); PRE/OWNER are not.",
+ "improvement_over_v6": "pre/owner tiers rank before replay (v6 full-only, post-probe); engineered contrasts; seed-averaged policy; paired session CIs",
+ "config": {
+  "n_estimators": 200,
+  "learning_rate": 0.06,
+  "num_leaves": 31,
+  "min_child_samples": 20,
+  "feature_fraction": 0.9,
+  "subsample": 0.9,
+  "subsample_freq": 1,
+  "n_jobs": 1,
+  "verbose": -1,
+  "device": "cpu"
+ },
+ "train_rows_used": 80000,
+ "subsample_seed": 20261221,
+ "policies": {
+  "pre": {
+   "features": [
+    "method_write",
+    "method_delete",
+    "id_type",
+    "path_depth",
+    "path_user_token",
+    "path_admin_token",
+    "path_collection",
+    "graphql"
+   ],
+   "n_features": 8,
+   "fit_seconds": 2.845802,
+   "predict_seconds": 1.207953,
+   "auc": 0.704646,
+   "average_precision": 0.42853,
+   "precision_at_100": 0.72,
+   "precision_at_1000": 0.683,
+   "recall_at_1000": 0.031206,
+   "ndcg_at_1000": 0.692751,
+   "tests_to_50pct_recall": 27482,
+   "tests_to_90pct_recall": 76202
+  },
+  "owner": {
+   "features": [
+    "method_write",
+    "method_delete",
+    "id_type",
+    "path_depth",
+    "path_user_token",
+    "path_admin_token",
+    "path_collection",
+    "graphql",
+    "status_owner_2xx",
+    "private_keys_owner",
+    "owner_key_count"
+   ],
+   "n_features": 11,
+   "fit_seconds": 2.595939,
+   "predict_seconds": 1.210689,
+   "auc": 0.71742,
+   "average_precision": 0.442461,
+   "precision_at_100": 0.79,
+   "precision_at_1000": 0.707,
+   "recall_at_1000": 0.032302,
+   "ndcg_at_1000": 0.714835,
+   "tests_to_50pct_recall": 25819,
+   "tests_to_90pct_recall": 75559
+  },
+  "full": {
+   "features": [
+    "method_write",
+    "method_delete",
+    "id_type",
+    "path_depth",
+    "path_user_token",
+    "path_admin_token",
+    "path_collection",
+    "graphql",
+    "status_owner_2xx",
+    "status_other_2xx",
+    "status_anon_2xx",
+    "status_other_401_403",
+    "status_other_404",
+    "length_ratio_other",
+    "length_ratio_anon",
+    "key_overlap_other",
+    "key_overlap_anon",
+    "private_keys_owner",
+    "private_keys_other",
+    "private_keys_anon",
+    "owner_key_count",
+    "signal_count"
+   ],
+   "n_features": 22,
+   "fit_seconds": 4.406068,
+   "predict_seconds": 2.622209,
+   "auc": 0.97558,
+   "average_precision": 0.937272,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.045689,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 10944,
+   "tests_to_90pct_recall": 26866
+  },
+  "engineered": {
+   "features": [
+    "method_write",
+    "method_delete",
+    "id_type",
+    "path_depth",
+    "path_user_token",
+    "path_admin_token",
+    "path_collection",
+    "graphql",
+    "status_owner_2xx",
+    "status_other_2xx",
+    "status_anon_2xx",
+    "status_other_401_403",
+    "status_other_404",
+    "length_ratio_other",
+    "length_ratio_anon",
+    "key_overlap_other",
+    "key_overlap_anon",
+    "private_keys_owner",
+    "private_keys_other",
+    "private_keys_anon",
+    "owner_key_count",
+    "signal_count",
+    "eng_key_overlap_diff",
+    "eng_key_overlap_min",
+    "eng_len_gap_anon",
+    "eng_len_gap_diff",
+    "eng_len_gap_other",
+    "eng_other_ok_anon_blocked",
+    "eng_pk_anon_ratio",
+    "eng_pk_leak_ratio",
+    "eng_signal_x_other2xx",
+    "eng_similarity"
+   ],
+   "n_features": 32,
+   "fit_seconds": 7.307664,
+   "predict_seconds": 3.979979,
+   "auc": 0.975754,
+   "average_precision": 0.937776,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.045689,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 10944,
+   "tests_to_90pct_recall": 26800
+  },
+  "full_seedavg": {
+   "features": [
+    "method_write",
+    "method_delete",
+    "id_type",
+    "path_depth",
+    "path_user_token",
+    "path_admin_token",
+    "path_collection",
+    "graphql",
+    "status_owner_2xx",
+    "status_other_2xx",
+    "status_anon_2xx",
+    "status_other_401_403",
+    "status_other_404",
+    "length_ratio_other",
+    "length_ratio_anon",
+    "key_overlap_other",
+    "key_overlap_anon",
+    "private_keys_owner",
+    "private_keys_other",
+    "private_keys_anon",
+    "owner_key_count",
+    "signal_count"
+   ],
+   "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "fit_seconds_total": 45.880746,
+   "auc": 0.975701,
+   "average_precision": 0.937617,
+   "precision_at_100": 1.0,
+   "precision_at_1000": 1.0,
+   "recall_at_1000": 0.045689,
+   "ndcg_at_1000": 1.0,
+   "tests_to_50pct_recall": 10944,
+   "tests_to_90pct_recall": 26887
+  },
+  "heuristic": {
+   "note": "v6 status-first, post-probe",
+   "auc": 0.71551,
+   "average_precision": 0.362081,
+   "precision_at_100": 0.59,
+   "precision_at_1000": 0.49,
+   "recall_at_1000": 0.022388,
+   "ndcg_at_1000": 0.494245,
+   "tests_to_50pct_recall": 29324,
+   "tests_to_90pct_recall": 60914
+  }
+ },
+ "data": {
+  "train_rows_file": 600000,
+  "holdout_rows": 100000,
+  "holdout_prevalence": 0.21887,
+  "holdout_confirmed": 21887
+ },
+ "session_simulation": {
+  "k1_of_500": {
+   "confirmed_per_session": 1,
+   "prevalence": 0.002,
+   "sessions": 200,
+   "policies": {
+    "pre": {
+     "tests_to_first_mean": 137.655,
+     "median": 88.5,
+     "p90": 343.2,
+     "max": 496,
+     "recall_at_10_mean": 0.12
+    },
+    "owner": {
+     "tests_to_first_mean": 136.26,
+     "median": 100.5,
+     "p90": 338.2,
+     "max": 488,
+     "recall_at_10_mean": 0.105
+    },
+    "full": {
+     "tests_to_first_mean": 15.84,
+     "median": 1.0,
+     "p90": 53.2,
+     "max": 220,
+     "recall_at_10_mean": 0.75
+    },
+    "engineered": {
+     "tests_to_first_mean": 14.905,
+     "median": 1.0,
+     "p90": 52.0,
+     "max": 242,
+     "recall_at_10_mean": 0.755
+    },
+    "full_seedavg": {
+     "tests_to_first_mean": 15.635,
+     "median": 1.0,
+     "p90": 51.0,
+     "max": 213,
+     "recall_at_10_mean": 0.755
+    },
+    "heuristic": {
+     "tests_to_first_mean": 136.245,
+     "median": 106.0,
+     "p90": 259.1,
+     "max": 340,
+     "recall_at_10_mean": 0.055
+    }
+   },
+   "paired_diff_vs_full": {
+    "pre": {
+     "mean_extra_tests_vs_full": 121.815,
+     "ci95": [
+      102.6005,
+      138.9565
+     ]
+    },
+    "owner": {
+     "mean_extra_tests_vs_full": 120.42,
+     "ci95": [
+      102.961375,
+      136.93225
+     ]
+    },
+    "engineered": {
+     "mean_extra_tests_vs_full": -0.935,
+     "ci95": [
+      -2.68675,
+      0.365
+     ]
+    },
+    "full_seedavg": {
+     "mean_extra_tests_vs_full": -0.205,
+     "ci95": [
+      -0.555125,
+      0.100125
+     ]
+    },
+    "heuristic": {
+     "mean_extra_tests_vs_full": 120.405,
+     "ci95": [
+      105.249125,
+      133.835
+     ]
+    }
+   }
+  },
+  "k5_of_500": {
+   "confirmed_per_session": 5,
+   "prevalence": 0.01,
+   "sessions": 200,
+   "policies": {
+    "pre": {
+     "tests_to_first_mean": 26.26,
+     "median": 13.0,
+     "p90": 72.7,
+     "max": 170,
+     "recall_at_10_mean": 0.113
+    },
+    "owner": {
+     "tests_to_first_mean": 24.49,
+     "median": 12.0,
+     "p90": 65.5,
+     "max": 150,
+     "recall_at_10_mean": 0.116
+    },
+    "full": {
+     "tests_to_first_mean": 1.0,
+     "median": 1.0,
+     "p90": 1.0,
+     "max": 1,
+     "recall_at_10_mean": 0.777
+    },
+    "engineered": {
+     "tests_to_first_mean": 1.005,
+     "median": 1.0,
+     "p90": 1.0,
+     "max": 2,
+     "recall_at_10_mean": 0.775
+    },
+    "full_seedavg": {
+     "tests_to_first_mean": 1.0,
+     "median": 1.0,
+     "p90": 1.0,
+     "max": 1,
+     "recall_at_10_mean": 0.778
+    },
+    "heuristic": {
+     "tests_to_first_mean": 39.375,
+     "median": 29.0,
+     "p90": 91.4,
+     "max": 193,
+     "recall_at_10_mean": 0.062
+    }
+   },
+   "paired_diff_vs_full": {
+    "pre": {
+     "mean_extra_tests_vs_full": 25.26,
+     "ci95": [
+      20.7685,
+      29.85625
+     ]
+    },
+    "owner": {
+     "mean_extra_tests_vs_full": 23.49,
+     "ci95": [
+      19.56975,
+      27.85
+     ]
+    },
+    "engineered": {
+     "mean_extra_tests_vs_full": 0.005,
+     "ci95": [
+      0.0,
+      0.015
+     ]
+    },
+    "full_seedavg": {
+     "mean_extra_tests_vs_full": 0.0,
+     "ci95": [
+      0.0,
+      0.0
+     ]
+    },
+    "heuristic": {
+     "mean_extra_tests_vs_full": 38.375,
+     "ci95": [
+      33.049875,
+      43.785
+     ]
+    }
+   }
+  }
+ },
+ "timing": {
+  "total_seconds": 103.589439,
+  "hard_cap_seconds": 600.0,
+  "device": "cpu",
+  "gpu_quota_used": 0
+ }
+}

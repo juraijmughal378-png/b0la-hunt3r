@@ -38,9 +38,9 @@ checks landed 2026-12-21; the safe-read-body gate
 lives in leaf package `internal/readbody` so the
 replay engine enforces it for every caller.
 
-The Go tree has **214 internal packages**
-(`go/internal/<package>`, counted 2026-12-22,
-wave-21D final recount 17:17 UTC) plus the
+The Go tree has **215 internal packages**
+(`go/internal/<package>`, recount 2026-12-24;
+`internal/packsign` joined 2026-12-24) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -52,9 +52,9 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **197 named
+The binary's dispatch table has **198 named
 subcommands**, plus the bare `<target-url>` scope check
-and `--version` (counted 2026-12-23: 198 usage lines
+and `--version` (counted 2026-12-24: 199 usage lines
 including `<target-url>`, see `cli-catalogue.md`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
@@ -64,7 +64,9 @@ including `<target-url>`, see `cli-catalogue.md`). The three commands added sinc
 `taxonomy` (191st), `negtest` (192nd), `report-lint`
 (193rd), `soft200-judge` (194th), `verify-pack` (195th)
 and `profile-diff` (196th) joined 2026-12-22;
-`round2-plan` (197th) joined 2026-12-23. (Historical dev-log ordinals call
+`round2-plan` (197th) joined 2026-12-23; `menu`
+(198th, interactive launcher) joined 2026-12-23 evening
+(registered in usage/catalogue 2026-12-24). (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -93,9 +95,9 @@ output and `cli-catalogue.md` by
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
-| Proof-core offline tools | 9 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan` |
+| Proof-core offline tools | 10 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu` |
 | Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
-| **Total** | **197** | |
+| **Total** | **198** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).
@@ -176,7 +178,10 @@ Reading the diagram:
   replays nothing and confirms no finding.
 - **Bench** times the roll-up over the same exports;
   counts are deterministic, timing is machine-local.
-  See [benchmarks.md](benchmarks.md).
+  Allocation wins on the differ/jsonx, client-report and
+  evidence-rendering paths (2026-12-24, allocation counts
+  quoted, wall-clock directional only under load) are
+  recorded in [benchmarks.md](benchmarks.md).
 
 ## Proof core
 
@@ -185,33 +190,49 @@ confirm a finding. Its packages under `go/internal/`:
 
 | Package | Role |
 |---|---|
-| `canary` + `canaryfile` | 128-bit `b0la-canary-<32 hex>` markers planted in owner objects; marker file persisted 0600 (parent dir 0700, atomic replace); reports carry only the SHA-256 hash. `plant-canary` creates the object and reads it back. |
+| `canary` + `canaryfile` | 128-bit `b0la-canary-<32 hex>` markers planted in owner objects; marker file persisted 0600 (parent dir 0700, atomic replace); reports carry only the SHA-256 hash. `plant-canary` creates the object and reads it back. Marker masking (`MaskMarkers`) rewrites known spellings of a marker in rendered text to the `canary-sha256:` hash form — plain/case-folded/percent/entity/unicode spellings and encoded echoes (base64 at every alignment/prefix variant, hex) — a known-spelling list, not a proof that a novel encoding cannot carry the marker. |
 | `replay` | Cross-identity replay engine: scope allowlist before traffic, GET/HEAD/OPTIONS only unless `--allow-writes` (method name, not target safety — a mutating GET passes), redirects captured never followed, total auth swap (recordings carry no usable auth), redacted capture. Drives `replay`. |
-| `oracle` | The deterministic judge — the only code allowed to declare one identity received another's private data. CONFIRMED needs a canary-marker or owner-private-value match; status/body similarity never confirms; reportable only after a second clean run — on read paths bound to the same object identity and proof-value hash (`ConfirmTwiceBound`, 2026-12-23; hash-only, ambiguity is INCONCLUSIVE). Also judges write/delete state changes. |
+| `oracle` | The deterministic judge — the only code allowed to declare one identity received another's private data. CONFIRMED needs a canary-marker or owner-private-value match; status/body similarity never confirms; reportable only after a second clean run — bound to the same method, object URL, exact request-body hash and proof-value hash on REST paths (`ConfirmTwiceBound`; body/method binding and bound write paths 2026-12-24), to the same operation + object IDs on GraphQL paths and to the same method + function URL on BFLA paths (both 2026-12-24; hash-only, a swapped second run downgrades to INCONCLUSIVE `*_binding_mismatch`/`_unbound`, binding never upgrades). Sharing declarations in the owner view are judged here too: a legitimately shared or public object downgrades instead of confirming (public-read does not downgrade a write/delete; public-write does). Also judges write/delete state changes. |
 | `stateverify` | Write/delete verification (`verify-write`, matrix write/delete checks): owner pre-state snapshot must contain the canary (canary objects only; markerless-delete mode instead binds composite object/control tokens on an owned object), write/restore URL-shape-bound to the read object before traffic, cross-identity write, owner post-state, oracle judgement, restore/cleanup attempted and verified. Refuses before traffic without `--allow-writes`. |
-| `bfla` | Function-level probe (`verify-action`, matrix function-kind checks): admin baseline vs low-privilege replay, unauthenticated public baseline, reflection control, second clean run. Proof is response proof (marker/declared private value) or state proof (admin read-back of the privileged effect); no proof supplied means INCONCLUSIVE at most. |
-| `evidence` | Builds the replayable evidence pack for a reportable decision: proof-contract pack (validated before shipping), Markdown/HTML/SARIF artefacts and a standalone replay script reading the credential from an environment variable. Hash-only markers, no raw auth. Packs seal a `manifest.json` (SHA-256 per file + chain hash; unsigned — integrity, not authenticity) and are opened through `internal/safefile` (`O_NOFOLLOW|O_NONBLOCK`, symlink/FIFO swap refusal). |
-| `clientreport` | Offline aggregator (`client-report`): evidence packs plus an optional `authz-matrix --json-out` file into one Markdown/HTML client deliverable. Only CONFIRMED, contract-valid packs count as findings; matrix rows are coverage, never added to the count; every operator string is scrubbed and URLs redacted before emission. |
+| `bfla` | Function-level probe (`verify-action`, matrix function-kind checks): admin baseline vs low-privilege replay, unauthenticated public baseline, reflection control, second clean run bound to the same method + function URL (2026-12-24). Proof is response proof (marker/declared private value) or state proof (admin read-back of the privileged effect); no proof supplied means INCONCLUSIVE at most. A shared/public proof object downgrades response proof (2026-12-24); state proof is untouched, since sharing an object does not grant the function. |
+| `evidence` | Builds the replayable evidence pack for a reportable decision: proof-contract pack (validated before shipping), Markdown/HTML/SARIF artefacts and a standalone multi-leg replay script (owner/admin baseline opt-in, both runs, unauthenticated control; one auto-leg for state-changing findings) reading credentials from environment variables. Hash-only markers, no raw auth. Packs seal a `manifest.json` (SHA-256 per file + chain hash; unsigned by default — integrity, not authenticity — and optionally Ed25519-signed via `verify-pack`, detached signature, env-only private key), may record optional per-run `reproduction.run_timestamps`, and are opened through `internal/safefile` (`O_NOFOLLOW|O_NONBLOCK`, symlink/FIFO swap refusal). |
+| `clientreport` | Offline aggregator (`client-report`): evidence packs plus an optional `authz-matrix --json-out` file into one Markdown/HTML client deliverable. Only CONFIRMED, contract-valid packs count as findings; matrix rows are coverage, never added to the count; every operator string is scrubbed and URLs redacted before emission. Each finding carries a pack-integrity label (manifest verified/invalid/absent, signature file present-but-not-verified or absent) ending "pack authenticity is not verified by this report" — there is deliberately no signature-verified state, since no key reaches the aggregator. |
 
 `authz-matrix` runs a plan of read/write/delete/function
 checks through the same engines and reports per-check
 rows; `proof-contract` validates pack shape offline and
-confirms nothing by itself.
+confirms nothing by itself. A check may declare
+`"shared_with": ["bob"]` (2026-12-24): when it names the
+accessed-as identity the row downgrades to
+INCONCLUSIVE/`shared_baseline` with no traffic sent —
+sharee access is indistinguishable from unauthorized
+access by response alone — while an unknown label
+refuses the whole plan before traffic and naming only
+other identities changes nothing. The declaration is
+operator attestation (a wrong one suppresses a real
+finding); `draft-plan` never invents it.
 
 ## Client deliverables and triage layer
 
 Built 2026-12-22 (CLI 191–196), all offline, none of
 them able to confirm a finding — they package, gate or
-triage what the proof core already judged:
+triage what the proof core already judged. Their outputs
+carry fixed honesty labels (2026-12-24): authenticity is
+stated as not verified wherever no pack directory or key
+reaches the renderer (client report, evidence index,
+matrix report, SARIF, negtest artefacts, taxonomy,
+report-lint), and surfaces that interpret verdict + rule
+demote a hand-edited CONFIRMED row beside a known
+non-confirming rule instead of counting it as a finding:
 
 | Package | CLI | Role |
 |---|---|---|
 | `bolataxonomy` | `taxonomy` | Operational family classification (direct-object / action-level / graphql-global-id / nested / batch / vertical / unauthenticated) with deterministic precedence; shared-by-design downgrades stay non-reportable. |
-| `negtest` (+ `packnegtest`) | `negtest` | Generated negative-authorization CI tests (Go tests, curl script, JSON manifest, optional GitHub Actions workflow) from confirmed findings, with owner positive control. |
-| `reportlint` | `report-lint` | Pre-delivery quality gate: CONFIRMED findings must carry canary proof, second clean run, unauthenticated control, evidence refs and fix text; `--sarif` export for CI. |
+| `negtest` (+ `packnegtest`) | `negtest` | Generated negative-authorization CI tests (Go tests, curl script, JSON manifest, optional GitHub Actions workflow) from confirmed findings, with owner positive control. Artefacts carry honesty notes: source-pack authenticity is not verified by the suite, shared/public objects are excluded upstream, and seeded objects must be re-seeded before every run. |
+| `reportlint` | `report-lint` | Pre-delivery quality gate: CONFIRMED findings must carry canary proof, second clean run, unauthenticated control, evidence refs and fix text; a known non-confirming oracle rule beside CONFIRMED (or a confirming rule beside a non-confirmed verdict) fails the gate, using the shared proof-contract rule set. `--sarif` export for CI, results labelled `isFinding: false` / `authenticatedFinding: false`. |
 | `soft200` (+ `soft200corpus`) | `soft200-judge` | Error-shaped 2xx bodies are enforced, never bypassed; identical-private-body proof needs the distinctiveness bar. Calibration corpus: 80 cases, engine calibration only. |
-| `packverify` | `verify-pack` | Evidence-pack integrity: seals/verifies `manifest.json` (tamper/add/remove/rename detection) through `safefile`-safe opens. Unsigned: integrity, not authenticity. |
-| `profilediff` (+ `differ`, `differcorpus`) | `profile-diff` | Content-type normalisation-profile body diff (JSON/HTML/XML/form/text) for triage only — never identical-private-body proof. Calibration corpus: 60 pairs. |
+| `packverify` | `verify-pack` | Evidence-pack integrity: seals/verifies `manifest.json` (tamper/add/remove/rename detection) through `safefile`-safe opens, and can sign/verify a detached Ed25519 signature over the chain hash (`--keygen`/`--sign`/`--signature --pubkey`, private key env-only). Unsigned: integrity, not authenticity; signed: authenticity only under an out-of-band public key. |
+| `profilediff` (+ `differ`, `differcorpus`) | `profile-diff` | Content-type normalisation-profile body diff (JSON/HTML/XML/form/text) for triage only — never identical-private-body proof. Calibration corpus: 86 pairs, plus a 42-pair held-out set (2026-12-24). |
 
 Operator guide: [client-deliverables.md](client-deliverables.md);
 worked examples: [tutorial.md](tutorial.md) §25.

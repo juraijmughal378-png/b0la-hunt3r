@@ -4,7 +4,7 @@ B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
 remaining risk sits. It describes the current tree
-(2026-12-22), including the proof commands
+(2026-12-24), including the proof commands
 (`plant-canary`, `replay`, `verify-write`, `verify-action`,
 `authz-matrix`, `client-report`, `gql-live`, `delete-live`),
 the offline deliverable commands (`verify-pack`,
@@ -155,7 +155,7 @@ error this section exists to prevent:
 | `autorize-import` | **None — offline** verdict normalisation and `--truth` scoring vs sealed labels; credential-named columns/keys refuse either file, errors never echo verdict/URL/secret text | n/a | n/a | n/a |
 | `gql-live` | Loopback only, against its own in-process GraphQL lab (vulnerable/defended/partial; 14 read proof paths incl. nodes/alias/batch/directive/search + delete/update mutations, each reproduced twice); canary documents planted and replanted in memory; `--serve` exposes the same lab on `127.0.0.1` for matrix plans | Internal (lab fixture) | Hard-coded loopback scope; refuses non-loopback. `--dvga-url` mode instead probes an operator-started loopback DVGA: still loopback-refused otherwise, but the target is external code, so it additionally requires `--allow-writes`, `--dvga-operator-ack` and a complete preflight attestation before traffic, and plants a verified-private canary paste before judging; alias/directive/batch amplification caps in every lab mode (they bound the in-process lab, not an external DVGA) | In-memory only; cleanup verified per run; `--serve` marker/identities files 0600, refusing to overwrite |
 | `delete-live` | Loopback only, in-process DELETE lab (18 controlled shapes, each reproduced twice); no `--serve` by design (lab identities are plain labels, serving would need real authentication first) | Internal (lab fixture) | Hard-coded loopback scope | In-memory only |
-| `verify-pack` | **None — offline** pack seal/verify; opens pack files via `internal/safefile` (`O_NOFOLLOW\|O_NONBLOCK` on unix: symlink/FIFO swaps refused, never followed or blocked on), artefact allowlist refuses stray/incomplete packs | n/a | n/a | `--write-manifest` writes `manifest.json` at `0600`, refusing overwrite without `--force`; manifest is unsigned — integrity, not authenticity |
+| `verify-pack` | **None — offline** pack seal/verify; opens pack files via `internal/safefile` (`O_NOFOLLOW\|O_NONBLOCK` on unix: symlink/FIFO swaps refused, never followed or blocked on), artefact allowlist refuses stray/incomplete packs | n/a | n/a | `--write-manifest` writes `manifest.json` at `0600`, refusing overwrite without `--force`; an unsigned manifest is integrity, not authenticity — `--keygen`/`--sign` add a detached Ed25519 signature over the chain hash (private key env-only, never argv; signature file outside the pack), authentic only under an out-of-band public key |
 | `negtest` | **None — offline** generated negative-authorization tests (+ optional CI workflow) from findings JSON; tokens/canary values read from environment by the generated suite, never embedded | n/a | n/a | Artefacts written `0600` (out-dir created `0700`), refusing overwrite without `--force`; the workflow file belongs in a client repo only once its secrets point at a staging/lab target with dedicated test accounts |
 
 The remaining 2026-12-22 deliverable commands —
@@ -355,16 +355,50 @@ it listens (loopback only) for matrix traffic:
   not a refusal — fix permissions, don't ignore it.
 - Evidence packs are hash-only for bodies: request and
   response SHA-256, marker/proof-value SHA-256, pre/post
-  canonical state hashes, and a `replay.sh` that takes
-  the credential from an environment placeholder
-  (`B0LA_ACCESSED_AS_AUTH` / `B0LA_LOW_PRIV_AUTH`), never
-  stored. `client-report` is offline, refuses
+  canonical state hashes, and a multi-leg `replay.sh`
+  (owner/admin baseline opt-in, both runs,
+  unauthenticated control; one auto-leg for
+  state-changing findings) that takes credentials from
+  environment placeholders (`B0LA_ACCESSED_AS_AUTH` /
+  `B0LA_LOW_PRIV_AUTH` and the baseline equivalent),
+  never stored. The script is hardened against the
+  reviewer's own environment (2026-12-24): `curl -q`
+  ignores `~/.curlrc`, every leg carries
+  `--noproxy '*'` so `http_proxy` and friends cannot
+  steer a leg — Authorization header included — through
+  a proxy, and `--max-time 30` bounds each leg. An auth
+  env value containing CR/LF is refused with exit 2
+  before any leg runs (curl would send it verbatim,
+  injecting extra headers — the usual cause is a secret
+  file's trailing newline, so trim it, do not work
+  around the refusal). Transport failures are tallied:
+  every leg still runs, and the script exits 1 if any
+  auto-run leg never reached the target; HTTP error
+  statuses are evidence, not script failure, and exit 0.
+  A leg whose recorded method/body contains a NUL byte
+  is comment-only, never auto-replayed altered.
+  `client-report` is offline, refuses
   contract-invalid packs, counts only CONFIRMED packs
   as findings, scrubs operator-supplied strings
   (markers, bearer/JWT/labelled-secret shapes, emails)
   and renders URLs via `models.RedactURL` (query,
   fragment and userinfo dropped, token-shaped path
   segments folded).
+- Marker masking covers encoded echoes, not only the
+  raw spelling: `MaskMarkers` replaces the marker with
+  its `canary-sha256:` hash form in plain, case-folded,
+  percent/entity/unicode-escaped spellings and in
+  base64 (standard/url, padded/raw, at every alignment
+  and prefix variant — the alignment-2 prefix hole was
+  closed 2026-12-24) and hex echoes, including
+  percent/entity-wrapped echoes
+  (`internal/canary/encoded_echo_20261224_test.go`,
+  `mask_fuzz_20261224_test.go`). Non-marker base64 and
+  the hash form itself pass through untouched. This is
+  a known-spelling list, not a proof: a novel encoding
+  (reversed, split across fields, encrypted) still
+  carries the marker, so the read-before-sending rule
+  below stands.
 - Known gaps — do not over-claim "hash-only" to a
   client:
   - `plant-canary --out-export` writes the owner
@@ -434,6 +468,32 @@ it listens (loopback only) for matrix traffic:
   owns teardown of every planted object and a manual
   check for side effects before closing an engagement.
 
+### Bound second runs: reproduction means the same target
+
+A reportable finding needs two clean runs, and since
+2026-12-24 the pair is bound to the same target, not
+only the same proof field: REST binds method, object
+URL and exact request-body hash plus proof
+(`ConfirmTwiceBound`), GraphQL binds endpoint,
+operation and resolved object IDs in the body
+(`ConfirmTwiceGraphQL`), and BFLA binds method and the
+full function URL (`ConfirmTwiceFunction`). A swapped
+second run — different object, method, body or
+function — downgrades to INCONCLUSIVE
+(`*_binding_mismatch` / `*_binding_unbound`), never
+CONFIRMED; binding only ever downgrades, it cannot
+upgrade a defended pair. Binding material is hash-only
+in reasons and packs. Limits, stated plainly: body
+binding is exact bytes (a re-serialised JSON body
+downgrades — safe direction), headers are not bound
+(identity headers differ per run by design), and
+fresh-object delete paths stay deliberately unbound by
+object because each run plants a new object — marker
+hash, controls and cleanup gates bind there instead.
+Binding proves the two runs touched the same target;
+it says nothing about whether that target was private
+(next section).
+
 ### Shared content: the intended-audience downgrade
 
 Mechanical CONFIRMED means "the other identity received
@@ -456,13 +516,35 @@ authenticated-users. The baseline downgrade
 bodies were actually supplied and contain the value —
 `replay` takes them from as-labelled exchanges /
 `--baseline-export` (capped at 1024 bodies, with a
-warning when capped), matrix read checks and
-`verify-action` have no baseline bodies at all. Since
+warning when capped); matrix read checks have no
+baseline bodies, and `verify-action` instead
+downgrades a response proof whose proof object
+declares itself shared/public in the response. Since
 2026-12-17 a `replay` run with zero baseline bodies
 warns loudly on stderr, and its evidence packs record
 the baseline-body count with the same caveat in
 Markdown when it is zero — the missing control is
 visible in the deliverable, not only in the terminal.
+
+Matrix plans can also declare sharing up front
+(2026-12-24): a check with `"shared_with": ["bob"]`
+naming the accessed-as identity downgrades to
+INCONCLUSIVE/`shared_baseline` with **no traffic
+sent** — sharee access is indistinguishable from
+unauthorised access by response alone, and writing
+shared state to "prove" it would mutate it for an
+inconclusive verdict. Naming only other identities
+changes nothing, and an unknown label refuses the
+whole plan before traffic. This declaration is
+operator attestation, with the attestation risk that
+implies: a wrong `shared_with` silently suppresses a
+real finding, and a declared-shared row produces no
+enforcement evidence — it cannot distinguish "shared
+with bob, correctly scoped" from "shared with bob and
+open to everyone"; a separate check as a non-sharee
+identity is the way to prove the latter. `draft-plan`
+never invents the declaration from recorded metadata;
+only the operator adds it, by hand, after review.
 
 Operator duties that follow: plant canaries only in
 objects whose intended audience is the owner alone;
@@ -602,3 +684,9 @@ above, wearing a field name.
     were built from, whatever their file mode. A sealed
     pack (`verify-pack`) proves byte-identity with what
     was sealed, not who sealed it.
+13. Treat `shared_with` as a suppression switch you are
+    attesting to: declare it only for objects you have
+    verified are legitimately shared with that identity,
+    and prove scoping with a non-sharee check — a
+    declared-shared row sends no traffic and proves
+    nothing about enforcement.

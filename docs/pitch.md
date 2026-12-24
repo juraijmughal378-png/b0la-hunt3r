@@ -39,11 +39,29 @@ has only moved it.
 3. Call it CONFIRMED only when A's private value — or
    the verified state effect of B's write/delete, seen
    through A's before/after view — appears under B,
-   reproduced on a second clean run.
+   reproduced on a second clean run **bound to the same
+   target as the first**: REST binds method, object URL,
+   exact request-body hash and proof; GraphQL binds
+   endpoint, operation and the object IDs resolved from
+   variables/literals/batch; BFLA binds method and the
+   full function URL. A swapped object, body, operation
+   or function on run two downgrades to INCONCLUSIVE
+   (`*_binding_mismatch` / `*_binding_unbound`), never
+   a finding. Fresh-object delete proofs are the stated
+   exception: each run plants a new object, so marker
+   hash, two removals, controls and cleanup bind
+   instead of object identity.
 4. Everything else stays labelled candidate,
    inconclusive, or NOT_CONFIRMED. Shared-by-design
-   content is analyst-downgraded, never reported as
-   BOLA. Defended surfaces are reported as defended.
+   content is never reported as BOLA: a matrix check
+   may declare `"shared_with": ["bob"]`, and when it
+   names the accessed-as identity the row downgrades
+   to INCONCLUSIVE/`shared_baseline` with no traffic
+   sent; a `verify-action` proof object declared
+   shared/public likewise downgrades. The declaration
+   is operator attestation — `draft-plan` never
+   invents it from recorded metadata. Defended
+   surfaces are reported as defended.
 
 The model proposes; deterministic code disposes. The
 optional ML ranker only orders which candidates are
@@ -59,7 +77,30 @@ only the oracle confirms.
 | BFLA CONFIRMED on Juice Shop (admin-only user list served to a regular user; unauthenticated 401) | `labs/verification/live-proof-2026-12-17.md` |
 | Delete BOLA CONFIRMED on Juice Shop feedback + basket-item; card DELETE and crAPI video DELETE/rename defended (NOT_CONFIRMED) | `labs/verification/live-proof-2026-12-21.md` |
 | GraphQL read/delete judging: 16 paths, and 18 DELETE shapes, judged correctly in a self-built controlled local lab | `docs/graphql-live-lab.md` — engine evidence, **not** a third-party product result |
-| Client deliverables built: taxonomy + fix per finding, generated negative-authorization CI tests, report quality gate, soft-200 enforcement judge, sealed evidence packs, profile-diff triage | `docs/client-deliverables.md` — offline artefacts; none creates a finding |
+| Client deliverables built: taxonomy + fix per finding (also opt-in in the client report via `client-report --taxonomy`; a pack that does not record identifier location renders unclassified, never guessed), generated negative-authorization CI tests, report quality gate, soft-200 enforcement judge, sealed evidence packs (unsigned by default; optional detached Ed25519 signature, authentic only under an out-of-band public key), profile-diff triage, round-2 mutation planning (planning only, no traffic), interactive `menu` launcher (CLI 198) | `docs/client-deliverables.md` — offline artefacts; none creates a finding |
+| Bound second runs + honesty labelling (2026-12-24, local unit/lab evidence): swapped-object/body/operation/function second runs downgrade across REST, GraphQL and BFLA; matrix `shared_with` and shared/public BFLA proof downgrade; report/SARIF/index/matrix/negtest/bench outputs state on their face what was not verified | `docs/week4-oracle-audit.md` — local-only hardening, **not** a new live third-party proof |
+
+## Honesty labels — the boundary travels with the output
+
+The claim boundary is not only in this pitch; the
+artefacts carry it. Evidence-pack reports, the client
+report, the evidence index and the matrix report label
+pack integrity as unsigned-by-default / signature-file
+present-but-not-verified, and there is deliberately no
+"signature verified" state in a report that holds no
+key — authenticity is checked only by `verify-pack
+--signature` with an out-of-band public key. SARIF
+exports carry machine-readable not-authenticated
+labelling (`isFinding:false` /
+`authenticatedFinding:false` on signal/analyze
+results); generated negative tests state that source
+pack authenticity is not verified; bench scoring
+states the seal is a recomputable hash, not a
+signature, and that Autorize was not run by this tool.
+A hand-edited `CONFIRMED` row beside a known
+non-confirming rule (a binding mismatch,
+`shared_baseline`, …) is demoted by the surfaces that
+interpret rules, not rendered as a finding.
 
 ## Not proven yet — said out loud, not buried
 
@@ -100,8 +141,10 @@ reviewer can re-check:
   secrets are not scrubbed for you).
 - **Deliverables:** an evidence pack per confirmed
   finding (hash-only proof, comparison matrix, replay
-  script with a credential placeholder, unsigned
-  integrity manifest — integrity, not authenticity); a
+  script with credential placeholders, integrity
+  manifest — unsigned by default (integrity, not
+  authenticity), optionally Ed25519-signed, authentic
+  only under an out-of-band public key); a
   client report whose executive summary states the
   confirmed count, plain-English impact, fix-first
   order, and what is still open; generated
@@ -126,9 +169,12 @@ reviewer can re-check:
   objects, explicit write opt-in. It has not run
   against a client production system yet.
 - **"Why trust a CONFIRMED?"** Because it is replayable:
-  canary/private-value proof, second clean run,
+  canary/private-value proof, a second clean run bound
+  to the same object/operation/function as the first,
   unauthenticated and reflection controls clean, and a
-  pack a reviewer can re-run and hash-verify.
+  pack a reviewer can re-run and hash-verify — and
+  signature-verify, if the operator signed it and the
+  public key reached you out of band.
 
 ## 30-second spoken version
 
@@ -138,7 +184,8 @@ reviewer can re-check:
 > identity, replays as a second, and calls it a finding
 > only when the owner's private value or the verified
 > state effect shows up under the wrong identity —
-> twice, with controls clean. Read, write, delete, and
+> twice, bound to the same object or function, with
+> controls clean. Read, write, delete, and
 > function-level proofs are confirmed live against
 > local labs; third-party GraphQL, the Autorize
 > benchmark, and a first client engagement are still

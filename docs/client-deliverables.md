@@ -91,11 +91,38 @@ the fix can be verified and the bug class stays dead:
    `evidence-pack.json`. A pack missing a required file
    (`evidence-pack.json`, `replay.sh`, `report.md`)
    refuses to seal, and an existing manifest refuses
-   without `--force` (exit 2). The manifest is unsigned:
-   it proves integrity against the sealed bytes, not
+   without `--force` (exit 2). Unsigned, the manifest
+   proves integrity against the sealed bytes, not
    authenticity against a full directory rewrite and
-   re-seal — publish the chain hash out of band if a
-   pack must survive an adversarial handoff.
+   re-seal. Since 2026-12-24 the chain hash can be
+   signed: `verify-pack --keygen --key-out <file>` makes
+   an Ed25519 key pair (private key file mode 0600,
+   never printed; public key/fingerprint printed for
+   out-of-band publication), `verify-pack --sign
+   --signature-out <file> <pack-dir>` verifies the pack
+   then writes a detached signature over the chain hash
+   (private key from `B0LA_PACK_SIGNING_KEY`, never
+   argv; signature file outside the pack directory),
+   and `verify-pack --signature <file> --pubkey <hex>
+   <pack-dir>` checks it against the recomputed chain.
+   Authenticity holds only if the public key reached
+   the reviewer out of band — a key inside the pack
+   proves nothing — and `signed_at` is the signer's
+   clock claim, not a timestamp authority. Unsigned
+   verification output says "unsigned" plainly.
+   `replay.sh` is multi-leg since 2026-12-24: owner/
+   admin baseline (opt-in env credential), both
+   cross-identity/low-privilege runs and the
+   unauthenticated control, each labelled with its
+   recorded status; a state-changing finding still
+   auto-replays exactly one leg. Legs run with
+   `--noproxy '*'` and `--max-time 30`, auth env values
+   containing CR/LF are refused before any leg, and the
+   script exits 1 if any auto-run leg fails transport
+   (HTTP error statuses are data, not failure). Packs may also record
+   `reproduction.run_timestamps` (one UTC timestamp per
+   confirmed run, exact count, in order, never after
+   `generated_at`).
    Pack schema v2 (2026-12-23) additionally records
    `generated_at`, the real reproduction count, a
    `proof {kind, field, value_sha256}` binding — so a
@@ -137,9 +164,10 @@ The judges behind these deliverables are pinned by
 labelled, synthetic, offline corpora (test fixtures, not
 CLI commands, not field results):
 
-- `internal/differcorpus` — 60 body pairs, 12 per
-  profile (JSON, HTML, XML, form, text), half
-  dynamic-only (must compare equal) and half
+- `internal/differcorpus` — 86 body pairs
+  (JSON 20, HTML 24, XML 12, form 18, text 12), plus a
+  42-pair held-out set added 2026-12-24; of the 86,
+  half dynamic-only (must compare equal) and half
   private-difference (must compare different, usually
   alongside rotating dynamic content). Scoring reports
   false-equal (the dangerous miss) and false-different
@@ -166,8 +194,10 @@ triage-only.
 ## Honest limits
 
 - Taxonomy/severity hints are triage aids, not CVSS scores.
-- The pack manifest is unsigned (integrity, not
-  authenticity); profile-diff equality is triage, not proof.
+- An unsigned pack manifest is integrity, not
+  authenticity; a signed pack is authentic only under
+  an out-of-band public key. Profile-diff equality is
+  triage, not proof.
 - Corpus scores describe the labelled synthetic corpora
   only, never a target or the field.
 - Generated CI tests prove the tested paths stay enforced;

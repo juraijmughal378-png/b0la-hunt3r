@@ -111,9 +111,17 @@ LLM sits in any of its verdicts. Detail: `docs/client-deliverables.md`.
 - **Pack verify** (`go/internal/packverify`, CLI `verify-pack`,
   195) — seals an evidence pack with a hash-chain `manifest.json`
   (per-file size + SHA-256, `sha256-chain-v1`) and verifies it,
-  re-running the proof contract on `evidence-pack.json`. The
-  manifest is unsigned: integrity against the sealed bytes, not
-  authenticity against a full rewrite and re-seal.
+  re-running the proof contract on `evidence-pack.json`. Unsigned,
+  that is integrity against the sealed bytes, not authenticity
+  against a full rewrite and re-seal; since 2026-12-24
+  `internal/packsign` adds an optional Ed25519 detached
+  signature over the chain hash (`verify-pack --keygen/--sign/
+  --signature --pubkey`, private key env-only, signature outside
+  the pack) — authenticity only under an out-of-band public key.
+  `replay.sh` is multi-leg (baseline, both runs, unauthenticated
+  control; one auto-leg for state-changing findings), the second
+  clean run is bound for REST, GraphQL and BFLA alike, and packs
+  may record per-run reproduction timestamps.
 - **Profile diff** (`go/internal/profilediff` over
   `differ.DiffAs`, CLI `profile-diff`, 196) — compares two
   recorded bodies under a content-type normalisation profile
@@ -3325,4 +3333,78 @@ badge/Tests bullet, `docs/benchmarks.md` and
 No Go toolchain in the docs lane, so no evening
 suite-passing claim — parent verifies (and
 recounts if a later lane lands) before push.
+Local only, not pushed.
+
+Lane H docs/examples accuracy audit 2026-12-23
+(docs only): counts recount snapshot at 16:05 UTC —
+8,367 Go test functions, 186 fuzz targets, 99
+benchmarks, CLI 197 (`round2-plan`; 198 catalogue
+usage lines incl. `<target-url>`), 214 internal
+packages (215 with `cmd`), 158 Python test functions,
+2,098 Go files (1,701 test files), 25 docs pages,
+180/180 example JSON parse, 152 sample-export
+fixtures, 153 signals `Analyze` calls. Supersedes
+the 2026-12-22 wave-21D snapshot above (7,985 / 184 /
+99 / CLI 196); package, Python, docs-page and signals
+counts unchanged. Grep-verifiable commands are
+recorded in the CHANGELOG 2026-12-23 entry; README
+badges/Tests bullet brought to these numbers,
+`docs/architecture.md` already matched, `docs/pitch.md`
+claims table audited with no stale numbers found.
+Snapshot only — other lanes were still landing when
+counted (test count moved 8,308 -> 8,362+ during the
+audit), so the parent recounts before push. No Go
+toolchain in the docs lane, so no suite-passing claim.
+Local only, not pushed.
+
+Final recount 2026-12-23 (docs only): counts
+snapshot at 16:48 UTC — 8,423 Go test functions,
+187 fuzz targets, 101 benchmarks, CLI 197
+(`round2-plan`; 198 catalogue usage lines incl.
+`<target-url>`, dispatch == catalogue == 197),
+214 internal packages (215 with `cmd`), 158
+Python test functions, 2,121 Go files (1,720
+test files), 26 docs pages, 181/181 example
+JSON parse, 152 sample-export fixtures, 153
+signals `Analyze` calls. Supersedes the Lane H
+16:05 UTC snapshot above (8,367 / 186 / 99 /
+CLI 197); +56 tests, +1 fuzz target, +2
+benchmarks, +1 docs page (DVGA operator
+runbook) and +1 example JSON since, CLI /
+package / Python / sample-export / signals
+counts unchanged. Grep-verifiable commands are
+recorded in the CHANGELOG 2026-12-23
+final-recount entry; README badge/Tests bullet
+brought to these numbers. No Go toolchain in
+this lane, so no suite-passing claim — parent
+verifies before push. Local only, not pushed.
+
+Memo-cache hardening + recount 2026-12-23 (local
+only): the process-lifetime memoisation caches
+(models fold, signals word, fieldvis/secondpath
+sensitive-name) no longer retain secret/ID-shaped
+or oversize keys verbatim — safe vocabulary keys
+(<=256 bytes, not token/email/UUID/ObjectId/
+numeric) store via models.MemoStore (atomic slot
+reservation = hard cap under concurrency, cloned
+key), unsafe keys memoise only their verdict under
+a truncated SHA-256 hash key (MemoHashStore, 16
+fixed bytes); filepickerguard's shadow-regexp cache
+caches only the fixed picker names. Counts snapshot
+at 17:28 UTC — 8,453 Go test functions, 187 fuzz
+targets, 101 benchmarks, CLI 197 (198 catalogue
+usage lines incl. `<target-url>`), 214 internal
+packages (215 with `cmd`), 158 Python test
+functions, 2,130 Go files (1,729 test files), 26
+docs pages, 181/181 example JSON parse, 152
+sample-export fixtures, 153 signals `Analyze`
+calls. Supersedes the 16:48 UTC snapshot above
+(8,423 / 187 / 101 / CLI 197); +30 tests (14
+memo-cache + 12 identities/methodmix review + 4
+race-sweep), +9 Go test files, all other counts
+unchanged. Grep-verifiable commands are recorded
+in the CHANGELOG 2026-12-23 memo-cache recount
+entry; README badge/Tests bullet brought to these
+numbers. No Go toolchain in this lane, so no
+suite-passing claim — parent verifies before push.
 Local only, not pushed.
