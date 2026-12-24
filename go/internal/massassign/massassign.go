@@ -51,10 +51,6 @@ import (
 // updateMethods are the HTTP methods a recorded update may use.
 var updateMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true}
 
-// maxLookupDepth bounds how deep field lookup descends into nested
-// JSON.
-const maxLookupDepth = 4
-
 // Probe caps (2026-12-19): a run is a handful of candidate
 // properties against one object; an accidental huge list or
 // field name must not flood the target.
@@ -328,26 +324,6 @@ func numberString(v any) string {
 		return strconv.FormatFloat(n, 'g', -1, 64)
 	}
 	return fmt.Sprintf("%v", v)
-}
-
-func toFloat(v any) (float64, bool) {
-	switch n := v.(type) {
-	case json.Number:
-		f, err := strconv.ParseFloat(n.String(), 64)
-		return f, err == nil
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	case float64:
-		return n, true
-	default:
-		// Unreachable by design: callers pass json.Number
-		// or a Go numeric type (int/int64/float64); no
-		// other type reaches it. Kept as a defensive
-		// return, not faked with a test.
-		return 0, false
-	}
 }
 
 // normalizeField folds a property spelling to the plain form

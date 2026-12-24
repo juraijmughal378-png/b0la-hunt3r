@@ -7,7 +7,7 @@
 //     contains a canary marker registered to identity A,
 //     or an owner-only private value (distinctive value
 //     seen in A's traffic, never in B's own baseline).
-//  2. NOT_CONFIRMED — access was refused (401/403/404,
+//  2. NOT_CONFIRMED — access was refused (403/404,
 //     or another refusal 4xx against a known-good
 //     owner baseline)
 //     or B received only its own/public content: no
@@ -97,6 +97,15 @@ const (
 	// INCONCLUSIVE — an unrun control is not a clean one
 	// (wave 14C; verify-action/bfla already fail closed).
 	RuleControlFailed = "control_failed"
+	// RuleSystematicRefusal: the response is a
+	// systematic refusal (soft-200 session/token
+	// expiry, throttling, login bounce/challenge, or a
+	// 407/408/421/425/429 status) that never judged
+	// authorization. It repeats identically on the
+	// second clean run, so it is INCONCLUSIVE, never
+	// proof of enforcement (lane A; JudgeWrite already
+	// downgraded the write-leg form).
+	RuleSystematicRefusal = "systematic_refusal"
 )
 
 // PrivateValue is one owner-only distinctive value: a
@@ -251,6 +260,7 @@ func Judge(in Input) Decision {
 			}
 			dd := d
 			matcher := newControlMatcher(marker)
+			declPublic, declShared := sharingForNeedle(body, marker).grants(accessedAs)
 			switch {
 			case reflectedInRequest(res, marker) ||
 				matcher.controlContains(in.NegativeControlBody):
@@ -269,6 +279,18 @@ func Judge(in Input) Decision {
 				dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 				dd.MarkerHash = canary.Hash(marker)
 				dd.Reason = fmt.Sprintf("owner canary also appears in %s baseline traffic (shared object?)", accessedAs)
+				noteDowngrade(dd)
+				continue
+			case declPublic:
+				dd.Verdict, dd.Rule = Inconclusive, RulePublicAccess
+				dd.MarkerHash = canary.Hash(marker)
+				dd.Reason = "canary object declares itself public in the response; public access, not BOLA"
+				noteDowngrade(dd)
+				continue
+			case declShared:
+				dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
+				dd.MarkerHash = canary.Hash(marker)
+				dd.Reason = fmt.Sprintf("canary object declares itself shared with %s in the response; a sharee receiving it is legitimate access, not BOLA", accessedAs)
 				noteDowngrade(dd)
 				continue
 			case in.NegativeControlFailed || in.UnauthenticatedFailed:
@@ -314,6 +336,7 @@ func Judge(in Input) Decision {
 		// previously checked only the baseline.)
 		dd := d
 		matcher := newControlMatcher(pv.Value)
+		declPublic, declShared := sharingForNeedle(body, pv.Value).grants(accessedAs)
 		switch {
 		case reflectedInRequest(res, pv.Value) ||
 			matcher.controlContains(in.NegativeControlBody):
@@ -332,6 +355,18 @@ func Judge(in Input) Decision {
 			dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 			dd.Field = pv.Field
 			dd.Reason = fmt.Sprintf("private value of field %q also appears in %s baseline traffic", pv.Field, accessedAs)
+			noteDowngrade(dd)
+			continue
+		case declPublic:
+			dd.Verdict, dd.Rule = Inconclusive, RulePublicAccess
+			dd.Field = pv.Field
+			dd.Reason = fmt.Sprintf("object carrying private field %q declares itself public in the response; public access, not BOLA", pv.Field)
+			noteDowngrade(dd)
+			continue
+		case declShared:
+			dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
+			dd.Field = pv.Field
+			dd.Reason = fmt.Sprintf("object carrying private field %q declares itself shared with %s in the response; a sharee receiving it is legitimate access, not BOLA", pv.Field, accessedAs)
 			noteDowngrade(dd)
 			continue
 		case in.NegativeControlFailed || in.UnauthenticatedFailed:
@@ -364,7 +399,7 @@ func Judge(in Input) Decision {
 	}
 
 	switch {
-	case status == 401 || status == 403 || status == 404:
+	case status == 403 || status == 404:
 		d.Verdict, d.Rule = NotConfirmed, RuleRefused
 		d.Reason = fmt.Sprintf("access refused with status %d and no private data in body", status)
 	case isRefusal4xx(status) && in.OwnerStatus >= 200 && in.OwnerStatus < 300:
@@ -376,9 +411,35 @@ func Judge(in Input) Decision {
 	case status >= 300 && status < 400:
 		d.Verdict, d.Rule = Inconclusive, RuleRedirect
 		d.Reason = fmt.Sprintf("redirect status %d not followed; cannot judge", status)
+	case systematicRefusalStatus(status):
+		// 401 session expiry (the write path already
+		// treats it systematic; read judging it refused
+		// let an expired B session "confirm enforcement"
+		// twice), proxy-auth / throttling / misdirected /
+		// too-early / request-shape: the endpoint never
+		// judged authorization and the shape repeats on
+		// the second run.
+		d.Verdict, d.Rule = Inconclusive, RuleSystematicRefusal
+		d.Reason = fmt.Sprintf("systematic refusal status %d (proxy auth, throttling or misdirected request cannot be excluded); authorization was never judged — retry and re-run", status)
 	case status >= 200 && status < 300 && strings.TrimSpace(body) == "":
 		d.Verdict, d.Rule = Inconclusive, RuleEmptyResponse
 		d.Reason = "empty 2xx response: silent enforcement and empty object look identical"
+	case status >= 200 && status < 300 &&
+		(systematicWriteRefusalBody(body) ||
+			writeAuthChallenge(res.Exchange.ResponseHeaders)):
+		// Soft-200 systematic refusal: session/token
+		// expiry, throttling, login page/redirect or an
+		// auth challenge wearing a 200. No private data
+		// here is not proof of enforcement — B may never
+		// have been authenticated (lane A).
+		d.Verdict, d.Rule = Inconclusive, RuleSystematicRefusal
+		d.Reason = "2xx response is a systematic refusal shape (session/token expiry, throttling, login bounce or auth challenge); authorization was never judged — re-authenticate/retry and re-run"
+	case status >= 200 && status < 300 && writeRefusalShape(body):
+		// Soft-200 genuine refusal envelope (forbidden /
+		// permission denied / GraphQL FORBIDDEN): B was
+		// authenticated and refused, at HTTP 200.
+		d.Verdict, d.Rule = NotConfirmed, RuleRefused
+		d.Reason = "2xx response is a refusal envelope with no owner canary and no owner private value; access refused at HTTP 200"
 	case status >= 200 && status < 300:
 		// Autorize would flag this "Bypassed!" on
 		// similarity. Without canary/private-value
@@ -633,23 +694,42 @@ func containsValue(haystack, needle string) bool {
 
 // valueMatcher precomputes a needle's encoded spellings
 // once so scanning many haystacks (baseline bodies,
-// request parts) does not regenerate them per body.
+// request parts) does not regenerate them per body. The
+// email-shape verdicts and case forms are precomputed for
+// the same reason (perf sweep 2026-12-23): valueOccurs
+// used to re-run the anchored emailShape regex on the
+// needle for every haystack and decoded variant — with a
+// canary marker needle that regex backtracks over every
+// hyphenated segment, and it was the top cost in
+// BenchmarkJudgeWave14CControls (256 baseline bodies).
 type valueMatcher struct {
 	needle         string
 	lower          string
+	upper          string
 	fold           bool
+	email          bool
+	lowerEmail     bool
 	spellings      []string
 	lowerSpellings []string
 	upperSpellings []string
 }
 
 func newValueMatcher(needle string) valueMatcher {
-	m := valueMatcher{needle: needle, lower: strings.ToLower(needle),
+	lower := strings.ToLower(needle)
+	email := emailShape.MatchString(needle)
+	m := valueMatcher{needle: needle, lower: lower,
+		upper: strings.ToUpper(needle),
 		// A canary marker or an email mailbox spelled in
 		// a different case is the same proof object
 		// (servers normalise case); generic private
 		// values stay case-sensitive as proof.
-		fold: canary.Valid(needle) || emailShape.MatchString(needle)}
+		fold:  canary.Valid(needle) || email,
+		email: email,
+		// The lowercased needle is judged on its own
+		// shape, as valueOccurs judged it before: a
+		// fold variant (K) can lower into an
+		// email-shaped spelling the raw needle is not.
+		lowerEmail: emailShape.MatchString(lower)}
 	if len(needle) >= 4 {
 		m.spellings = encodedSpellings(needle)
 	}
@@ -658,9 +738,9 @@ func newValueMatcher(needle string) valueMatcher {
 
 func newControlMatcher(needle string) valueMatcher {
 	m := newValueMatcher(needle)
-	if len(needle) >= 4 && (m.lower != needle || strings.ToUpper(needle) != needle) {
+	if len(needle) >= 4 && (m.lower != needle || m.upper != needle) {
 		m.lowerSpellings = encodedSpellings(m.lower)
-		m.upperSpellings = encodedSpellings(strings.ToUpper(needle))
+		m.upperSpellings = encodedSpellings(m.upper)
 	}
 	return m
 }
@@ -674,12 +754,12 @@ func (m valueMatcher) contains(haystack string) bool {
 	}
 	for _, variant := range decodedVariants(haystack) {
 		if m.fold {
-			if valueOccurs(strings.ToLower(variant), m.lower) {
+			if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail) {
 				return true
 			}
 			continue
 		}
-		if valueOccurs(variant, m.needle) {
+		if valueOccursShape(variant, m.needle, m.email) {
 			return true
 		}
 	}
@@ -715,15 +795,15 @@ func (m valueMatcher) controlContains(haystack string) bool {
 	if m.contains(haystack) {
 		return true
 	}
-	if m.lower == m.needle && strings.ToUpper(m.needle) == m.needle {
+	if m.lower == m.needle && m.upper == m.needle {
 		return false // no case to fold (digits/punctuation)
 	}
 	if spellingsOccur(haystack, m.lower, m.lowerSpellings) ||
-		spellingsOccur(haystack, strings.ToUpper(m.needle), m.upperSpellings) {
+		spellingsOccur(haystack, m.upper, m.upperSpellings) {
 		return true
 	}
 	for _, variant := range decodedVariants(haystack) {
-		if valueOccurs(strings.ToLower(variant), m.lower) {
+		if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail) {
 			return true
 		}
 	}
@@ -910,8 +990,13 @@ func quotedPrintableDecode(s string) string {
 	return s
 }
 
-func valueOccurs(haystack, needle string) bool {
-	if !emailShape.MatchString(needle) {
+// valueOccursShape reports whether needle occurs in
+// haystack, with the needle's email-shape verdict
+// supplied by the caller, so a
+// valueMatcher scanning many haystacks pays the regex
+// once instead of per haystack (perf sweep 2026-12-23).
+func valueOccursShape(haystack, needle string, email bool) bool {
+	if !email {
 		return strings.Contains(haystack, needle)
 	}
 	for from := 0; from+len(needle) <= len(haystack); {

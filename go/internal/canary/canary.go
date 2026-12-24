@@ -23,6 +23,7 @@ package canary
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -116,6 +117,15 @@ func Hash(marker string) string {
 // unit each; the view never indexes the original by a
 // transformed copy's offsets.
 func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int) {
+	return decodeMarkerViewMode(s, withSpans, false)
+}
+
+// decodeMarkerViewMode is decodeMarkerView with an
+// optional case-preserving view: encoded-echo masking
+// (lane BE) needs the decoded units' original case,
+// because base64 is case-sensitive, while marker
+// spelling matching wants the lower-cased view.
+func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, starts, ends []int) {
 	view = make([]byte, 0, len(s))
 	if withSpans {
 		starts = make([]int, 0, len(s))
@@ -135,7 +145,7 @@ func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int
 		b := byte(0)
 		if r < 0x80 {
 			b = byte(r)
-			if 'A' <= b && b <= 'Z' {
+			if !preserveCase && 'A' <= b && b <= 'Z' {
 				b += 'a' - 'A'
 			}
 		}
@@ -161,7 +171,7 @@ func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int
 			// A decoded '%', '&' or '\\' can itself start
 			// the next encoding layer over the following
 			// original text (&#37;2d, &bsol;u002d, %26#45;):
-			// chain a bounded number of cross-encoded
+			// chain cross-encoded
 			// units so the view is what a decoding reader
 			// sees (wave 14B).
 			r, end = chainDecodedUnit(r, s, end)
@@ -178,30 +188,37 @@ func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int
 
 // chainDecodedUnit re-decodes a unit that decoded to an
 // encoding introducer ('%', '&', '\\') against the text
-// that follows it, a bounded number of layers. Each layer
-// must consume original bytes, so it always terminates.
+// that follows it. Each layer must consume original
+// bytes, so it always terminates.
 func chainDecodedUnit(r rune, s string, end int) (rune, int) {
-	for layer := 0; layer < 4; layer++ {
+	// No fixed layer bound (lane CB fuzz): a run of
+	// backslashes before an encoded spelling needs one
+	// layer per introducer byte (five backslashes before
+	// %62... exhausted the old bound of 4 and the marker
+	// leaked; the failure recurred every six backslashes
+	// as the main loop re-entered the chain). Each layer
+	// must consume original bytes (end strictly grows),
+	// so the loop always terminates, and the body
+	// decoders parse in place — no synthetic copy of the
+	// remaining text per layer.
+	for {
 		var decode func(string, int) (rune, int, bool)
 		switch r {
 		case '%':
-			decode = decodePercentUnit
+			decode = decodePercentBody
 		case '&':
-			decode = decodeEntityUnit
+			decode = decodeEntityBody
 		case '\\':
-			decode = decodeEscapeUnit
+			decode = decodeEscapeBodyAt
 		default:
 			return r, end
 		}
-		// Parse as if the introducer were still present in
-		// the original; synthetic offsets shift by one.
-		r2, end2, ok := decode(string(r)+s[end:], 0)
-		if !ok || end2 <= 1 {
+		r2, end2, ok := decode(s, end)
+		if !ok || end2 <= end {
 			return r, end
 		}
-		r, end = r2, end+end2-1
+		r, end = r2, end2
 	}
-	return r, end
 }
 
 // invisibleMarkerRune reports format/invisible runes that
@@ -312,16 +329,23 @@ func hexDigit(c byte) (byte, bool) {
 // (%ef%bd%82 is ｂ) folds like the literal spelling
 // (wave 14B).
 func decodePercentUnit(s string, i int) (rune, int, bool) {
-	if i+2 >= len(s) {
+	return decodePercentBody(s, i+1)
+}
+
+// decodePercentBody is decodePercentUnit with the '%'
+// already consumed: the hex pair starts at s[i]. It lets
+// chainDecodedUnit re-decode a decoded '%' in place.
+func decodePercentBody(s string, i int) (rune, int, bool) {
+	if i+1 >= len(s) {
 		return 0, i, false
 	}
-	hi, ok1 := hexDigit(s[i+1])
-	lo, ok2 := hexDigit(s[i+2])
+	hi, ok1 := hexDigit(s[i])
+	lo, ok2 := hexDigit(s[i+1])
 	if !ok1 || !ok2 {
 		return 0, i, false
 	}
 	v := hi<<4 | lo
-	end := i + 3
+	end := i + 2
 	for v == '%' && end+1 < len(s) {
 		hi, ok1 = hexDigit(s[end])
 		lo, ok2 = hexDigit(s[end+1])
@@ -378,37 +402,41 @@ var namedMarkerEntities = map[string]rune{
 // peeling repeated &amp; escaping (&amp;#45; and
 // &amp;amp;#45; both decode to '-').
 func decodeEntityUnit(s string, i int) (rune, int, bool) {
-	rest := s[i:]
-	for {
-		if len(rest) >= 5 && strings.EqualFold(rest[:5], "&amp;") {
-			rest = "&" + rest[5:]
-			continue
-		}
-		break
+	return decodeEntityBody(s, i+1)
+}
+
+// decodeEntityBody is decodeEntityUnit with the '&'
+// already consumed: the entity body starts at s[i]. It
+// lets chainDecodedUnit re-decode a decoded '&' in place.
+func decodeEntityBody(s string, i int) (rune, int, bool) {
+	pos := i
+	peeled := false
+	for pos+4 <= len(s) && strings.EqualFold(s[pos:pos+4], "amp;") {
+		pos += 4
+		peeled = true
 	}
-	consumed := len(s[i:]) - len(rest) + 1 // bytes up to and including '&'
-	if len(rest) < 3 || rest[1] != '#' {
-		if j := strings.IndexByte(rest, ';'); j > 1 && j <= 10 {
-			if r, ok := namedMarkerEntities[strings.ToLower(rest[1:j])]; ok {
-				return r, i + consumed - 1 + j + 1, true
+	if pos >= len(s) || s[pos] != '#' {
+		if j := strings.IndexByte(s[pos:], ';'); j >= 1 && j <= 9 {
+			if r, ok := namedMarkerEntities[strings.ToLower(s[pos:pos+j])]; ok {
+				return r, pos + j + 1, true
 			}
 		}
-		if consumed > 1 {
+		if peeled {
 			// A bare &amp; (or repeated) is '&' itself.
-			return '&', i + consumed, true
+			return '&', pos, true
 		}
 		return 0, i, false
 	}
-	j := 2
+	j := pos + 1
 	base := 10
-	if j < len(rest) && (rest[j] == 'x' || rest[j] == 'X') {
+	if j < len(s) && (s[j] == 'x' || s[j] == 'X') {
 		base = 16
 		j++
 	}
 	start := j
 	v := 0
-	for j < len(rest) {
-		d, ok := hexDigit(rest[j])
+	for j < len(s) {
+		d, ok := hexDigit(s[j])
 		if !ok || (base == 10 && d > 9) {
 			break
 		}
@@ -421,10 +449,10 @@ func decodeEntityUnit(s string, i int) (rune, int, bool) {
 	if j == start {
 		return 0, i, false
 	}
-	if j < len(rest) && rest[j] == ';' {
+	if j < len(s) && s[j] == ';' {
 		j++
 	}
-	return rune(v), i + consumed - 1 + j, true
+	return rune(v), j, true
 }
 
 // decodeEscapeUnit decodes one JSON/JS escape unit at
@@ -433,7 +461,15 @@ func decodeEntityUnit(s string, i int) (rune, int, bool) {
 // '\\' itself chains into a following u/x escape body, so
 // the doubly-escaped \\u002d also decodes to '-'.
 func decodeEscapeUnit(s string, i int) (rune, int, bool) {
-	r, end, ok := decodeEscapeAt(s, i)
+	return decodeEscapeBodyAt(s, i+1)
+}
+
+// decodeEscapeBodyAt is decodeEscapeUnit with the
+// backslash already consumed: the escaped character or
+// u/x body starts at s[i]. It lets chainDecodedUnit
+// re-decode a decoded backslash in place.
+func decodeEscapeBodyAt(s string, i int) (rune, int, bool) {
+	r, end, ok := decodeEscapeChar(s, i)
 	if !ok {
 		return 0, i, false
 	}
@@ -449,41 +485,44 @@ func decodeEscapeUnit(s string, i int) (rune, int, bool) {
 	return r, end, true
 }
 
-func decodeEscapeAt(s string, i int) (rune, int, bool) {
-	if i+1 >= len(s) {
+// decodeEscapeChar decodes the character after a
+// backslash at s[i]: a u/x body, a whitespace escape, an
+// octal escape, or escaped punctuation.
+func decodeEscapeChar(s string, i int) (rune, int, bool) {
+	if i >= len(s) {
 		return 0, i, false
 	}
-	if s[i+1] == 'u' || s[i+1] == 'x' {
-		return decodeEscapeBody(s, i+1)
+	if s[i] == 'u' || s[i] == 'x' {
+		return decodeEscapeBody(s, i)
 	}
-	c := s[i+1]
+	c := s[i]
 	// Standard whitespace escapes as they appear literally
 	// in log lines and JSON dumps (wave 14B).
 	switch c {
 	case 'n':
-		return '\n', i + 2, true
+		return '\n', i + 1, true
 	case 'r':
-		return '\r', i + 2, true
+		return '\r', i + 1, true
 	case 't':
-		return '\t', i + 2, true
+		return '\t', i + 1, true
 	case 'b':
-		return '\b', i + 2, true
+		return '\b', i + 1, true
 	case 'f':
-		return '\f', i + 2, true
+		return '\f', i + 1, true
 	case 'v':
-		return '\v', i + 2, true
+		return '\v', i + 1, true
 	}
 	// JS/shell octal escapes: \055 is '-'.
 	if '0' <= c && c <= '7' {
-		v, end := 0, i+1
-		for end < len(s) && end < i+4 && '0' <= s[end] && s[end] <= '7' {
+		v, end := 0, i
+		for end < len(s) && end < i+3 && '0' <= s[end] && s[end] <= '7' {
 			v = v*8 + int(s[end]-'0')
 			end++
 		}
 		return rune(v), end, true
 	}
 	if c < 0x80 && !isAlphanumericByte(c) {
-		return rune(c), i + 2, true
+		return rune(c), i + 1, true
 	}
 	return 0, i, false
 }
@@ -603,6 +642,57 @@ func containsFoldASCII(s, needle string) bool {
 	return false
 }
 
+// maskExactMarkerSpellings replaces exact marker
+// substrings (canonical prefix, any case, plus 32 hex
+// digits, any case) with the hash form. It runs before
+// the decoded-view pass so surrounding bytes that the
+// view decoder would consume as an escape introducer
+// cannot hide a raw marker.
+func maskExactMarkerSpellings(s string) string {
+	const markerLen = len(MarkerPrefix) + MarkerEntropyBytes*2
+	if len(s) < markerLen || !containsFoldASCII(s, "canary") {
+		return s
+	}
+	matchAt := func(i int) (string, bool) {
+		if i+markerLen > len(s) ||
+			!strings.EqualFold(s[i:i+len(MarkerPrefix)], MarkerPrefix) {
+			return "", false
+		}
+		body := s[i+len(MarkerPrefix) : i+markerLen]
+		for j := 0; j < len(body); j++ {
+			c := body[j]
+			if !(('0' <= c && c <= '9') ||
+				('a' <= c && c <= 'f') ||
+				('A' <= c && c <= 'F')) {
+				return "", false
+			}
+		}
+		return strings.ToLower(body), true
+	}
+	first := -1
+	for i := 0; i+markerLen <= len(s); i++ {
+		if _, ok := matchAt(i); ok {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return s
+	}
+	var out strings.Builder
+	out.WriteString(s[:first])
+	for i := first; i < len(s); {
+		if body, ok := matchAt(i); ok {
+			out.WriteString("canary-sha256:" + Hash(MarkerPrefix+body))
+			i += markerLen
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
 // MaskMarkers replaces every canary marker in s — in any
 // spelling decodeMarkerView collapses — with its hash
 // form, so traces, recordings and evidence never carry a
@@ -611,6 +701,26 @@ func containsFoldASCII(s, needle string) bool {
 // marker-shaped prefix with a non-hex body is not a marker
 // and stays readable.
 func MaskMarkers(s string) string {
+	// Length gate (lane BF): the shortest marker spelling
+	// is 42 bytes ("b0la"+"canary"+32 hex, separators
+	// optional; every encoded/fullwidth spelling is longer
+	// in bytes), and the shortest encoded echo is longer
+	// still (see maskEncodedMarkers). A shorter string
+	// cannot contain either, so short scrubbed fields
+	// (severity, CWE, method, labels) return untouched.
+	// This is the AU necessary-condition gate, centralised
+	// here so every caller gets it instead of copying it.
+	if len(s) < 4+6+MarkerEntropyBytes*2 {
+		return s
+	}
+	// Exact-spelling pre-pass (lane BJ fuzz): a '%'
+	// glued directly before the marker ("%b0la-canary-…")
+	// makes the decoded view consume "b0" as a percent
+	// escape, so the view match misses a raw marker that
+	// FindMarkers plainly sees. Mask exact canonical/
+	// upper-case substrings first; separator and encoded
+	// spellings still go through the view pass below.
+	s = maskExactMarkerSpellings(s)
 	// Gate: every marker spelling contains "canary" in
 	// some case, a '%', '&' or '\\' (encoded characters),
 	// or a non-ASCII byte (fullwidth/homoglyph/zero-width
@@ -619,15 +729,27 @@ func MaskMarkers(s string) string {
 	// runs per scrubbed string in report rendering, where
 	// markers are the rare case.
 	if !strings.ContainsAny(s, "%&\\") && !containsFoldASCII(s, "canary") {
-		return s
+		// A base64/hex echo of the marker contains
+		// neither "canary" nor an encoding introducer;
+		// it is still the raw marker to any reader who
+		// decodes it (lane B).
+		return maskEncodedMarkers(s)
 	}
-	view, _, _ := decodeMarkerView(s, false)
+	// One case-preserving view with spans serves both
+	// the plain-spelling match (on a lower-cased copy)
+	// and the encoded-echo view pass (lane BE), so the
+	// scrub path decodes the string once.
+	preserved, starts, ends := decodeMarkerViewMode(s, true, true)
+	view := make([]byte, len(preserved))
+	for i, b := range preserved {
+		if 'A' <= b && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		view[i] = b
+	}
 	if !containsBytes(view, []byte("b0la")) {
-		return s
+		return maskEncodedAfterLiteral(s, preserved, starts, ends)
 	}
-	// Marker-shaped text is present; decode again with
-	// spans so each match replaces its original spelling.
-	view, starts, ends := decodeMarkerView(s, true)
 	var out strings.Builder
 	last := 0
 	changed := false
@@ -644,10 +766,515 @@ func MaskMarkers(s string) string {
 		i = matchEnd
 	}
 	if !changed {
+		return maskEncodedAfterLiteral(s, preserved, starts, ends)
+	}
+	out.WriteString(s[last:])
+	return maskEncodedViewMarkers(maskEncodedMarkers(maskLiteralMarkers(out.String())))
+}
+
+// maskEncodedAfterLiteral runs the literal-marker pass
+// before the encoded passes, reusing the prebuilt view
+// only when the literal pass left s untouched.
+func maskEncodedAfterLiteral(s string, view []byte, starts, ends []int) string {
+	if lit := maskLiteralMarkers(s); lit != s {
+		return maskEncodedViewMarkers(maskEncodedMarkers(lit))
+	}
+	return maskEncodedBoth(s, view, starts, ends)
+}
+
+// maskLiteralMarkers masks a marker spelled literally
+// in s even when an encoding introducer directly before
+// it makes the decoded view consume its first
+// characters (lane BE, found by lane BJ fuzzing:
+// "%b0la-canary-..." percent-decodes %b0 and the view
+// never sees "b0la", yet the raw marker is right there
+// in the text). The decoded-view pass remains the one
+// that handles encoded spellings; this pass only adds
+// the literal reading.
+func maskLiteralMarkers(s string) string {
+	if !containsFoldASCII(s, "b0la") {
+		return s
+	}
+	lower := []byte(s)
+	for i, b := range lower {
+		if 'A' <= b && b <= 'Z' {
+			lower[i] = b + 'a' - 'A'
+		}
+	}
+	var out strings.Builder
+	last := 0
+	changed := false
+	for i := 0; i+4 <= len(lower); {
+		hexBody, matchEnd, ok := matchMarkerView(lower, i)
+		if !ok {
+			i++
+			continue
+		}
+		out.WriteString(s[last:i])
+		out.WriteString("canary-sha256:" + Hash(MarkerPrefix+hexBody))
+		last = matchEnd
+		changed = true
+		i = matchEnd
+	}
+	if !changed {
 		return s
 	}
 	out.WriteString(s[last:])
 	return out.String()
+}
+
+// encodedMarkerSignatures are the stable base64
+// substrings of "b0la-canary-" (and its upper-case
+// spelling) at each of the three byte alignments, plus
+// the hex spellings of the prefix. They gate the decode
+// scan below so ordinary base64/hex blobs are never
+// decoded on the report-rendering path.
+//
+// Only characters wholly determined by the marker prefix
+// may appear here (lane BE): at alignment 1 the first
+// three base64 characters depend on the one prefix byte,
+// and at alignment 2 the first three depend on the two
+// prefix bytes, so the stable substring starts at the
+// fourth character ("iMGxh...", not "hiMGxh..." — the
+// 'h' only appears for prefix bytes whose second byte
+// makes that group spell it, and "ab"+marker encodes to
+// "YWJiMGxh...", which the old signature missed).
+var encodedMarkerSignatures = []string{
+	"YjBsYS1jYW5hcnkt", "IwbGEtY2FuYXJ5", "iMGxhLWNhbmFyeS",
+	"QjBMQS1DQU5BUlkt", "IwTEEtQ0FOQVJZL", "CMExBLUNBTkFSWS",
+	"62306c612d63616e6172792d", "42304c412d43414e4152592d",
+}
+
+// encodedMarkerSignaturesLower is encodedMarkerSignatures
+// lower-cased once, so the per-call scan below never
+// lower-cases a signature (lane BF: the scan runs on
+// every scrubbed string).
+var encodedMarkerSignaturesLower = func() []string {
+	out := make([]string, len(encodedMarkerSignatures))
+	for i, sig := range encodedMarkerSignatures {
+		out[i] = strings.ToLower(sig)
+	}
+	return out
+}()
+
+// encodedSignatureHit reports whether s carries an
+// encoded-prefix signature under case folding, exactly as
+// the previous Contains/ToLower scan did, but without
+// allocating a lower-cased copy of s on the ASCII path
+// (the hot scrub path). Non-ASCII text keeps the old
+// ToLower scan: Unicode lower-casing can fold a rune
+// onto an ASCII signature letter (Kelvin sign to k), and
+// preserving that hit semantics exactly matters more
+// than the allocation on that rarer path.
+func encodedSignatureHit(s string) bool {
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if !ascii {
+		lower := strings.ToLower(s)
+		for _, sig := range encodedMarkerSignaturesLower {
+			if strings.Contains(lower, sig) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, sig := range encodedMarkerSignaturesLower {
+		if containsFoldLowerASCII(s, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsFoldLowerASCII reports whether ASCII s contains
+// the already-lowercase ASCII needle under ASCII case
+// folding. Allocation-free; callers guarantee s is ASCII.
+func containsFoldLowerASCII(s, needle string) bool {
+	if len(needle) > len(s) {
+		return false
+	}
+	for i := 0; i+len(needle) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != needle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// maskEncodedMarkers masks a marker echoed back
+// base64- or hex-encoded as a whole token (lane B): a
+// transforming app that encodes the private field it
+// leaks must not put a decodable raw marker into a
+// trace. Only tokens carrying an encoded-prefix
+// signature are decoded, and a token is replaced only
+// when its decoding actually contains a marker, so
+// unrelated encoded data stays readable. An echo split
+// by whitespace (MIME-style wrapping, lane BE) is joined
+// chunk by chunk and replaced only once the joined
+// decoding contains the marker, so benign neighbouring
+// words are never eaten.
+func maskEncodedMarkers(s string) string {
+	// Length gate (lane BF): a token is replaced only when
+	// its decoding contains the full 44-char marker, so
+	// the shortest echo is a 59-char base64 token (88
+	// hex). A shorter string cannot contain one.
+	if len(s) < 59 {
+		return s
+	}
+	if !encodedSignatureHit(s) {
+		return s
+	}
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		if !isEncodedTokenByte(s[i]) {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isEncodedTokenByte(s[j]) {
+			j++
+		}
+		if masked, end, ok := maskEncodedSpan(s, i, j); ok {
+			out.WriteString(masked)
+			i = consumeEncodedPadding(s, end)
+			continue
+		}
+		out.WriteString(s[i:j])
+		i = j
+	}
+	return out.String()
+}
+
+// maskEncodedSpan tries the token s[i:j] alone, then
+// joined with each following whitespace-separated token
+// chunk (bounded), returning the replacement text and
+// the end of the span it covers. When the marker echo
+// starts after the first chunk (a benign word before a
+// wrapped echo), the benign prefix is kept verbatim.
+func maskEncodedSpan(s string, i, j int) (string, int, bool) {
+	type chunk struct{ joinedAt, origAt, length int }
+	chunks := []chunk{{0, i, j - i}}
+	joined := s[i:j]
+	end := j
+	for joins := 0; ; joins++ {
+		if masked, start, ok := maskEncodedTokenAt(joined); ok {
+			if start >= chunks[0].length {
+				// Map the echo start in joined back to
+				// the original text and keep what
+				// precedes it.
+				for _, c := range chunks {
+					if start < c.joinedAt+c.length {
+						orig := c.origAt + (start - c.joinedAt)
+						return s[i:orig] + masked, end, true
+					}
+				}
+			}
+			return masked, end, true
+		}
+		if joins >= 16 {
+			return "", j, false
+		}
+		k := end
+		for k < len(s) && isEncodedWhitespace(s[k]) {
+			k++
+		}
+		if k == end || k >= len(s) || !isEncodedTokenByte(s[k]) {
+			return "", j, false
+		}
+		end = k
+		for end < len(s) && isEncodedTokenByte(s[end]) {
+			end++
+		}
+		chunks = append(chunks, chunk{len(joined), k, end - k})
+		joined += s[k:end]
+		if len(joined) > 1<<20 {
+			return "", j, false
+		}
+	}
+}
+
+func isEncodedWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// consumeEncodedPadding skips the echo's own base64
+// padding (one or two '=' not followed by more token
+// text) so the hash form is not left wearing it.
+func consumeEncodedPadding(s string, j int) int {
+	n := 0
+	for j+n < len(s) && s[j+n] == '=' && n < 3 {
+		n++
+	}
+	if n == 0 || n > 2 {
+		return j
+	}
+	if j+n < len(s) && isEncodedTokenByte(s[j+n]) {
+		return j
+	}
+	return j + n
+}
+
+// maskEncodedViewMarkers masks an encoded echo whose
+// own spelling is percent/entity/escape/fullwidth/
+// zero-width encoded (lane BE): the case-preserving
+// marker view collapses those spellings back to the
+// literal echo, and the span map replaces the exact
+// original spelling. Unrelated encoded data is returned
+// byte-identical.
+// maskEncodedBoth runs the literal encoded pass, then
+// the view pass, reusing a prebuilt view when the
+// literal pass left s untouched.
+func maskEncodedBoth(s string, view []byte, starts, ends []int) string {
+	if lit := maskEncodedMarkers(s); lit != s {
+		return maskEncodedViewMarkers(lit)
+	}
+	return maskEncodedViewMarkersView(s, view, starts, ends)
+}
+
+func maskEncodedViewMarkers(s string) string {
+	if len(s) < 59 {
+		return s
+	}
+	view, starts, ends := decodeMarkerViewMode(s, true, true)
+	return maskEncodedViewMarkersView(s, view, starts, ends)
+}
+
+func maskEncodedViewMarkersView(s string, view []byte, starts, ends []int) string {
+	if len(s) < 59 {
+		return s
+	}
+	if !encodedSignatureHit(string(view)) {
+		return s
+	}
+	var out strings.Builder
+	last := 0
+	changed := false
+	for i := 0; i < len(view); {
+		if !isEncodedTokenByte(view[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(view) && isEncodedTokenByte(view[j]) {
+			j++
+		}
+		type chunk struct{ joinedAt, viewAt, length int }
+		chunks := []chunk{{0, i, j - i}}
+		joined := string(view[i:j])
+		end := j
+		masked, start, ok := maskEncodedTokenAt(joined)
+		for joins := 0; !ok && joins < 16; joins++ {
+			k := end
+			for k < len(view) && view[k] == ' ' {
+				k++
+			}
+			if k == end || k >= len(view) || !isEncodedTokenByte(view[k]) {
+				break
+			}
+			end = k
+			for end < len(view) && isEncodedTokenByte(view[end]) {
+				end++
+			}
+			chunks = append(chunks, chunk{len(joined), k, end - k})
+			joined += string(view[k:end])
+			if len(joined) > 1<<20 {
+				break
+			}
+			masked, start, ok = maskEncodedTokenAt(joined)
+		}
+		if !ok {
+			i = j
+			continue
+		}
+		// Consume the echo's padding in the view too.
+		n := 0
+		for end+n < len(view) && view[end+n] == '=' && n < 3 {
+			n++
+		}
+		if n <= 2 && (end+n >= len(view) || !isEncodedTokenByte(view[end+n])) {
+			end += n
+		}
+		replAt := i
+		if start >= chunks[0].length {
+			for _, c := range chunks {
+				if start < c.joinedAt+c.length {
+					replAt = c.viewAt + (start - c.joinedAt)
+					break
+				}
+			}
+		}
+		out.WriteString(s[last:starts[replAt]])
+		out.WriteString(masked)
+		last = ends[end-1]
+		changed = true
+		i = end
+	}
+	if !changed {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
+
+func isEncodedTokenByte(c byte) bool {
+	// '=' is excluded: it separates key=value text from
+	// the encoded echo, and base64 padding is rebuilt
+	// before decoding.
+	return isAlphanumericByte(c) || c == '+' || c == '/' ||
+		c == '-' || c == '_'
+}
+
+// maskEncodedTokenAt decodes token (and, lane BE, the
+// substring starting at an embedded signature, so text
+// glued directly onto the echo does not defeat it) as
+// hex or base64 and returns the hash form when the
+// decoding contains a marker in any spelling, plus the
+// candidate start that decoded to it, so a
+// whitespace-joined span can keep benign text before
+// the echo itself.
+func maskEncodedTokenAt(token string) (string, int, bool) {
+	for _, start := range encodedCandidateStarts(token) {
+		if masked, ok := maskEncodedCandidate(token[start:]); ok {
+			return masked, start, true
+		}
+	}
+	return "", 0, false
+}
+
+// encodedCandidateStarts returns 0 plus, for each
+// signature occurrence, the offsets a glued echo could
+// start at: the signature itself (alignment 0 / hex) and
+// up to three characters before it (the alignment 1/2
+// stable substring starts at the echo's fourth
+// character).
+func encodedCandidateStarts(token string) []int {
+	starts := []int{0}
+	seen := map[int]bool{0: true}
+	lower := strings.ToLower(token)
+	for _, sig := range encodedMarkerSignaturesLower {
+		for at := 0; ; {
+			idx := strings.Index(lower[at:], sig)
+			if idx < 0 {
+				break
+			}
+			idx += at
+			for delta := -3; delta <= 0; delta++ {
+				if start := idx + delta; start > 0 && !seen[start] {
+					seen[start] = true
+					starts = append(starts, start)
+				}
+			}
+			at = idx + 1
+		}
+	}
+	sort.Ints(starts)
+	return starts
+}
+
+func maskEncodedCandidate(token string) (string, bool) {
+	// Hex spelling: all-hex candidate whose decoding
+	// contains a marker. An odd trailing nibble (glued
+	// text after the echo) is trimmed.
+	if len(token) >= 2*len(MarkerPrefix) {
+		hexToken := token
+		if len(hexToken)%2 != 0 {
+			hexToken = hexToken[:len(hexToken)-1]
+		}
+		if raw, err := hex.DecodeString(hexToken); err == nil {
+			if masked, ok := decodedMarkerHash(raw); ok {
+				return masked, true
+			}
+		}
+	}
+	// Base64 spelling (standard or URL alphabet, padded
+	// or not). The token may encode text around the
+	// marker; the whole token is replaced, as the
+	// surrounding bytes are part of the encoded echo.
+	if len(token) < 16 {
+		return "", false
+	}
+	variants := []string{token}
+	if rem := len(token) % 4; rem != 0 {
+		variants = append(variants, token[:len(token)-rem])
+	}
+	for _, variant := range variants {
+		padded := variant
+		for len(padded)%4 != 0 {
+			padded += "="
+		}
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding, base64.URLEncoding,
+			base64.RawStdEncoding, base64.RawURLEncoding,
+		} {
+			raw, err := enc.DecodeString(padded)
+			if err != nil {
+				raw, err = enc.DecodeString(variant)
+				if err != nil {
+					continue
+				}
+			}
+			if masked, ok := decodedMarkerHash(raw); ok {
+				return masked, true
+			}
+		}
+	}
+	return "", false
+}
+
+// decodedMarkerHash returns the hash form when raw
+// contains a marker in any spelling MaskMarkers
+// collapses (exact, upper-case, separator, encoded
+// again — raw is always shorter than the token it came
+// from, so the recursion terminates). A raw that merely
+// carries the hash form is not marker material and does
+// not count: the hash form is the allowed report form.
+func decodedMarkerHash(raw []byte) (string, bool) {
+	if markers := FindMarkers(strings.ToLower(string(raw))); len(markers) > 0 {
+		return "canary-sha256:" + Hash(markers[0]), true
+	}
+	masked := MaskMarkers(string(raw))
+	if masked == string(raw) {
+		return "", false
+	}
+	for at := 0; ; {
+		idx := strings.Index(masked[at:], "canary-sha256:")
+		if idx < 0 {
+			return "", false
+		}
+		idx += at
+		hash := masked[idx+len("canary-sha256:"):]
+		if len(hash) >= 64 && isLowerHex(hash[:64]) &&
+			!strings.Contains(string(raw), "canary-sha256:"+hash[:64]) {
+			return "canary-sha256:" + hash[:64], true
+		}
+		at = idx + 1
+	}
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !('0' <= s[i] && s[i] <= '9' || 'a' <= s[i] && s[i] <= 'f') {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func containsBytes(b, needle []byte) bool {

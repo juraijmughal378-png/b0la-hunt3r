@@ -566,8 +566,7 @@ func classifyParam(name, value string) (hostCategory, bool) {
 // tried when the raw value does not parse, since fetchers
 // commonly decode before dereferencing.
 func extractHost(value string, destination, strongHost bool) (string, bool) {
-	trimmed := strings.NewReplacer("\t", "", "\n", "", "\r", "",
-		"\u3002", ".", "\uff0e", ".", "\uff61", ".").Replace(value)
+	trimmed := perfReplacer1.Replace(value)
 	// Fullwidth spellings (１６９.254…) are mapped to
 	// ASCII by IDNA/UTS46 processing in fetchers
 	// (2026-12-23).
@@ -608,8 +607,7 @@ func extractHost(value string, destination, strongHost bool) (string, bool) {
 		// A percent-encoded tab/newline in the host
 		// (169.254.169.254%09) is stripped by URL
 		// parsers once decoded, like a literal one.
-		trimmed = strings.TrimSpace(strings.NewReplacer(
-			"\t", "", "\n", "", "\r", "").Replace(foldFullwidth(decoded)))
+		trimmed = strings.TrimSpace(perfReplacer2.Replace(foldFullwidth(decoded)))
 		if host, ok := extractHostOnce(trimmed, destination, strongHost); ok {
 			return host, true
 		}
@@ -985,8 +983,7 @@ func containsSecretPrefix(s string) bool {
 // the tab/newline stripping and one decoding round a
 // fetcher applies before dereferencing.
 func hasFileScheme(value string) bool {
-	v := strings.TrimSpace(strings.NewReplacer(
-		"\t", "", "\n", "", "\r", "").Replace(value))
+	v := strings.TrimSpace(perfReplacer2.Replace(value))
 	v = strings.Trim(v, `"'`)
 	for i := 0; i < 2; i++ {
 		if len(v) >= 5 && strings.EqualFold(v[:5], "file:") {
@@ -1243,3 +1240,11 @@ func xmlParams(body string) []paramValue {
 	}
 	return out
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\n", "", "\r", "",
+	"\u3002", ".", "\uff0e", ".", "\uff61", ".")
+var perfReplacer2 = strings.NewReplacer("\t", "", "\n", "", "\r", "")

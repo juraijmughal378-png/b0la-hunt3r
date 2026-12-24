@@ -43,6 +43,7 @@ package identities
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -142,54 +143,111 @@ func ParseIdentities(data any) ([]models.Identity, error) {
 // cross-identity replay between them reaches the
 // owner's own data, which the oracle would read as a
 // confirmed BOLA. Two shapes are refused: sharing a
-// principal credential (Authorization /
-// Proxy-Authorization / Cookie header value), and one
-// identity's whole auth material being contained in
-// another's (identical sets included). Sharing a
-// non-principal header or cookie while the principal
-// credential differs — one app API key, two sessions —
-// stays allowed. Error text names labels only, never
-// credential values.
+// principal credential value (the same token/session
+// value under any principal carrier — Authorization,
+// a token header, a session cookie; review
+// 2026-12-23: keying on the whole pair let the same
+// token ride as a header on one label and a cookie on
+// the other), and one identity's whole auth material
+// being contained in another's (identical sets
+// included). Sharing a non-principal header or cookie
+// while the principal credential differs — one app
+// API key, two sessions — stays allowed. Error text
+// names labels only, never credential values.
+//
+// Containment is exact at any identity count. The
+// previous per-pair owner cap (128) could be saturated
+// by crafted filler identities so a later contained
+// pair was never compared (review 2026-12-23).
+// Instead each identity is indexed under one
+// representative pair (its then-rarest): a previous
+// identity contained in the new one must carry its
+// representative pair inside the new set, and a new
+// identity contained in a previous one must share its
+// own rarest pair with that previous identity, so the
+// candidate union of those two indexes cannot miss a
+// containment while staying small on shared-app-key
+// files (the representative is the unique pair, not
+// the shared one).
 func checkDistinctCredentials(ids []models.Identity) error {
-	principalOwner := make(map[string]string)
-	// pairOwners maps a canonical credential pair to the
-	// identities carrying it, for the containment check.
-	// Recording is capped per pair: a pair carried by
-	// very many identities is a shared app key, not a
-	// principal, and the cap keeps a crafted file from
-	// making the pairwise counting quadratic.
-	const maxPairOwners = 128
+	principalOwner := make(map[string]int)
 	pairOwners := make(map[string][]int)
-	pairCounts := make([]int, len(ids))
+	repIndex := make(map[string][]int)
+	sets := make([]map[string]bool, len(ids))
+	emptyPrev := -1
+	contained := func(i, j int) error {
+		return configError(
+			"Identities '%s' and '%s' carry the same auth material (one identity's credentials are contained in the other's); cross-identity testing between them would test one account against itself — provision distinct accounts.",
+			safeLabel(ids[i].Label), safeLabel(ids[j].Label))
+	}
 	for j, id := range ids {
 		pairs := canonicalCredentialPairs(id)
-		pairCounts[j] = len(pairs)
-		shared := make(map[int]int)
+		set := make(map[string]bool, len(pairs))
 		for _, p := range pairs {
-			if name, ok := principalPair(p); ok {
-				if owner, dup := principalOwner[p]; dup {
+			set[p] = true
+			if name, value, ok := principalPair(p); ok && value != "" {
+				// One identity carrying its own token
+				// under two carriers is one principal
+				// once, not a duplicate.
+				if owner, dup := principalOwner[value]; dup && owner != j {
 					return configError(
 						"Identities '%s' and '%s' share the same %s credential; cross-identity testing between them would test one account against itself — provision distinct accounts.",
-						owner, id.Label, name)
+						safeLabel(ids[owner].Label), safeLabel(id.Label), name)
 				}
-				principalOwner[p] = id.Label
-			}
-			for _, i := range pairOwners[p] {
-				shared[i]++
-				if shared[i] == pairCounts[j] || shared[i] == pairCounts[i] {
-					return configError(
-						"Identities '%s' and '%s' carry the same auth material (one identity's credentials are contained in the other's); cross-identity testing between them would test one account against itself — provision distinct accounts.",
-						ids[i].Label, id.Label)
-				}
+				principalOwner[value] = j
 			}
 		}
-		for _, p := range pairs {
-			if len(pairOwners[p]) < maxPairOwners {
-				pairOwners[p] = append(pairOwners[p], j)
+		sets[j] = set
+		if len(pairs) == 0 {
+			// No material is contained in every other
+			// identity: two anonymous legs are one
+			// principal, and an empty leg beside a
+			// credentialed one proves nothing either.
+			if j > 0 {
+				return contained(0, j)
 			}
+			emptyPrev = j
+			continue
+		}
+		if emptyPrev >= 0 {
+			return contained(emptyPrev, j)
+		}
+		candidates := make(map[int]bool)
+		rarest := pairs[0]
+		for _, p := range pairs {
+			for _, i := range repIndex[p] {
+				candidates[i] = true
+			}
+			if len(pairOwners[p]) < len(pairOwners[rarest]) {
+				rarest = p
+			}
+		}
+		for _, i := range pairOwners[rarest] {
+			candidates[i] = true
+		}
+		for i := range candidates {
+			if subsetOf(sets[i], set) || subsetOf(set, sets[i]) {
+				return contained(i, j)
+			}
+		}
+		repIndex[rarest] = append(repIndex[rarest], j)
+		for _, p := range pairs {
+			pairOwners[p] = append(pairOwners[p], j)
 		}
 	}
 	return nil
+}
+
+func subsetOf(a, b map[string]bool) bool {
+	if len(a) > len(b) {
+		return false
+	}
+	for p := range a {
+		if !b[p] {
+			return false
+		}
+	}
+	return true
 }
 
 // canonicalCredentialPairs renders an identity's auth
@@ -198,41 +256,294 @@ func checkDistinctCredentials(ids []models.Identity) error {
 // case-insensitive), header values whitespace-collapsed
 // with the auth scheme folded (schemes are
 // case-insensitive, tokens are not), cookie names
-// exact (cookie names are case-sensitive).
+// exact (cookie names are case-sensitive). A Cookie
+// header expands into its cookie pairs (Lane AI,
+// 2026-12-23): "session=X; theme=dark" in a header and
+// {session: X} in the cookies map are the same
+// material, and pair order/quoting must not disguise a
+// shared session. Pairs are deduplicated so material
+// spelled twice counts once for containment.
+//
+// Review 2026-12-23 spellings folded the same way:
+// a token under any token scheme (Bearer/Token/JWT)
+// or bare in Authorization is the same credential; a
+// cookie-map value pasted with a Set-Cookie attribute
+// tail ("X; Path=/"), quoted, percent-encoded, or
+// carrying bytes Go's cookie writer strips ('"', '\',
+// non-ASCII) is the same session value X once sent.
 func canonicalCredentialPairs(id models.Identity) []string {
+	seen := make(map[string]bool)
 	pairs := make([]string, 0, len(id.AuthHeaders)+len(id.Cookies))
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			pairs = append(pairs, p)
+		}
+	}
 	for name, value := range id.AuthHeaders {
 		lower := strings.ToLower(strings.TrimSpace(name))
-		v := strings.Join(strings.Fields(value), " ")
-		if lower == "authorization" || lower == "proxy-authorization" {
-			if scheme, rest, ok := strings.Cut(v, " "); ok {
-				v = strings.ToLower(scheme) + " " + rest
+		if lower == "cookie" || lower == "cookie2" {
+			if expanded := cookieHeaderPairs(value); len(expanded) > 0 {
+				for _, p := range expanded {
+					add(p)
+				}
+				continue
 			}
 		}
-		pairs = append(pairs, "h\x00"+lower+"\x00"+v)
+		v := strings.Join(strings.Fields(value), " ")
+		if lower == "authorization" || lower == "proxy-authorization" {
+			v = canonicalAuthValue(v)
+		} else if principalHeaderName(lower) {
+			v = canonicalTokenValue(v)
+		}
+		add("h\x00" + lower + "\x00" + v)
 	}
 	for name, value := range id.Cookies {
-		pairs = append(pairs, "c\x00"+strings.TrimSpace(name)+"\x00"+strings.TrimSpace(value))
+		add(cookiePair(strings.TrimSpace(name), value))
 	}
 	return pairs
 }
 
-// principalPair reports whether a canonical pair is a
-// principal-bearing header, returning its display name.
-func principalPair(p string) (string, bool) {
+// cookiePair renders one canonical cookie pair. The
+// name keeps its exact case for preference cookies;
+// principal cookie names fold case, because the
+// loader already refuses case-variant duplicates
+// inside one identity and a "Session" vs "session"
+// spelling across labels must not disguise one
+// session value (review 2026-12-23).
+func cookiePair(name, value string) string {
+	if principalCookieName(name) {
+		name = strings.ToLower(name)
+	}
+	return "c\x00" + name + "\x00" + canonicalCookieValue(value)
+}
+
+// canonicalAuthValue reduces an Authorization value
+// to the credential it carries: a token scheme
+// (Bearer/Token/JWT/API-Key) or a bare token is the
+// token alone, Basic is its base64 credential, a
+// scheme word alone carries nothing (""), and any
+// other shape (Digest parameters) keeps the whole
+// whitespace-collapsed value with the scheme folded.
+func canonicalAuthValue(v string) string {
+	fields := strings.Fields(v)
+	if len(fields) == 0 {
+		return ""
+	}
+	scheme := strings.ToLower(fields[0])
+	switch scheme {
+	case "bearer", "token", "jwt", "apikey", "api-key", "basic":
+		if len(fields) == 1 {
+			return ""
+		}
+		return trimTokenPadding(strings.Trim(fields[1], "\"'"))
+	}
+	if len(fields) == 1 {
+		return trimTokenPadding(strings.Trim(fields[0], "\"'"))
+	}
+	return scheme + " " + strings.Join(fields[1:], " ")
+}
+
+// canonicalTokenValue does the same reduction for a
+// token header, whose value may or may not carry a
+// Bearer-style scheme prefix.
+func canonicalTokenValue(v string) string {
+	fields := strings.Fields(v)
+	if len(fields) >= 2 {
+		switch strings.ToLower(fields[0]) {
+		case "bearer", "token", "jwt":
+			return trimTokenPadding(strings.Trim(fields[1], "\"'"))
+		}
+	}
+	return trimTokenPadding(strings.Trim(v, "\"'"))
+}
+
+// trimTokenPadding drops base64 padding: a JWT or
+// Basic credential with and without its trailing '='
+// padding is the same credential.
+func trimTokenPadding(v string) string {
+	return strings.TrimRight(v, "=")
+}
+
+// canonicalCookieValue renders a cookie value as the
+// session value it sends: a recognised Set-Cookie
+// attribute tail is dropped, quoting is removed, one
+// percent-decoding pass is applied, and bytes Go's
+// cookie writer strips ('"', '\', ';', control and
+// non-ASCII bytes) are removed — so spellings that
+// ride as the same value compare equal.
+func canonicalCookieValue(value string) string {
+	v := strings.TrimSpace(value)
+	if head, tail, ok := strings.Cut(v, ";"); ok && cookieAttrTail(tail) {
+		v = strings.TrimSpace(head)
+	}
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	}
+	if decoded, err := url.PathUnescape(v); err == nil {
+		v = decoded
+	}
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == ';' {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return trimTokenPadding(strings.TrimSpace(b.String()))
+}
+
+// cookieAttrTail reports whether every ';'-separated
+// part of tail is a recognised cookie attribute.
+func cookieAttrTail(tail string) bool {
+	for _, part := range strings.Split(tail, ";") {
+		attr := strings.ToLower(strings.TrimSpace(part))
+		if attr == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(attr, "=")
+		switch strings.TrimSpace(name) {
+		case "path", "domain", "expires", "max-age",
+			"samesite", "secure", "httponly", "partitioned":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// cookieHeaderPairs expands a Cookie header value into
+// canonical cookie pairs, unquoting values. A part
+// without '=' is not a cookie pair and is skipped; if
+// nothing parses the caller falls back to treating the
+// whole header as one principal pair. A '$'-prefixed
+// name (RFC 2109 spelling) is the same cookie.
+func cookieHeaderPairs(value string) []string {
+	var pairs []string
+	for _, part := range strings.Split(value, ";") {
+		name, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+		name = strings.TrimPrefix(strings.TrimSpace(name), "$")
+		if !ok || name == "" {
+			continue
+		}
+		pairs = append(pairs, cookiePair(name, val))
+	}
+	return pairs
+}
+
+// principalPair reports whether a canonical pair is
+// principal-bearing — material that by itself says
+// which account this is — returning its display name
+// and the credential value that identifies the
+// principal. Sharing that value across two labels is
+// one principal even when the carrier differs (Lane
+// AI: same session cookie, different preference
+// cookie; review 2026-12-23: same token as a header
+// on one label and a cookie on the other). Session-
+// named cookies and token headers count; a shared app
+// API key or preference cookie does not.
+func principalPair(p string) (string, string, bool) {
 	parts := strings.SplitN(p, "\x00", 3)
-	if len(parts) != 3 || parts[0] != "h" {
-		return "", false
+	if len(parts) != 3 {
+		return "", "", false
 	}
-	switch parts[1] {
-	case "authorization":
-		return "Authorization", true
-	case "proxy-authorization":
-		return "Proxy-Authorization", true
-	case "cookie":
-		return "Cookie", true
+	switch parts[0] {
+	case "h":
+		if principalHeaderName(parts[1]) {
+			name := safeLabel(parts[1])
+			switch parts[1] {
+			case "authorization":
+				name = "Authorization"
+			case "proxy-authorization":
+				name = "Proxy-Authorization"
+			case "cookie", "cookie2":
+				name = "Cookie"
+			}
+			return name, parts[2], true
+		}
+	case "c":
+		if principalCookieName(parts[1]) {
+			return "session cookie '" + safeLabel(parts[1]) + "'", parts[2], true
+		}
 	}
-	return "", false
+	return "", "", false
+}
+
+// principalHeaderName reports whether a header name
+// (already lower-cased) carries a principal
+// credential. Underscore spellings fold to hyphens
+// (proxies and CGI stacks rewrite them), and any
+// *-token header counts except CSRF tokens, which
+// are per-form material, not identity. An API-key
+// header deliberately does not count: one app key
+// shared by two sessions stays allowed.
+func principalHeaderName(lower string) bool {
+	name := strings.ReplaceAll(lower, "_", "-")
+	if strings.Contains(name, "csrf") || strings.Contains(name, "xsrf") {
+		return false
+	}
+	switch name {
+	case "authorization", "proxy-authorization",
+		"cookie", "cookie2", "token", "auth", "jwt",
+		"bearer", "x-auth", "x-jwt", "x-session",
+		"x-session-id", "session", "session-id":
+		return true
+	}
+	return strings.HasSuffix(name, "-token") ||
+		strings.HasSuffix(name, "-session") ||
+		strings.HasSuffix(name, "-auth")
+}
+
+// principalCookieName reports whether a cookie name is
+// a session/principal cookie rather than a preference.
+// Name matching folds case for detection only; the
+// canonical pair keeps the exact name for preference
+// cookies. CSRF cookies are excluded: they guard
+// forms, they do not name the account, and a shared
+// CSRF cookie beside distinct sessions is legitimate.
+func principalCookieName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.TrimPrefix(lower, "__host-")
+	lower = strings.TrimPrefix(lower, "__secure-")
+	if strings.Contains(lower, "csrf") || strings.Contains(lower, "xsrf") {
+		return false
+	}
+	// Metadata about a credential is not the
+	// credential: token_type=Bearer or an auth hint
+	// shared beside distinct sessions is legitimate.
+	for _, meta := range []string{
+		"type", "hint", "expiry", "expires", "scope",
+		"issuer", "audience", "algorithm",
+	} {
+		if strings.Contains(lower, meta) {
+			return false
+		}
+	}
+	if strings.Contains(lower, "session") ||
+		strings.Contains(lower, "token") ||
+		strings.Contains(lower, "jwt") ||
+		strings.Contains(lower, "remember") ||
+		strings.Contains(lower, "logged-in") ||
+		strings.Contains(lower, "logged_in") ||
+		strings.Contains(lower, "loggedin") {
+		return true
+	}
+	if strings.HasPrefix(lower, "auth") ||
+		strings.HasSuffix(lower, "auth") ||
+		strings.Contains(lower, "_auth") ||
+		strings.Contains(lower, "-auth") ||
+		strings.Contains(lower, ".auth") {
+		return true
+	}
+	switch lower {
+	case "sid", "sess", "phpsessid", "jsessionid",
+		"connect.sid", "login", "sso", "saml", "oidc":
+		return true
+	}
+	return strings.HasSuffix(lower, ".sid") ||
+		strings.HasSuffix(lower, "_sid") ||
+		strings.HasSuffix(lower, "-sid")
 }
 
 func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identity, error) {
@@ -260,19 +571,22 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
 			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) ||
 			(r != ' ' && unicode.Is(unicode.Zs, r)) ||
-			(r >= '\uff01' && r <= '\uff5e') {
+			(r >= '\uff01' && r <= '\uff5e') ||
+			// Mathematical alphanumeric and enclosed
+			// alphanumerics render as plain letters
+			// (review 2026-12-23: a bold-math spelling
+			// of another label printed as that label).
+			(r >= '\U0001d400' && r <= '\U0001d7ff') ||
+			(r >= '\u2460' && r <= '\u24ff') {
 			return models.Identity{}, configError(
 				"%s label contains control, format or visually ambiguous characters; refusing a label that would look different in reports than it acts.", where)
 		}
 	}
-	// Whitespace runs collapse for duplicate detection:
-	// "alice bob" and "alice  bob" are one label in a
-	// report, so they cannot be two identities.
-	labelKey := strings.ToLower(strings.Join(strings.Fields(label), " "))
-	if seenLabels[labelKey] {
+	seenKey := labelKey(label)
+	if seenLabels[seenKey] {
 		return models.Identity{}, configError("Duplicate identity label '%s' in %s.", label, where)
 	}
-	seenLabels[labelKey] = true
+	seenLabels[seenKey] = true
 
 	role, err := parseRole(m, where, label)
 	if err != nil {
@@ -286,16 +600,50 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 	if err != nil {
 		return models.Identity{}, err
 	}
-	if len(authHeaders) == 0 && len(cookies) == 0 {
+	id := models.Identity{Label: label, Role: role, AuthHeaders: authHeaders, Cookies: cookies}
+	if !hasUsableCredential(id) {
+		// Material that carries no credential — an
+		// Authorization scheme word alone, an empty
+		// session cookie — is anonymous traffic
+		// wearing a label (review 2026-12-23).
 		return models.Identity{}, configError(
 			"Identity '%s' has no auth material: set non-empty 'auth_headers' and/or 'cookies'.",
+			label,
+		)
+	}
+	if emptyPrincipal(id) {
+		return models.Identity{}, configError(
+			"Identity '%s' carries an empty credential value (a scheme word or empty session cookie); refusing material that would ride as anonymous.",
 			label,
 		)
 	}
 	if err := checkTypoFields(m, where); err != nil {
 		return models.Identity{}, err
 	}
-	return models.Identity{Label: label, Role: role, AuthHeaders: authHeaders, Cookies: cookies}, nil
+	return id, nil
+}
+
+// emptyPrincipal reports whether a principal-bearing
+// pair carries no credential value.
+func emptyPrincipal(id models.Identity) bool {
+	for _, p := range canonicalCredentialPairs(id) {
+		if _, value, ok := principalPair(p); ok && value == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUsableCredential reports whether any canonical
+// pair carries a non-empty value.
+func hasUsableCredential(id models.Identity) bool {
+	for _, p := range canonicalCredentialPairs(id) {
+		parts := strings.SplitN(p, "\x00", 3)
+		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // parseRole reads the optional role tag. Absent returns
@@ -359,10 +707,31 @@ func CheckFunctionRoles(admin, low models.Identity) error {
 			"low-privilege identity '%s' has an unknown declared role; refusing before traffic (fix the role tag or pick a non-admin identity)",
 			safeLabel(low.Label))
 	}
-	if a, l := strings.TrimSpace(admin.Label), strings.TrimSpace(low.Label); a != "" && strings.EqualFold(a, l) {
+	if a, l := labelKey(admin.Label), labelKey(low.Label); a == "" || l == "" || a == l {
 		return configError(
 			"admin and low-privilege identities are the same identity '%s'; a function-level check of an account against itself proves nothing, refusing before traffic",
 			safeLabel(admin.Label))
+	}
+	// A material-less side is an anonymous leg, not
+	// the provisioned account its label claims
+	// (review 2026-12-23: two empty hand-built
+	// identities passed every check above).
+	for _, side := range []struct {
+		role string
+		id   models.Identity
+	}{{"admin", admin}, {"low-privilege", low}} {
+		if !hasUsableCredential(side.id) || emptyPrincipal(side.id) {
+			return configError(
+				"%s identity '%s' carries no usable credential; refusing before traffic (provision a real account for this side)",
+				side.role, safeLabel(side.id.Label))
+		}
+	}
+	// Same principal under different labels proves
+	// nothing either (Lane AI): hand-built identities
+	// bypass the loader's distinct-credentials check,
+	// so run it here on the pair.
+	if err := checkDistinctCredentials([]models.Identity{admin, low}); err != nil {
+		return err
 	}
 	if adminRole != "" && adminRole != models.RoleAdmin {
 		return configError(
@@ -375,6 +744,97 @@ func CheckFunctionRoles(admin, low models.Identity) error {
 			safeLabel(low.Label))
 	}
 	return nil
+}
+
+// labelKey is the duplicate-detection form of a label:
+// case folded, whitespace runs collapsed ("alice bob"
+// and "alice  bob" are one label in a report), and
+// Cyrillic/Greek homoglyphs folded to the Latin letters
+// they render as (Lane AI: "\u0430lice" with a Cyrillic
+// а printed as "alice" while comparing unequal).
+// Genuinely distinct unicode labels stay distinct.
+func labelKey(label string) string {
+	folded := strings.Map(func(r rune) rune {
+		if latin, ok := homoglyphFold[r]; ok {
+			return latin
+		}
+		return foldLabelRune(r)
+	}, strings.ToLower(label))
+	return strings.Join(strings.Fields(folded), " ")
+}
+
+// foldLabelRune folds styled-letter spellings that
+// render as plain ASCII letters (review 2026-12-23):
+// fullwidth, mathematical alphanumeric blocks,
+// enclosed alphanumerics, and small-cap / letterlike
+// forms. The loader refuses the styled blocks in a
+// file label; this fold keeps hand-built labels
+// honest in CheckFunctionRoles too.
+func foldLabelRune(r rune) rune {
+	switch {
+	case r >= '\uff01' && r <= '\uff5e': // fullwidth
+		return unicode.ToLower(r - 0xfee0)
+	case r >= '\u24b6' && r <= '\u24cf': // circled A-Z
+		return 'a' + (r - '\u24b6')
+	case r >= '\u24d0' && r <= '\u24e9': // circled a-z
+		return 'a' + (r - '\u24d0')
+	case r >= '\u249c' && r <= '\u24b5': // parenthesised a-z
+		return 'a' + (r - '\u249c')
+	case r >= '\U0001d400' && r <= '\U0001d6a5':
+		// Thirteen mathematical letter blocks of 52
+		// (A-Z then a-z); holes in the script blocks
+		// are unassigned code points, never letters.
+		off := (r - '\U0001d400') % 52
+		if off < 26 {
+			return 'a' + off
+		}
+		return 'a' + (off - 26)
+	case r >= '\U0001d7ce' && r <= '\U0001d7ff':
+		// Mathematical digit blocks of ten.
+		return '0' + (r-'\U0001d7ce')%10
+	}
+	if latin, ok := smallCapFold[r]; ok {
+		return latin
+	}
+	return r
+}
+
+var smallCapFold = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c',
+	'\u1d05': 'd', '\u1d07': 'e', '\ua730': 'f',
+	'\u0262': 'g', '\u029c': 'h', '\u026a': 'i',
+	'\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o',
+	'\u1d18': 'p', '\u0280': 'r', '\ua731': 's',
+	'\u1d1b': 't', '\u1d1c': 'u', '\u1d20': 'v',
+	'\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u017f': 's', // long s
+	'\u0131': 'i', // dotless i
+	'\u2113': 'l', // script small l
+	'\u212e': 'e', // estimated symbol
+	'\u2102': 'c', '\u210d': 'h', '\u2115': 'n',
+	'\u2119': 'p', '\u211a': 'q', '\u211d': 'r',
+	'\u2124': 'z', '\u212a': 'k', '\u212b': 'a',
+	'\u2126': 'o', // ohm sign
+}
+
+// homoglyphFold maps lookalike Cyrillic and Greek
+// letters to the Latin letter they render as.
+var homoglyphFold = map[rune]rune{
+	// Cyrillic.
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'ԁ': 'd', 'к': 'k', 'м': 'm', 'н': 'h',
+	'т': 't', 'в': 'b', 'А': 'a', 'В': 'b', 'Е': 'e',
+	'К': 'k', 'М': 'm', 'Н': 'h', 'О': 'o', 'Р': 'p',
+	'С': 'c', 'Т': 't', 'Х': 'x', 'І': 'i', 'Ј': 'j',
+	'Ѕ': 's',
+	// Greek.
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+	'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
+	'ω': 'w', 'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h',
+	'Ι': 'i', 'Κ': 'k', 'Μ': 'm', 'Ν': 'n', 'Ο': 'o',
+	'Ρ': 'p', 'Τ': 't', 'Χ': 'x', 'Ζ': 'z',
 }
 
 // safeLabel folds control/format characters to spaces
@@ -422,7 +882,7 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 		if !ok || strings.TrimSpace(vs) == "" {
 			return nil, configError("%s['%s'] must be a non-empty string.", where, ks)
 		}
-		if strings.ContainsAny(vs, "\r\n\x00") {
+		if credentialValueSmuggles(vs, headers) {
 			return nil, configError(
 				"%s['%s'] contains characters that would smuggle extra %s; refusing.",
 				where, ks, map[bool]string{true: "headers", false: "cookies"}[headers])
@@ -430,6 +890,54 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 		result[ks] = vs
 	}
 	return result, nil
+}
+
+// credentialValueSmuggles reports whether a credential
+// value carries characters that change what actually
+// rides versus what was configured (Lane AI,
+// 2026-12-23): control or format characters anywhere
+// (an escape in a header value, a bidi override in a
+// cookie), and in a cookie value a ';' that starts
+// another cookie pair — Go's cookie writer strips the
+// separator, so "fake; admin=1" would send different
+// material than configured. A ';' tail of recognised
+// cookie attributes ("value; Path=/") is the pasted
+// Set-Cookie shape operators already use and stays
+// allowed.
+func credentialValueSmuggles(vs string, headers bool) bool {
+	for _, r := range vs {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+		// Non-ASCII bytes are stripped by Go's cookie
+		// writer and ride as obs-text in a header:
+		// either way the sent credential is not the
+		// configured one (review 2026-12-23).
+		if r > 0x7e {
+			return true
+		}
+	}
+	if !headers && strings.ContainsAny(vs, "\"\\") {
+		// '"' and '\' are stripped by Go's cookie
+		// writer, so the sent value differs from the
+		// configured one.
+		return true
+	}
+	if headers || !strings.Contains(vs, ";") {
+		return false
+	}
+	parts := strings.Split(vs, ";")
+	for _, tail := range parts[1:] {
+		attr := strings.ToLower(strings.TrimSpace(tail))
+		name, _, _ := strings.Cut(attr, "=")
+		switch strings.TrimSpace(name) {
+		case "path", "domain", "expires", "max-age",
+			"samesite", "secure", "httponly", "partitioned":
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // Bounds for nodeToAny (fuzz wave 2026-12-16): a real
@@ -560,27 +1068,51 @@ func checkTypoFields(m map[any]any, where string) error {
 		if !ok {
 			continue
 		}
-		lower := strings.ToLower(ks)
+		if ks == "<<" {
+			// A YAML merge key is not expanded by the
+			// loader: material merged in from an anchor
+			// would be silently ignored while the
+			// identity rides on its remaining fields
+			// (review 2026-12-23).
+			return configError(
+				"%s contains a YAML merge key '<<', which the loader does not expand; refusing to silently ignore merged fields — spell the fields out.",
+				where)
+		}
+		normalised := normaliseFieldName(ks)
 		for _, k := range known {
 			if ks == k {
 				goto next
 			}
-			if lower == k {
-				// A case variant ('Role:') is not read
-				// by the loader, so treating it as known
-				// would silently drop the declaration —
-				// for role that fails open. Refuse it
-				// and name the exact field instead.
+			if normalised == normaliseFieldName(k) {
+				// A case/separator variant ('Role:',
+				// 'authHeaders:') is not read by the
+				// loader, so treating it as known would
+				// silently drop the declaration — for
+				// role that fails open. Refuse it and
+				// name the exact field instead.
 				return configError(
 					"%s contains field %q; field names are case-sensitive — use '%s'.",
 					where, ks, k)
 			}
 		}
+		if unreadAuthField(normalised) {
+			// Auth material parked in a plausible but
+			// unread field (Lane AI): the identity
+			// would ride on its remaining material
+			// while the operator believes this field
+			// is in force. Genuinely unknown fields
+			// (team:, notes:) stay ignored; these
+			// names only ever mean credentials. The
+			// value is never echoed.
+			return configError(
+				"%s contains field %q, which the loader does not read; refusing to silently ignore credential material — use 'auth_headers' or 'cookies'.",
+				where, ks)
+		}
 		for _, k := range known {
-			if editDistance(lower, k) <= 1 ||
-				editDistance(strings.ReplaceAll(lower, "-", "_"), k) <= 1 ||
-				strings.TrimSuffix(lower, "s") == k ||
-				lower == k+"s" {
+			nk := normaliseFieldName(k)
+			if editDistance(normalised, nk) <= 1 ||
+				strings.TrimSuffix(normalised, "s") == nk ||
+				normalised == nk+"s" {
 				// %q, not '%s': a field name carrying
 				// terminal escapes must come back
 				// escaped, never raw.
@@ -592,6 +1124,62 @@ func checkTypoFields(m map[any]any, where string) error {
 	next:
 	}
 	return nil
+}
+
+// normaliseFieldName folds a field name for typo and
+// unread-field matching: case, and the separator
+// spellings operators mix up (auth_headers /
+// authHeaders / auth-headers / auth headers).
+func normaliseFieldName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if r == '-' || r == '_' || r == ' ' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// unreadAuthField reports whether a normalised field
+// name plainly means credential material the loader
+// does not read, in singular, plural, separator or
+// compound spelling (review 2026-12-23: 'tokens:',
+// 'api-key:' and 'session_cookie:' slipped past the
+// exact-name list).
+func unreadAuthField(normalised string) bool {
+	if unreadAuthFields[normalised] ||
+		unreadAuthFields[strings.TrimSuffix(normalised, "s")] {
+		return true
+	}
+	for _, word := range []string{
+		"token", "password", "passwd", "secret",
+		"credential", "authorization", "apikey",
+		"sessionid", "sessioncookie", "cookieheader",
+		"privatekey",
+	} {
+		if strings.Contains(normalised, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// unreadAuthFields are normalised entry field names
+// that plainly mean credential material but are not
+// fields the loader reads.
+var unreadAuthFields = map[string]bool{
+	"header": true, "headers": true, "auth": true,
+	"credentials": true, "credential": true,
+	"token": true, "bearer": true, "session": true,
+	"password": true, "passwd": true, "apikey": true,
+	"authorization": true, "cookie": true,
+	"authtoken": true, "accesstoken": true,
+	"secret": true, "jwt": true, "basicauth": true,
+	"proxyauthorization": true, "login": true,
+	"authheader": true, "cookieheader": true,
+	"sessioncookie": true, "bearertoken": true,
+	"xapikey": true,
 }
 
 func editDistance(a, b string) int {

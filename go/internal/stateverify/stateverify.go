@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -212,6 +213,30 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if !pre.Exists || !pre.MarkerPresent {
 		return Result{}, fmt.Errorf("%w: owner pre-state status %d markerPresent=%v", ErrNotCanaryObject, pre.Status, pre.MarkerPresent)
 	}
+	if (pre.PublicWrite() || pre.SharedWriteWith(in.As.Label)) && !pre.DeniedFor(in.As.Label) {
+		// Shared-by-design: the canary object declares
+		// itself public-write or shared-write with B, so
+		// B's write would be legitimate access — and
+		// sending it could destroy a legitimately shared
+		// object to manufacture a verdict (lane A). An
+		// explicitly public-READ object is not gated:
+		// deleting it is still BOLA (lanes AX/BH).
+		rule, what := oracle.RuleSharedBaseline, "shared with "+in.As.Label
+		if pre.PublicWrite() {
+			rule, what = oracle.RulePublicAccess, "public"
+		}
+		return Result{
+			Decision: oracle.Decision{
+				Verdict: oracle.Inconclusive, Rule: rule,
+				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				MarkerHash: pre.MarkerHash, Class: writeClass(method),
+				Reason: "canary object declares itself " + what + " in the owner pre-state; a cross-identity write proves no BOLA, no write sent",
+			},
+			Pre: pre, Post: pre, PreRead: preRead, PostRead: preRead,
+			CleanupVerified: true,
+			CleanupDetail:   "no write sent; object untouched",
+		}, nil
+	}
 	if reason := preStateShapeRefusal(pre, in.Read.URL); reason != "" {
 		// The marker is present only inside a shape that
 		// does not prove a live canary object (soft-error
@@ -337,7 +362,8 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// (Reviewer pass, 2026-12-20: 429/401 delete lab
 	// modes exposed the over-claim.)
 	if decision.Verdict == oracle.NotConfirmed {
-		if ws := writeRes.Exchange.Status; ws == 401 || ws == 408 || ws == 429 ||
+		if ws := writeRes.Exchange.Status; ws == 401 || ws == 407 ||
+			ws == 408 || ws == 421 || ws == 425 || ws == 429 ||
 			(ws >= 300 && ws < 400) || ws >= 500 {
 			decision.Verdict = oracle.Inconclusive
 			decision.Rule = oracle.RuleStateAmbiguous
@@ -478,7 +504,14 @@ func sameSnapshot(a, b oracle.Snapshot) bool {
 		a.ObjectNull == b.ObjectNull && a.BodyEmpty == b.BodyEmpty &&
 		a.GraphQLError == b.GraphQLError && a.ObjectID == b.ObjectID &&
 		a.JSONBody == b.JSONBody && a.AmbiguousNull == b.AmbiguousNull &&
-		a.SoftError == b.SoftError
+		a.SoftError == b.SoftError &&
+		a.PublicAccess == b.PublicAccess &&
+		a.PublicWriteAccess == b.PublicWriteAccess &&
+		a.AuthChallenge == b.AuthChallenge &&
+		slices.Equal(a.SharedWithHashes, b.SharedWithHashes) &&
+		slices.Equal(a.SharedWriteWithHashes, b.SharedWriteWithHashes) &&
+		slices.Equal(a.DeniedWithHashes, b.DeniedWithHashes) &&
+		a.SharingKnown == b.SharingKnown
 }
 
 // preStateShapeRefusal returns why a marker-bearing
@@ -500,6 +533,8 @@ func preStateShapeRefusal(pre oracle.Snapshot, readURL string) string {
 		return "canary pre-state is a soft-error envelope echoing the marker, not the canary object"
 	case pre.GraphQLError:
 		return "canary pre-state carries GraphQL errors; a partial/error baseline cannot prove the write target"
+	case pre.AuthChallenge:
+		return "canary pre-state carried an authentication challenge; a challenged read is not a canary baseline"
 	}
 	if u, err := url.Parse(readURL); err == nil && pre.ObjectID != "" {
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")

@@ -67,6 +67,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -299,21 +301,59 @@ func hasInitialismSuffix(key, suffix string) bool {
 // Family.ObjectID (2026-12-23 review, xloc rule).
 // Matching is by name part or glued suffix, so author,
 // tokenizer and secretary stay collectable.
+// sensitiveNameCache memoises the pure isSensitiveName
+// (field/query names repeat across exchanges; the map
+// literal alone allocated 67MB per 10k Collect in the
+// 2026-12-23 stress profile). Bounded like models'
+// foldCache. Only safe keys are stored verbatim
+// (2026-12-23 adversarial review): a collection segment
+// or query key can itself be a token/email/ID value, and
+// retaining it verbatim as a process-lifetime map key
+// would keep the credential this check exists to exclude,
+// while distinct values filled the cap ahead of
+// repeatable name vocabulary. Unsafe keys memoise under
+// a hash key instead (models.MemoHashStore).
+var sensitiveNameCache sync.Map // string -> bool
+var sensitiveNameCacheSize atomic.Int64
+var sensitiveNameHashCache sync.Map // [16]byte -> bool
+var sensitiveNameHashCacheSize atomic.Int64
+
+const sensitiveNameCacheCap = 50000
+
 func isSensitiveName(name string) bool {
+	if v, ok := sensitiveNameCache.Load(name); ok {
+		return v.(bool)
+	}
+	if v, ok := models.MemoHashLoad(&sensitiveNameHashCache, name); ok {
+		return v.(bool)
+	}
+	out := isSensitiveNameUncached(name)
+	if models.MemoKeySafe(name) {
+		models.MemoStore(&sensitiveNameCache, &sensitiveNameCacheSize,
+			sensitiveNameCacheCap, name, out)
+	} else {
+		models.MemoHashStore(&sensitiveNameHashCache, &sensitiveNameHashCacheSize,
+			sensitiveNameCacheCap, name, out)
+	}
+	return out
+}
+
+var sensitiveNameParts = map[string]bool{
+	"token": true, "session": true, "csrf": true,
+	"auth": true, "password": true, "passwd": true,
+	"pwd": true, "secret": true, "credential": true,
+	"credentials": true, "otp": true, "totp": true,
+	"passcode": true, "cookie": true, "nonce": true,
+	"bearer": true, "jwt": true, "sid": true,
+	"apikey": true,
+}
+
+func isSensitiveNameUncached(name string) bool {
 	name = stripFormat(strings.TrimSpace(name))
 	// Bracket/dotted carriers judge by their parts.
 	parts := segmentTokens(name)
-	sensitive := map[string]bool{
-		"token": true, "session": true, "csrf": true,
-		"auth": true, "password": true, "passwd": true,
-		"pwd": true, "secret": true, "credential": true,
-		"credentials": true, "otp": true, "totp": true,
-		"passcode": true, "cookie": true, "nonce": true,
-		"bearer": true, "jwt": true, "sid": true,
-		"apikey": true,
-	}
 	for i, part := range parts {
-		if sensitive[part] || sensitive[singularise(part)] {
+		if sensitiveNameParts[part] || sensitiveNameParts[singularise(part)] {
 			return true
 		}
 		if part == "key" && i > 0 {
@@ -365,7 +405,7 @@ func isBareIDKey(key string) bool {
 // wave5A precedent).
 func parseURLLoose(rawURL string) (*url.URL, error) {
 	rawURL = strings.Trim(rawURL, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
-	rawURL = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(rawURL)
+	rawURL = perfReplacer1.Replace(rawURL)
 	if i := strings.Index(rawURL, ":"); i > 0 && isSchemeSpelling(rawURL[:i]) ||
 		strings.HasPrefix(rawURL, "//") || strings.HasPrefix(rawURL, "\\\\") {
 		head, tail := rawURL, ""
@@ -1480,3 +1520,9 @@ func displayObjectID(id string) string {
 	}
 	return id
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("\t", "", "\r", "", "\n", "")

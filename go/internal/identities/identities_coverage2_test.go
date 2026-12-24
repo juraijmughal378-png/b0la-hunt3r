@@ -31,14 +31,15 @@ func TestNodeToAnyEmptyDocument(t *testing.T) {
 
 func TestNodeToAnyAlias(t *testing.T) {
 	// YAML anchors/aliases resolve through the alias.
-	// (Bob carries an extra cookie so his whole auth
-	// material is not contained in Alice's — that shape
-	// is refused as same-credential since 2026-12-19.)
+	// (The alias rides a preference cookie: sharing the
+	// session cookie itself is refused as one principal
+	// since Lane AI, 2026-12-23, however the rest of
+	// the material differs.)
 	// ParseIdentities takes parsed data, not bytes, so
 	// the document goes through nodeToAny first — the
 	// same path LoadIdentities uses.
 	var node yaml.Node
-	doc := "identities:\n  - label: alice\n    auth_headers:\n      Authorization: \"Bearer <redacted>\"\n    cookies:\n      session: &tok abc123\n  - label: bob\n    cookies:\n      session: *tok\n      theme: dark\n"
+	doc := "identities:\n  - label: alice\n    auth_headers:\n      Authorization: \"Bearer <redacted>\"\n    cookies:\n      session: sess-a\n      theme: &pref dark\n  - label: bob\n    cookies:\n      session: sess-b\n      theme: *pref\n"
 	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
 		t.Fatalf("yaml: %v", err)
 	}
@@ -53,7 +54,7 @@ func TestNodeToAnyAlias(t *testing.T) {
 	if len(v) != 2 {
 		t.Fatalf("identities = %d", len(v))
 	}
-	if v[1].Cookies["session"] != "abc123" {
+	if v[1].Cookies["theme"] != "dark" {
 		t.Fatalf("alias did not resolve: %+v", v[1].Cookies)
 	}
 }

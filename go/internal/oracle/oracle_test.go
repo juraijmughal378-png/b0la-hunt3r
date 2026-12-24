@@ -104,7 +104,7 @@ func TestJudgeStatusRules(t *testing.T) {
 		verdict Verdict
 	}{
 		{403, `{"error":"forbidden"}`, NotConfirmed},
-		{401, ``, NotConfirmed},
+		{401, ``, Inconclusive},
 		{404, `not found`, NotConfirmed},
 		{500, `boom`, Inconclusive},
 		{302, ``, Inconclusive},

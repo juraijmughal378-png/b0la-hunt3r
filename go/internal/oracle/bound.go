@@ -108,6 +108,11 @@ const (
 	RuleObjectBindingUnbound  = "object_binding_unbound"
 	RuleProofValueMismatch    = "proof_value_mismatch"
 	RuleProofValueUnbound     = "proof_value_unbound"
+	// Request binding (2026-12-24 lane X): method and/or
+	// request-body hash supplied on either run but
+	// missing/malformed on a run, or differing.
+	RuleRequestBindingMismatch = "request_binding_mismatch"
+	RuleRequestBindingUnbound  = "request_binding_unbound"
 )
 
 // maxBoundURLLen caps the object URL the binder will
@@ -140,6 +145,26 @@ type BoundRun struct {
 	ObjectURL      string
 	ProofValue     string
 	ProofValueHash string
+	// Method and RequestBodyHash bind the request shape
+	// (2026-12-24 lane X): a POST read carries its object
+	// in the body, and GET vs POST on one URL are
+	// different requests. Optional for legacy callers —
+	// but supplied on either run, both runs must supply
+	// and agree, or the pair downgrades. RequestBodyHash
+	// is RequestBodyHash(body): exact bytes, so a
+	// re-serialised JSON body downgrades (safe direction);
+	// the raw body never enters any output.
+	Method          string
+	RequestBodyHash string
+}
+
+// RequestBodyHash hashes a request body for binding:
+// plain SHA-256 hex of the exact bytes, empty body
+// included — an absent body and an empty body are
+// different requests, and "" means "not supplied".
+func RequestBodyHash(body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(sum[:])
 }
 
 // BoundOutcome is ConfirmTwiceBound's result. Binding
@@ -224,6 +249,48 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 			what, boundShortHash(firstBinding.Hash), boundShortHash(secondBinding.Hash)))
 	}
 
+	// Request binding: method/body supplied on either
+	// run must be supplied and identical on both. A
+	// swapped body object or a method change is a
+	// different request, not a reproduction.
+	methodSupplied := strings.TrimSpace(first.Method) != "" ||
+		strings.TrimSpace(second.Method) != ""
+	bodySupplied := strings.TrimSpace(first.RequestBodyHash) != "" ||
+		strings.TrimSpace(second.RequestBodyHash) != ""
+	boundMethod := ""
+	if methodSupplied {
+		var err error
+		var secondMethod string
+		boundMethod, err = normaliseFunctionMethod(first.Method)
+		if err != nil {
+			return downgrade(RuleRequestBindingUnbound,
+				"confirmed twice but the first run's HTTP method cannot be bound ("+err.Error()+"); not reportable")
+		}
+		secondMethod, err = normaliseFunctionMethod(second.Method)
+		if err != nil {
+			return downgrade(RuleRequestBindingUnbound,
+				"confirmed twice but the second run's HTTP method cannot be bound ("+err.Error()+"); not reportable")
+		}
+		if boundMethod != secondMethod {
+			return downgrade(RuleRequestBindingMismatch, fmt.Sprintf(
+				"confirmed twice but not on the same request (HTTP method differs: %s vs %s); not reportable",
+				boundMethod, secondMethod))
+		}
+	}
+	if bodySupplied {
+		firstBody := strings.ToLower(strings.TrimSpace(first.RequestBodyHash))
+		secondBody := strings.ToLower(strings.TrimSpace(second.RequestBodyHash))
+		if !isSHA256Hex(firstBody) || !isSHA256Hex(secondBody) {
+			return downgrade(RuleRequestBindingUnbound,
+				"confirmed twice but a request-body hash is missing or not a SHA-256 hex digest; not reportable")
+		}
+		if firstBody != secondBody {
+			return downgrade(RuleRequestBindingMismatch, fmt.Sprintf(
+				"confirmed twice but not on the same request (request body differs: body sha256 %s vs %s); not reportable",
+				boundShortHash(firstBody), boundShortHash(secondBody)))
+		}
+	}
+
 	firstProof, proofErr := resolveProofHash(first)
 	if proofErr != "" {
 		return downgrade(RuleProofValueUnbound,
@@ -268,6 +335,20 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 
 	combined.Reason += fmt.Sprintf(
 		"; object binding matched (binding sha256 %s)", boundShortHash(firstBinding.Hash))
+	if methodSupplied || bodySupplied {
+		combined.Reason += "; request binding matched ("
+		if methodSupplied {
+			combined.Reason += boundMethod
+		}
+		if methodSupplied && bodySupplied {
+			combined.Reason += ", "
+		}
+		if bodySupplied {
+			combined.Reason += "body sha256 " +
+				boundShortHash(strings.ToLower(strings.TrimSpace(first.RequestBodyHash)))
+		}
+		combined.Reason += ")"
+	}
 	if proofRequired {
 		combined.Reason += fmt.Sprintf(
 			", proof-value binding matched (proof sha256 %s)", boundShortHash(firstProof))

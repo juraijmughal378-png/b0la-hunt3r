@@ -497,12 +497,6 @@ func familyFromSegments(segments []string) (key, display string) {
 	return key, display
 }
 
-// pathTemplate renders the display family of a URL.
-func pathTemplate(rawURL string) string {
-	_, display := familyFromSegments(pathSegments(rawURL))
-	return display
-}
-
 // principalKeys name the caller/recipient side of a grant,
 // not the granted object. Their IDs are collected last, so
 // {"user_id": 7, "document_id": 123} attributes the grant
@@ -894,10 +888,6 @@ func detectKindInfo(info *exchangeInfo) string {
 	return ""
 }
 
-func detectKind(ex models.Exchange) string {
-	return detectKindInfo(buildInfo(ex))
-}
-
 // detectRevocationInfo returns the grant kind a request
 // revokes, or "" when it revokes none. A DELETE on any path
 // is a candidate revocation (its family is matched against
@@ -950,15 +940,6 @@ func isRevocationTraffic(info *exchangeInfo) bool {
 
 func detectRevocation(ex models.Exchange) (kind string, explicit bool) {
 	return detectRevocationInfo(buildInfo(ex))
-}
-
-// requestObjectIDs returns the IDs named in a request —
-// ID-shaped path segments first, then JSON request-body IDs
-// under id/*_id keys, principal-side IDs last. The response
-// body is never consulted: it names the new subscription
-// record, not the granted object.
-func requestObjectIDs(ex models.Exchange) []string {
-	return buildInfo(ex).reqIDs
 }
 
 // idString renders a JSON value as an ID candidate when it is a

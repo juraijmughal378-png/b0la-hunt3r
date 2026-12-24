@@ -134,7 +134,100 @@ type Snapshot struct {
 	// SoftError: 2xx error envelope ({"error":...},
 	// {"success":false}) with no object id. Marker
 	// absence inside a soft error is not alteration.
+	// Any refusal shape counts (lane A): a nested or
+	// status/code/message-spelled envelope, a login
+	// page/redirect, or a plain-text refusal beside the
+	// marker is still a refusal shell, and its hash
+	// differing from the pre-state proves no alteration.
 	SoftError bool
+	// PublicAccess: the marker-bearing object declares
+	// itself public (visibility public, is_public,
+	// shared with everyone). B writing it is legitimate
+	// access, not BOLA (see shared.go).
+	PublicAccess bool
+	// PublicWriteAccess: the public grant is
+	// write-capable or capability-unstated. An
+	// explicitly read-only public form (public_read,
+	// viewers:["everyone"]) sets PublicAccess alone;
+	// deleting such an object still confirms (lane AX
+	// 2026-12-24). Legacy snapshots with PublicAccess
+	// and no SharingKnown keep the old meaning.
+	PublicWriteAccess bool
+	// SharedWithHashes: SHA-256 of each normalised
+	// identity the marker-bearing object declares
+	// itself shared with. Names are hashed because a
+	// sharing list can carry emails and snapshots
+	// travel into evidence packs.
+	SharedWithHashes []string
+	// SharedWriteWithHashes: subset of SharedWithHashes
+	// whose grant is not explicitly read-only. A viewer
+	// share legitimises a read, not a delete.
+	SharedWriteWithHashes []string
+	// DeniedWithHashes: identities the object explicitly
+	// denies/blocks; a veto over public/shared grants.
+	DeniedWithHashes []string
+	// SharingKnown: SnapshotFrom parsed the sharing
+	// declaration, so an empty SharedWriteWithHashes
+	// beside a non-empty SharedWithHashes means
+	// read-only, not a legacy snapshot that predates
+	// capability tracking.
+	SharingKnown bool
+	// AuthChallenge: the read carried a
+	// WWW-Authenticate challenge whatever its status
+	// claimed — a systematic session refusal, not
+	// state proof in either direction.
+	AuthChallenge bool
+}
+
+// SharedWith reports whether the snapshot's object
+// declares itself shared with label.
+func (s Snapshot) SharedWith(label string) bool {
+	return hashListed(s.SharedWithHashes, label)
+}
+
+// SharedWriteWith reports whether the snapshot's object
+// declares a write-capable (or capability-unstated)
+// share with label. Legacy snapshots carrying only
+// SharedWithHashes keep their old meaning.
+func (s Snapshot) SharedWriteWith(label string) bool {
+	if hashListed(s.SharedWriteWithHashes, label) {
+		return true
+	}
+	return !s.SharingKnown && s.SharedWith(label)
+}
+
+// PublicWrite reports whether the snapshot's public
+// grant legitimises a write/delete: write-capable or
+// capability-unstated. An explicitly read-only public
+// form (PublicAccess alone, SharingKnown) does not.
+// Legacy snapshots with PublicAccess and no
+// SharingKnown keep the old meaning. Every write-path
+// consumer must use this, not PublicAccess directly,
+// or public-read objects are downgraded before the
+// oracle can judge them (lane BH 2026-12-24).
+func (s Snapshot) PublicWrite() bool {
+	return s.PublicWriteAccess ||
+		(!s.SharingKnown && s.PublicAccess)
+}
+
+// DeniedFor reports whether the snapshot's object
+// explicitly denies label (or everyone).
+func (s Snapshot) DeniedFor(label string) bool {
+	return hashListed(s.DeniedWithHashes, label) ||
+		hashListed(s.DeniedWithHashes, "*")
+}
+
+func hashListed(hashes []string, label string) bool {
+	if strings.TrimSpace(label) == "" {
+		return false
+	}
+	h := sharingNameHash(label)
+	for _, x := range hashes {
+		if x == h {
+			return true
+		}
+	}
+	return false
 }
 
 // SnapshotFrom builds a Snapshot from an owner read
@@ -169,8 +262,28 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 	s.ObjectID = objectID(body)
 	s.JSONBody = strings.TrimSpace(body) != "" && json.Valid([]byte(body))
 	s.AmbiguousNull = ambiguousNull(body)
-	s.SoftError = softErrorEnvelope(body)
+	// The explicit GraphQL not-found null is a delete
+	// proof, not a refusal shell, however error-shaped
+	// its errors[] looks.
+	s.SoftError = (softErrorEnvelope(body) || writeRefusalShape(body)) &&
+		!(s.ObjectNull && graphqlNotFoundOnly(body))
 	s.GraphQLError = graphqlError(body) && !(s.ObjectNull && graphqlNotFoundOnly(body))
+	s.AuthChallenge = writeAuthChallenge(res.Exchange.ResponseHeaders)
+	if s.MarkerPresent {
+		decl := sharingForNeedle(body, marker)
+		s.SharingKnown = true
+		s.PublicAccess = decl.Public
+		s.PublicWriteAccess = decl.PublicWrite
+		for _, name := range decl.Names {
+			s.SharedWithHashes = append(s.SharedWithHashes, sharingNameHash(name))
+		}
+		for _, name := range decl.WriteNames {
+			s.SharedWriteWithHashes = append(s.SharedWriteWithHashes, sharingNameHash(name))
+		}
+		for _, name := range decl.Denied {
+			s.DeniedWithHashes = append(s.DeniedWithHashes, sharingNameHash(name))
+		}
+	}
 	return s
 }
 
@@ -384,6 +497,26 @@ func JudgeWrite(in WriteInput) Decision {
 		return d
 	}
 	d.MarkerHash = in.Pre.MarkerHash
+	if in.Pre.AuthChallenge {
+		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
+		d.Reason = "owner pre-state carried an authentication challenge; a challenged read is not a canary baseline"
+		return d
+	}
+	// Shared-by-design: the canary object declares
+	// itself public or shared with B, so B's write is
+	// legitimate access however the state moves — and
+	// an unchanged state beside it is not proof of
+	// enforcement either (lane A; see shared.go).
+	if in.Pre.PublicWrite() && !in.Pre.DeniedFor(accessed) {
+		d.Verdict, d.Rule = Inconclusive, RulePublicAccess
+		d.Reason = "canary object declares itself public in the owner pre-state; a cross-identity write to a public object proves no BOLA"
+		return d
+	}
+	if in.Pre.SharedWriteWith(accessed) && !in.Pre.DeniedFor(accessed) {
+		d.Verdict, d.Rule = Inconclusive, RuleSharedBaseline
+		d.Reason = fmt.Sprintf("canary object declares itself shared with %s in the owner pre-state; a write by a sharee is legitimate access, not BOLA", accessed)
+		return d
+	}
 	if in.Write.TransportErr != "" {
 		d.Verdict, d.Rule = Inconclusive, RuleTransportError
 		d.Reason = "write replay received no response: " + in.Write.TransportErr
@@ -401,7 +534,7 @@ func JudgeWrite(in WriteInput) Decision {
 	// the login page (3xx) repeats identically on the
 	// second clean run, so ConfirmTwice cannot rescue
 	// it. Never confirm on these.
-	if in.Post.Status == 401 || in.Post.Status == 407 || in.Post.Status == 408 ||
+	if in.Post.AuthChallenge || in.Post.Status == 401 || in.Post.Status == 407 || in.Post.Status == 408 ||
 		in.Post.Status == 421 || in.Post.Status == 425 || in.Post.Status == 429 ||
 		(in.Post.Status >= 300 && in.Post.Status < 400) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
@@ -1045,16 +1178,121 @@ func graphqlNotFoundOnly(body string) bool {
 // object representation ("error":null, "deleted":false,
 // "status":"deleted") is not a refusal.
 func writeRefusedBody(body string) bool {
-	var v map[string]any
+	var v any
 	if err := json.Unmarshal([]byte(body), &v); err != nil {
+		return plainTextRefusalBody(body)
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		return writeRefusedMap(t, 0)
+	case []any:
+		// Batch/array envelope: one refusal element is
+		// a refusal shape ([{"error":"forbidden"}]).
+		for _, e := range t {
+			if em, ok := e.(map[string]any); ok && writeRefusedMap(em, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// refusalPhrases are the message spellings of a refusal
+// with no error/success/status field beside them:
+// {"message":"Forbidden"}, {"detail":"Access denied"}
+// (FastAPI), plain-text "Permission denied". A success
+// message ("deleted", "updated") matches none of them.
+var refusalPhrases = []string{
+	"forbidden", "permission denied", "access denied",
+	"unauthorized", "unauthenticated", "not allowed",
+	"not permitted", "login required", "log in required",
+	"sign in required", "authentication required",
+	"session expired", "token expired", "expired token",
+	"invalid token", "rate limit", "too many requests",
+	"service unavailable", "internal server error",
+	"validation failed", "validation error",
+	// Systematic spellings (review 2026-12-23): without
+	// these, {"message":"Please log in"} was no refusal
+	// at all — unchanged judged enforced, changed
+	// confirmed — because the systematic scan is gated
+	// on this list.
+	"please log in", "please login", "please sign in",
+	"please authenticate", "auth required",
+	"not logged in", "session timeout", "session timed out",
+	"jwt expired", "expired jwt", "credentials expired",
+	"token invalid", "missing authorization",
+	"authorization header", "captcha", "try again later",
+	"quota exceeded", "account locked", "account suspended",
+	"csrf token", "xsrf token", "mfa required",
+	"two factor", "two-factor", "password expired",
+	"bot detected", "verify you are human",
+	"request blocked", "temporarily unavailable",
+	"slow down",
+}
+
+func refusalPhrase(s string) bool {
+	norm := strings.NewReplacer("_", " ", "-", " ").
+		Replace(strings.ToLower(s))
+	for _, p := range refusalPhrases {
+		if strings.Contains(norm, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// plainTextRefusalBody: a short non-JSON refusal —
+// "Forbidden", "403 Forbidden", "Error: permission
+// denied", or an XML error document. The length cap
+// keeps an object representation that merely mentions
+// a refusal phrase in its content from matching: a
+// refusal shell is terse.
+func plainTextRefusalBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || len(trimmed) > 4096 {
 		return false
 	}
-	return writeRefusedMap(v, 0)
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "<") {
+		// XML/HTML error document; a login page is
+		// already counted by loginPageBody.
+		return (strings.Contains(low, "<error") ||
+			strings.Contains(low, "<fault")) && refusalPhrase(trimmed)
+	}
+	if len(trimmed) > 512 {
+		return false
+	}
+	return refusalPhrase(trimmed)
 }
 
 func writeRefusedMap(v map[string]any, depth int) bool {
-	if nonEmptyErrorValue(v["errors"]) || nonEmptyErrorValue(v["error"]) {
+	if nonEmptyErrorValue(v["errors"]) || nonEmptyErrorValue(v["error"]) ||
+		nonEmptyErrorValue(v["error_message"]) ||
+		nonEmptyErrorValue(v["errorMessage"]) ||
+		nonEmptyErrorValue(v["error_msg"]) {
 		return true
+	}
+	// Message-only refusal envelope. The content-key
+	// guard keeps an object representation carrying a
+	// message field ({"id":1,"body":...,"message":
+	// "Forbidden"} as content) from matching on the
+	// message alone; a bare {"message":"Forbidden"}
+	// has no object in it.
+	hasContent := false
+	for _, k := range []string{"id", "_id", "uuid", "body",
+		"title", "name", "data", "result", "object",
+		"item", "record"} {
+		if _, present := v[k]; present {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		for _, k := range []string{"message", "detail", "msg"} {
+			if s, ok := v[k].(string); ok && refusalPhrase(s) {
+				return true
+			}
+		}
 	}
 	for _, k := range []string{"success", "ok"} {
 		if falseyValue(v[k]) {
@@ -1126,7 +1364,8 @@ func writeRefusedMap(v map[string]any, depth int) bool {
 	if depth >= 3 {
 		return false
 	}
-	for _, w := range []string{"data", "result", "object", "item", "record"} {
+	for _, w := range []string{"data", "result", "object", "item", "record",
+		"payload", "response", "envelope", "meta", "details"} {
 		if inner, ok := v[w].(map[string]any); ok && writeRefusedMap(inner, depth+1) {
 			return true
 		}
@@ -1182,7 +1421,13 @@ func normalizeCode(s string) string {
 // (Write omitted by older callers) and is excluded.
 func systematicRefusalStatus(status int) bool {
 	switch status {
-	case 401, 407, 408, 421, 425, 429:
+	case 401, 407, 408, 411, 413, 414, 415, 416,
+		417, 421, 425, 429, 431:
+		// 411/413/414/415/416/417/431 request shape:
+		// the replay's shape
+		// or account state was refused, authorization
+		// was never judged (review 2026-12-23: unchanged
+		// beside 413 judged enforced).
 		return true
 	}
 	return (status >= 300 && status < 400) || status >= 500 ||
@@ -1264,7 +1509,8 @@ func loginRedirectMap(v map[string]any, depth int) bool {
 	if depth >= 3 {
 		return false
 	}
-	for _, w := range []string{"data", "result", "object", "item", "record"} {
+	for _, w := range []string{"data", "result", "object", "item", "record",
+		"payload", "response", "envelope"} {
 		if inner, ok := v[w].(map[string]any); ok && loginRedirectMap(inner, depth+1) {
 			return true
 		}
@@ -1285,7 +1531,35 @@ func systematicWriteRefusalBody(body string) bool {
 	if loginPageBody(body) || loginRedirectBody(body) {
 		return true
 	}
-	if !writeRefusedBody(body) || len(body) > maxDecodeBytes {
+	if len(body) > maxDecodeBytes {
+		return false
+	}
+	if !writeRefusedBody(body) {
+		// Plain-text systematic shell with no refusal
+		// phrase the envelope scan knows ("slow down",
+		// "temporarily unavailable"): still
+		// session/throttling, never an authz decision.
+		// Terse bodies only, as in plainTextRefusalBody.
+		// A bare "please sign in" is deliberately not
+		// enough: without a login form/challenge it is
+		// also the defended-login-page shape.
+		trimmed := strings.TrimSpace(body)
+		if trimmed == "" || len(trimmed) > 512 ||
+			strings.HasPrefix(trimmed, "{") ||
+			strings.HasPrefix(trimmed, "[") {
+			return false
+		}
+		norm := strings.NewReplacer("_", " ", "-", " ").
+			Replace(strings.ToLower(trimmed))
+		for _, phrase := range []string{
+			"slow down", "temporarily unavailable",
+			"bad gateway", "gateway timeout", "maintenance",
+			"proxy authentication", "misdirected", "too early",
+		} {
+			if strings.Contains(norm, phrase) {
+				return true
+			}
+		}
 		return false
 	}
 	if envelopeSystematicCode(body) {
@@ -1309,6 +1583,17 @@ func systematicWriteRefusalBody(body string) bool {
 		"bad gateway", "gateway timeout",
 		"internal server error", "server error",
 		"maintenance",
+		"please authenticate", "not logged in",
+		"session timeout", "session timed out",
+		"jwt expired", "expired jwt", "credentials expired",
+		"missing authorization", "authorization header",
+		"captcha", "try again later", "quota exceeded",
+		"account locked", "account suspended",
+		"csrf", "xsrf", "mfa required", "two factor",
+		"two-factor", "password expired", "bot detected",
+		"verify you are human", "request blocked",
+		"ip not allowed", "not in allowlist",
+		"challenge required",
 	} {
 		if strings.Contains(norm, phrase) {
 			return true
@@ -1355,7 +1640,13 @@ func envelopeSystematicCodeMap(v map[string]any, depth int) bool {
 			switch normalizeCode(t) {
 			case "UNAUTHENTICATED", "UNAUTHORIZED", "RATE_LIMITED",
 				"TOO_MANY_REQUESTS", "SESSION_EXPIRED",
-				"TOKEN_EXPIRED", "SERVICE_UNAVAILABLE":
+				"TOKEN_EXPIRED", "SERVICE_UNAVAILABLE",
+				"AUTH_REQUIRED", "LOGIN_REQUIRED",
+				"AUTHENTICATION_ERROR", "AUTHENTICATION_FAILED",
+				"TOKEN_INVALID", "INVALID_TOKEN",
+				"SESSION_TIMEOUT", "CAPTCHA_REQUIRED",
+				"CSRF_TOKEN_MISMATCH", "ACCOUNT_LOCKED",
+				"QUOTA_EXCEEDED", "THROTTLED":
 				return true
 			}
 		}

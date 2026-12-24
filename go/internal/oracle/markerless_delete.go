@@ -1,6 +1,7 @@
 package oracle
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -45,7 +46,14 @@ type MarkerlessDeleteInput struct {
 	PostBody     string
 }
 
-func tokenPresent(body, token string) bool {
+// tokenOccurrences returns the start offsets of token in
+// body (both whitespace-stripped, so pretty-printed JSON
+// matches a compact token) at value boundaries: an
+// alphanumeric token edge must not be extended by an
+// adjacent alphanumeric/_/- character, nor a numeric edge
+// by a decimal tail (BasketId:14 inside BasketId:14.5 or
+// 145 is a different value, not the token surviving).
+func tokenOccurrences(body, token string) []int {
 	strip := func(s string) string {
 		return strings.Map(func(r rune) rune {
 			switch r {
@@ -56,38 +64,52 @@ func tokenPresent(body, token string) bool {
 		}, s)
 	}
 	b, t := strip(body), strip(token)
-	for from := 0; ; {
+	if t == "" {
+		return nil
+	}
+	isWord := func(c byte) bool {
+		return c == '_' || c == '-' ||
+			(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z')
+	}
+	var out []int
+	for from := 0; from+len(t) <= len(b); {
 		idx := strings.Index(b[from:], t)
 		if idx < 0 {
-			return false
+			break
 		}
 		start := from + idx
 		end := start + len(t)
-		// Numeric boundary: a token ending in a digit
-		// must not prefix-match a longer number
-		// (BasketId:14 inside BasketId:145).
-		if end < len(b) && t[len(t)-1] >= '0' && t[len(t)-1] <= '9' &&
-			b[end] >= '0' && b[end] <= '9' {
+		beforeBad := start > 0 && isWord(t[0]) &&
+			(isWord(b[start-1]) ||
+				(b[start-1] == '.' && start > 1 && b[start-2] >= '0' && b[start-2] <= '9'))
+		afterBad := end < len(b) && isWord(t[len(t)-1]) &&
+			(isWord(b[end]) ||
+				(b[end] == '.' && end+1 < len(b) && b[end+1] >= '0' && b[end+1] <= '9'))
+		if beforeBad || afterBad {
 			from = start + 1
 			continue
 		}
-		if start > 0 && t[0] >= '0' && t[0] <= '9' &&
-			b[start-1] >= '0' && b[start-1] <= '9' {
-			from = start + 1
-			continue
-		}
-		return true
+		out = append(out, start)
+		from = end
 	}
+	return out
+}
+
+func tokenPresent(body, token string) bool {
+	return len(tokenOccurrences(body, token)) > 0
 }
 
 func strongObjectToken(token string) bool {
 	token = strings.TrimSpace(token)
-	if len(token) < 12 {
+	if len(token) < 20 {
 		return false
 	}
 	// Identity + scope binding: an explicit id field
-	// and at least one more numeric field (owner /
-	// basket / tenant id). A bare total/status fragment
+	// and at least one more named field (owner / basket /
+	// tenant), with numeric evidence — two numeric fields,
+	// or a long string id beside a numeric scope field.
+	// A bare total/status fragment, or {"id":1,"x":2},
 	// proves nothing about whose object this is.
 	lower := strings.ToLower(token)
 	if !strings.Contains(lower, `"id":`) {
@@ -99,7 +121,46 @@ func strongObjectToken(token string) bool {
 			numericFields++
 		}
 	}
-	return numericFields >= 2
+	// Quoted keys other than "id", at least one of them a
+	// real field name (3+ chars).
+	namedScope := false
+	for rest := token; ; {
+		i := strings.Index(rest, `"`)
+		if i < 0 {
+			break
+		}
+		j := strings.Index(rest[i+1:], `"`)
+		if j < 0 {
+			break
+		}
+		key := rest[i+1 : i+1+j]
+		if !strings.EqualFold(key, "id") && len(key) >= 3 &&
+			i+1+j+1 < len(rest) && rest[i+1+j+1] == ':' {
+			namedScope = true
+		}
+		rest = rest[i+1+j+1:]
+	}
+	if !namedScope {
+		return false
+	}
+	if numericFields >= 2 {
+		return true
+	}
+	// Long string id ("id":"<8+ chars>") + one numeric
+	// scope field is the UUID-id shape.
+	if numericFields >= 1 {
+		if i := strings.Index(lower, `"id":"`); i >= 0 {
+			// Measure in lower, not token: ToLower does
+			// not preserve byte length (U+023A expands
+			// 2->3 bytes), so an offset found in lower
+			// can slice token out of range (wave8C).
+			rest := lower[i+len(`"id":"`):]
+			if j := strings.Index(rest, `"`); j >= 8 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
@@ -132,21 +193,39 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		}
 	}
 	if in.PreStatus < 200 || in.PreStatus >= 300 ||
+		!json.Valid([]byte(strings.TrimSpace(in.PreBody))) ||
 		tokenCount(in.PreBody, in.ObjectToken) != 1 ||
 		tokenCount(in.PreBody, in.ControlToken) != 1 {
 		d.Verdict, d.Rule, d.Class = Inconclusive, RuleNoPreState, ""
 		d.Reason = "owner pre-state does not contain both the object and control tokens; plant fresh owned objects, no judgement"
 		return d
 	}
-	if in.PostStatus < 200 || in.PostStatus >= 300 {
-		return inconclusive(fmt.Sprintf("owner post-state status %d; list/session failure cannot be excluded", in.PostStatus))
+	// Shared-by-design: the owner view declares the
+	// object public or shared with B, so B's delete is
+	// legitimate access however the tokens move — and
+	// an intact object beside it is not enforcement
+	// proof either (lane A; see shared.go).
+	if pub, shared := SharingWriteGrants(in.PreBody, in.AccessedAs); pub || shared {
+		rule := RuleSharedBaseline
+		what := "shared with " + strings.TrimSpace(in.AccessedAs)
+		if pub {
+			rule, what = RulePublicAccess, "public"
+		}
+		d.Verdict, d.Rule, d.Class = Inconclusive, rule, ""
+		d.Reason = "owner pre-state declares the object " + what + "; a cross-identity delete of a shared/public object proves no BOLA"
+		return d
+	}
+	if in.PostStatus < 200 || in.PostStatus >= 300 ||
+		!json.Valid([]byte(strings.TrimSpace(in.PostBody))) {
+		return inconclusive(fmt.Sprintf("owner post-state status %d or non-JSON body; list/session failure cannot be excluded", in.PostStatus))
 	}
 	if tokenCount(in.PostBody, in.ControlToken) != 1 {
 		return inconclusive("control object missing from owner post-state; the owner view itself changed, delete is unattributed")
 	}
 	objectGone := !tokenPresent(in.PostBody, in.ObjectToken)
 	writeClean := in.WriteStatus >= 200 && in.WriteStatus < 300 &&
-		!writeRefusedBody(in.WriteBody) &&
+		in.WriteStatus != 206 &&
+		!writeRefusalShape(in.WriteBody) &&
 		(strings.TrimSpace(in.WriteBody) == "" ||
 			strings.HasPrefix(strings.TrimSpace(in.WriteBody), "{") ||
 			strings.HasPrefix(strings.TrimSpace(in.WriteBody), "["))
@@ -162,12 +241,12 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 	if in.WriteStatus == 0 {
 		return inconclusive("write leg has no status (transport failure); authorization never judged")
 	}
-	if in.WriteStatus == 401 || in.WriteStatus == 408 ||
-		in.WriteStatus == 429 ||
-		(in.WriteStatus >= 300 && in.WriteStatus < 400) ||
-		in.WriteStatus >= 500 ||
-		(in.WriteStatus != 0 && in.WriteStatus < 200) {
-		return inconclusive(fmt.Sprintf("object intact but write answered %d; endpoint never judged authorization", in.WriteStatus))
+	// Systematic refusals (status, soft-200 body, login
+	// bounce) never judged authorization: an intact
+	// object beside one is not proof of enforcement.
+	if systematicRefusalStatus(in.WriteStatus) || in.WriteStatus == 206 ||
+		systematicWriteRefusalBody(in.WriteBody) {
+		return inconclusive(fmt.Sprintf("object intact but write answered %d with a systematic refusal shape; endpoint never judged authorization", in.WriteStatus))
 	}
 	d.Verdict, d.Rule, d.Class = NotConfirmed, RuleStateUnchanged, ""
 	d.Reason = "object and control tokens both intact in owner post-state; delete was refused or no-op"
@@ -181,11 +260,18 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 // cleared (2026-12-21 reviewer: ConfirmTwice's
 // marker-bound check must not silently govern these).
 func CombineMarkerless(first, second Decision) Decision {
+	same := func(a, b string) bool {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
 	if first.Verdict == Confirmed && second.Verdict == Confirmed &&
-		first.Class == second.Class && first.Class != "" &&
-		first.OwnerLabel == second.OwnerLabel &&
-		first.AccessedAs == second.AccessedAs &&
-		first.Rule == RuleStateDeleted && second.Rule == RuleStateDeleted {
+		first.Class == ClassObjectDelete && second.Class == ClassObjectDelete &&
+		distinctIdentities(first.OwnerLabel, first.AccessedAs) &&
+		distinctIdentities(second.OwnerLabel, second.AccessedAs) &&
+		same(first.OwnerLabel, second.OwnerLabel) &&
+		same(first.AccessedAs, second.AccessedAs) &&
+		first.Rule == RuleStateDeleted && second.Rule == RuleStateDeleted &&
+		first.MarkerHash == second.MarkerHash &&
+		first.Field == second.Field && first.FieldPath == second.FieldPath {
 		return Decision{
 			Verdict: Confirmed, Class: first.Class,
 			Rule: RuleStateDeleted, Reportable: true,
@@ -210,20 +296,10 @@ func CombineMarkerless(first, second Decision) Decision {
 // cleanup verification (same boundary rules as judging).
 func TokenPresent(body, token string) bool { return tokenPresent(body, token) }
 
-// tokenCount counts boundary-respecting occurrences.
+// tokenCount counts boundary-respecting occurrences,
+// whitespace-insensitively: duplicated pretty-printed
+// fragments count twice, so an ambiguous pre-state with
+// two copies of the object token cannot judge.
 func tokenCount(body, token string) int {
-	n := 0
-	rest := body
-	for tokenPresent(rest, token) {
-		n++
-		idx := strings.Index(rest, strings.TrimSpace(token))
-		if idx < 0 {
-			break
-		}
-		rest = rest[idx+1:]
-		if n > 10 {
-			break
-		}
-	}
-	return n
+	return len(tokenOccurrences(body, token))
 }

@@ -22,7 +22,10 @@
 //     private value, and the low-privilege response
 //     contains the same value, while the
 //     unauthenticated response and the reflection
-//     control do not.
+//     control do not, and the proof object does not
+//     declare itself public or shared with the
+//     low-privilege identity in either body (lane AL
+//     2026-12-24, parity with oracle.Judge).
 //   - State proof: a verify read-back, fetched as the
 //     admin, shows the privileged effect after the
 //     low-privilege action and did not show it before.
@@ -56,6 +59,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -194,9 +198,15 @@ type Result struct {
 
 // legObs is the judge's view of one action leg.
 type legObs struct {
-	Status           int
-	TransportErr     string
-	ProofPresent     bool // response proof value in body
+	Status       int
+	TransportErr string
+	ProofPresent bool // response proof value in body
+	// DeclPublic / DeclShared: the proof-bearing object
+	// declares itself public / shared with the
+	// low-privilege identity in this leg's body
+	// (ancestor of the proof value only).
+	DeclPublic       bool
+	DeclShared       bool
 	EffectPresent    bool // state proof: effect verified post-action
 	PreStateWrong    bool // state already effected/absent before action; action skipped
 	VerifyUnreadable bool // admin read-back could not be judged
@@ -212,8 +222,15 @@ type RunObservation struct {
 	ProofHash      string
 	BaselineOK     bool
 	BaselineReason string
-	Low            legObs
-	Unauth         legObs
+	// AdminDeclPublic / AdminDeclShared: the proof
+	// object declares itself public / shared with the
+	// low-privilege identity in the ADMIN baseline
+	// body, even if the low-privilege view strips the
+	// declaration.
+	AdminDeclPublic bool
+	AdminDeclShared bool
+	Low             legObs
+	Unauth          legObs
 	// ReflectionEcho: the junk-parameter control
 	// echoed the proof value back.
 	ReflectionEcho bool
@@ -369,6 +386,64 @@ func (in Input) validate() error {
 		if h.Present && authShaped(h.Name) {
 			return fmt.Errorf("%w: recorded header %q carries auth material; identities supply auth, recorded requests must not", ErrInvalidInput, h.Name)
 		}
+		if h.Present && methodOverrideHeader(h.Name) {
+			// The engine drops recorded override headers,
+			// so the wire verb would silently differ from
+			// what the recording claims; refuse rather
+			// than bind a method nobody invoked as such.
+			return fmt.Errorf("%w: recorded header %q is a method-override header; record the real method instead", ErrInvalidInput, h.Name)
+		}
+	}
+	// A method-override header in identity material is
+	// sent verbatim and can turn one identity's leg into
+	// a different function than the baseline proved and
+	// the bound confirmation attests (in.method()). The
+	// effective verb must be the recorded method on
+	// every leg, so override material is refused on
+	// either identity before any traffic (review
+	// 2026-12-24).
+	for _, id := range []models.Identity{in.Admin, in.Low} {
+		for name := range id.AuthHeaders {
+			if methodOverrideHeader(name) {
+				return fmt.Errorf("%w: identity %q carries method-override header %q; the effective method would differ from the recorded %s function being bound", ErrInvalidInput, id.Label, name, in.method())
+			}
+		}
+	}
+	// An _method / method_override tunnel naming a
+	// different verb is the same hole in the recorded
+	// request itself: every leg would invoke the
+	// tunnelled function while the binder attests
+	// in.method(), and a non-destructive outer verb
+	// would earn a cache-busted fresh leg for a
+	// tunnelled write. Record the real method instead.
+	if verb := methodTunnelVerb(in.Request.URL, in.Request.RequestBody, in.method()); verb != "" {
+		return fmt.Errorf("%w: recorded request tunnels method %s via _method/method_override; record the real method instead of %s so the bound function is the invoked function", ErrInvalidInput, verb, in.method())
+	}
+	// The verify/restore legs invoke functions too, and
+	// state mode runs with writes opted in, so the
+	// engine's write gate does not cover them: a GET
+	// admin read-back carrying ?_method=DELETE is a
+	// destructive function wearing a read-back's name,
+	// and a restore tunnelling a different verb resets
+	// (or destroys) something other than the recorded
+	// restore function. Same refusal as the action leg
+	// (review 2026-12-24, lane V).
+	if verb := methodTunnelVerb(in.VerifyURL, "", "GET"); verb != "" {
+		return fmt.Errorf("%w: verify URL tunnels method %s via _method/method_override; the admin read-back must invoke the GET function it names", ErrInvalidInput, verb)
+	}
+	if in.Restore != nil {
+		rm := strings.ToUpper(strings.TrimSpace(in.Restore.Method))
+		if rm == "" {
+			rm = "PUT"
+		}
+		if verb := methodTunnelVerb(in.Restore.URL, in.Restore.RequestBody, rm); verb != "" {
+			return fmt.Errorf("%w: restore request tunnels method %s via _method/method_override; record the real restore method instead of %s", ErrInvalidInput, verb, rm)
+		}
+		for _, h := range in.Restore.RequestHeaders {
+			if h.Present && methodOverrideHeader(h.Name) {
+				return fmt.Errorf("%w: recorded restore header %q is a method-override header; record the real restore method instead", ErrInvalidInput, h.Name)
+			}
+		}
 	}
 	if in.Marker != "" && !canary.Valid(in.Marker) {
 		return fmt.Errorf("%w: marker is not a well-formed canary marker", ErrInvalidInput)
@@ -474,6 +549,102 @@ func recordedURLCredential(raw string) error {
 		}
 	}
 	return nil
+}
+
+// methodOverrideHeader names headers that turn the
+// recorded verb into a different effective verb on
+// servers honouring them (mirrors the replay engine's
+// list; separator spellings fold like the engine's
+// header-name normalisation).
+func methodOverrideHeader(name string) bool {
+	n := strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+	switch n {
+	case "x-http-method-override", "x-method-override",
+		"x-original-method", "x-http-method", "x-method",
+		"-method":
+		return true
+	}
+	return false
+}
+
+var jsonMethodTunnelRe = regexp.MustCompile(
+	`(?i)["'](_method|method_override)["']\s*:\s*["']([^"']*)["']`)
+
+// methodTunnelVerb returns the first non-empty verb an
+// _method / method_override tunnel names in the recorded
+// URL (query or matrix parameter) or body (form field or
+// JSON field) that differs from the recorded method, or
+// "" when every tunnelled verb is the recorded method
+// itself. Every occurrence is scanned: frameworks
+// disagree on first-vs-last duplicate wins, so a
+// same-verb first spelling must not hide a later
+// different verb.
+func methodTunnelVerb(rawURL, body, recordedMethod string) string {
+	var verbs []string
+	// Matrix parameters in the path (/x;_method=DELETE)
+	// tunnel like the query spelling. The fragment is
+	// never sent, so it is excluded from both scans.
+	path := rawURL
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			verbs = append(verbs, tunnelVerbsIn(seg[i+1:])...)
+		}
+	}
+	if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+		q := rawURL[i+1:]
+		if j := strings.IndexByte(q, '#'); j >= 0 {
+			q = q[:j]
+		}
+		verbs = append(verbs, tunnelVerbsIn(q)...)
+	}
+	verbs = append(verbs, tunnelVerbsIn(body)...)
+	for _, m := range jsonMethodTunnelRe.FindAllStringSubmatch(body, -1) {
+		if v := strings.ToUpper(strings.TrimSpace(m[2])); v != "" {
+			verbs = append(verbs, v)
+		}
+	}
+	for _, v := range verbs {
+		if v != recordedMethod {
+			return v
+		}
+	}
+	return ""
+}
+
+// tunnelVerbsIn extracts _method / method_override verbs
+// from one &- or ;-separated pair list (query, matrix or
+// form body). Names are percent-decoded, bracketed
+// spellings (_method[]) count, and matching is
+// case-insensitive.
+func tunnelVerbsIn(pairs string) []string {
+	var out []string
+	for _, pair := range strings.FieldsFunc(pairs, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		if un, err := url.QueryUnescape(name); err == nil {
+			name = un
+		}
+		name = strings.TrimSpace(name)
+		if i := strings.IndexByte(name, '['); i >= 0 {
+			name = name[:i]
+		}
+		if !strings.EqualFold(name, "_method") &&
+			!strings.EqualFold(name, "method_override") {
+			continue
+		}
+		if un, err := url.QueryUnescape(value); err == nil {
+			value = un
+		}
+		if v := strings.ToUpper(strings.TrimSpace(value)); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // authShaped matches credential-bearing header names by
@@ -953,6 +1124,17 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 	obs.TransportErr = res.TransportErr
 	if proof != "" && res.TransportErr == "" && strings.Contains(res.Exchange.ResponseBody, proof) {
 		obs.ProofPresent = true
+		// Shared-by-design (lane AL): a proof object
+		// declaring itself public or shared with the
+		// low-privilege identity legitimises the read
+		// however cleanly the value reproduces — the
+		// same downgrade oracle.Judge applies on the
+		// replay/gql-live read paths. Checked on every
+		// leg (admin baseline included: its declaration
+		// counts even if the low view strips it),
+		// always naming the low identity.
+		obs.DeclPublic, obs.DeclShared = oracle.SharingGrantsForNeedle(
+			res.Exchange.ResponseBody, proof, p.in.Low.Label)
 	}
 	proofMark := "-"
 	if proof != "" {
@@ -1182,7 +1364,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// conditions, so a shared cache serving the admin
 	// representation cannot manufacture both runs.
 	fresh := !in.stateMode() && replay.NonDestructive(in.method())
-	low2Obs, low2Res, _, err := p.runLeg(ctx, "Low-privilege (run 2)", in.Low, fresh)
+	low2Obs, low2Res, low2Marker, err := p.runLeg(ctx, "Low-privilege (run 2)", in.Low, fresh)
 	if err != nil {
 		return p.finish(), err
 	}
@@ -1192,14 +1374,49 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		AdminLabel: in.Admin.Label, LowLabel: in.Low.Label,
 		Method: in.method(), ProofKind: p.res.ProofKind,
 		ProofHash: p.res.ProofHash, BaselineOK: true,
+		AdminDeclPublic: adminObs.DeclPublic, AdminDeclShared: adminObs.DeclShared,
 		Unauth: unauthObs, ReflectionEcho: reflEcho, ReflectionFailed: reflFailed,
 	}
 	first := obs
 	first.Low = lowObs
 	second := obs
 	second.Low = low2Obs
-	decision := oracle.ConfirmTwice(JudgeRun(first), JudgeRun(second))
-	if decision.Verdict == oracle.Inconclusive && decision.Reproductions == 1 {
+	// Bound second run (2026-12-24, Week 4 audit): the
+	// two low-privilege legs must bind the same method +
+	// function URL, not merely reproduce the same proof
+	// shape. A templated canary rides in the URL with a
+	// fresh marker per leg, so each leg's marker is
+	// folded back to the {{marker}} placeholder before
+	// binding — the function identity is the template,
+	// the marker is proof material, not identity. The
+	// fresh leg's cache-buster is tolerated by the
+	// binder. Binding failures keep their named rule;
+	// only a plain non-reproduction is relabelled.
+	boundURL := func(res replay.Result, marker string) string {
+		u := res.Exchange.URL
+		if marker != "" {
+			u = strings.ReplaceAll(u, marker, "{{marker}}")
+		}
+		return u
+	}
+	outcome := oracle.ConfirmTwiceFunction(
+		oracle.FunctionBoundRun{
+			Decision: JudgeRun(first), Method: in.method(),
+			FunctionURL:    boundURL(lowRes, lowMarker),
+			ProofValueHash: p.res.ProofHash,
+		},
+		oracle.FunctionBoundRun{
+			Decision: JudgeRun(second), Method: in.method(),
+			FunctionURL:    boundURL(low2Res, low2Marker),
+			ProofValueHash: p.res.ProofHash,
+		},
+	)
+	decision := outcome.Decision
+	if decision.Verdict == oracle.Inconclusive && decision.Reproductions == 1 &&
+		decision.Rule != oracle.RuleFunctionBindingMismatch &&
+		decision.Rule != oracle.RuleFunctionBindingUnbound &&
+		decision.Rule != oracle.RuleProofValueMismatch &&
+		decision.Rule != oracle.RuleProofValueUnbound {
 		decision.Rule = RuleNotReproduced
 	}
 	p.res.Decision = decision
@@ -1404,6 +1621,25 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 			if obs.ReflectionFailed {
 				d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 				d.Reason = "reflection control could not be judged; reflected input cannot be ruled out"
+				return d
+			}
+			// Shared-by-design (lane AL): the proof
+			// object declares itself public or shared
+			// with the low-privilege identity — in the
+			// admin baseline, the low response, or
+			// both. Receiving it is legitimate access,
+			// not a function-level bypass, mirroring
+			// oracle.Judge on the read paths. State
+			// proof is unaffected: sharing an object
+			// does not grant the privileged function.
+			if obs.AdminDeclPublic || low.DeclPublic {
+				d.Verdict, d.Rule = oracle.Inconclusive, RulePublicAccess
+				d.Reason = "proof object declares itself public in the response; public access, not function-level authorization bypass"
+				return d
+			}
+			if obs.AdminDeclShared || low.DeclShared {
+				d.Verdict, d.Rule = oracle.Inconclusive, oracle.RuleSharedBaseline
+				d.Reason = fmt.Sprintf("proof object declares itself shared with %s in the response; a sharee receiving it is legitimate access, not function-level authorization bypass", d.AccessedAs)
 				return d
 			}
 			d.Verdict, d.Rule = oracle.Confirmed, RulePrivilegedProof

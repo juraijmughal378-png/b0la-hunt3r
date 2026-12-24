@@ -213,12 +213,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		method := cleanMethod(ex.Method)
 		candidates := []string{ex.URL}
-		body := strings.NewReplacer(
-			"&amp;", "&", "&AMP;", "&", "&#38;", "&",
-			"&#x26;", "&", "&#X26;", "&",
-			`\/`, "/", `\u0026`, "&",
-			`\u003d`, "=", `\u003D`, "=",
-		).Replace(ex.ResponseBody)
+		body := perfReplacer1.Replace(ex.ResponseBody)
 		candidates = append(candidates, urlRe.FindAllString(body, -1)...)
 		// Relative presigned links minted in a body
 		// ("/download?sig=…&expires_in=…"). A match whose
@@ -354,8 +349,7 @@ func observe(raw string) (observation, bool) {
 		}
 		parsed.RawQuery += frag
 	}
-	parsed.RawQuery = strings.NewReplacer(
-		"%26", "&", "%3D", "=", "%3d", "=").Replace(parsed.RawQuery)
+	parsed.RawQuery = perfReplacer2.Replace(parsed.RawQuery)
 	parsed.RawQuery = replaceSemicolonSeparators(parsed.RawQuery)
 	query := parsed.Query()
 	// Parameters are judged in sorted (name, value) order:
@@ -1385,7 +1379,7 @@ func jwtClaims(value string) (iat, exp int64, hasIat, hasExp bool) {
 func cloudFrontPolicyWindow(value string) (start, end int64, ok bool) {
 	value = strings.TrimSpace(value)
 	candidates := []string{value,
-		strings.NewReplacer("-", "+", "_", "=", "~", "/").Replace(value)}
+		perfReplacer3.Replace(value)}
 	var decoded []byte
 	for _, candidate := range candidates {
 		for _, enc := range []*base64.Encoding{
@@ -1494,3 +1488,14 @@ func parseLooseIPv4(host string) net.IP {
 	}
 	return ip
 }
+
+// Hoisted constant replacers (2026-12-23 stress
+// profile): building a strings.Replacer per call
+// allocated ~2GB per 10k-exchange Collect roll-up;
+// a Replacer is safe for concurrent use, so build once.
+var perfReplacer1 = strings.NewReplacer("&amp;", "&", "&AMP;", "&", "&#38;", "&",
+	"&#x26;", "&", "&#X26;", "&",
+	`\/`, "/", `\u0026`, "&",
+	`\u003d`, "=", `\u003D`, "=")
+var perfReplacer2 = strings.NewReplacer("%26", "&", "%3D", "=", "%3d", "=")
+var perfReplacer3 = strings.NewReplacer("-", "+", "_", "=", "~", "/")

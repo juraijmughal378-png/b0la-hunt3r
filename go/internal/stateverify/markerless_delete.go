@@ -65,6 +65,31 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if !snapshotReadSafe(in.Read) {
 		return MarkerlessResult{}, fmt.Errorf("snapshot read carries a non-query document; refusing")
 	}
+	// Recorded auth material must never ride the read leg
+	// either (mirrors Run): identities supply auth.
+	for _, h := range in.Read.RequestHeaders {
+		if h.Present && authShaped(h.Name) {
+			return MarkerlessResult{}, fmt.Errorf("recorded header %q carries auth material; identities supply auth, recorded requests must not", h.Name)
+		}
+	}
+	// A query/fragment carrier on the DELETE URL can name
+	// a different object than the path segment binding the
+	// token (/items/12?id=99): refuse before traffic.
+	wu, werr := url.Parse(in.WriteURL)
+	if werr != nil ||
+		wu.RawQuery != "" || wu.Fragment != "" || encodedSeparator(wu) {
+		return MarkerlessResult{}, fmt.Errorf("write URL carries a query/fragment or encoded separator; refusing an ambiguous DELETE target")
+	}
+	// The owner view must prove the object on the same
+	// scheme+host the DELETE will hit: a same-id object
+	// on another host was never proven owned (mirrors
+	// Run's target binding).
+	ru, rerr := url.Parse(in.Read.URL)
+	if rerr != nil || ru.Host == "" || wu.Host == "" ||
+		!strings.EqualFold(ru.Scheme, wu.Scheme) ||
+		!strings.EqualFold(ru.Host, wu.Host) {
+		return MarkerlessResult{}, fmt.Errorf("read and write URLs are not on the same scheme+host; refusing an unbound DELETE target")
+	}
 	// Target binding: the object id named in the token
 	// must be a path segment of the DELETE URL, and
 	// both legs are scope-checked before any traffic.
@@ -94,8 +119,30 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 		PostStatus: pre.Exchange.Status, PostBody: pre.Exchange.ResponseBody,
 	})
 	if probe.Verdict == oracle.Inconclusive &&
+		probe.Rule != oracle.RuleSharedBaseline &&
+		probe.Rule != oracle.RulePublicAccess &&
 		!strings.Contains(probe.Reason, "still present") {
 		return MarkerlessResult{}, fmt.Errorf("%w: %s", ErrNotCanaryObject, probe.Reason)
+	}
+	// Shared-by-design: the owner view declares the
+	// object public or shared with B, so B's delete
+	// would be legitimate access — and sending it
+	// could destroy a legitimately shared object to
+	// manufacture a verdict (lane A).
+	if pub, shared := oracle.SharingWriteGrants(pre.Exchange.ResponseBody, in.As.Label); pub || shared {
+		rule, what := oracle.RuleSharedBaseline, "shared with "+in.As.Label
+		if pub {
+			rule, what = oracle.RulePublicAccess, "public"
+		}
+		return MarkerlessResult{
+			Decision: oracle.Decision{
+				Verdict: oracle.Inconclusive, Rule: rule,
+				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				Reason: "owner pre-state declares the object " + what + "; a cross-identity delete proves no BOLA, no delete sent",
+			},
+			CleanupVerified: true,
+			PreStatus:       pre.Exchange.Status,
+		}, nil
 	}
 	// Stability control: a second owner pre-read must
 	// show identical state, else a list view that drops
@@ -104,8 +151,9 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if err != nil {
 		return MarkerlessResult{}, fmt.Errorf("owner stability re-read refused: %w", err)
 	}
-	if oracle.CanonicalHash(pre2.Exchange.ResponseBody) !=
-		oracle.CanonicalHash(pre.Exchange.ResponseBody) {
+	if pre2.Exchange.Status != pre.Exchange.Status ||
+		oracle.CanonicalHash(pre2.Exchange.ResponseBody) !=
+			oracle.CanonicalHash(pre.Exchange.ResponseBody) {
 		return MarkerlessResult{}, fmt.Errorf("owner view unstable between pre-reads; refusing to judge a moving list")
 	}
 	write := models.Exchange{
@@ -126,6 +174,21 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 		WriteStatus: wres.Exchange.Status, WriteBody: wres.Exchange.ResponseBody,
 		PostStatus: post.Exchange.Status, PostBody: post.Exchange.ResponseBody,
 	})
+	// Post-state stability: an immediate owner re-read
+	// must show the identical state. A list view that
+	// flaps (resurrection, replica lag, pagination shift)
+	// between the post read and the re-read cannot prove
+	// the delete, however clean the first post read was.
+	if post2, err := in.Engine.Replay(ctx, read, in.Owner); err != nil ||
+		post2.Exchange.Status != post.Exchange.Status ||
+		oracle.CanonicalHash(post2.Exchange.ResponseBody) !=
+			oracle.CanonicalHash(post.Exchange.ResponseBody) {
+		decision = oracle.Decision{
+			Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
+			OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+			Reason: "owner post-state flapped between the post read and an immediate re-read; delete is unattributed until the owner view is stable",
+		}
+	}
 	out := MarkerlessResult{
 		Decision: decision, PreStatus: pre.Exchange.Status,
 		WriteStatus: wres.Exchange.Status, PostStatus: post.Exchange.Status,
@@ -135,12 +198,25 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 		return out, nil
 	}
 	// Defended/inconclusive: owner cleanup delete, then
-	// verify object token absent and control present.
+	// verify object token absent and control present in
+	// two agreeing 2xx owner reads. One read can be a
+	// stale/error view echoing only the control token,
+	// or land before a resurrection; neither verifies
+	// cleanup.
 	if _, err := in.Engine.Replay(ctx, write, in.Owner); err == nil {
-		if final, err := in.Engine.Replay(ctx, read, in.Owner); err == nil {
-			body := final.Exchange.ResponseBody
-			out.CleanupVerified = !oracle.TokenPresent(body, in.ObjectToken) &&
-				oracle.TokenPresent(body, in.ControlToken)
+		final, err1 := in.Engine.Replay(ctx, read, in.Owner)
+		final2, err2 := in.Engine.Replay(ctx, read, in.Owner)
+		if err1 == nil && err2 == nil {
+			verified := func(ex models.Exchange) bool {
+				return ex.Status >= 200 && ex.Status < 300 &&
+					!oracle.TokenPresent(ex.ResponseBody, in.ObjectToken) &&
+					oracle.TokenPresent(ex.ResponseBody, in.ControlToken)
+			}
+			out.CleanupVerified = verified(final.Exchange) &&
+				verified(final2.Exchange) &&
+				final.Exchange.Status == final2.Exchange.Status &&
+				oracle.CanonicalHash(final.Exchange.ResponseBody) ==
+					oracle.CanonicalHash(final2.Exchange.ResponseBody)
 		}
 	}
 	return out, nil
@@ -149,18 +225,27 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 var tokenIDField = regexp.MustCompile(`(?i)"id"\s*:\s*"?([A-Za-z0-9_-]+)`)
 
 // writeURLBindsToken requires the token's object id as
-// a full path segment of the DELETE URL.
+// a full path segment of the DELETE URL. A token
+// naming two different id values (a nested product id
+// beside the basket-item id) binds neither: taking the
+// first id would aim the DELETE at the nested object.
 func writeURLBindsToken(writeURL, token string) bool {
-	m := tokenIDField.FindStringSubmatch(token)
-	if m == nil {
+	matches := tokenIDField.FindAllStringSubmatch(token, -1)
+	if len(matches) == 0 {
 		return false
+	}
+	id := matches[0][1]
+	for _, m := range matches[1:] {
+		if m[1] != id {
+			return false
+		}
 	}
 	u, err := url.Parse(writeURL)
 	if err != nil {
 		return false
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == m[1] {
+		if seg == id {
 			return true
 		}
 	}

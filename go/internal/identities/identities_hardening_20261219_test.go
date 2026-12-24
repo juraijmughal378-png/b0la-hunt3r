@@ -165,7 +165,10 @@ identities:
 // before. Normalise, then enforce; refuse unknowns.
 func TestH19CheckFunctionRolesHardened(t *testing.T) {
 	id := func(label, role string) models.Identity {
-		return models.Identity{Label: label, Role: role}
+		// Distinct fake material per label: material-less
+		// hand-built identities are refused before traffic.
+		return models.Identity{Label: label, Role: role,
+			AuthHeaders: map[string]string{"Authorization": "Bearer fixture-" + label}}
 	}
 	refused := []struct {
 		name       string

@@ -80,7 +80,10 @@ func TestRoleUnknownRejected(t *testing.T) {
 
 func TestCheckFunctionRoles(t *testing.T) {
 	id := func(label, role string) models.Identity {
-		return models.Identity{Label: label, Role: role}
+		// Distinct fake material per label: material-less
+		// hand-built identities are refused before traffic.
+		return models.Identity{Label: label, Role: role,
+			AuthHeaders: map[string]string{"Authorization": "Bearer fixture-" + label}}
 	}
 	cases := []struct {
 		name      string
