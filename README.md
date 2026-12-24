@@ -64,7 +64,6 @@ flowchart LR
 | OWASP Juice Shop | Write BOLA | ✅ CONFIRMED |
 | OWASP Juice Shop | BFLA (admin function) | ✅ CONFIRMED |
 | OWASP Juice Shop | Third-party delete | ✅ CONFIRMED |
-| Defended / shared objects | — | ⚠️ NOT_CONFIRMED, honestly |
 
 ## 🧰 Inside
 
