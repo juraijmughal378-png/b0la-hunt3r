@@ -70,6 +70,12 @@ Flagged verdicts (policy_violation and inconclusive, in full)
       HTTP 200 but the object's content was not in the response
 ```
 
+## 🐲 Live on Kali Linux
+
+<p align="center"><img src="docs/menu-demo.png" width="900" alt="B0LA-HUNT3R Kali menu"></p>
+<p align="center"><img src="docs/analysis-demo.png" width="900" alt="B0LA-HUNT3R analysis output"></p>
+<p align="center"><img src="docs/verdicts-demo.png" width="900" alt="B0LA-HUNT3R verdicts output"></p>
+
 ## Quickstart
 
 Prerequisites: Go 1.23+.
