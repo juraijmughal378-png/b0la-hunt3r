@@ -198,6 +198,18 @@ type Entry struct {
 // value — parameter names, recognised flow values, scope
 // names, host categories and identity labels only.
 func (e Entry) Detail() string {
+	// A hand-built entry gets the same scrubbing Analyze
+	// gives a recorded one: no control characters, query
+	// string, userinfo or secret-shaped value reaches the
+	// sentence through any field (2026-12-25, sibling
+	// websocket/upload rule).
+	e.Method = cleanMethod(firstField(e.Method))
+	e.Endpoint = scrubEndpoint(e.Endpoint)
+	e.Identities = scrubIdentities(e.Identities)
+	e.ResponseTypes = scrubNames(e.ResponseTypes)
+	e.GrantTypes = scrubNames(e.GrantTypes)
+	e.Scopes = scrubNames(e.Scopes)
+	e.RedirectCategories = scrubNames(e.RedirectCategories)
 	subject := strings.TrimSpace(e.Method + " " + e.Endpoint)
 	var detail string
 	switch e.Verdict {
@@ -221,6 +233,112 @@ func (e Entry) Detail() string {
 		detail += "; " + summary
 	}
 	return detail
+}
+
+// scopeSecretSegment reports whether a scope token
+// carries a long digit-bearing segment — a credential
+// pasted into a URI/colon scope
+// (https://app.example/auth/<secret>, read:<secret>)
+// whose whole-token shape is scope-like enough to pass
+// the name checks (2026-12-25). Ordinary scope segments
+// are short words; a 20+ character letter+digit segment
+// is a value, not a name.
+func scopeSecretSegment(token string) bool {
+	for _, field := range strings.FieldsFunc(token, func(r rune) bool {
+		return strings.ContainsRune(`/:._-~`, r)
+	}) {
+		if len(field) < 20 {
+			continue
+		}
+		hasLetter, hasDigit := false, false
+		for _, r := range field {
+			switch {
+			case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+				hasLetter = true
+			case r >= '0' && r <= '9':
+				hasDigit = true
+			}
+		}
+		if hasLetter && hasDigit {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubEndpoint renders an endpoint for Detail: query,
+// fragment and userinfo stripped, controls dropped, and
+// a secret-shaped remainder redacted whole.
+func scrubEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(stripControl(foldLookalikes(endpoint)))
+	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		rest := endpoint[i+3:]
+		authority, tail := rest, ""
+		if j := strings.Index(rest, "/"); j >= 0 {
+			authority, tail = rest[:j], rest[j:]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			authority = authority[at+1:]
+		}
+		endpoint = endpoint[:i+3] + authority + tail
+	}
+	if containsSecretShape(endpoint) || len([]rune(endpoint)) > 512 {
+		return "{redacted}"
+	}
+	return endpoint
+}
+
+func copyBoolMap(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// firstField keeps only the first whitespace-delimited
+// field, so a control/space cannot glue a forged second
+// word onto a rendered name.
+func firstField(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	if fields := strings.Fields(s); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+func scrubIdentities(identities []string) []string {
+	out := make([]string, 0, len(identities))
+	for _, identity := range identities {
+		if cleaned := cleanIdentity(identity); cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	return out
+}
+
+func scrubNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		name = firstField(foldLookalikes(name))
+		if name == "" {
+			continue
+		}
+		if containsSecretShape(name) || scopeSecretSegment(name) ||
+			len([]rune(name)) > 128 {
+			name = "{redacted}"
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // flowSummary renders the observed flow parameters,
@@ -305,7 +423,7 @@ func (p *flowParams) add(name, value string) {
 			// A token-shaped "scope" is a secret pasted
 			// into the field, not a scope name (wave 41).
 			if scopeRe.MatchString(token) && !models.IsTokenPathSegment(token) &&
-				!containsSecretShape(token) {
+				!containsSecretShape(token) && !scopeSecretSegment(token) {
 				p.scopes[token] = true
 			}
 		}
@@ -369,14 +487,28 @@ func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 		}
 	}
 	addBodyParams(params, ex.RequestBody)
-	// A code_challenge echoed in a response proves
-	// nothing about the request; judge PKCE on the
-	// request side only.
+	// Verdict-bearing fields echoed in a response prove
+	// nothing about the request: a response body naming
+	// response_type=token or an external redirect_uri
+	// (documentation, an error echo, a discovery example)
+	// must not manufacture an implicit-flow or
+	// external-redirect verdict for a request that asked
+	// for neither, and a code_challenge echoed in a
+	// response proves nothing about PKCE. Judge those on
+	// the request side only; scope/grant_type inventory
+	// still reads the response, where a token response
+	// legitimately carries them (2026-12-25).
 	challenge := params.codeChallenge
 	method := params.challengeMethod
+	responseTypes := copyBoolMap(params.responseTypes)
+	redirectCategories := copyBoolMap(params.redirectCategories)
+	redirectPresent := params.redirectPresent
 	addBodyParams(params, ex.ResponseBody)
 	params.codeChallenge = challenge
 	params.challengeMethod = method
+	params.responseTypes = responseTypes
+	params.redirectCategories = redirectCategories
+	params.redirectPresent = redirectPresent
 	return params
 }
 

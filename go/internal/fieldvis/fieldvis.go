@@ -55,9 +55,11 @@ package fieldvis
 import (
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,21 +547,60 @@ func templateOf(rawURL string) string {
 }
 
 func parseTemplate(rawURL string) (string, bool) {
+	template, _, ok := parseTemplateOrigin(rawURL)
+	return template, ok
+}
+
+// parseTemplateOrigin also returns the canonical grouping
+// origin (never rendered): same template on two origins is
+// two surfaces, and merging their field sets fabricates a
+// field_set_differs verdict (lane AC 2026-12-25, sibling
+// tenantid/methodmix/enumeration rule).
+func parseTemplateOrigin(rawURL string) (string, string, bool) {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {
-		return "/", false
+		return "/", "", false
 	}
 	// Recordings from Windows tooling carry backslash
 	// separators; browsers treat them as slashes too.
 	parsed, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
-		return "/", false
+		return "/", "", false
 	}
 	segments := []string{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		segments = appendSegment(segments, seg, 0)
 	}
-	return "/" + strings.Join(segments, "/"), true
+	return "/" + strings.Join(segments, "/"), originOfParsed(parsed), true
+}
+
+func originOfParsed(parsed *url.URL) string {
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
+	if host == "" {
+		return ""
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if n, err := strconv.Atoi(port); port != "" && err == nil {
+		if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	if port == "" {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
 }
 
 // appendSegment folds one raw path segment onto the
@@ -845,6 +886,10 @@ type Template struct {
 	FieldsByID      map[string][]string
 	SensitiveFields []string
 	Verdict         string
+	// origin is the grouping origin, unexported so output
+	// never prints it; it separates same-template records
+	// on different surfaces and orders them deterministically.
+	origin string
 }
 
 // detailSafe makes one rendered value safe for the
@@ -869,25 +914,71 @@ func detailSafe(s string, listItem bool) string {
 	return s
 }
 
-func detailList(items []string) string {
-	safe := make([]string, len(items))
-	for i, item := range items {
-		safe[i] = detailSafe(item, true)
+// detailScrub renders one hand-built list item safely:
+// secret/email/token-shaped values redact (lane AC
+// 2026-12-25 — Detail previously escaped controls only, so
+// a secret glued into a field or identity printed verbatim,
+// unlike every sibling inventory).
+func detailScrub(s string) string {
+	if containsSecretShape(s) || strings.Contains(s, "@") ||
+		models.IsTokenPathSegment(s) {
+		return redactedLabel(s)
 	}
-	return strings.Join(safe, ", ")
+	return detailSafe(capDisplay(s), true)
 }
 
-// Detail explains the template in one sentence.
+func detailScrubList(items []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		scrubbed := detailScrub(item)
+		if !seen[scrubbed] {
+			seen[scrubbed] = true
+			out = append(out, scrubbed)
+		}
+	}
+	return out
+}
+
+// Detail explains the template in one sentence. Hand-built
+// values are scrubbed, and a verdict whose own evidence
+// does not support it is not asserted (lane AC).
 func (t Template) Detail() string {
-	method := detailSafe(t.Method, false)
-	template := detailSafe(t.Template, false)
-	switch t.Verdict {
-	case VerdictSensitive:
-		return fmt.Sprintf("%s %s served sensitive-named field(s) %s — field names only are recorded here; whether they describe the caller or someone else needs the oracle", method, template, detailList(t.SensitiveFields))
-	case VerdictDiffers:
-		return fmt.Sprintf("%s %s served different field sets to different identities (%s) — the server projects by caller; the differing fields are the role-gated ones to watch in the wrong hands", method, template, detailList(t.Identities))
-	default:
+	method := normalizeMethod(t.Method)
+	if method == "" {
+		method = "{redacted}"
+	}
+	rawTemplate := t.Template
+	if i := strings.IndexAny(rawTemplate, "?#"); i >= 0 {
+		rawTemplate = rawTemplate[:i]
+	}
+	segments := []string{}
+	for _, seg := range strings.Split(rawTemplate, "/") {
+		if seg == "" {
+			continue
+		}
+		if containsSecretShape(seg) || strings.Contains(seg, "@") ||
+			models.IsTokenPathSegment(seg) {
+			segments = append(segments, "{redacted}")
+			continue
+		}
+		segments = append(segments, detailSafe(capDisplay(seg), false))
+	}
+	template := "/" + strings.Join(segments, "/")
+	sensitive := detailScrubList(t.SensitiveFields)
+	identities := detailScrubList(t.Identities)
+	switch {
+	case t.Verdict == VerdictSensitive && len(sensitive) > 0:
+		return fmt.Sprintf("%s %s served sensitive-named field(s) %s — field names only are recorded here; whether they describe the caller or someone else needs the oracle", method, template, strings.Join(sensitive, ", "))
+	case t.Verdict == VerdictDiffers && len(identities) >= 2:
+		return fmt.Sprintf("%s %s served different field sets to different identities (%s) — the server projects by caller; the differing fields are the role-gated ones to watch in the wrong hands", method, template, strings.Join(identities, ", "))
+	case t.Verdict == VerdictUniform:
 		return fmt.Sprintf("%s %s served the same fields to every identity and none is sensitive-named", method, template)
+	default:
+		return fmt.Sprintf("%s %s field visibility could not be judged from the recording", method, template)
 	}
 }
 
@@ -945,17 +1036,18 @@ func Analyze(exchanges []models.Exchange) []Template {
 	type templateAgg struct {
 		method    string
 		template  string
+		origin    string
 		byID      map[string]map[string]bool
 		sensitive map[string]bool
 	}
-	type templateKey struct{ method, template string }
+	type templateKey struct{ method, template, origin string }
 	templates := map[templateKey]*templateAgg{}
 	for _, ex := range exchanges {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
 		method := normalizeMethod(ex.Method)
-		template, ok := parseTemplate(ex.URL)
+		template, origin, ok := parseTemplateOrigin(ex.URL)
 		if method == "" || !ok {
 			// A malformed recording has no endpoint to
 			// inventory; grouping it at "" or "/" would
@@ -966,10 +1058,10 @@ func Analyze(exchanges []models.Exchange) []Template {
 		if len(fields) == 0 {
 			continue
 		}
-		key := templateKey{method, template}
+		key := templateKey{method, template, origin}
 		agg, ok := templates[key]
 		if !ok {
-			agg = &templateAgg{method: method, template: template, byID: map[string]map[string]bool{}, sensitive: map[string]bool{}}
+			agg = &templateAgg{method: method, template: template, origin: origin, byID: map[string]map[string]bool{}, sensitive: map[string]bool{}}
 			templates[key] = agg
 		}
 		identity := normalizeIdentity(ex.IdentityLabel)
@@ -990,6 +1082,7 @@ func Analyze(exchanges []models.Exchange) []Template {
 		t := Template{
 			Method:     agg.method,
 			Template:   agg.template,
+			origin:     agg.origin,
 			FieldsByID: map[string][]string{},
 		}
 		sensitive := agg.sensitive
@@ -1028,7 +1121,10 @@ func Analyze(exchanges []models.Exchange) []Template {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Method < out[j].Method
+		if out[i].Method != out[j].Method {
+			return out[i].Method < out[j].Method
+		}
+		return out[i].origin < out[j].origin
 	})
 	return out
 }

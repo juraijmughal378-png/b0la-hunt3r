@@ -210,6 +210,69 @@ func normalizeLabel(label string) string {
 	return label
 }
 
+// isSecretShapedValue reports whether an ID candidate
+// is really credential material wearing an ID name:
+// document_id=<provider key> grouped and printed the
+// key as Family.ObjectID (2026-12-25 lane AI). UUID,
+// ObjectId, 32-hex and numeric IDs are object IDs by
+// design here and stay printable; a token-shaped opaque
+// value is not.
+func isSecretShapedValue(v string) bool {
+	if v == "" || numericRe.MatchString(v) ||
+		uuidRe.MatchString(v) || objectIDRe.MatchString(v) ||
+		hex32Re.MatchString(v) {
+		return false
+	}
+	lower := strings.ToLower(v)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+		"dop_v1_", "hf_", "-----begin", "akia", "asia", "aiza",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return models.IsTokenPathSegment(v)
+}
+
+// foldRouteWord folds collection spellings of one route
+// word together: case, fullwidth and common homoglyphs.
+// /Documents/42 and /documents/42/export were two
+// single-template families, so the second path was
+// missed entirely (2026-12-25 lane AI).
+func foldRouteWord(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			r -= 0xfee0
+		}
+		switch r {
+		case 'а', 'А', 'α':
+			return 'a'
+		case 'е', 'Е':
+			return 'e'
+		case 'о', 'О', 'ο':
+			return 'o'
+		case 'р', 'Р':
+			return 'p'
+		case 'с', 'С':
+			return 'c'
+		case 'х', 'Х':
+			return 'x'
+		case 'і', 'І':
+			return 'i'
+		case 'ѕ', 'Ѕ':
+			return 's'
+		case 'һ', 'Һ':
+			return 'h'
+		case 'ј', 'Ј':
+			return 'j'
+		}
+		return r
+	}, strings.ToLower(stripFormat(s)))
+}
+
 // normalizeMethod upper-cases a method and drops all
 // whitespace/control characters inside it.
 func normalizeMethod(method string) string {
@@ -218,9 +281,73 @@ func normalizeMethod(method string) string {
 			isFormatRune(r) {
 			return -1
 		}
+		if r >= 0xff01 && r <= 0xff5e {
+			r -= 0xfee0
+		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	return strings.ToUpper(foldRouteWord(method))
+}
+
+// effectiveMethod folds spellings of one operation
+// together for template grouping: HEAD is the GET route
+// without a body, and a POST tunnelling DELETE via
+// _method / method_override (query, form/JSON body or
+// override header) is the DELETE route — counting either
+// as a second template fabricated a second path to the
+// same operation (2026-12-25 lane AI).
+func effectiveMethod(ex models.Exchange) string {
+	method := normalizeMethod(ex.Method)
+	if method == "HEAD" {
+		return "GET"
+	}
+	if method != "GET" && method != "POST" {
+		return method
+	}
+	candidates := []string{}
+	if parsed, err := parseURLLoose(ex.URL); err == nil {
+		for _, pair := range parsePairs(parsed.RawQuery) {
+			if strings.EqualFold(pair[0], "_method") ||
+				strings.EqualFold(pair[0], "method_override") {
+				candidates = append(candidates, pair[1])
+			}
+		}
+	}
+	if ex.RequestBody != "" {
+		if parsed, err := jsonx.Parse([]byte(ex.RequestBody)); err == nil {
+			if obj, ok := parsed.(*jsonx.Object); ok {
+				for _, key := range obj.Keys {
+					if strings.EqualFold(key, "_method") ||
+						strings.EqualFold(key, "method_override") {
+						if v, ok := obj.Values[key].(string); ok {
+							candidates = append(candidates, v)
+						}
+					}
+				}
+			}
+		} else {
+			for _, pair := range parsePairs(ex.RequestBody) {
+				if strings.EqualFold(pair[0], "_method") ||
+					strings.EqualFold(pair[0], "method_override") {
+					candidates = append(candidates, pair[1])
+				}
+			}
+		}
+	}
+	for _, name := range []string{
+		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+	} {
+		for _, value := range models.HeaderValues(ex.RequestHeaders, name) {
+			candidates = append(candidates, strings.Split(value, ",")...)
+		}
+	}
+	for _, candidate := range candidates {
+		switch verb := normalizeMethod(candidate); verb {
+		case "PUT", "PATCH", "DELETE", "POST":
+			return verb
+		}
+	}
+	return method
 }
 
 // parsePairs splits a query string on both '&' and ';'
@@ -545,7 +672,8 @@ func pathTemplate(rawURL string) string {
 	segments := pathSegments(rawURL)
 	for i, seg := range segments {
 		switch {
-		case hasControlOrInvalid(seg) || strings.ContainsAny(seg, `/\`):
+		case hasControlOrInvalid(seg) || strings.ContainsAny(seg, `/\`) ||
+			isSecretShapedValue(seg):
 			segments[i] = "{redacted}"
 		case isIDShaped(seg):
 			segments[i] = "{id}"
@@ -664,10 +792,11 @@ func anchoredRefs(ex models.Exchange) []objectRef {
 			// so it cannot ride into Family.Collection.
 			collection = segments[i-1]
 			if hasControlOrInvalid(collection) ||
-				strings.ContainsAny(collection, `/\`) {
+				strings.ContainsAny(collection, `/\`) ||
+				isSecretShapedValue(collection) {
 				collection = "{redacted}"
 			} else {
-				collection = models.FoldPathSegment(collection)
+				collection = foldRouteWord(models.FoldPathSegment(collection))
 			}
 		}
 		id := normID(seg)
@@ -707,7 +836,7 @@ func templateCollection(template string) string {
 		if strings.Contains(lowered, "bulk") || strings.Contains(lowered, "batch") {
 			continue
 		}
-		return seg
+		return foldRouteWord(seg)
 	}
 	return "/"
 }
@@ -800,7 +929,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 // it ("" for a bare "id"), so Analyze can tell a document_id
 // from a user_id.
 func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[string]bool) {
-	collectBodyIDsDepth(value, collection, out, seen, 64, true, false)
+	collectBodyIDsDepth(value, collection, out, seen, 64, true, false, "")
 }
 
 // top marks the document root: a bare top-level array is
@@ -813,7 +942,7 @@ func collectBodyIDs(value any, collection string, out *[]objectRef, seen map[str
 // material, and a bare id under a sensitive parent is
 // the credential's own id. A named hint below it
 // ({"auth":{"user_id":42}}) still names its object.
-func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen map[string]bool, depth int, top bool, sensitiveCtx bool) {
+func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen map[string]bool, depth int, top bool, sensitiveCtx bool, parentKey string) {
 	if depth <= 0 {
 		return
 	}
@@ -862,7 +991,7 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 				}
 			}
 			collectBodyIDsDepth(item, collection, out, seen, depth-1, false,
-				sensitiveCtx || keySensitive)
+				sensitiveCtx || keySensitive, key)
 		}
 	case []any:
 		for _, item := range v {
@@ -871,10 +1000,15 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 					add(s, "")
 				}
 			}
-			collectBodyIDsDepth(item, collection, out, seen, depth-1, false, sensitiveCtx)
+			collectBodyIDsDepth(item, collection, out, seen, depth-1, false, sensitiveCtx, parentKey)
 		}
 	case string:
-		if !sensitiveCtx && isLongID(strings.TrimSpace(v)) {
+		// A bare long ID under a metadata key (etag,
+		// requestId) is that metadata value, not an
+		// object the route served.
+		if !sensitiveCtx && !metadataHints[singularise(hintOf(parentKey))] &&
+			!metadataHints[singularise(parentKey)] &&
+			isLongID(strings.TrimSpace(v)) {
 			add(v, "")
 		}
 	}
@@ -1137,6 +1271,11 @@ type SecondPath struct {
 	MaxBatch       int  // bulk only: largest ID array in one request
 	PartialSuccess bool // bulk only: a 207 multi-status was observed
 	CheckEvidence  bool // a 401/403/404 was observed on this template
+	// SuccessEvidence: a 2xx was observed on this
+	// template. Without it the recordings name the
+	// object on this path but do not prove the path
+	// ever served it (2026-12-25 lane AI).
+	SuccessEvidence bool
 }
 
 // Detail explains the second path in one sentence.
@@ -1145,27 +1284,27 @@ func (p SecondPath) Detail(objectID string) string {
 	p.Template = scrubMethodTemplate(p.Template)
 	switch p.Kind {
 	case KindBulk:
-		detail := fmt.Sprintf("bulk %s reaches object %s with up to %d IDs in one request", p.Template, objectID, p.MaxBatch)
+		detail := fmt.Sprintf("bulk %s %s object %s with up to %d IDs in one request", p.Template, p.reachVerb(), objectID, p.MaxBatch)
 		if p.PartialSuccess {
 			detail += "; a 207 multi-status was observed, so per-item outcomes are visible"
 		} else {
 			detail += "; no 207 multi-status was observed, so per-item authorisation outcomes are not visible in the recordings"
 		}
-		return detail + checkSuffix(p.CheckEvidence)
+		return detail + p.proofSuffix()
 	case KindNested:
-		return fmt.Sprintf("nested %s reaches object %s through a sub-resource route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("nested %s %s object %s through a sub-resource route%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	case KindExport:
-		return fmt.Sprintf("export %s reaches object %s through a download/report route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("export %s %s object %s through a download/report route%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	case KindSearch:
-		return fmt.Sprintf("search %s reaches object %s through a search route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("search %s %s object %s through a search route%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	case KindWebhook:
-		return fmt.Sprintf("webhook %s reaches object %s through a callback route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("webhook %s %s object %s through a callback route%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	case KindPublic:
-		return fmt.Sprintf("public/shared %s reaches object %s through an explicitly public or shared route — confirm the sharing is intended and scoped to this object%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("public/shared %s %s object %s through an explicitly public or shared route — confirm the sharing is intended and scoped to this object%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	case KindAdmin:
-		return fmt.Sprintf("admin %s reaches object %s through an admin/internal route — the panel shape that bypasses the service layer%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("admin %s %s object %s through an admin/internal route — the panel shape that bypasses the service layer%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	default:
-		return fmt.Sprintf("second path %s reaches object %s through a different route%s", p.Template, objectID, checkSuffix(p.CheckEvidence))
+		return fmt.Sprintf("second path %s %s object %s through a different route%s", p.Template, p.reachVerb(), objectID, p.proofSuffix())
 	}
 }
 
@@ -1174,6 +1313,27 @@ func checkSuffix(evidence bool) string {
 		return "; a 401/403/404 was observed on this path, so some check exists there"
 	}
 	return "; no 401/403/404 was ever observed on this path in the recordings — no evidence the primary route's ownership check is replicated here"
+}
+
+// reachVerb keeps Detail honest about proof: a path
+// that only ever refused (or errored) named the object
+// but is not proven to have served it, and a refusal
+// beside a 2xx does not prove every caller was checked.
+func (p SecondPath) reachVerb() string {
+	if p.SuccessEvidence {
+		return "reaches"
+	}
+	return "names"
+}
+
+func (p SecondPath) proofSuffix() string {
+	suffix := ""
+	if !p.SuccessEvidence {
+		suffix += "; no 2xx was observed on this path, so the recordings do not prove it ever served the object"
+	} else if p.CheckEvidence {
+		suffix += "; a 2xx was also observed, so the refusal does not prove every caller was checked"
+	}
+	return suffix + checkSuffix(p.CheckEvidence)
 }
 
 // Family is one object reachable through more than one
@@ -1192,9 +1352,9 @@ func (f Family) Detail() string {
 	f.Primary = scrubMethodTemplate(f.Primary)
 	switch f.Verdict {
 	case VerdictChecked:
-		return fmt.Sprintf("object %s is reachable through %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
 	default:
-		return fmt.Sprintf("object %s is reachable through %d routes (primary %s); at least one second path never showed a 401/403/404 in the recordings — no evidence its ownership check matches the primary route", f.ObjectID, len(f.Paths)+1, f.Primary)
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); at least one second path never showed a 401/403/404 in the recordings — no evidence its ownership check matches the primary route", f.ObjectID, len(f.Paths)+1, f.Primary)
 	}
 }
 
@@ -1211,7 +1371,48 @@ type templateStats struct {
 	maxBatch       int
 	partialSuccess bool
 	checkEvidence  bool
+	success        bool
 	searchQuery    bool
+}
+
+// metadataHints name request-scoped values, never the
+// object a route acted on: a UUID under request_id or
+// etag that happens to equal a document UUID is not a
+// second path to the document (2026-12-25 lane AI).
+var metadataHints = map[string]bool{
+	"request": true, "trace": true, "correlation": true,
+	"event": true, "version": true, "revision": true,
+	"etag": true, "checksum": true, "idempotency": true,
+	"transaction": true, "operation": true, "span": true,
+	"message": true, "delivery": true, "attempt": true,
+}
+
+// knownResourceHints are collection nouns: when one
+// names a different collection than the anchored family,
+// the field positively names another resource
+// (user_id=<document UUID> on an impersonate route),
+// and the long-ID rule must not override that. Role
+// hints (owner, author, parent) are deliberately absent:
+// they can name the anchored collection's objects.
+var knownResourceHints = map[string]bool{
+	"user": true, "account": true, "document": true,
+	"file": true, "order": true, "product": true,
+	"invoice": true, "ticket": true, "comment": true,
+	"post": true, "image": true, "team": true,
+	"organization": true, "organisation": true,
+	"project": true, "customer": true, "patient": true,
+	"record": true, "item": true, "folder": true,
+	"workspace": true, "tenant": true, "group": true,
+	"channel": true, "conversation": true, "payment": true,
+	"subscription": true, "device": true, "vehicle": true,
+}
+
+func hintVetoesAttribution(hint, anchoredCollection string) bool {
+	if hint == "" || singularise(hint) == singularise(anchoredCollection) {
+		return false
+	}
+	return metadataHints[singularise(hint)] ||
+		knownResourceHints[singularise(hint)]
 }
 
 // Analyze inventories the object families reachable through
@@ -1262,7 +1463,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 
 	for i, ex := range exchanges {
 		origin := origins[i]
-		method := normalizeMethod(ex.Method)
+		method := effectiveMethod(ex)
 		template := method + " " + pathTemplate(ex.URL)
 		batch := batchSize(ex.RequestBody)
 		searchQuery := false
@@ -1322,10 +1523,11 @@ func Analyze(exchanges []models.Exchange) []Family {
 						break
 					}
 				}
-				if isLongID(ref.id) ||
-					(ref.hint != "" && singularise(ref.hint) == singularise(anchoredCollection)) ||
-					singularise(ref.collection) == singularise(anchoredCollection) ||
-					routeNamesCollection {
+				if !hintVetoesAttribution(ref.hint, anchoredCollection) &&
+					(isLongID(ref.id) ||
+						(ref.hint != "" && singularise(ref.hint) == singularise(anchoredCollection)) ||
+						singularise(ref.collection) == singularise(anchoredCollection) ||
+						routeNamesCollection) {
 					collection = anchoredCollection
 				}
 			}
@@ -1371,6 +1573,9 @@ func Analyze(exchanges []models.Exchange) []Family {
 			if ex.Status == 401 || ex.Status == 403 || ex.Status == 404 {
 				st.checkEvidence = true
 			}
+			if ex.Status >= 200 && ex.Status < 300 {
+				st.success = true
+			}
 			if searchQuery {
 				st.searchQuery = true
 			}
@@ -1398,9 +1603,13 @@ func Analyze(exchanges []models.Exchange) []Family {
 				primary = tmpl
 			}
 		}
+		collection := fb.collection
+		if isSecretShapedValue(collection) {
+			collection = "{redacted}"
+		}
 		family := Family{
-			ObjectID:   fb.objectID,
-			Collection: fb.collection,
+			ObjectID:   outputObjectID(fb.objectID),
+			Collection: collection,
 			Primary:    primary,
 			Verdict:    VerdictChecked,
 		}
@@ -1411,13 +1620,14 @@ func Analyze(exchanges []models.Exchange) []Family {
 			st := fb.templates[tmpl]
 			kind := classifyKind(pathTemplateFromMethodTemplate(tmpl), st.method, st.maxBatch > 0, st.searchQuery)
 			p := SecondPath{
-				Template:       tmpl,
-				Kind:           kind,
-				Exchanges:      st.exchanges,
-				Identities:     st.identityOrder,
-				MaxBatch:       st.maxBatch,
-				PartialSuccess: st.partialSuccess,
-				CheckEvidence:  st.checkEvidence,
+				Template:        tmpl,
+				Kind:            kind,
+				Exchanges:       st.exchanges,
+				Identities:      st.identityOrder,
+				MaxBatch:        st.maxBatch,
+				PartialSuccess:  st.partialSuccess,
+				CheckEvidence:   st.checkEvidence,
+				SuccessEvidence: st.success,
 			}
 			if !st.checkEvidence {
 				family.Verdict = VerdictUnchecked
@@ -1437,13 +1647,33 @@ func Analyze(exchanges []models.Exchange) []Family {
 // detail route it lists.
 func betterPrimary(candidate, current *templateStats) bool {
 	rank := func(st *templateStats) int {
-		if st.method == "GET" && st.idSegments == 1 {
+		// An admin/public/export/search/webhook detail
+		// route is a second path by shape, however short
+		// its template: /admin/documents/{id} beat
+		// /api/v1/documents/{id} on length and inverted
+		// primary and second path (2026-12-25 lane AI).
+		secondShape := false
+		for _, seg := range strings.Split(pathTemplateFromMethodTemplate(st.template), "/") {
+			for _, tok := range segmentTokens(seg) {
+				switch tok {
+				case "admin", "administrator", "internal",
+					"public", "shared", "share", "embed",
+					"export", "exports", "download", "search",
+					"webhook", "webhooks", "callback":
+					secondShape = true
+				}
+			}
+		}
+		if st.method == "GET" && st.idSegments == 1 && !secondShape {
 			return 0
 		}
-		if st.method == "GET" {
+		if st.method == "GET" && !secondShape {
 			return 1
 		}
-		return 2
+		if st.method == "GET" {
+			return 2
+		}
+		return 3
 	}
 	if rank(candidate) != rank(current) {
 		return rank(candidate) < rank(current)
@@ -1493,6 +1723,7 @@ func scrubMethodTemplate(template string) string {
 		switch {
 		case seg == "" || hasControlOrInvalid(seg) ||
 			strings.ContainsAny(seg, `\`) ||
+			isSecretShapedValue(seg) ||
 			len([]rune(seg)) > 128:
 			segments = append(segments, "{redacted}")
 		case isIDShaped(seg):
@@ -1509,6 +1740,19 @@ func scrubMethodTemplate(template string) string {
 		return method + " " + out
 	}
 	return out
+}
+
+// outputObjectID is the Family.ObjectID rendering: a
+// secret-shaped value redacts with a hash suffix so
+// distinct values stay distinct families, while the
+// UUID/ObjectId/numeric IDs this module exists to
+// inventory stay readable.
+func outputObjectID(id string) string {
+	if isSecretShapedValue(id) {
+		sum := sha256.Sum256([]byte(id))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return id
 }
 
 // displayObjectID never prints a token-shaped or long

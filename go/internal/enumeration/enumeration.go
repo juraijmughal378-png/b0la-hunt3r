@@ -550,13 +550,24 @@ func (e Entry) Detail() string {
 	if runes := []rune(family); len(runes) > 512 {
 		family = string(runes[:512]) + "\u2026"
 	}
-	switch e.Verdict {
-	case VerdictWalk:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s with a walk shape (longest consecutive run %d, %d upward +1 steps, %d successes, %d refusals) — a crawler or export looks identical, so ownership decides", identity, e.DistinctIDs, family, e.LongestRun, e.MonotonicSteps, e.Successes, e.Refusals)
-	case VerdictSpread:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", identity, e.DistinctIDs, family, e.Successes, e.Refusals)
+	// Evidence guards (lane AC): the asserted shape must
+	// match the entry's own counts, clamped non-negative.
+	clamp := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		return n
+	}
+	distinct, run, steps := clamp(e.DistinctIDs), clamp(e.LongestRun), clamp(e.MonotonicSteps)
+	successes, refusals := clamp(e.Successes), clamp(e.Refusals)
+	walkShape := run >= WalkRun || steps >= WalkRun
+	switch {
+	case e.Verdict == VerdictWalk && distinct >= MinDistinct && walkShape:
+		return fmt.Sprintf("%s touched %d distinct IDs in %s with a walk shape (longest consecutive run %d, %d upward +1 steps, %d successes, %d refusals) — a crawler or export looks identical, so ownership decides", identity, distinct, family, run, steps, successes, refusals)
+	case e.Verdict == VerdictSpread && distinct >= MinDistinct && !walkShape:
+		return fmt.Sprintf("%s touched %d distinct IDs in %s without a sequential shape (%d successes, %d refusals) — wide access worth an ownership check", identity, distinct, family, successes, refusals)
 	default:
-		return fmt.Sprintf("%s touched %d distinct IDs in %s; shape could not be judged from the recording", identity, e.DistinctIDs, family)
+		return fmt.Sprintf("%s touched %d distinct IDs in %s; shape could not be judged from the recording", identity, distinct, family)
 	}
 }
 

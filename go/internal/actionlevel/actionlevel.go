@@ -146,6 +146,116 @@ var readLikeActions = map[string]bool{
 	"read": true, "get": true, "list": true,
 }
 
+// writeActionWords are action tokens that mutate even
+// when glued behind a read-like word: exportAndDelete,
+// validate-and-save and /export/delete are writes, while
+// export-all, download-report and /search/results stay
+// reads (2026-12-25 lane AI: exact-segment matching both
+// fabricated a cross write from export-all and hid the
+// delete behind /export/delete).
+var writeActionWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true,
+	"update": true, "edit": true, "modify": true,
+	"save": true, "create": true, "add": true,
+	"approve": true, "reject": true, "cancel": true,
+	"share": true, "revoke": true, "publish": true,
+	"submit": true, "send": true, "pay": true,
+	"transfer": true, "archive": true, "restore": true,
+	"activate": true, "deactivate": true, "suspend": true,
+	"assign": true, "invite": true, "accept": true,
+	"decline": true, "confirm": true, "reset": true,
+}
+
+// actionTokens splits a sub-action spelling on
+// non-alphanumerics and camelCase boundaries, lowercased.
+func actionTokens(s string) []string {
+	var out []string
+	start := -1
+	flush := func(end int) {
+		if start >= 0 {
+			out = append(out, strings.ToLower(s[start:end]))
+			start = -1
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			flush(i)
+			continue
+		}
+		if start < 0 {
+			start = i
+			continue
+		}
+		prev := s[i-1]
+		if c >= 'A' && c <= 'Z' &&
+			(prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9') {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(s))
+	return out
+}
+
+// isReadLikeSubaction judges the whole action tail after
+// the object ID (segments joined with "/"), not just its
+// first segment.
+func isReadLikeSubaction(subaction string) bool {
+	tokens := actionTokens(subaction)
+	if len(tokens) == 0 || !readLikeActions[tokens[0]] {
+		return false
+	}
+	for _, tok := range tokens[1:] {
+		if writeActionWords[tok] {
+			return false
+		}
+	}
+	return true
+}
+
+// sensitiveCollections name credential material, not
+// objects: /sessions/<uuid> and /password-reset/<uuid>
+// are the credential itself, and counting them
+// fabricated a cross-identity write on a session
+// (2026-12-25 lane AI; secondpath/xloc already exclude
+// these collections).
+var sensitiveCollections = map[string]bool{
+	"session": true, "sessions": true, "token": true,
+	"tokens": true, "csrf": true, "auth": true,
+	"password": true, "passwd": true, "secret": true,
+	"secrets": true, "credential": true, "credentials": true,
+	"otp": true, "totp": true, "passcode": true,
+	"cookie": true, "cookies": true, "nonce": true,
+	"bearer": true, "jwt": true, "sid": true,
+	"apikey": true, "authorization": true,
+	"authentication": true,
+}
+
+func isSensitiveCollection(segment string) bool {
+	tokens := actionTokens(segment)
+	for i, tok := range tokens {
+		if sensitiveCollections[tok] {
+			return true
+		}
+		if tok == "key" && i > 0 {
+			switch tokens[i-1] {
+			case "api", "access", "private", "secret":
+				return true
+			}
+		}
+	}
+	glued := strings.Join(tokens, "")
+	switch glued {
+	case "phpsessid", "sessid", "connectsid", "jsessionid",
+		"sessionid", "authtoken", "csrftoken", "accesstoken",
+		"refreshtoken", "apikey", "accesskey", "privatekey",
+		"secretkey", "passwordreset", "resetpassword":
+		return true
+	}
+	return false
+}
+
 // isIDName reports whether a name=value name declares an
 // object identifier (id, uuid, guid, order_id, userId).
 func isIDName(name string) bool {
@@ -182,10 +292,25 @@ func foldLookalikeRune(r rune) rune {
 	case r == 0x3000:
 		return ' '
 	case r == 0x00ad || r == 0x061c || r == 0x180e || r == 0x034f ||
+		r >= 0x180b && r <= 0x180d ||
 		r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
 		r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x206f ||
-		r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+		r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f ||
+		// Tag characters and variation-selector
+		// supplement are format characters (Cf) too:
+		// an invisible tag glued to a label split one
+		// identity in two and fabricated a cross write
+		// (2026-12-25 lane AI; secondpath stripFormat
+		// already drops all of Cf).
+		r == 0xe0001 || r >= 0xe0020 && r <= 0xe007f ||
+		r >= 0xe0100 && r <= 0xe01ef:
 		return -1
+	case r >= 0x24b6 && r <= 0x24cf: // circled capitals
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9: // circled smalls
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5: // parenthesised smalls
+		return 'a' + r - 0x249c
 	}
 	if folded, ok := homoglyphs[r]; ok {
 		return folded
@@ -212,8 +337,9 @@ func foldLookalikes(s string) string {
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"npm_", "pypi-", "dop_v1_", "hf_", "-----begin",
 		"akia", "asia", "aiza",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -759,10 +885,6 @@ func displaySegment(segment string) string {
 	if len([]rune(segment)) > 128 {
 		return "{redacted}"
 	}
-	folded := models.FoldPathSegment(segment)
-	if folded != segment {
-		return folded
-	}
 	// A decoded segment is data, not route structure: an
 	// encoded separator (%2F) must not render as a slash
 	// (which merged /api/x%2Fdocuments/9 into the real
@@ -771,8 +893,21 @@ func displaySegment(segment string) string {
 	// segment must not forge the placeholder, and a
 	// matrix-parameter tail that arrived encoded
 	// (%3Bjsessionid%3D...) must not print its value.
+	// Judged before FoldPathSegment, which now folds the
+	// whole credential-glued segment and would erase the
+	// honest route head with it (2026-12-25 lane AI).
 	if i := strings.IndexAny(segment, ";="); i >= 0 {
-		return encodeTemplateSegment(segment[:i]) + string(segment[i]) + "{redacted}"
+		head := segment[:i]
+		if folded := models.FoldPathSegment(head); folded != head {
+			head = folded
+		} else {
+			head = encodeTemplateSegment(head)
+		}
+		return head + string(segment[i]) + "{redacted}"
+	}
+	folded := models.FoldPathSegment(segment)
+	if folded != segment {
+		return folded
 	}
 	return encodeTemplateSegment(segment)
 }
@@ -817,12 +952,24 @@ func familyOf(rawURL string) (origin, template, collection, objectID, subaction 
 	if last < 0 {
 		return "", "", "", "", "", false
 	}
-	// The custom action: the segment after the last ID,
-	// or a :action suffix glued to the ID itself.
+	if last > 0 && isSensitiveCollection(segments[last-1]) {
+		return "", "", "", "", "", false
+	}
+	// The custom action: the whole tail after the last
+	// ID, or a :action suffix glued to the ID itself
+	// (plus any tail behind it).
+	// Case is preserved: actionTokens needs camelCase
+	// boundaries (exportAll, exportAndDelete).
+	if strings.HasPrefix(lastSuffix, ":") {
+		subaction = lastSuffix[1:]
+	}
 	if last+1 < len(segments) {
-		subaction = strings.ToLower(segments[last+1])
-	} else if strings.HasPrefix(lastSuffix, ":") {
-		subaction = strings.ToLower(lastSuffix[1:])
+		tail := strings.Join(segments[last+1:], "/")
+		if subaction != "" {
+			subaction += "/" + tail
+		} else {
+			subaction = tail
+		}
 	}
 	parts := make([]string, 0, last+1)
 	ids := []string{}
@@ -1007,7 +1154,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if !ok {
 			continue
 		}
-		if method == "POST" && readLikeActions[subaction] {
+		if method == "POST" && isReadLikeSubaction(subaction) {
 			method = "GET" // read-like custom action, not a write
 		}
 		familyKey := origin + "\x00" + template

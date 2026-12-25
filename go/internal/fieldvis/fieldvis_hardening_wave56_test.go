@@ -215,8 +215,8 @@ func TestWave56SecretsNeverPrintedAndTemplateSpellings(t *testing.T) {
 // Field-path recording is unambiguous: a dotted key is
 // not a nested object, an empty key keeps its level, and
 // a NUL-bearing key cannot fabricate field-set equality.
-// Reversed input (including the documented cross-host
-// template grouping with equal field sets) is identical.
+// Reversed input (including cross-host origin separation
+// with equal field sets, lane AC 2026-12-25) is identical.
 func TestWave56FieldPathAmbiguityAndDeterminism(t *testing.T) {
 	tmpl := wave56Only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "http://lab/api/p", 200, `{"a.b":1,"a":2}`),
@@ -253,12 +253,20 @@ func TestWave56FieldPathAmbiguityAndDeterminism(t *testing.T) {
 	if got := Analyze(reversed); !reflect.DeepEqual(got, baseline) {
 		t.Fatalf("reversed differs:\n%+v\nvs\n%+v", got, baseline)
 	}
-	// Cross-host same template, equal field sets: the
-	// documented grouping must not fabricate a difference.
+	// Cross-host same template, equal field sets: origin
+	// separation must not fabricate a difference, and the
+	// two GET origins stay two records.
+	getRecords := 0
 	for _, tm := range baseline {
-		if tm.Method == "GET" && tm.Verdict != VerdictUniform {
-			t.Fatalf("cross-host equal sets verdict = %s, want uniform", tm.Verdict)
+		if tm.Method == "GET" {
+			getRecords++
+			if tm.Verdict != VerdictUniform {
+				t.Fatalf("cross-host equal sets verdict = %s, want uniform", tm.Verdict)
+			}
 		}
+	}
+	if getRecords != 2 {
+		t.Fatalf("cross-host GET records = %d, want 2 origins", getRecords)
 	}
 }
 

@@ -69,18 +69,48 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub every rendered field (2026-12-25 guard
+	// sample 4): a hand-built entry must not leak a
+	// secret-shaped method, template, identity or shape,
+	// nor mint an unbounded/negative Detail line.
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplateDetail(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
+	seen := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if cleaned := normalizeLabel(id); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			cleanIDs = append(cleanIDs, cleaned)
+			if len(cleanIDs) == 64 {
+				break
+			}
+		}
+	}
+	cleanShapes := []string{}
+	for _, shape := range e.Shapes {
+		cleanShapes = append(cleanShapes, scrubShape(shape))
+		if len(cleanShapes) == 64 {
+			break
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictActiveHTTP:
-		return fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — network attacker can inject script or downgrade a form; %d hit(s), identities %s, statuses %v — signal only: upgrade-insecure-requests may rewrite these; fix if confirmed: serve every subresource over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — network attacker can inject script or downgrade a form; %d hit(s), identities %s, statuses %v — signal only: upgrade-insecure-requests may rewrite these; fix if confirmed: serve every subresource over https",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictPassiveHTTP:
-		return fmt.Sprintf("%s %s is https but loads passive subresources over http (%s) — request leaks and content can be swapped in transit; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: serve media over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s is https but loads passive subresources over http (%s) — request leaks and content can be swapped in transit; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: serve media over https",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	default:
-		return fmt.Sprintf("%s %s loads subresources over https (%s) — the good shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s loads subresources over https (%s) — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	}
 }
 
@@ -90,6 +120,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -97,11 +128,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping (2026-12-25 guard sample
+		// 4): the template is path-only, so the same path
+		// on different origins must not pool hits or
+		// identities. The key is never rendered.
+		origin := originKey(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -109,7 +146,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -257,25 +296,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -339,9 +390,13 @@ func templateOf(raw string) string {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
-			return r
+			return foldLabelRune(r)
 		}, seg)
 		if seg == "" {
+			continue
+		}
+		if containsSecretShape(seg) {
+			parts = append(parts, "{redacted}")
 			continue
 		}
 		if isIDShaped(seg) {

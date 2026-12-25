@@ -21,7 +21,7 @@ func TestLaneAFBrowserSpelledRequestURL(t *testing.T) {
 	e := only(t, Analyze([]models.Exchange{
 		laneAFNext("https://app%2eexample.test/login", "//evil.example.test/", 302),
 	}))
-	if e.Verdict != VerdictExternalObserved || e.Template != "/login" ||
+	if e.Verdict != VerdictExternalObserved || e.Template != "https://app.example.test/login" ||
 		len(e.ExternalHosts) != 1 || e.ExternalHosts[0] != "evil.example.test" {
 		t.Fatalf("percent-host page: %+v", e)
 	}
@@ -30,7 +30,7 @@ func TestLaneAFBrowserSpelledRequestURL(t *testing.T) {
 	e = only(t, Analyze([]models.Exchange{
 		laneAFNext(`https:\\app.example.test\login`, "https://app.example.test/home", 302),
 	}))
-	if e.Verdict != VerdictRelativeOnly || e.Template != "/login" {
+	if e.Verdict != VerdictRelativeOnly || e.Template != "https://app.example.test/login" {
 		t.Fatalf("backslash page same-host: %+v", e)
 	}
 	// A backslash inside the query value is data: the

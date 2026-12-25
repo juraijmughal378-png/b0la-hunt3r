@@ -62,7 +62,7 @@ func TestWave15AOUTF16NoBOMShapes(t *testing.T) {
 		}
 	}
 	entries := Analyze([]models.Exchange{
-		page("https://api.example.test/a", le(`{"ok":true}`), "application/json"),
+		page("https://app.example.test/a", le(`{"ok":true}`), "application/json"),
 		page("https://app.example.test/a", "\x89PNG\r\n\x1a\nrest", "image/png"),
 	})
 	if e := verdicts(entries)[VerdictTypeMatchesBody]; e.Hits != 2 {
@@ -105,7 +105,7 @@ func TestWave15AODeclaredTypePaddingAndAliases(t *testing.T) {
 		}
 	}
 	entries := Analyze([]models.Exchange{
-		page("https://api.example.test/a", `{"ok":true}`, "text/json; charset=utf-8"),
+		page("https://app.example.test/a", `{"ok":true}`, "text/json; charset=utf-8"),
 		page("https://app.example.test/a", "var x = 1;", "application/ecmascript"),
 		page("https://app.example.test/a", "var y = 2;", "text/ecmascript; charset=utf-8"),
 	})

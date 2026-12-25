@@ -103,27 +103,39 @@ func (e Entry) Detail() string {
 	for _, host := range e.Hosts {
 		hosts = append(hosts, displayHost(host))
 	}
+	if len(ids) > 64 {
+		ids = ids[:64]
+	}
+	if len(hosts) > 64 {
+		hosts = hosts[:64]
+	}
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
 	idsJoined := strings.Join(ids, ", ")
 	hostsJoined := strings.Join(hosts, ", ")
 	switch e.Verdict {
 	case VerdictCrossOriginUnsandboxed:
-		return fmt.Sprintf("%s %s frames cross-origin content without a sandbox (%s) — framed origin keeps script/form/popup/top-navigation capabilities; %d hit(s), identities %s, statuses %v — signal only: payment/embed widgets may be deliberate; fix if not: sandbox with the minimum allow-* tokens",
-			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s frames cross-origin content without a sandbox (%s) — framed origin keeps script/form/popup/top-navigation capabilities; %d hit(s), identities %s, statuses %v — signal only: payment/embed widgets may be deliberate; fix if not: sandbox with the minimum allow-* tokens",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	case VerdictSandboxEscapeCombo:
-		return fmt.Sprintf("%s %s frames cross-origin content with allow-scripts + allow-same-origin (%s) — the self-defeating sandbox combination; %d hit(s), identities %s, statuses %v — signal only: confirm the framed origin is fully trusted; fix if not: drop one of the two tokens",
-			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s frames cross-origin content with allow-scripts + allow-same-origin (%s) — the self-defeating sandbox combination; %d hit(s), identities %s, statuses %v — signal only: confirm the framed origin is fully trusted; fix if not: drop one of the two tokens",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	case VerdictHTTPFrame:
-		return fmt.Sprintf("%s %s is https but frames an http origin (%s) — mixed framing downgrade; %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: frame over https only",
-			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s is https but frames an http origin (%s) — mixed framing downgrade; %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: frame over https only",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	case VerdictOpaqueSrc:
-		return fmt.Sprintf("%s %s frames an unsandboxed data:/blob: document — opaque-origin treatment varies by browser; %d hit(s), identities %s, statuses %v — signal only: confirm the content is first-party; fix if not: sandbox it or serve it from a real origin",
-			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s frames an unsandboxed data:/blob: document — opaque-origin treatment varies by browser; %d hit(s), identities %s, statuses %v — signal only: confirm the content is first-party; fix if not: sandbox it or serve it from a real origin",
+			e.Method, e.Template, e.Hits, idsJoined, e.Statuses))
 	case VerdictSandboxed:
-		return fmt.Sprintf("%s %s frames cross-origin content with a restrictive sandbox (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s frames cross-origin content with a restrictive sandbox (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	default:
-		return fmt.Sprintf("%s %s frames same-origin content (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s frames same-origin content (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	}
 }
 
@@ -133,6 +145,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		hosts      map[string]bool
@@ -140,11 +153,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, host string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping (2026-12-25 guard sample
+		// 4): the template is path-only, so the same path
+		// on different origins must not pool hits or
+		// identities. The key is never rendered.
+		origin := originKey(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				hosts:      map[string]bool{},
@@ -256,25 +275,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Hosts = sortedKeys(g.hosts)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -304,6 +335,10 @@ func templateOf(raw string) string {
 		}
 		seg = cleanSegment(seg)
 		if seg == "" {
+			continue
+		}
+		if containsSecretShape(seg) {
+			parts = append(parts, "{redacted}")
 			continue
 		}
 		if utf8.RuneCountInString(seg) > 128 {
@@ -807,7 +842,7 @@ func foldLookalike(r rune) rune {
 	if folded, ok := lookalikes[r]; ok {
 		return folded
 	}
-	return r
+	return foldDisguisedRune(r)
 }
 
 var lookalikes = map[rune]rune{
@@ -874,6 +909,7 @@ func isAlnumByte(c byte) bool {
 // AKIA/ASIA/AIza key IDs at key length, and token-shaped
 // fields judged individually.
 func containsSecretShape(s string) bool {
+	s = foldDisguisedString(s)
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
@@ -982,7 +1018,18 @@ func normalizeMethod(method string) string {
 func displayHost(host string) string {
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
-		label = cleanSegment(label)
+		// IDNA-only fold (2026-12-25 guard sample 4): a
+		// homograph host records as itself, not as the
+		// Latin host it imitates.
+		label = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || isFormatRune(r) {
+				return -1
+			}
+			if r >= '\uff01' && r <= '\uff5e' {
+				return r - 0xfee0
+			}
+			return r
+		}, label)
 		if containsSecretShape(label) || models.IsTokenPathSegment(label) {
 			label = "{redacted}"
 		}
@@ -1182,7 +1229,13 @@ func foldHost(host string) string {
 		if isFormatRune(r) {
 			return -1
 		}
-		return foldLookalike(r)
+		// IDNA folds fullwidth only (2026-12-25 guard
+		// sample 4): a Cyrillic homograph host is a
+		// different origin, not the Latin one.
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		return r
 	}, host)
 	return strings.TrimRight(strings.ToLower(host), ".")
 }

@@ -117,20 +117,20 @@ func (e Entry) Detail() string {
 	}
 	switch e.Verdict {
 	case VerdictScriptNoIntegrity:
-		return fmt.Sprintf("%s %s loads cross-origin scripts without integrity hashes (%s) — supply-chain delegation into the page origin; %d hit(s), identities %s, statuses %v — signal only: a first-party CDN may be deliberate; fix if not: pin SRI hashes and a CSP script-src allowlist",
-			method, template, hosts, hits, ids, statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s loads cross-origin scripts without integrity hashes (%s) — supply-chain delegation into the page origin; %d hit(s), identities %s, statuses %v — signal only: a first-party CDN may be deliberate; fix if not: pin SRI hashes and a CSP script-src allowlist",
+			method, template, hosts, hits, ids, statuses))
 	case VerdictStyleNoIntegrity:
-		return fmt.Sprintf("%s %s loads cross-origin stylesheets without integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, hits, ids, statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s loads cross-origin stylesheets without integrity hashes (%s); %d hit(s), identities %s, statuses %v",
+			method, template, hosts, hits, ids, statuses))
 	case VerdictMixedActive:
-		return fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — transport downgrade on executable content; %d hit(s), identities %s, statuses %v — signal only: confirm the page is really served over https in production; fix if confirmed: serve every subresource over https and add upgrade-insecure-requests",
-			method, template, hosts, hits, ids, statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s is https but loads active subresources over http (%s) — transport downgrade on executable content; %d hit(s), identities %s, statuses %v — signal only: confirm the page is really served over https in production; fix if confirmed: serve every subresource over https and add upgrade-insecure-requests",
+			method, template, hosts, hits, ids, statuses))
 	case VerdictMixedPassive:
-		return fmt.Sprintf("%s %s is https but loads passive subresources over http (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, hits, ids, statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s is https but loads passive subresources over http (%s); %d hit(s), identities %s, statuses %v",
+			method, template, hosts, hits, ids, statuses))
 	default:
-		return fmt.Sprintf("%s %s loads cross-origin subresources with integrity hashes (%s); %d hit(s), identities %s, statuses %v",
-			method, template, hosts, hits, ids, statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s loads cross-origin subresources with integrity hashes (%s); %d hit(s), identities %s, statuses %v",
+			method, template, hosts, hits, ids, statuses))
 	}
 }
 
@@ -140,6 +140,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		hosts      map[string]bool
@@ -147,11 +148,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, host string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping (2026-12-25 guard sample
+		// 4): the template is path-only, so the same path
+		// on different origins must not pool hits or
+		// identities. The key is never rendered.
+		origin := originKey(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				hosts:      map[string]bool{},
@@ -487,25 +494,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = capSorted(sortedKeys(g.identities), 64)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Hosts = capSorted(sortedKeys(g.hosts), 64)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -623,6 +642,10 @@ func foldLookalikesMode(s string, dot, homoglyph bool) string {
 			if folded, ok := homoglyphs[r]; ok {
 				return folded
 			}
+			// Math/circled disguises fold for labels only
+			// (2026-12-25 guard sample 4); the host path
+			// (homoglyph=false) keeps them distinct.
+			return foldDisguisedRune(r)
 		}
 		return r
 	}, s)
@@ -634,6 +657,7 @@ func foldLookalikesMode(s string, dot, homoglyph bool) string {
 // email-shaped field, or a credential name=value pair.
 // Such values render redacted, never verbatim.
 func containsSecretShape(s string) bool {
+	s = foldDisguisedString(s)
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
 		"sk-live-", "sk_live_", "sk-test-", "ghp_", "gho_", "ghu_",

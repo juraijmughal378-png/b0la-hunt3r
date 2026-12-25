@@ -740,16 +740,22 @@ type Entry struct {
 // never prints.
 func (e Entry) Detail() string {
 	template := scrubTemplate(e.Template)
+	// Only the canonical field name prints (lane AC
+	// 2026-12-25): the raw hand-built field may carry a
+	// secret glued beside a qualifying tenant segment
+	// ("<secret>[tenant_id]", "tenant_id.<secret>"), and
+	// printing it verbatim leaked that secret.
 	field := "{redacted}"
-	if _, isField := tenantFieldName(e.Field); isField {
-		// fallthrough to the shared checks below
-	} else if _, isHeader := tenantHeaderField(e.Field); !isHeader {
-		e.Field = ""
+	if canonical, isField := tenantFieldName(e.Field); isField {
+		field = canonical
+	} else if canonical, isHeader := tenantHeaderField(e.Field); isHeader {
+		field = canonical
 	}
-	if e.Field != "" &&
-		!strings.ContainsAny(e.Field, "=\r\n") &&
-		len([]rune(e.Field)) <= 64 {
-		field = stripFormat(e.Field)
+	if strings.ContainsAny(field, "=\r\n") || containsSecretShape(field) ||
+		len([]rune(field)) > 64 {
+		field = "{redacted}"
+	} else {
+		field = stripFormat(field)
 	}
 	location := e.Location
 	if location != LocationQuery && location != LocationBody && location != LocationHeader {
@@ -758,13 +764,18 @@ func (e Entry) Detail() string {
 	if e.MaxDistinct < 0 {
 		e.MaxDistinct = 0
 	}
-	if location == LocationHeader && e.MaxDistinct == 0 {
+	// Evidence guards (lane AC): a verdict whose own counts
+	// do not support it, or an unknown verdict, asserts nothing.
+	switch {
+	case location == LocationHeader && e.MaxDistinct == 0 && e.Verdict == VerdictClientSupplied:
 		return fmt.Sprintf("%s takes %s from the client (%s); the header was present but its value is not recorded, so distinct values cannot be counted — tenant context should be derived from the session, not the request", template, field, location)
-	}
-	if e.Verdict == VerdictVaries {
+	case e.Verdict == VerdictVaries && e.MaxDistinct >= 2:
 		return fmt.Sprintf("%s takes %s from the client (%s) and one identity sent %d distinct values — either a genuinely multi-tenant account or client-chosen tenant context the server accepts; a probe changing only that value must confirm", template, field, location, e.MaxDistinct)
+	case e.Verdict == VerdictClientSupplied && e.MaxDistinct <= 1:
+		return fmt.Sprintf("%s takes %s from the client (%s); each identity sent a single value — tenant context should be derived from the session, not the request", template, field, location)
+	default:
+		return fmt.Sprintf("%s tenant-identifier use could not be judged from the recording", template)
 	}
-	return fmt.Sprintf("%s takes %s from the client (%s); each identity sent a single value — tenant context should be derived from the session, not the request", template, field, location)
 }
 
 // scrubTemplate applies template hygiene to a hand-built

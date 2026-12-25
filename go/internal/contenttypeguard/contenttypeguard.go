@@ -82,27 +82,57 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub every rendered field (2026-12-25 guard
+	// sample 4): a hand-built entry must not leak a
+	// secret-shaped method, template, identity or shape,
+	// nor mint an unbounded/negative Detail line.
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplateDetail(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
+	seen := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if cleaned := normalizeLabel(id); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			cleanIDs = append(cleanIDs, cleaned)
+			if len(cleanIDs) == 64 {
+				break
+			}
+		}
+	}
+	cleanShapes := []string{}
+	for _, shape := range e.Shapes {
+		cleanShapes = append(cleanShapes, scrubShape(shape))
+		if len(cleanShapes) == 64 {
+			break
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictHTMLBodyNonHTMLType:
-		return fmt.Sprintf("%s %s served an HTML-shaped body under a non-HTML content type (%s) — content sniffing can render it as a page (stored-XSS-by-upload shape); %d hit(s), identities %s, statuses %v — signal only: nosniff may already neutralise it; fix if confirmed: serve user content from a separate origin with nosniff and an attachment disposition",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served an HTML-shaped body under a non-HTML content type (%s) — content sniffing can render it as a page (stored-XSS-by-upload shape); %d hit(s), identities %s, statuses %v — signal only: nosniff may already neutralise it; fix if confirmed: serve user content from a separate origin with nosniff and an attachment disposition",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictNonHTMLBodyHTMLType:
-		return fmt.Sprintf("%s %s served a non-HTML body as text/html (%s) — API/error bytes render as markup; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: declare the real content type",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served a non-HTML body as text/html (%s) — API/error bytes render as markup; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: declare the real content type",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictMissingContentType:
-		return fmt.Sprintf("%s %s served a response with no Content-Type (%s) — the browser sniffs the type itself; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served a response with no Content-Type (%s) — the browser sniffs the type itself; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictMissingCharset:
-		return fmt.Sprintf("%s %s served a text type with no charset parameter (%s) — encoding is left to sniffing; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served a text type with no charset parameter (%s) — encoding is left to sniffing; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictDeclaredMismatch:
-		return fmt.Sprintf("%s %s served a body whose shape disagrees with the declared content type (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served a body whose shape disagrees with the declared content type (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	default:
-		return fmt.Sprintf("%s %s served a content type matching the body shape (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s served a content type matching the body shape (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	}
 }
 
@@ -112,6 +142,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -119,6 +150,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
+		// Origin scopes grouping (2026-12-25 guard sample
+		// 4): the template is path-only, so the same path
+		// on different origins must not pool hits or
+		// identities. The key is never rendered.
+		origin := originKey(ex.URL)
 		// Loud is part of the key: a missing Content-Type
 		// is loud over an HTML/SVG body and quiet over any
 		// other, and the two must not merge into whichever
@@ -127,11 +163,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if loud {
 			loudKey = "loud"
 		}
-		key := strings.Join([]string{method, template, verdict, loudKey}, "\x00")
+		key := strings.Join([]string{origin, method, template, verdict, loudKey}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -239,25 +276,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -926,8 +975,12 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = stripControls(seg)
+		seg = foldLabelString(stripControls(seg))
 		if seg == "" {
+			continue
+		}
+		if containsSecretShape(seg) {
+			parts = append(parts, "{redacted}")
 			continue
 		}
 		if isIDShaped(seg) {
@@ -992,20 +1045,29 @@ func sortedStatuses(m map[int]bool) []int {
 // zero-width characters cannot split aggregation or
 // inject detail lines; only the first field is kept.
 func normalizeLabel(label string) string {
+	// Disguised spellings fold and secret-shaped labels
+	// redact (2026-12-25 guard sample 4); only the first
+	// field is kept, as before.
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 ||
 			r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
+		if r >= 0x200b && r <= 0x202e || r == 0xfeff ||
+			r >= 0x2060 && r <= 0x2069 || r >= 0xfe00 && r <= 0xfe0f {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	first := strings.ToLower(fields[0])
+	if containsSecretShape(label) || len([]rune(first)) > 64 {
+		return redactedHash(strings.ToLower(strings.Join(fields, " ")))
+	}
+	return first
 }
 
 // normalizeMethod upper-cases a method and drops
@@ -1013,13 +1075,25 @@ func normalizeLabel(label string) string {
 // including Unicode spaces, line/paragraph separators and
 // zero-widths (wave 12 AD).
 func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || isSeparatorRune(r) {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func stripControls(s string) string {

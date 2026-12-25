@@ -171,6 +171,21 @@ func isSensitiveParam(normalised string) bool {
 		(strings.HasSuffix(normalised, "password") && len(normalised) > len("password"))
 }
 
+// unescapeName percent-decodes a parameter name up to
+// three times, so a double-encoded credential name
+// (%2574oken) judges as the name a twice-decoding
+// stack reads. A malformed escape stops decoding.
+func unescapeName(name string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.QueryUnescape(name)
+		if err != nil || decoded == name {
+			break
+		}
+		name = decoded
+	}
+	return name
+}
+
 func normaliseParam(name string) string {
 	// access_token, accessToken, "access token",
 	// token[] and auth[token] all land on one name;
@@ -321,9 +336,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				return r == ';' || r == '&'
 			}) {
 				name, value, _ := strings.Cut(pair, "=")
-				if isSensitiveParam(normaliseParam(name)) &&
+				if isSensitiveParam(normaliseParam(unescapeName(name))) &&
 					strings.TrimSpace(value) != "" {
-					agg.tokenParams[normaliseParam(name)] = true
+					agg.tokenParams[normaliseParam(unescapeName(name))] = true
 				}
 			}
 		}
@@ -352,9 +367,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !found {
 				continue
 			}
-			if unescaped, err := url.QueryUnescape(name); err == nil {
-				name = unescaped
-			}
+			name = unescapeName(name)
 			if unescaped, err := url.QueryUnescape(value); err == nil {
 				value = unescaped
 			}
@@ -368,6 +381,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// one pair is malformed; keep them.
 		if values, _ := url.ParseQuery(query); values != nil {
 			for name, list := range values {
+				// A double-encoded name (%2574oken)
+				// reaches a stack that decodes twice
+				// as "token"; judge the decoded name
+				// (2026-12-25).
+				name = unescapeName(name)
 				if !isSensitiveParam(normaliseParam(name)) {
 					continue
 				}
@@ -699,7 +717,11 @@ func normaliseHost(scheme, host string) string {
 	name, port, hasPort := strings.Cut(host, ":")
 	labels := strings.Split(name, ".")
 	for i, label := range labels {
-		if len(label) > 63 || containsSecretShape(label) {
+		// A long digit-bearing label folds as a token
+		// segment in a path; as a subdomain it is the
+		// same recorded secret (2026-12-25, upload rule).
+		if len(label) > 63 || containsSecretShape(label) ||
+			(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 			labels[i] = "{redacted}"
 		}
 	}

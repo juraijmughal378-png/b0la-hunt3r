@@ -22,8 +22,8 @@ package adminpath
 // (ambiguous/documented): template case is preserved, so
 // /api/Admin/users and /api/admin/users are separate
 // routes and a refusal on one does not suppress the
-// other; host/port are dropped, so routes aggregate
-// across hosts; near-miss segment spellings
+// other; routes are origin-separated since lane AC
+// 2026-12-25; near-miss segment spellings
 // (administrator, admin-panel, admin.json) are not
 // privileged vocabulary; dot segments are not normalised.
 
@@ -325,14 +325,27 @@ func TestHardeningSecretsNeverRecorded(t *testing.T) {
 // query strings normalise to one template; unparseable
 // and empty URLs inventory nothing and never panic.
 func TestHardeningURLShapes(t *testing.T) {
-	r := hardeningOnly(t, Analyze([]models.Exchange{
+	// Absolute spellings normalise to one route; the
+	// relative spelling has no known origin and stays a
+	// separate record (lane AC 2026-12-25 origin rule).
+	routes := Analyze([]models.Exchange{
 		ex("alice", "GET", "/admin/users", 200),
 		ex("alice", "GET", "http://lab/admin/users/", 200),
 		ex("alice", "GET", "http://lab//admin//users", 200),
 		ex("alice", "GET", "http://lab/admin/users?page=2", 200),
-	}))
-	if r.Template != "/admin/users" || r.Hits != 4 || r.Successes != 4 {
-		t.Fatalf("normalised = %+v", r)
+	})
+	if len(routes) != 2 {
+		t.Fatalf("normalised routes = %+v, want relative + absolute", routes)
+	}
+	totalHits := 0
+	for _, r := range routes {
+		if r.Template != "/admin/users" {
+			t.Fatalf("normalised = %+v", r)
+		}
+		totalHits += r.Hits
+	}
+	if totalHits != 4 {
+		t.Fatalf("normalised total hits = %d, want 4", totalHits)
 	}
 	for _, u := range []string{"", "://bad url", "http://lab", "http://lab/", "not a url"} {
 		if routes := Analyze([]models.Exchange{ex("alice", "GET", u, 200)}); len(routes) != 0 {

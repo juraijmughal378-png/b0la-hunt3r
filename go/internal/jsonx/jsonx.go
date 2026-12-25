@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -138,10 +137,131 @@ func Canonical(value any) ([]byte, error) {
 	// compact, HTML escaping off); exotic hand-built types
 	// fall back to the Encoder per subtree.
 	var buf bytes.Buffer
+	buf.Grow(sizeHint(value))
 	if err := writeCanonical(&buf, value, 0); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// sizeHint estimates rendered size so the buffer
+// allocates once instead of doubling (speed lane
+// 2026-12-25). Capped: past the cap the buffer grows
+// normally, and the cap also bounds the walk on shared
+// or cyclic hand-built values (each node charges at
+// least one byte before recursing).
+func sizeHint(value any) int {
+	const capHint = 256 << 10
+	total := 0
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if total >= capHint || depth > maxRenderDepth {
+			return
+		}
+		switch t := v.(type) {
+		case string:
+			total += len(t) + 2
+		case json.Number:
+			total += len(t) + 1
+		case *Object:
+			if t == nil {
+				total += 4
+				return
+			}
+			total += 2
+			for _, k := range t.Keys {
+				total += len(k) + 3
+				walk(t.Values[k], depth+1)
+				if total >= capHint {
+					return
+				}
+			}
+		case map[string]any:
+			total += 2
+			for k, val := range t {
+				total += len(k) + 3
+				walk(val, depth+1)
+				if total >= capHint {
+					return
+				}
+			}
+		case []any:
+			total += 2
+			for _, item := range t {
+				walk(item, depth+1)
+				if total >= capHint {
+					return
+				}
+			}
+		default:
+			total += 8
+		}
+	}
+	walk(value, 0)
+	if total > capHint {
+		return capHint
+	}
+	return total
+}
+
+// writeJSONNumber writes a json.Number exactly as
+// encoding/json Marshal does — empty renders 0, a
+// valid JSON number literal renders as-is, anything
+// else errors — without Marshal's per-number alloc.
+func writeJSONNumber(buf *bytes.Buffer, n json.Number) error {
+	s := string(n)
+	if s == "" {
+		buf.WriteByte('0')
+		return nil
+	}
+	if !validJSONNumber(s) {
+		return fmt.Errorf("json: invalid number literal %q", s)
+	}
+	buf.WriteString(s)
+	return nil
+}
+
+// validJSONNumber is the JSON number grammar:
+// -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+func validJSONNumber(s string) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i == len(s)
 }
 
 func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
@@ -158,33 +278,33 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 			buf.WriteString("false")
 		}
 	case string:
-		writeJSONString(buf, v)
+		writeJSONString(buf, v, false)
 	case json.Number:
-		raw, err := json.Marshal(v)
-		if err != nil {
+		if err := writeJSONNumber(buf, v); err != nil {
 			return err
 		}
-		buf.Write(raw)
 	case *Object:
 		if v == nil {
 			buf.WriteString("null")
 			return nil
 		}
-		keys := make([]string, 0, len(v.Keys))
-		seen := make(map[string]bool, len(v.Keys))
-		for _, k := range v.Keys {
-			if !seen[k] {
-				seen[k] = true
-				keys = append(keys, k)
-			}
-		}
+		// Sorted copy + adjacent dedupe replaces the
+		// seen-map (one map alloc per object): same
+		// sorted unique key set.
+		keys := make([]string, len(v.Keys))
+		copy(keys, v.Keys)
 		sort.Strings(keys)
 		buf.WriteByte('{')
+		first := true
 		for i, k := range keys {
-			if i > 0 {
+			if i > 0 && k == keys[i-1] {
+				continue
+			}
+			if !first {
 				buf.WriteByte(',')
 			}
-			writeJSONString(buf, k)
+			first = false
+			writeJSONString(buf, k, false)
 			buf.WriteByte(':')
 			if err := writeCanonical(buf, v.Values[k], depth+1); err != nil {
 				return err
@@ -206,7 +326,7 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 			if i > 0 {
 				buf.WriteByte(',')
 			}
-			writeJSONString(buf, k)
+			writeJSONString(buf, k, false)
 			buf.WriteByte(':')
 			if err := writeCanonical(buf, v[k], depth+1); err != nil {
 				return err
@@ -236,16 +356,19 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 	return nil
 }
 
-// writeJSONString renders s exactly as encoding/json with
-// HTML escaping off: quote/backslash/control escapes,
-// invalid UTF-8 as \ufffd, U+2028/U+2029 escaped.
-func writeJSONString(buf *bytes.Buffer, s string) {
+// writeJSONString renders s exactly as encoding/json:
+// quote/backslash/control escapes, invalid UTF-8 as
+// \ufffd, U+2028/U+2029 escaped, and <>& escaped as
+// \u003c/\u003e/\u0026 only when html is set (Marshal
+// default; Canonical renders with it off).
+func writeJSONString(buf *bytes.Buffer, s string, html bool) {
 	const hex = "0123456789abcdef"
 	buf.WriteByte('"')
 	start := 0
 	for i := 0; i < len(s); {
 		if b := s[i]; b < utf8.RuneSelf {
-			if b >= 0x20 && b != '"' && b != '\\' {
+			if b >= 0x20 && b != '"' && b != '\\' &&
+				!(html && (b == '<' || b == '>' || b == '&')) {
 				i++
 				continue
 			}
@@ -295,75 +418,92 @@ func writeJSONString(buf *bytes.Buffer, s string) {
 // does with default separators (", " and ": "), preserving object
 // key order.
 func Dumps(value any) string {
-	var sb strings.Builder
-	writePythonJSON(&sb, value, 0)
-	return sb.String()
+	var buf bytes.Buffer
+	buf.Grow(sizeHint(value))
+	writePythonJSON(&buf, value, 0)
+	return buf.String()
 }
 
-func writePythonJSON(sb *strings.Builder, value any, depth int) {
+func writePythonJSON(buf *bytes.Buffer, value any, depth int) {
 	if depth > maxRenderDepth {
-		sb.WriteString("null")
+		buf.WriteString("null")
 		return
 	}
 	switch v := value.(type) {
 	case nil:
-		sb.WriteString("null")
+		buf.WriteString("null")
 	case bool:
 		if v {
-			sb.WriteString("true")
+			buf.WriteString("true")
 		} else {
-			sb.WriteString("false")
+			buf.WriteString("false")
 		}
 	case string:
-		raw, _ := json.Marshal(v)
-		sb.Write(raw)
+		// Marshal-default HTML escaping, as before.
+		writeJSONString(buf, v, true)
 	case json.Number:
 		// A hand-built invalid Number must not emit
 		// invalid JSON into a request body.
-		if raw, err := json.Marshal(v); err == nil {
-			sb.Write(raw)
-		} else {
-			sb.WriteString("null")
+		if err := writeJSONNumber(buf, v); err != nil {
+			buf.WriteString("null")
 		}
 	case *Object:
 		if v == nil {
-			sb.WriteString("null")
+			buf.WriteString("null")
 			return
 		}
-		sb.WriteString("{")
-		seen := make(map[string]bool, len(v.Keys))
+		buf.WriteByte('{')
+		// Duplicate Keys render once (first wins).
+		// Small objects scan linearly instead of
+		// allocating a seen-map per object.
+		var seen map[string]bool
+		if len(v.Keys) > 16 {
+			seen = make(map[string]bool, len(v.Keys))
+		}
 		first := true
-		for _, key := range v.Keys {
-			if seen[key] {
-				continue // duplicate Keys render once
+		for i, key := range v.Keys {
+			if seen != nil {
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+			} else {
+				dup := false
+				for _, prev := range v.Keys[:i] {
+					if prev == key {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 			}
-			seen[key] = true
 			if !first {
-				sb.WriteString(", ")
+				buf.WriteString(", ")
 			}
 			first = false
-			raw, _ := json.Marshal(key)
-			sb.Write(raw)
-			sb.WriteString(": ")
-			writePythonJSON(sb, v.Values[key], depth+1)
+			writeJSONString(buf, key, true)
+			buf.WriteString(": ")
+			writePythonJSON(buf, v.Values[key], depth+1)
 		}
-		sb.WriteString("}")
+		buf.WriteByte('}')
 	case []any:
-		sb.WriteString("[")
+		buf.WriteByte('[')
 		for i, item := range v {
 			if i > 0 {
-				sb.WriteString(", ")
+				buf.WriteString(", ")
 			}
-			writePythonJSON(sb, item, depth+1)
+			writePythonJSON(buf, item, depth+1)
 		}
-		sb.WriteString("]")
+		buf.WriteByte(']')
 	default:
 		// NaN/Inf/func/chan cannot be JSON: null, never
 		// an empty hole that invalidates the document.
 		if raw, err := json.Marshal(v); err == nil {
-			sb.Write(raw)
+			buf.Write(raw)
 		} else {
-			sb.WriteString("null")
+			buf.WriteString("null")
 		}
 	}
 }

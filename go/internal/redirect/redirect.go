@@ -99,6 +99,12 @@ const (
 	ShapeAbsoluteSameHost = "absolute_same_host"
 	ShapeOther            = "other"
 	ShapeScriptScheme     = "script_scheme"
+	// ShapeAbsoluteUnknownOrigin is an absolute
+	// scheme:// value on a recording whose own origin
+	// is unknown (relative recorded URL): it may be
+	// same-host, so it is never counted external
+	// (2026-12-25).
+	ShapeAbsoluteUnknownOrigin = "absolute_unknown_origin"
 )
 
 // Locations a redirect parameter was found.
@@ -132,10 +138,26 @@ func normaliseParam(name string) string {
 // cleanParam strips padding/control/zero-width
 // characters from a parameter name as sent, preserving
 // case and separators (" return_to " -> "return_to").
+// homoglyphs fold lookalike letters to the Latin
+// letter they imitate, so a disguised parameter name
+// (n\u0435xt with a Cyrillic e) inventories like the
+// plain spelling instead of vanishing (2026-12-25,
+// oauth/websocket sibling pattern).
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'һ': 'h',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ο': 'o', 'ρ': 'p',
+}
+
 func cleanParam(name string) string {
 	name = strings.Map(func(r rune) rune {
 		if isFormatRune(r) || r < 0x20 || r == 0x7f {
 			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
 		}
 		return foldFullwidth(r)
 	}, name)
@@ -219,6 +241,57 @@ func templateOf(rawURL string) string {
 		}
 	}
 	return "/" + strings.Join(segments, "/")
+}
+
+// templateWithOrigin qualifies the path template with
+// the recorded origin (scheme://host[:port]) when the
+// recording carries one. A path-only template merged
+// every origin serving /login into one entry, so one
+// app's external redirect and another app's identities
+// and relative values aggregated into a single verdict
+// attributed to neither (2026-12-25). Host spellings
+// canonicalise as sameHost does, secret-shaped labels
+// redact, and the scheme's default port drops; a
+// relative recorded URL keeps the bare path template.
+func templateWithOrigin(rawURL string) string {
+	path := templateOf(rawURL)
+	parsed, err := parseRecordedURL(rawURL)
+	if err != nil || parsed.Host == "" {
+		return path
+	}
+	host := canonicalHostname(parsed.Hostname())
+	if host == "localhost" {
+		// Loopback spellings are one machine but
+		// distinct origins (127.0.0.1 is not the
+		// localhost origin for cookies/host routing):
+		// keep the recorded loopback form, canonicalised
+		// as an address, instead of merging them.
+		orig := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+		if orig != "localhost" && !strings.HasSuffix(orig, ".localhost") {
+			if ip := net.ParseIP(orig); ip != nil {
+				host = ip.String()
+			} else if ip, ok := parseAton(orig); ok {
+				host = ip.String()
+			}
+		}
+	}
+	host = foldHostLabels(host)
+	if host == "" {
+		return path
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if port := strings.TrimLeft(parsed.Port(), "0"); port != "" &&
+		!(scheme == "https" && port == "443") &&
+		!(scheme == "http" && port == "80") {
+		host += ":" + port
+	}
+	if scheme == "" {
+		return "//" + host + path
+	}
+	return scheme + "://" + host + path
 }
 
 // classifyValue names a redirect value's shape against the
@@ -511,6 +584,9 @@ func (e Entry) Detail() string {
 	case VerdictExternalSent:
 		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent but no 3xx followed in the recordings", template, param, location, joined)
 	default:
+		if e.Shapes[ShapeAbsoluteUnknownOrigin] > 0 {
+			return fmt.Sprintf("%s takes %s from the client (%s); absolute value(s) observed but the recorded origin is unknown, so same-host cannot be told from external — not counted as an external redirect", template, param, location)
+		}
 		return fmt.Sprintf("%s takes %s from the client (%s); only relative or same-host values observed — the safe shape", template, param, location)
 	}
 }
@@ -544,6 +620,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.entry.Param = display
 		}
 		shape, host := classifyValue(value, ownHost, ownScheme)
+		if ownHost == "" && shape == ShapeAbsoluteExternal {
+			// The recording carries no origin to judge
+			// against: an absolute value may be the
+			// app's own host. Protocol-relative and
+			// backslash shapes stay external-shaped;
+			// a plain absolute URL does not prove an
+			// external target (2026-12-25).
+			shape, host = ShapeAbsoluteUnknownOrigin, ""
+		}
 		agg.entry.Hits++
 		agg.entry.Shapes[shape]++
 		if label := normalizeLabel(identity); label != "" {
@@ -560,7 +645,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	for _, ex := range exchanges {
-		template := templateOf(ex.URL)
+		template := templateWithOrigin(ex.URL)
 		ownHost, ownScheme := "", ""
 		if parsed, err := parseRecordedURL(ex.URL); err == nil {
 			ownHost = parsed.Host
@@ -890,7 +975,12 @@ func parseAton(host string) (net.IP, bool) {
 func foldHostLabels(host string) string {
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
-		if models.IsTokenPathSegment(label) {
+		// A long digit-bearing label folds as a token
+		// segment in a path; riding as a subdomain it
+		// is the same recorded secret and must not
+		// print either (2026-12-25, upload/oauth rule).
+		if models.IsTokenPathSegment(label) || secretShapedLabel(label) ||
+			(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 			labels[i] = "{redacted}"
 		}
 	}

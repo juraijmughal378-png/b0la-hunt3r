@@ -210,14 +210,30 @@ type Entry struct {
 // a hand-built entry cannot leak through Detail either
 // (2026-12-19).
 func (e Entry) Detail() string {
+	// Cap, de-duplicate and clamp, so a hand-built entry
+	// cannot mint an unbounded or negative Detail line
+	// (2026-12-25; corspreflight/cookieprefix parity).
 	identities := make([]string, 0, len(e.Identities))
+	seenIDs := map[string]bool{}
 	for _, id := range e.Identities {
-		if cleaned := cleanIdentity(id); cleaned != "" {
+		if cleaned := cleanIdentity(id); cleaned != "" && !seenIDs[cleaned] {
+			seenIDs[cleaned] = true
 			identities = append(identities, cleaned)
+			if len(identities) == 64 {
+				break
+			}
 		}
 	}
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	switch e.Verdict {
 	case VerdictNoDefence:
 		return fmt.Sprintf("cookie-authenticated state-changing request served 2xx with no Origin/Referer, token or custom header and no SameSite=Lax/Strict session cookie observed; %s", seen)
@@ -240,10 +256,14 @@ func defenceText(defences []string) string {
 		DefenceSameSite: true, "low-risk-path": true,
 	}
 	parts := []string{}
+	seenParts := map[string]bool{}
 	unrecognised := false
 	for _, d := range defences {
 		if known[d] {
-			parts = append(parts, d)
+			if !seenParts[d] {
+				seenParts[d] = true
+				parts = append(parts, d)
+			}
 		} else {
 			unrecognised = true
 		}
@@ -261,15 +281,21 @@ func weakShapeText(shapes []string) string {
 	if len(shapes) == 0 {
 		return "a weak SameSite shape"
 	}
-	parts := make([]string, len(shapes))
-	for i, s := range shapes {
+	parts := []string{}
+	seenShapes := map[string]bool{}
+	for _, s := range shapes {
+		var text string
 		switch s {
 		case WeakNoneWithoutSecure:
-			parts[i] = "SameSite=None without Secure"
+			text = "SameSite=None without Secure"
 		case WeakInvalid:
-			parts[i] = "an invalid SameSite value"
+			text = "an invalid SameSite value"
 		default:
-			parts[i] = "a weak SameSite shape"
+			text = "a weak SameSite shape"
+		}
+		if !seenShapes[text] {
+			seenShapes[text] = true
+			parts = append(parts, text)
 		}
 	}
 	return strings.Join(parts, " and ")
@@ -1025,7 +1051,7 @@ func cleanIdentity(label string) string {
 	// Commas/semicolons would let one label forge a
 	// multi-identity list in Detail (wave35).
 	label = perfReplacer2.Replace(label)
-	cleaned := strings.Join(strings.Fields(foldLookalikes(label)), " ")
+	cleaned := strings.ToLower(strings.Join(strings.Fields(foldLookalikes(label)), " "))
 	if cleaned == "" {
 		return ""
 	}
@@ -1125,6 +1151,9 @@ func foldLookalikes(s string) string {
 			if mapped, ok := confusableLatin[r]; ok {
 				r = mapped
 				changed = true
+			} else if mapped, ok := foldMathCircled(r); ok {
+				r = mapped
+				changed = true
 			}
 		}
 		b.WriteRune(r)
@@ -1133,6 +1162,36 @@ func foldLookalikes(s string) string {
 		return s
 	}
 	return b.String()
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-25, cookieprefix wave-41 parity): a
+// math-bold identity twin fabricated a multi-identity
+// verdict, a math-bold credential label printed readable,
+// and a math-bold method/header evaded judgement.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
 }
 
 // confusableLatin maps Cyrillic/Greek letters that render

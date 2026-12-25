@@ -468,7 +468,8 @@
 //	verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
-//	menu  interactive launcher [1]-[8] (CLI 198, 2026-12-23)
+//	menu  interactive launcher [1]-[9] (CLI 198, 2026-12-23)
+//	permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]  spec-driven role-pair permutation plan, planning only, no traffic sent (CLI 199, 2026-12-25)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -700,6 +701,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		switch argv[0] {
 		case "menu":
 			return cmdMenuArgs(argv[1:], stdout, stderr)
+		case "permplan":
+			return cmdPermplan(argv[1:], stdout, stderr)
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
@@ -1324,6 +1327,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r menu")
+		fmt.Fprintln(stdout, "  b0la-hunt3r permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1510,8 +1514,12 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, "\033[36m\033[1mVerdicts\033[0m")
 	for _, name := range []string{"as_expected", "inconclusive", "policy_violation"} {
 		col := "\033[32m\033[1m"
-		if name == "policy_violation" { col = "\033[31m\033[1m" }
-		if name == "inconclusive" { col = "\033[33m\033[1m" }
+		if name == "policy_violation" {
+			col = "\033[31m\033[1m"
+		}
+		if name == "inconclusive" {
+			col = "\033[33m\033[1m"
+		}
 		fmt.Fprintf(stdout, "  %s%s: %d\033[0m\n", col, name, counts[name])
 	}
 	if len(flagged) > 0 {
@@ -1520,7 +1528,9 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 		for _, item := range flagged {
 			verdict := item.verdict
 			col := "\033[33m\033[1m"
-			if verdict.Verdict == "policy_violation" { col = "\033[31m\033[1m" }
+			if verdict.Verdict == "policy_violation" {
+				col = "\033[31m\033[1m"
+			}
 			fmt.Fprintf(stdout, "  %s[%s]\033[0m \033[1m%s -> object %s (expected %s)\033[0m\n", col, verdict.Verdict, verdict.IdentityLabel, verdict.ObjectID, verdict.Expected)
 			fmt.Fprintf(stdout, "      %s %s -> HTTP %d\n", item.exchange.Method, models.RedactURL(item.exchange.URL), item.exchange.Status)
 			fmt.Fprintf(stdout, "      %s\n", verdict.Detail)

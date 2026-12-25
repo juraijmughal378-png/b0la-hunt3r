@@ -372,8 +372,18 @@ func (e Entry) Detail() string {
 			}
 		}
 	}
-	switch e.Verdict {
-	case VerdictAsymmetry:
+	standardRefused, unusualSeen := false, false
+	for _, m := range e.Methods {
+		if m.Unusual {
+			unusualSeen = true
+		} else if m.Refusals > 0 {
+			standardRefused = true
+		}
+	}
+	// Evidence guards (lane AC): each sentence must match
+	// the method evidence, not only the verdict label.
+	switch {
+	case e.Verdict == VerdictAsymmetry && standardRefused:
 		if len(unusual) == 0 {
 			// A hand-built entry claiming asymmetry
 			// with no unusual success recorded must
@@ -382,12 +392,12 @@ func (e Entry) Detail() string {
 			return fmt.Sprintf("%s verb mix could not be judged from the recording", template)
 		}
 		return fmt.Sprintf("%s refused a standard method but served unusual method(s) %s — the verb-scoped authorisation shape; a live verb sweep must confirm both reach the same handler", template, strings.Join(unusual, ", "))
-	case VerdictOpen:
+	case e.Verdict == VerdictOpen && !standardRefused:
 		if len(unusual) == 0 {
 			return fmt.Sprintf("%s verb mix could not be judged from the recording", template)
 		}
 		return fmt.Sprintf("%s served unusual method(s) %s with no standard-method refusal recorded", template, strings.Join(unusual, ", "))
-	case VerdictRefused:
+	case e.Verdict == VerdictRefused && unusualSeen && len(unusual) == 0:
 		return fmt.Sprintf("%s saw unusual methods but none succeeded — the guarded shape", template)
 	default:
 		return fmt.Sprintf("%s verb mix could not be judged from the recording", template)

@@ -218,29 +218,61 @@ func isHTMLSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\f' || b == '\r'
 }
 
-// normalizeLabel trims an identity label and drops control
-// characters, so padded spellings aggregate together and a
-// label cannot inject lines into a rendered detail.
+// normalizeLabel folds an identity label for aggregation
+// (2026-12-25 guard sample 4): disguised spellings
+// (math/circled/homoglyph/fullwidth) and case fold to one
+// identity, control/format characters drop so a label
+// cannot inject detail lines, and a secret/email-shaped
+// or over-long label redacts with a hash suffix so
+// distinct labels stay distinct records.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, label)
-	return strings.TrimSpace(label)
+	label = strings.ToLower(strings.Join(strings.Fields(label), " "))
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) || len([]rune(label)) > 64 {
+		return redactedHash(label)
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops whitespace
-// and control characters inside it.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x2069 ||
+		r >= 0xfe00 && r <= 0xfe0f || r == 0xfeff || r == 0x00ad
+}
+
+// normalizeMethod folds a method for aggregation
+// (2026-12-25 guard sample 4): disguised spellings fold,
+// whitespace/control/format characters drop, and a
+// secret-shaped, over-long or non-method-shaped value
+// redacts whole.
 func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // parsePage parses a recorded page or reference URL.
@@ -309,9 +341,10 @@ func resolveRef(page *url.URL, raw string) (*url.URL, error) {
 // IPv6 spellings. localhost is not folded to 127.0.0.1 —
 // they are different origins.
 func canonicalHost(host string) string {
-	host = strings.ToLower(strings.Trim(host, "[]"))
+	host = strings.TrimRight(strings.ToLower(
+		foldHostIDNA(strings.Trim(host, "[]"))), ".")
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = decoded
+		host = strings.TrimRight(strings.ToLower(foldHostIDNA(decoded)), ".")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
@@ -375,9 +408,10 @@ func atonIPv4(host string) (net.IP, bool) {
 // *.localhost (trailing dot included), any loopback IP,
 // and inet_aton spellings of 127/8.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	host = strings.TrimRight(strings.ToLower(
+		foldHostIDNA(strings.Trim(host, "[]"))), ".")
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = decoded
+		host = strings.TrimRight(strings.ToLower(foldHostIDNA(decoded)), ".")
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true

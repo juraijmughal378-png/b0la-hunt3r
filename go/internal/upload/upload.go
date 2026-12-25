@@ -206,7 +206,7 @@ func normaliseField(name string) string {
 	// PHP array spelling filename[]=… is the same field
 	// (wave 6).
 	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
-	lowered := strings.ToLower(name)
+	lowered := strings.ToLower(foldDisguised(name))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	return lowered
@@ -640,7 +640,7 @@ func jsonFilenames(body string) []string {
 // a final component that is neither executable itself nor
 // a known benign type (shell.php.zzzunknown, shell.php.123).
 func hasExecutableComponent(name string) bool {
-	base := strings.TrimSpace(decodeRepeatedly(name))
+	base := strings.TrimSpace(foldDisguised(decodeRepeatedly(name)))
 	if idx := strings.IndexByte(base, 0); idx >= 0 {
 		base = base[:idx]
 	}
@@ -671,7 +671,11 @@ func hasExecutableComponent(name string) bool {
 // are normalised away; an all-digit suffix is a version or
 // a number, not an extension.
 func extensionOf(name string) string {
-	name = strings.TrimSpace(decodeRepeatedly(name))
+	// Fullwidth/homoglyph/format-padded spellings
+	// (shell\uff0e\uff50\uff48\uff50, shell.p\u04bbp,
+	// shell.php\u200b) name the same file to a
+	// normalising server (2026-12-25).
+	name = strings.TrimSpace(foldDisguised(decodeRepeatedly(name)))
 	if idx := strings.IndexByte(name, 0); idx >= 0 {
 		name = name[:idx]
 	}
@@ -1176,7 +1180,7 @@ func cleanIdentity(label string) string {
 		return label
 	}
 	cleaned := strings.ToLower(strings.Join(
-		strings.Fields(foldFullwidth(stripControl(label))), " "))
+		strings.Fields(foldDisguised(stripControl(label))), " "))
 	if cleaned == "" {
 		return ""
 	}
@@ -1212,6 +1216,36 @@ func shortIDSegment(seg string) bool {
 		return true
 	}
 	return hasLetter && len(seg) >= 5 && extensionOf(seg) == ""
+}
+
+// foldDisguised folds fullwidth and homoglyph letters
+// to ASCII and drops format characters, so a disguised
+// field name, filename or identity judges/groups like
+// the plain spelling (2026-12-25).
+func foldDisguised(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || (r >= 0xfe00 && r <= 0xfe0f) {
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		if r == '\u3000' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'һ': 'h',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ο': 'o', 'ρ': 'p',
 }
 
 // foldFullwidth folds fullwidth spellings to ASCII so

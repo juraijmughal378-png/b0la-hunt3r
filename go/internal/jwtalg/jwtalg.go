@@ -133,6 +133,30 @@ type Entry struct {
 // labels and statuses only — never a token, signature or
 // kid value.
 func (e Entry) Detail() string {
+	// A hand-built entry gets the same scrubbing Analyze
+	// gives a recorded one: no control characters, query
+	// string or secret-shaped value reaches the sentence
+	// through method, endpoint, alg/typ or identities
+	// (2026-12-25, sibling websocket/upload rule).
+	method := e.Method
+	if fields := strings.Fields(method); len(fields) > 0 {
+		method = fields[0]
+	} else {
+		method = ""
+	}
+	e.Method = normalizeMethod(method)
+	e.Endpoint = scrubEndpoint(e.Endpoint)
+	e.Algorithm = normaliseAlg(e.Algorithm)
+	if e.Type != "" {
+		e.Type = sanitiseHeaderValue(e.Type)
+	}
+	identities := make([]string, 0, len(e.Identities))
+	for _, identity := range e.Identities {
+		if label := normalizeLabel(identity); label != "" {
+			identities = append(identities, label)
+		}
+	}
+	e.Identities = identities
 	subject := e.Endpoint
 	if e.Method != "" {
 		subject = e.Method + " " + e.Endpoint
@@ -517,13 +541,67 @@ func kidOperatorShaped(value any) bool {
 	return false
 }
 
+// foldDisguised folds fullwidth and homoglyph letters
+// to ASCII and drops format/bidi characters, so a
+// disguised header value judges like the plain spelling.
+func foldDisguised(s string) string {
+	return strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return foldLookalikeRune(r)
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'һ': 'h',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w', 'ο': 'o', 'ρ': 'p',
+}
+
+// scrubEndpoint renders an endpoint for Detail: query,
+// fragment and userinfo stripped, controls/format
+// characters dropped, secret-shaped remainder redacted.
+func scrubEndpoint(endpoint string) string {
+	endpoint = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return foldLookalikeRune(r)
+	}, endpoint))
+	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		rest := endpoint[i+3:]
+		authority, tail := rest, ""
+		if j := strings.Index(rest, "/"); j >= 0 {
+			authority, tail = rest[:j], rest[j:]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			authority = authority[at+1:]
+		}
+		endpoint = endpoint[:i+3] + authority + tail
+	}
+	if containsSecretShape(endpoint) || len([]rune(endpoint)) > 512 {
+		return "{redacted}"
+	}
+	return endpoint
+}
+
 // normaliseAlg records an alg verbatim when it is a
 // plausible JOSE identifier, folds every case/space
 // variant of "none" to "none" (the bypass spellings group
 // with the plain one), and records anything else as
 // "other".
 func normaliseAlg(alg string) string {
-	trimmed := strings.Trim(alg, " \t\r\n\v\f")
+	// A disguised spelling (fullwidth, homoglyph or
+	// zero-width-padded "none") is the same alg to a
+	// lenient verifier and must not inventory as a
+	// harmless "other" (2026-12-25).
+	trimmed := strings.Trim(foldDisguised(alg), " \t\r\n\v\f")
 	if strings.EqualFold(trimmed, "none") {
 		return "none"
 	}
@@ -531,7 +609,7 @@ func normaliseAlg(alg string) string {
 }
 
 func sanitiseHeaderValue(value string) string {
-	trimmed := strings.Trim(value, " \t\r\n\v\f")
+	trimmed := strings.Trim(foldDisguised(value), " \t\r\n\v\f")
 	// A credential-shaped alg/typ fits the 32-char bound
 	// and must still never print (2026-12-19).
 	if headerValueRe.MatchString(trimmed) && !containsSecretShape(trimmed) {
@@ -597,6 +675,14 @@ func containsSecretShape(s string) bool {
 // fragment. The value is inspected here and nowhere else;
 // it is never stored or printed.
 func kidInjectionShaped(kid string) bool {
+	// Unicode separator/dot spellings (..\u2215..\u2215etc)
+	// and homoglyph/fullwidth letters fold to the ASCII
+	// shape a normalising lookup would resolve
+	// (2026-12-25). The value is judged here only.
+	kid = strings.NewReplacer(
+		"\u2215", "/", "\uff0f", "/", "\uff3c", `\`,
+		"\u29f5", `\`, "\uff0e", ".", "\u2024", ".",
+	).Replace(foldDisguised(kid))
 	lowered := strings.ToLower(kid)
 	trimmed := strings.Trim(lowered, " \t\r\n\v\f")
 	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) ||
@@ -872,7 +958,11 @@ func canonicalHostname(host string) string {
 	// (2026-12-19); ordinary labels stay structure.
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
-		if containsSecretShape(label) {
+		// A long digit-bearing label folds as a token
+		// segment in a path; as a subdomain it is the
+		// same recorded secret (2026-12-25, upload rule).
+		if containsSecretShape(label) ||
+			(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 			labels[i] = "{redacted}"
 		}
 	}

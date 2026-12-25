@@ -72,6 +72,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -212,6 +213,10 @@ var sensitiveParts = map[string]bool{
 	// a bare sid parameter) and jwt names the credential
 	// itself (2026-12-23 review).
 	"sid": true, "jwt": true,
+	// An authorization/authentication value is the
+	// grant itself, not an object id (2026-12-25 lane AI).
+	"authorization": true, "authentication": true,
+	"authz": true,
 }
 
 // sensitiveCompounds are glued spellings whose parts do not split.
@@ -230,8 +235,13 @@ var sensitiveCompounds = map[string]bool{
 // smuggled inside a name or value to split a spelling
 // ("sess\u200bion_id") without changing how a human reads it.
 func isFormatRune(r rune) bool {
-	return r >= 0x200b && r <= 0x200d || r == 0x2060 || r == 0xfeff ||
-		r == 0x00ad || r == 0x180e || r >= 0xfe00 && r <= 0xfe0f
+	// All of Unicode Cf (tag characters included), not
+	// an enumerated subset: an invisible tag glued to a
+	// label or name split one spelling in two
+	// (2026-12-25 lane AI; secondpath precedent).
+	return unicode.Is(unicode.Cf, r) ||
+		r == 0x034f || r >= 0xfe00 && r <= 0xfe0f ||
+		r >= 0xe0100 && r <= 0xe01ef
 }
 
 // widthFold folds fullwidth ASCII spellings (ｔｏｋｅｎ,
@@ -358,6 +368,27 @@ func nameParts(name string) []string {
 // isSensitiveName reports whether a parameter or resource name
 // names session/auth material in any spelling.
 func isSensitiveName(name string) bool {
+	// Leet spellings of a sensitive stem (t0ken_id,
+	// sessi0n_id) name the same credential material;
+	// fold digit-for-letter substitutions inside the
+	// name before judging (2026-12-25 lane AI).
+	name = strings.Map(func(r rune) rune {
+		switch r {
+		case '0':
+			return 'o'
+		case '1':
+			return 'i'
+		case '3':
+			return 'e'
+		case '4':
+			return 'a'
+		case '5':
+			return 's'
+		case '7':
+			return 't'
+		}
+		return r
+	}, name)
 	parts := nameParts(name)
 	for i, part := range parts {
 		if sensitiveParts[part] || sensitiveParts[singularise(part)] ||
@@ -562,6 +593,35 @@ func isIDShaped(value string) bool {
 	return false
 }
 
+// isSecretShapedValue reports whether a value is
+// credential material wearing an ID name: user_id=<
+// provider key> was collected and printed verbatim in
+// Locations/Detail because a hyphenated slug is
+// collectable by shape (2026-12-25 lane AI).
+func isSecretShapedValue(v string) bool {
+	lower := strings.ToLower(foldValueString(v))
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+		"dop_v1_", "hf_", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	// Cloud access-key shapes: AKIA/ASIA + 16, AIza + 35.
+	upper := strings.ToUpper(foldValueString(v))
+	if (strings.HasPrefix(upper, "AKIA") || strings.HasPrefix(upper, "ASIA")) &&
+		len(upper) >= 20 {
+		return true
+	}
+	if strings.HasPrefix(foldValueString(v), "AIza") && len(v) >= 30 {
+		return true
+	}
+	return false
+}
+
 // isCollectableValue reports whether a value is identifier-shaped
 // enough to collect and print: an integer, UUID, ObjectId, or a
 // short slug. Controls, internal whitespace, a JWT shape and
@@ -569,6 +629,9 @@ func isIDShaped(value string) bool {
 // Padding around the value is trimmed before judging.
 func isCollectableValue(value string) bool {
 	v := foldValueString(value)
+	if isSecretShapedValue(v) {
+		return false
+	}
 	if isIDShaped(v) {
 		return true
 	}
@@ -760,6 +823,7 @@ func safeURL(rawURL string) string {
 				core = decoded
 			}
 			redact := core != "" && (isSensitiveName(prev) ||
+				isSecretShapedValue(core) ||
 				len(core) > 64 ||
 				strings.ContainsAny(core, `/\`) ||
 				strings.Count(core, ".") == 2 && len(core) > 40)
@@ -789,6 +853,42 @@ func safeURL(rawURL string) string {
 // never an observation. Only the innermost ID segment is marked
 // pathLast: a bare `id` elsewhere names that resource, not every
 // resource in a nested path.
+var prefixedIDRe = regexp.MustCompile(`^[A-Za-z]{2,}[-_]\d+$`)
+
+// pathIDValue judges one path segment as an object ID
+// and returns its value: numeric/UUID/ObjectId, 32-hex,
+// prefixed sequential (doc-42), and an ID carrying a
+// .json extension or :action suffix. Pagination
+// prefixes (page-2) are not objects (2026-12-25 lane
+// AI: /documents/doc-42 vs ?document_id=doc-99 was
+// invisible while the same values in query/body counted).
+func pathIDValue(seg string) (string, bool) {
+	if isIDShaped(seg) || hex32Re.MatchString(seg) {
+		return normaliseValue(seg), true
+	}
+	if prefixedIDRe.MatchString(seg) {
+		prefix := seg[:strings.IndexAny(seg, "-_")]
+		if strings.EqualFold(prefix, "page") ||
+			strings.EqualFold(prefix, "pagination") {
+			return "", false
+		}
+		return seg, true
+	}
+	for _, sep := range []string{":", "."} {
+		if i := strings.LastIndex(seg, sep); i > 0 {
+			head, tail := seg[:i], seg[i+1:]
+			if tail != "" && strings.IndexFunc(tail, func(r rune) bool {
+				return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
+			}) < 0 {
+				if v, ok := pathIDValue(head); ok {
+					return v, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 func observePath(rawURL string, out *[]observation) {
 	if len(rawURL) > maxURLScan {
 		return
@@ -800,12 +900,13 @@ func observePath(rawURL string, out *[]observation) {
 	segments := pathSegments(parsed.EscapedPath())
 	lastID := -1
 	for i, seg := range segments {
-		if isIDShaped(seg) {
+		if _, ok := pathIDValue(seg); ok {
 			lastID = i
 		}
 	}
 	for i, seg := range segments {
-		if !isIDShaped(seg) {
+		value, ok := pathIDValue(seg)
+		if !ok {
 			continue
 		}
 		name := "id"
@@ -819,7 +920,7 @@ func observePath(rawURL string, out *[]observation) {
 			keys:      []string{canonicalKey(name)},
 			location:  "path",
 			fieldPath: "/" + name + "/" + seg,
-			values:    []string{normaliseValue(seg)},
+			values:    []string{value},
 			fromPath:  true,
 			pathLast:  i == lastID,
 		})
@@ -891,6 +992,17 @@ func observePairs(pairs map[string][]string, location string, out *[]observation
 		}
 		if !isIDName(name) && !shaped {
 			continue
+		}
+		// A comma list under an ID name is a list of
+		// IDs (user_id=42,99), exactly as secondpath
+		// reads it; as one slug it was uncollectable
+		// and the ambiguity was invisible.
+		if isIDName(name) {
+			split := []string{}
+			for _, v := range rawValues {
+				split = append(split, strings.Split(v, ",")...)
+			}
+			rawValues = split
 		}
 		values := collectableValues(rawValues)
 		if len(values) == 0 {
@@ -1304,13 +1416,16 @@ func cleanIdentityLabel(label string) string {
 			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
-			"-----begin",
+			"dop_v1_", "hf_", "-----begin",
 		} {
 			if strings.Contains(lower, prefix) {
 				secret = true
 				break
 			}
 		}
+	}
+	if isSecretShapedValue(joined) {
+		secret = true
 	}
 	if secret {
 		sum := sha256.Sum256([]byte(lower))
@@ -1330,6 +1445,7 @@ func cleanMethod(method string) string {
 	}
 	var b strings.Builder
 	for _, r := range fields[0] {
+		r = nameFold(r)
 		switch {
 		case r >= 'a' && r <= 'z':
 			b.WriteRune(r - 'a' + 'A')
@@ -1404,7 +1520,7 @@ func FindConflicts(exchanges []models.Exchange) []Conflict {
 				return obs.keys[0]
 			}
 			if obs.parentKey != "" &&
-				!(obs.listScope == "" && wrapperParents[canonicalKey(obs.parentKey)]) {
+				!wrapperParents[canonicalKey(obs.parentKey)] {
 				return canonicalKey(obs.parentKey)
 			}
 			if lastPathKey != "" {

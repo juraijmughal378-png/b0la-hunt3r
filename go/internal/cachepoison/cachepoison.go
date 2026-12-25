@@ -186,14 +186,33 @@ type Entry struct {
 // Detail explains the entry in one sentence, value-free:
 // header names, counts, identities and statuses only.
 func (e Entry) Detail() string {
+	// Cap, de-duplicate and clamp, so a hand-built entry
+	// cannot mint an unbounded or negative Detail line
+	// (2026-12-25; corspreflight/cookieprefix parity).
 	identities := make([]string, 0, len(e.Identities))
+	seenIDs := map[string]bool{}
 	for _, id := range e.Identities {
-		if label := normalizeLabel(id); label != "" {
+		if label := normalizeLabel(id); label != "" && !seenIDs[label] {
+			seenIDs[label] = true
 			identities = append(identities, label)
+			if len(identities) == 64 {
+				break
+			}
 		}
 	}
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	if e.ForeignHosts < 0 {
+		e.ForeignHosts = 0
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	headers := strings.Join(scrubHeaderNames(e.Headers), ", ")
 	switch e.Verdict {
 	case VerdictUnkeyedCacheable:
@@ -224,20 +243,43 @@ func joinStatuses(statuses []int) string {
 // this function).
 type acc struct {
 	entry   Entry
+	origin  string
 	foreign map[string]bool
 }
 
 // Analyze inventories cache-poisoning shapes in exchanges.
 func Analyze(exchanges []models.Exchange) []Entry {
-	type key struct{ method, template, verdict string }
+	// The origin scopes aggregation (2026-12-25): the
+	// template is path-only, so without it the same path
+	// on different hosts/schemes merged into one entry,
+	// pooling identities, unkeyed headers and the
+	// foreign-host count across origins (csrfguard
+	// host-key parity). The key is never printed.
+	type key struct{ method, template, verdict, origin string }
 	byKey := map[key]*acc{}
 	add := func(method, template, verdict string, loud bool,
 		headers []string, foreign map[string]bool, e models.Exchange) {
-		k := key{method, template, verdict}
+		origin := ""
+		if u, err := parseRecordedURL(e.URL); err == nil && u.Host != "" {
+			scheme := strings.ToLower(u.Scheme)
+			port := strings.TrimLeft(u.Port(), "0")
+			if u.Port() != "" && port == "" {
+				port = "0"
+			}
+			if scheme == "https" && port == "443" || scheme == "http" && port == "80" {
+				port = ""
+			}
+			origin = scheme + "|" + canonicalHostname(u.Hostname())
+			if port != "" {
+				origin += "|" + port
+			}
+		}
+		k := key{method, template, verdict, origin}
 		a, ok := byKey[k]
 		if !ok {
 			a = &acc{
 				entry:   Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:  origin,
 				foreign: map[string]bool{},
 			}
 			byKey[k] = a
@@ -319,26 +361,38 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := make([]Entry, 0, len(byKey))
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(byKey))
 	for _, a := range byKey {
 		a.entry.ForeignHosts = len(a.foreign)
 		sort.Strings(a.entry.Headers)
 		sort.Strings(a.entry.Identities)
 		sort.Ints(a.entry.Statuses)
-		out = append(out, a.entry)
+		rankedOut = append(rankedOut, ranked{a.entry, a.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -960,8 +1014,41 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
 		return r
 	}, s)
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-25, cookieprefix wave-41 parity): a
+// math-bold identity twin fabricated a multi-identity
+// verdict, a math-bold credential label printed readable,
+// and a math-bold method/header evaded judgement.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
 }
 
 // containsSecretShape reports whether a label/segment

@@ -55,9 +55,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -142,12 +144,36 @@ func routeOf(rawURL string) (template, segment string) {
 		// is rejected by net/url but resolved by browsers;
 		// retry with slash separators.
 		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
-		if err != nil {
-			return "/", ""
+	}
+	path := ""
+	if err == nil {
+		path = parsed.Path
+	} else {
+		// A colon custom-method first segment
+		// (http://lab/admin:reset) is rejected by net/url
+		// as an invalid port, but browsers/servers route
+		// it as a path; salvage the path after the
+		// authority so the privileged segment cannot
+		// dodge the inventory (lane AC 2026-12-25).
+		rest := rawURL
+		if i := strings.Index(rest, "://"); i >= 0 {
+			rest = rest[i+3:]
+			if j := strings.IndexAny(rest, "/\\"); j >= 0 {
+				rest = rest[j:]
+			} else {
+				rest = ""
+			}
 		}
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			rest = rest[:i]
+		}
+		if decoded, derr := url.PathUnescape(rest); derr == nil {
+			rest = decoded
+		}
+		path = rest
 	}
 	segments := []string{}
-	for _, seg := range strings.FieldsFunc(foldLookalikes(parsed.Path), func(r rune) bool {
+	for _, seg := range strings.FieldsFunc(foldLookalikes(path), func(r rune) bool {
 		return r == '/' || r == '\\'
 	}) {
 		if i := strings.Index(seg, ";"); i >= 0 {
@@ -347,6 +373,16 @@ func isAlnumRun(s string) bool {
 func foldSegment(seg string) string {
 	if secretSegment(seg) {
 		return "{redacted}"
+	}
+	// Colon custom-method on a privileged segment
+	// (admin:reset) is route structure, not a credential
+	// assignment; the central fold now redacts colon
+	// segments, which would also split it from the plain
+	// spelling's aggregation (lane AC 2026-12-25).
+	if i := strings.Index(seg, ":"); i > 0 &&
+		privilegedSegments[strings.ToLower(seg[:i])] &&
+		isAlnumRun(seg[i+1:]) {
+		return seg
 	}
 	return models.FoldPathSegment(seg)
 }
@@ -553,6 +589,50 @@ func effectiveMethod(ex models.Exchange, method string) string {
 	return method
 }
 
+// originOf canonicalises the grouping origin (never
+// rendered): scheme + host + effective port, trailing dot
+// and default port folded, loopback spellings unified.
+// Same template on two origins is two surfaces — a refusal
+// on one must not mask an open route on the other, and
+// successes must not merge across applications (lane AC
+// 2026-12-25, sibling tenantid/methodmix/enumeration rule).
+func originOf(rawURL string) string {
+	rawURL = cleanURL(rawURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+		if err != nil {
+			return ""
+		}
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
+	if host == "" {
+		return ""
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if n, err := strconv.Atoi(port); port != "" && err == nil {
+		if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			port = ""
+		} else {
+			port = strconv.Itoa(n)
+		}
+	}
+	if port == "" {
+		return scheme + "://" + host
+	}
+	return scheme + "://" + host + ":" + port
+}
+
 // Route is one privileged route's record in the recordings.
 type Route struct {
 	Template           string
@@ -565,6 +645,10 @@ type Route struct {
 	ValidationFailures int
 	WriteSuccesses     int
 	Verdict            string
+	// origin is the grouping origin, unexported so output
+	// never prints it; it separates same-template routes
+	// on different surfaces and orders them deterministically.
+	origin string
 }
 
 // Detail explains the route in one sentence.
@@ -597,10 +681,12 @@ func (r Route) Detail() string {
 			identities = append(identities, label)
 		}
 	}
-	switch r.Verdict {
-	case VerdictOpen:
+	// Evidence guards (lane AC): a hand-built verdict whose
+	// own counts do not support it must not assert the signal.
+	switch {
+	case r.Verdict == VerdictOpen && r.Successes > 0 && r.Refusals == 0 && len(identities) > 0:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "))
-	case VerdictRefused:
+	case r.Verdict == VerdictRefused && r.Refusals > 0:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and refused %d time(s) — some check exists on the route", template, segment, r.Refusals)
 	default:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and showed neither success nor refusal — the recordings say nothing about its role check", template, segment)
@@ -621,14 +707,16 @@ func Analyze(exchanges []models.Exchange) []Route {
 		if segment == "" {
 			continue
 		}
-		agg, ok := routes[template]
+		origin := originOf(ex.URL)
+		key := origin + "\x00" + template
+		agg, ok := routes[key]
 		if !ok {
 			agg = &routeAgg{
-				route:      Route{Template: template, Segment: segment},
+				route:      Route{Template: template, Segment: segment, origin: origin},
 				identities: map[string]bool{},
 				methods:    map[string]bool{},
 			}
-			routes[template] = agg
+			routes[key] = agg
 		}
 		method := effectiveMethod(ex, normalizeMethod(ex.Method))
 		agg.route.Hits++
@@ -671,7 +759,10 @@ func Analyze(exchanges []models.Exchange) []Route {
 		if severity[out[i].Verdict] != severity[out[j].Verdict] {
 			return severity[out[i].Verdict] < severity[out[j].Verdict]
 		}
-		return out[i].Template < out[j].Template
+		if out[i].Template != out[j].Template {
+			return out[i].Template < out[j].Template
+		}
+		return out[i].origin < out[j].origin
 	})
 	return out
 }

@@ -87,27 +87,57 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub every rendered field (2026-12-25 guard
+	// sample 4): a hand-built entry must not leak a
+	// secret-shaped method, template, identity or shape,
+	// nor mint an unbounded/negative Detail line.
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplateDetail(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
+	seen := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if cleaned := normalizeLabel(id); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			cleanIDs = append(cleanIDs, cleaned)
+			if len(cleanIDs) == 64 {
+				break
+			}
+		}
+	}
+	cleanShapes := []string{}
+	for _, shape := range e.Shapes {
+		cleanShapes = append(cleanShapes, scrubShape(shape))
+		if len(cleanShapes) == 64 {
+			break
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictSensitiveOverHTTP:
-		return fmt.Sprintf("%s %s carries a sensitive form posting over http (%s) — secrets in cleartext; %d hit(s), identities %s, statuses %v — signal only: confirm the action is really http in production; fix if confirmed: post to https only",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a sensitive form posting over http (%s) — secrets in cleartext; %d hit(s), identities %s, statuses %v — signal only: confirm the action is really http in production; fix if confirmed: post to https only",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictSensitiveViaGET:
-		return fmt.Sprintf("%s %s carries a sensitive form using GET (%s) — secrets land in the URL, logs and Referer headers; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: use POST over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a sensitive form using GET (%s) — secrets land in the URL, logs and Referer headers; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: use POST over https",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictCrossOriginSensitive:
-		return fmt.Sprintf("%s %s carries a sensitive form posting cross-origin (%s) — submission handed to another origin; %d hit(s), identities %s, statuses %v — signal only: a payment processor may be deliberate; fix if not: post same-origin",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a sensitive form posting cross-origin (%s) — submission handed to another origin; %d hit(s), identities %s, statuses %v — signal only: a payment processor may be deliberate; fix if not: post same-origin",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictCrossOrigin:
-		return fmt.Sprintf("%s %s carries a plain form posting cross-origin (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a plain form posting cross-origin (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictHTTPForm:
-		return fmt.Sprintf("%s %s carries a plain form over http (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a plain form over http (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	default:
-		return fmt.Sprintf("%s %s carries a same-origin https POST form (%s) — the good shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries a same-origin https POST form (%s) — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	}
 }
 
@@ -117,6 +147,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -124,11 +155,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping (2026-12-25 guard sample
+		// 4): the template is path-only, so the same path
+		// on different origins must not pool hits or
+		// identities. The key is never rendered.
+		origin := originKey(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -136,7 +173,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -192,25 +231,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -607,7 +658,17 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return foldLabelRune(r)
+		}, seg)
 		if seg == "" {
+			continue
+		}
+		if containsSecretShape(seg) {
+			parts = append(parts, "{redacted}")
 			continue
 		}
 		if isIDShaped(seg) {
@@ -773,28 +834,59 @@ func effectivePort(u *url.URL) string {
 	return ""
 }
 
-// normalizeLabel strips control characters (detail-line
-// injection) and surrounding padding from an identity
-// label so padding variants aggregate together.
+// normalizeLabel folds an identity label for aggregation
+// (2026-12-25 guard sample 4): disguised spellings
+// (math/circled/homoglyph/fullwidth) and case fold to one
+// identity, control/format characters drop so a label
+// cannot inject detail lines, and a secret/email-shaped
+// or over-long label redacts with a hash suffix so
+// distinct labels stay distinct records.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, label)
-	return strings.TrimSpace(label)
+	label = strings.ToLower(strings.Join(strings.Fields(label), " "))
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) || len([]rune(label)) > 64 {
+		return redactedHash(label)
+	}
+	return label
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it, so padded
-// spellings aggregate and cannot inject detail lines.
+func isFormatRune(r rune) bool {
+	return r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+		r >= 0x2060 && r <= 0x2064 || r >= 0x2066 && r <= 0x2069 ||
+		r >= 0xfe00 && r <= 0xfe0f || r == 0xfeff || r == 0x00ad
+}
+
+// normalizeMethod folds a method for aggregation
+// (2026-12-25 guard sample 4): disguised spellings fold,
+// whitespace/control/format characters drop, and a
+// secret-shaped, over-long or non-method-shaped value
+// redacts whole.
 func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || isFormatRune(r) {
 			return -1
 		}
-		return r
+		return foldLabelRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }

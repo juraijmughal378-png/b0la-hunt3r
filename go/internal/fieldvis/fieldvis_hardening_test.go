@@ -274,13 +274,19 @@ func TestHardeningTemplateShapes(t *testing.T) {
 			t.Errorf("templateOf(%q) = %q, want %q", tc.url, got, tc.want)
 		}
 	}
-	// Same template on two hosts aggregates into one record.
-	tmpl := hardeningOnly(t, Analyze([]models.Exchange{
+	// Same template on two hosts is two surfaces (lane AC
+	// 2026-12-25): merging fabricated field_set_differs.
+	crossHost := Analyze([]models.Exchange{
 		ex("alice", "GET", "http://a.lab/api/users/42", 200, `{"id":1}`),
 		ex("bob", "GET", "http://b.lab/api/users/43", 200, `{"id":2,"name":"b"}`),
-	}))
-	if tmpl.Verdict != VerdictDiffers || len(tmpl.Identities) != 2 {
-		t.Fatalf("cross-host aggregation = %+v", tmpl)
+	})
+	if len(crossHost) != 2 {
+		t.Fatalf("cross-host records = %+v, want 2 origins", crossHost)
+	}
+	for _, tm := range crossHost {
+		if tm.Verdict != VerdictUniform || len(tm.Identities) != 1 {
+			t.Fatalf("cross-host record = %+v, want uniform single identity", tm)
+		}
 	}
 }
 
