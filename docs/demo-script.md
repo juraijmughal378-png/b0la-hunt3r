@@ -41,7 +41,7 @@ a client buys a decision they can trust, not a number.
 |---|---|---|
 | Proven live, third-party labs | Read BOLA (crAPI vehicle location, 2026-12-16); write BOLA + BFLA (Juice Shop, 2026-12-16/17); delete BOLA on Juice Shop feedback + basket-item (2026-12-21) | `labs/verification/live-proof-2026-12-16.md`, `live-proof-2026-12-17.md`, `live-proof-2026-12-21.md`; defended surfaces (address/card DELETE, crAPI video DELETE) stayed NOT_CONFIRMED and are said out loud |
 | Proven, controlled local lab only | GraphQL read/delete paths (16 judged paths) and 18 DELETE shapes in the self-built lab | `gql-live` / `delete-live`; **not** a third-party product result |
-| Proven, local unit/lab hardening (2026-12-24) | Bound second runs: REST (method + object URL + exact body hash + proof), GraphQL (endpoint + operation + resolved object IDs) and BFLA (method + function URL) — a swapped second run downgrades to INCONCLUSIVE; matrix `shared_with` downgrades with no traffic; shared/public BFLA proof downgrades; honesty labels on report/SARIF/index/matrix/negtest/bench outputs; `menu` launcher (CLI 198) | `docs/week4-oracle-audit.md`; local-only evidence, **not** a new live third-party proof, and not a DVGA/Autorize result |
+| Proven, local unit/lab hardening (2026-12-24/25) | Bound second runs: REST (method + object URL + exact body hash + proof), GraphQL (endpoint + operation + resolved object IDs) and BFLA (method + function URL) — a swapped second run downgrades to INCONCLUSIVE; matrix `shared_with` downgrades with no traffic; shared/public BFLA proof downgrades; honesty labels on report/SARIF/index/matrix/negtest/bench outputs; `menu` launcher (CLI 198, options [1]–[9]); `permplan` role-pair permutation planner (CLI 199, 2026-12-25, menu [9], planning only — no traffic, a plan row is not a finding) | `docs/week4-oracle-audit.md`; local-only evidence, **not** a new live third-party proof, and not a DVGA/Autorize result |
 | Not proven yet — say so | Third-party GraphQL (DVGA run pending operator approval; the preflight attestation / `--dvga-operator-ack` gate is preparation only); head-to-head vs Autorize (Burp unavailable here; similarity baseline and `autorize-import` verdict parsing are not Autorize); any production/client deployment (no client engagement yet); licensing | `docs/release-checklist.md` |
 | Synthetic only | ML ranking numbers (v5 AUC 0.97462, ECE 0.00201) | Test-order only; oracle still confirms; not a field result |
 
@@ -440,10 +440,14 @@ directory and re-seals it with `--write-manifest
 --force` — that is what the optional Ed25519 signature
 (env-only private key, out-of-band public key) is for.
 
-Optional add-on (2026-12-24) — `menu` launcher and
+Optional add-on (2026-12-24, menu updated
+2026-12-25) — `menu` launcher and
 `shared_with`, offline: `printf '8\n' | b0la menu`
 shows the single-shot launcher (CLI 198, options
-[1]–[8] + [0] Exit; [8] About, exit 0; extra args are
+[1]–[9] + [0] Exit; [8] About, exit 0; [9] routes to
+`permplan` (CLI 199), the spec-driven role-pair
+permutation planner — planning only, no traffic
+sent, a plan row is not a finding; extra args are
 a usage error, EOF never hangs — scripts and CI call
 subcommands directly). Then show, do not run against a
 lab, a matrix plan check carrying

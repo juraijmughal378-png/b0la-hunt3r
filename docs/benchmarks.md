@@ -628,3 +628,35 @@ allocation-free, so no CPU win is claimed from loaded
 timings; and the summary / ML-section regexes outside
 `scrub` were not gated. Reproduce on a quiet machine
 before quoting any ns/op figure.
+
+## Speed micro-benchmarks (2026-12-25)
+
+Measured 2026-12-25 on this local development machine
+only (same machine-local caveat as the top of this
+page). These are local-machine before/after figures
+for offline engine paths on synthetic/benchmark
+inputs — **not product claims**, not a comparison
+against any other tool, and not live-target or field
+numbers. They will differ on other hardware, under
+load, and between runs; reproduce before quoting.
+Method: Go micro-benchmarks (`go test -bench`,
+`-benchmem` for the allocation row) over the named
+benchmark inputs, before/after the same day's speed
+work; the 2026-12-25 `CHANGELOG.md` entry records
+the differ, canary and canonical-hash figures.
+
+| Path (benchmark input) | Before | After (2026-12-25) |
+|---|---:|---:|
+| differ text normalise/diff throughput | 1.19 MB/s | 12.78 MB/s |
+| canary `MaskMarkers`, marker-free body (`BenchmarkMaskMarkersMarkerFreeJSON`, ~1 KB synthetic JSON with no marker/signature) | 87 µs/op | 12 µs/op |
+| oracle canonical hash allocations (`BenchmarkCanonicalHash`, ~4 KiB synthetic object body) | ~159 KB/op | ~31 KB/op (−80%, as recorded in the changelog) |
+| permplan `Build` (`BenchmarkBuild`: 200 synthetic operations × 6 identities = 5,000 plan rows) | — (new 2026-12-25) | 13.9 ms/op for 5,000 rows |
+
+Honest limits: the marker-free row is the common
+no-marker case only — bodies that actually carry a
+marker or an encoded echo take the full masking
+path. The permplan row times planning only: a plan
+row is coverage intent, no traffic is sent, and it
+is not a finding. Allocation bytes are the
+deterministic figure on the canonical-hash row;
+wall-clock rows are directional on a shared-CPU VM.

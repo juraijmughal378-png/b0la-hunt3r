@@ -272,9 +272,9 @@ the package test suite.
    2026-12-22, they exit 2 as unrecognised), and no Go
    toolchain was on PATH in the checking shell.
    Source dispatch has all three
-   (`go/cmd/b0la-hunt3r/main.go`; 198 named
-   subcommands in total since `menu` (CLI 198, added
-   2026-12-23 evening, registered 2026-12-24), pinned by
+   (`go/cmd/b0la-hunt3r/main.go`; 199 named
+   subcommands in total since `permplan` (CLI 199,
+   added 2026-12-25; `menu` was CLI 198), pinned by
    `TestUsageListsEveryCommand`); the operator must
    rebuild from the frozen commit before any run:
    `cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r`.
@@ -382,8 +382,13 @@ Scoring and reporting (after triage):
    Verify the manifest seal hash still matches the
    pre-run record before trusting any score.
 9. Fill the protocol §8 table per lab × mode (small N:
-   Wilson 95% CI for precision/recall, no significance
-   claim), per-stratum rows, timing/cost table,
+   Wilson 95% CI for precision/recall — computed by
+   the scoring code since 2026-12-25
+   (`benchmanifest` Score and `verdictbench` metrics
+   carry `precision_wilson_95`/`recall_wilson_95`,
+   undefined on an empty denominator rather than
+   invented), no significance claim), per-stratum
+   rows, timing/cost table,
    per-case appendix (case, stratum, expected, each
    tool's verdict, proof token seen y/n, requests,
    seconds) and the failure-mode list that feeds
@@ -409,3 +414,13 @@ yet possible as a benchmark until the real manifest,
 ground truth and live corpus are authored and sealed.
 Until then the honest statement remains: preparation
 complete, benchmark not run, no result claimed.
+
+## Update 2026-12-25 — scoring CIs, still not run
+
+Wilson 95% confidence intervals for precision/recall
+now come out of the scoring paths themselves (above),
+so the §8 table no longer needs hand computation.
+That changes nothing about readiness: real Autorize
+(Burp not on this VM), real DVGA, the sealed real
+manifest/ground truth and a first client all remain
+open. No benchmark result is claimed.

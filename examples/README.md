@@ -591,3 +591,14 @@ alice's thing 42 content).
   → `exchanges=2 total_entries=17 safe=7
   destructive=10`, exit 0. Planning only, output
   redacted (no URLs, bodies or ID values).
+
+- `permplan-sample-request.json` — the `permplan`
+  subcommand (CLI 199, 2026-12-25): four operations
+  (note read/update/delete + profile) and four
+  identities (alice/bob user, admin, anonymous) for
+  the spec-driven role-pair permutation plan.
+  `b0la-hunt3r permplan examples/permplan-sample-request.json`
+  → 36 planned rows with untestable/unknown/skipped
+  accounting. Planning only: no traffic sent, a plan
+  row is not a finding; identities are labels/roles
+  only, credential fields are refused.

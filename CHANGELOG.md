@@ -1,5 +1,47 @@
 # Changelog
 
+## 2026-12-25 (Week 4 Oracle day 3, local-only) — permutation planner, bound-proof hardening, speed
+
+- **permplan (CLI 199)**: spec operations x ordered identity
+  pairs x object-ID locations -> deterministic plan rows
+  (read/write/delete, priority tiers) with untestable /
+  unknown-privilege / skipped accounting. Planning only:
+  no traffic sent, a plan row is not a finding; credential
+  fields refused. Menu [9] routes to it; install.sh fixed
+  (any cwd, Go >= 1.23 check, PATH/smoke checks).
+- **Oracle/bound proof**: GraphQL ID-pairing swap, idSecret,
+  markerless proof, function body binding (wired in bfla),
+  shared/public encoded-proof and spelling gaps, gid://
+  global IDs (dialects never equated), stateverify
+  method-override tunnel gate, bfla throttled controls +
+  verify pairs.
+- **Evidence/reporting honesty**: packsign small-scalar key
+  refusal, packverify covered-signature/empty artefacts,
+  evidenceindex Integrity column + disguise/redaction,
+  clientreport/reportlint/SARIF/matrixreport/negtest/
+  taxonomy/signals disguised-rule and claim forcing,
+  Wilson 95% CIs in all scoring packages.
+- **FP killers**: differ/soft200 held-out false-equal fixes
+  (volatile labels, schedule times, security counters) and
+  narrow dynamic masking; coverage/specsecurity/
+  accessmatrix/ownership proof fixes; replay/recorder
+  guardrails; models/session/canary redaction; Python
+  parity honesty (184 tests).
+- **Speed**: differ text 1.19 -> 12.78 MB/s, canary
+  MaskMarkers marker-free 87us -> 12us, canonical-hash
+  allocs -80%, scrubber guards cut race-suite replay
+  307s -> 6.6s. Race clean (18 pkgs), fuzz ~854k execs.
+- Counts: 8,950 Go test functions, 194 fuzz, 121
+  benchmarks, CLI 199, 216 internal packages, Python 184.
+  Full suite `go test ./... -count=1` PASS (217 packages
+  ok, exit 0; first run 4 template-fold failures fixed
+  and re-run). Lab proofs re-verified: gql-live 16/16
+  vulnerable CONFIRMED / defended NOT_CONFIRMED, delete-
+  live 18 modes exact.
+- Honest limits: no live third-party target; real DVGA,
+  real Autorize, first client still open; signed_at is
+  signer clock; exchange hashes attest, not prove.
+
 ## 2026-12-24 (Week 4 Oracle day 2, local-only) — second run bound everywhere, packs signable
 
 - **GraphQL second-run binding** (`oracle.ConfirmTwiceGraphQL`):

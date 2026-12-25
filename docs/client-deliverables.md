@@ -108,7 +108,12 @@ the fix can be verified and the bug class stays dead:
    Authenticity holds only if the public key reached
    the reviewer out of band — a key inside the pack
    proves nothing — and `signed_at` is the signer's
-   clock claim, not a timestamp authority. Unsigned
+   clock claim, not a timestamp authority. Since
+   2026-12-25 degenerate public keys are refused at
+   pin/verify time, including small-scalar keys
+   (`A = [a]B` for small known `a`, which anyone can
+   forge under) alongside small-order/off-subgroup
+   keys; an honest clamped scalar is never small. Unsigned
    verification output says "unsigned" plainly.
    `replay.sh` is multi-leg since 2026-12-24: owner/
    admin baseline (opt-in env credential), both
@@ -145,7 +150,14 @@ the fix can be verified and the bug class stays dead:
    difference paths/kinds only; `--json` adds normalised,
    truncated excerpts. Equality is triage only — never
    identical-private-body proof — and the honesty note
-   travels with every result.
+   travels with every result. Held-out probing
+   (2026-12-25) tightened the dangerous direction:
+   volatile `*_at`/`*_count` and secret/session labels
+   no longer mask prose/content compounds
+   (`token_balance`, `secret_recipe`, appointment
+   times), while narrow dynamic shapes (vendor request
+   IDs, captcha tokens, cache-status enums) mask with
+   private controls.
 
 ## Enforcement judging note (soft-200)
 
@@ -156,7 +168,14 @@ error-shaped bodies (including GraphQL `errors` with null
 `data`) are enforced, never bypassed; a canary marker in
 the cross-identity body is bypassed regardless of status.
 The same package detects batch endpoints that check
-ownership only on the first array element.
+ownership only on the first array element. Held-out
+probing (2026-12-25) closed a false-bypass shape: a
+volatile-labelled field (`timestamp`/`csrf`/`etag`/…)
+now masks only a value shaped like the rotation it
+names — containers recurse, bool/null state and prose
+stay visible — so private content hiding under a
+volatile label no longer manufactures identical-body
+proof.
 
 ## Calibration corpora
 
@@ -205,4 +224,8 @@ triage-only.
 - No third-party GraphQL (DVGA) or real Autorize benchmark
   claim is made until those runs actually happen; see
   `docs/graphql-live-lab.md` and
-  `docs/autorize-benchmark-protocol.md`.
+  `docs/autorize-benchmark-protocol.md`. A first client
+  is likewise still open — these deliverables are
+  lab/unit-proven, not client-proven.
+- `permplan` (CLI 199) rows are planning coverage only:
+  no traffic sent, a plan row is not a finding.

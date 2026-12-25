@@ -9,7 +9,9 @@ and quickstart, then:
   (pinned against the dispatch table by test), data
   flow from recordings to signals to reports, the
   proof core (canary, replay, oracle, evidence) and
-  the client-deliverables/triage layer (CLI 191–196).
+  the client-deliverables/triage layer (CLI 191–196)
+  and the `permplan` role-pair planner (CLI 199,
+  planning only — a plan row is not a finding).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -21,7 +23,8 @@ and quickstart, then:
   gql-paths, bench-manifest, gql-live, autorize-import, delete-live;
   §25: taxonomy, negtest incl. `--workflow`, report-lint
   incl. `--sarif`, soft200-judge, verify-pack,
-  profile-diff, calibration corpora), with
+  profile-diff, calibration corpora; §28 evidence-index,
+  §29 permplan), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool

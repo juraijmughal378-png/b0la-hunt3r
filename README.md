@@ -8,8 +8,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go"/>
-  <img src="https://img.shields.io/badge/tests-8%2C678-brightgreen?style=for-the-badge" alt="Tests"/>
-  <img src="https://img.shields.io/badge/CLI-198_commands-FF3860?style=for-the-badge" alt="CLI"/>
+  <img src="https://img.shields.io/badge/tests-8%2C950-brightgreen?style=for-the-badge" alt="Tests"/>
+  <img src="https://img.shields.io/badge/CLI-199_commands-FF3860?style=for-the-badge" alt="CLI"/>
   <img src="https://img.shields.io/badge/license-MIT-D4AF37?style=for-the-badge" alt="MIT"/>
 </p>
 
@@ -29,7 +29,7 @@ git clone https://github.com/juraijmughal378-png/b0la-hunt3r.git
 cd b0la-hunt3r
 chmod +x install.sh
 ./install.sh        # press 1
-b0la-hunt3r menu    # select [1]-[8], 0 to exit
+b0la-hunt3r menu    # select [1]-[9], 0 to exit
 ```
 
 Try the bundled sample: menu **[1]** → `examples/sample-export.json`
@@ -67,7 +67,7 @@ flowchart LR
 
 ## 🧰 Inside
 
-198 CLI commands · 215 internal packages · 8,678 Go tests · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (158 tests)
+199 CLI commands · 216 internal packages · 8,950 Go tests · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (184 tests)
 
 ## 🗓️ The build
 

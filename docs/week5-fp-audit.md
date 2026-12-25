@@ -363,3 +363,34 @@ panic-free.
 - Week 5 FP list from the 2026-12-24 held-out probing is
   now closed item by item: masked narrowly or kept on
   evidence, each with private controls.
+
+## Update 2026-12-25 — held-out probing round (differ + soft200)
+
+New held-out shapes probed both judges; the dangerous
+false-equal/false-bypass direction was fixed first:
+
+- **differ**: volatile `*_at`/`*_count`, secret/session
+  and profile labels no longer mask prose or content
+  compounds (`meet_at` prose, `token_balance`,
+  `secret_recipe`, `otp_attempts_remaining`,
+  appointment/deadline times, epoch-shaped balances,
+  `?ts=alice-diary`, "diagnosed 5 days ago" vs "500 days
+  ago"). Narrow dynamic additions with private
+  controls: vendor request IDs, numeric timing fields,
+  captcha widget tokens, `Server-Timing` durations,
+  cache-status enums, Azure SAS expiry params,
+  cursor/utm/cache-buster params inside JSON-string
+  URLs, numeric `data-timestamp` attributes. Profile
+  equality stays triage only, never proof.
+- **soft200**: the proof-grade identical-body normaliser
+  masked a volatile-labelled value wholesale; a label
+  (`timestamp`/`csrf`/`etag`/request-ID family) now
+  masks only a value shaped like the rotation it names
+  — containers recurse, bool/null/empty state and prose
+  stay, and a schedule keyword before an ISO time
+  refuses the text mask. Timing keys remain unmasked
+  (2026-12-24 verdict unchanged).
+- Calibration corpora remain synthetic/offline; this is
+  not field precision. Real DVGA, a real Autorize run
+  and held-out real traffic remain the FP evidence that
+  does not exist yet.

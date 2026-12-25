@@ -52,9 +52,9 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **198 named
+The binary's dispatch table has **199 named
 subcommands**, plus the bare `<target-url>` scope check
-and `--version` (counted 2026-12-24: 199 usage lines
+and `--version` (counted 2026-12-25: 200 usage lines
 including `<target-url>`, see `cli-catalogue.md`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
@@ -66,7 +66,9 @@ including `<target-url>`, see `cli-catalogue.md`). The three commands added sinc
 and `profile-diff` (196th) joined 2026-12-22;
 `round2-plan` (197th) joined 2026-12-23; `menu`
 (198th, interactive launcher) joined 2026-12-23 evening
-(registered in usage/catalogue 2026-12-24). (Historical dev-log ordinals call
+(registered in usage/catalogue 2026-12-24); `permplan`
+(199th, spec-driven role-pair permutation planner,
+planning only) joined 2026-12-25. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -95,9 +97,9 @@ output and `cli-catalogue.md` by
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
-| Proof-core offline tools | 10 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu` |
+| Proof-core offline tools | 11 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu`, `permplan` |
 | Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
-| **Total** | **198** | |
+| **Total** | **199** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

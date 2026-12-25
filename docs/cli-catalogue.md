@@ -1,6 +1,6 @@
 # CLI catalogue
 
-The usage block below is byte-identical to the binary usage output (199 lines: `<target-url>` plus 198 named subcommands), pinned line-for-line against the dispatch table, the package header comment and `docs/architecture.md` command groups by `TestUsageListsEveryCommand`; last updated 2026-12-24 (`menu`, CLI 198, added 2026-12-23 evening and registered in usage/catalogue 2026-12-24). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+The usage block below is byte-identical to the binary usage output (200 lines: `<target-url>` plus 199 named subcommands), pinned line-for-line against the dispatch table, the package header comment and `docs/architecture.md` command groups by `TestUsageListsEveryCommand`; last updated 2026-12-25 (`permplan`, CLI 199, spec-driven role-pair permutation planner, planning only). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -203,6 +203,7 @@ Usage:
   b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>
   b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]
   b0la-hunt3r menu
+  b0la-hunt3r permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

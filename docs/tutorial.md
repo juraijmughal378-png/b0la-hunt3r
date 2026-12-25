@@ -14,10 +14,12 @@ Section 25 is the offline client-deliverable chain
 (taxonomy, negtest incl. `--workflow`, report-lint incl.
 `--sarif`, soft200-judge, verify-pack, profile-diff) on
 the bundled samples, plus the calibration corpora behind
-the judges; see `docs/client-deliverables.md`. Every offline
+the judges; see `docs/client-deliverables.md`. Sections
+26–29 are the offline `round2-plan`, `menu`,
+`evidence-index` and `permplan` walkthroughs. Every offline
 command in this tutorial (§§1–14, the offline parts of
-§§15/18, §§21–23 and §25) was re-smoked against a fresh
-binary on 2026-12-22 evening (wave 14D); the live-lab
+§§15/18, §§21–23 and §§25–29) was re-smoked against a fresh
+binary on 2026-12-25; the live-lab
 commands (§§15–20) were not re-run that evening — their
 expected verdicts are the recorded 2026-12-16/17/21
 proofs, and a lab that is down yields INCONCLUSIVE /
@@ -146,7 +148,7 @@ Signal calibration
     [adminpath] /api/admin/reports (case admin-missed) — seeded privileged route
   verdict mismatches: 0
   unlabelled signals: 1
-    [rebind] POST /orders owner_id rebind_cross_identity_served — no ground-truth case; excluded from confusion matrix
+    [rebind] POST /orders owner_id rebind_cross_identity_served — no ground-truth case; excluded from confusion matrix (loud=true)
   note: calibration scores signals against seeded truth; signals are not findings
 ```
 
@@ -885,8 +887,8 @@ line is machine-local and will differ):
 ```text
 Verdict benchmark: similarity baseline vs deterministic oracle (offline, synthetic + recorded-shape cases)
   cases: 30 (10 ground-truth vulnerable, 20 not reportable BOLA)
-  similarity baseline: TP 6, FP 11, FN 4, TN 9, indeterminate 2, precision 0.353, recall 0.600, F1 0.444, flags/TP 2.833
-  deterministic oracle: TP 9, FP 0, FN 1, TN 10, indeterminate 10, precision 1.000, recall 0.900, F1 0.947, flags/TP 1.000
+  similarity baseline: TP 6, FP 11, FN 4, TN 9, indeterminate 2, precision 0.353 [Wilson 95% CI 0.173-0.587], recall 0.600 [Wilson 95% CI 0.313-0.832], F1 0.444, flags/TP 2.833
+  deterministic oracle: TP 9, FP 0, FN 1, TN 10, indeterminate 10, precision 1.000 [Wilson 95% CI 0.701-1.000], recall 0.900 [Wilson 95% CI 0.596-0.982], F1 0.947, flags/TP 1.000
 ```
 
 Read the per-case rows, not just the totals: the
@@ -1392,9 +1394,10 @@ for operators who do not remember subcommand names:
 /tmp/b0la-hunt3r menu
 ```
 
-It prints options `[1]`–`[8]` plus `[0]` Exit, reads
+It prints options `[1]`–`[9]` plus `[0]` Exit, reads
 one choice from stdin, and routes it: `[1]` Analyze
-recordings and `[2]` Validate config prompt for a file
+recordings, `[2]` Validate config and `[9]`
+Permutation plan (`permplan`, §29) prompt for a file
 path and run that command; `[3]` Replay cross-identity,
 `[4]` Report (`client-report`), `[5]` Coverage,
 `[6]` Exposure and `[7]` Signals print that
@@ -1404,13 +1407,13 @@ subcommand, so `[4]` shows the `client-report` usage);
 not loop — after the routed command finishes, the
 process exits with that command's exit code. An
 unrecognised choice prints `Invalid choice. Please
-enter between 1 to 8 (0 to exit).` and exits 1.
+enter 1 to 9 (0 to exit).` and exits 1.
 `menu` takes no arguments: any extra arg (including
 `--help`) is a usage error, `usage: b0la-hunt3r menu`
 on stderr, exit 2, and the menu does not start. EOF
 on stdin does not hang or re-prompt: EOF at the choice
 prompt is an empty (invalid) choice, exit 1; EOF at a
-`[1]`/`[2]` file prompt hands an empty path to the
+`[1]`/`[2]`/`[9]` file prompt hands an empty path to the
 routed command, which exits 2; a choice typed without
 a trailing newline still works. For scripts and CI,
 call the subcommands directly — `menu` is a launcher,
@@ -1422,7 +1425,28 @@ not an interface.
 directory of evidence packs and renders one Markdown
 table row per pack (dir, title, severity, OWASP, CWE,
 owner, accessed-as, verdict, rule, marker SHA-256,
-valid, problems). Each row also carries the pack's
+generated-at, reproduction runs, run-timestamp count,
+Integrity, Signature, valid, problems). Try it on the
+sealed pack from §25:
+
+```sh
+rm -rf /tmp/packs && mkdir -p /tmp/packs
+cp -r /tmp/tutorial-pack /tmp/packs/pack1
+/tmp/b0la-hunt3r evidence-index /tmp/packs
+echo "exit: $?"
+```
+
+Expected: one row, Integrity `manifest integrity
+verified`, Signature `no signature file present`,
+Valid `yes`, exit 0 (`--out <index.md>` writes the
+same table to a file and prints `evidence index
+written (1 packs, 0 invalid)`). The Integrity
+column (2026-12-25) separates a sealed pack whose
+manifest verified (`manifest integrity verified`) from
+a legacy manifest-less pack (`no manifest present
+(integrity not verified)`) and a failed one, so the two no longer
+render identically as Valid=yes; it is hash-chain
+integrity against the sealed bytes, not authenticity. Each row also carries the pack's
 `generated_at`, its reproduction run count, and how
 many per-run timestamps (`run_timestamps`) it records
 — a count only; the timestamps themselves stay in the
@@ -1432,13 +1456,49 @@ pack. The Signature column reports presence only:
 `manifest.sig.json` sits inside the pack dir or beside
 it, otherwise `no signature file present`. The index
 never opens or verifies a signature (it has no key),
-and presence does not affect the row's Valid flag —
-authenticity is established only by `verify-pack
+and presence beside the pack (or inside a
+manifest-less pack) does not affect the row's Valid
+flag — authenticity is established only by `verify-pack
 --signature` with a public key obtained out of band
-(§25). A signature in a shared parent directory is
+(§25). One placement does bite: a `manifest.sig.json`
+dropped inside an already-sealed pack is a file the
+manifest does not cover, so that row's Integrity reads
+`manifest present (integrity NOT verified)` and Valid
+is `no` — keep the detached signature beside the pack,
+as §25 writes it. A signature in a shared parent directory is
 attributed to every pack under it, so presence says a
 signature document is there, never that it covers that
 pack.
+
+## 29. Role-pair permutation plan: `permplan` (2026-12-25)
+
+`permplan` (CLI 199) is the spec-driven role-pair
+permutation planner: given operations (from a request
+JSON file, or `--spec <spec.json>` plus repeated
+`--identity <label>[=<role>]`) and identity labels/roles,
+it prints the planned owner/accessed-as rows per
+operation with untestable/unknown/skipped accounting:
+
+```sh
+/tmp/b0la-hunt3r permplan examples/permplan-sample-request.json
+/tmp/b0la-hunt3r permplan --json examples/permplan-sample-request.json
+```
+
+Expected for the sample (verified 2026-12-25, both
+forms exit 0): `operations: 4 (4 testable, 0
+untestable, 0 duplicate routes, 0 invalid)`,
+`identities: 4 (0 unknown privilege)`, `rows: 36
+baselines: 16 skipped pairs: 12 orphan object refs: 0`,
+`by class: delete=9 read=18 write=9`; `--json` prints
+the same rows structured, starting with the
+planning-only `notice`. **Planning only — no traffic
+is sent, and a plan row is not a finding.** Identities
+are labels/roles only; credential fields in the request
+are refused (exit 2, naming the unknown field).
+Executing
+a row is the replay/matrix engine's job under the
+operator's gates, and only a deterministic oracle
+confirmation makes anything reportable.
 
 ## Where next
 
