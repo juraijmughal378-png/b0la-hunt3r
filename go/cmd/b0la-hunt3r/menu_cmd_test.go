@@ -10,9 +10,9 @@ import (
 )
 
 // Tests for the menu command (CLI 198, menu_cmd.go), which had no
-// coverage. All routing exercised here is offline: [1]/[2] read
-// local temp files, [3]-[7] print the target subcommand's usage,
-// [8] is About, [0] exits.
+// coverage. All routing exercised here is offline: [1]/[2]/[9]
+// read local temp files, [3]-[7] print the target subcommand's
+// usage, [8] is About, [0] exits.
 
 func runMenu(input string) (int, string, string) {
 	var out, errBuf bytes.Buffer
@@ -59,6 +59,7 @@ func TestMenuBannerAndOptions(t *testing.T) {
 		"[6] Exposure",
 		"[7] Signals",
 		"[8] About",
+		"[9] Permutation plan (permplan)",
 		"[0] Exit",
 		"Enter your choice: ",
 	} {
@@ -68,6 +69,11 @@ func TestMenuBannerAndOptions(t *testing.T) {
 	}
 	if errOut != "" {
 		t.Errorf("stderr = %q, want empty", errOut)
+	}
+	// Colourful bold output is the operator preference: every
+	// banner/option line carries a bold colour and a reset.
+	if !strings.Contains(out, "\033[1m") || !strings.Contains(out, "\033[0m") {
+		t.Errorf("menu output missing bold ANSI colour:\n%q", out)
 	}
 }
 
@@ -86,12 +92,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"9\n", "10\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"10\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter between 1 to 8 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 9 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -215,6 +221,51 @@ func TestMenuAnalyze(t *testing.T) {
 	}
 	if !strings.Contains(out, "B0LA-HUNT3R analysis") {
 		t.Fatalf("output missing analysis header:\n%s", out)
+	}
+}
+
+// [9] routes to permplan (CLI 199) with a request-file prompt,
+// like [1]/[2]; planning only, so the plan's own notice must
+// survive the menu route.
+func TestMenuPermplan(t *testing.T) {
+	request := `{"identities":[{"label":"alice","role":"user"},` +
+		`{"label":"bob","role":"user"}],` +
+		`"operations":[{"method":"GET","operation_id":"getNote",` +
+		`"path":"/api/notes/{noteId}"}]}`
+	path := filepath.Join(t.TempDir(), "permplan-request.json")
+	if err := os.WriteFile(path, []byte(request), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := runMenu("9\n" + path + "\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Permplan request file: ") {
+		t.Fatalf("output missing permplan prompt:\n%s", out)
+	}
+	if !strings.Contains(out, "B0LA-HUNT3R permutation plan") ||
+		!strings.Contains(out, "planning only: no traffic sent") {
+		t.Fatalf("output missing permutation plan / planning-only notice:\n%s", out)
+	}
+}
+
+func TestMenuPermplanMissingFileAndEOF(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-such-request.json")
+	code, _, errOut := runMenu("9\n" + missing + "\n")
+	if code != 2 {
+		t.Fatalf("missing file exit = %d, want 2 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "cannot read request") {
+		t.Fatalf("missing file stderr = %q, want cannot-read-request error", errOut)
+	}
+
+	// EOF at the follow-up prompt: empty path fails cleanly.
+	code, out, errOut := runMenuTimeout(t, "9\n")
+	if code != 2 {
+		t.Fatalf("[9] then EOF exit = %d, want 2 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "Permplan request file: ") {
+		t.Fatalf("[9] output missing permplan prompt:\n%s", out)
 	}
 }
 

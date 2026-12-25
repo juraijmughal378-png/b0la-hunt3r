@@ -20,7 +20,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[8] menu, reads one choice from stdin, and routes it. It is
+// [1]-[9] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -45,13 +45,14 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[2] Validate config          [6] Exposure"+reset)
 	fmt.Fprintln(stdout, cyan+"[3] Replay cross-identity    [7] Signals"+reset)
 	fmt.Fprintln(stdout, cyan+"[4] Report                   [8] About"+reset)
+	fmt.Fprintln(stdout, cyan+"[9] Permutation plan (permplan)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
-	fmt.Fprint(stdout, "\nEnter your choice: ")
+	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
 	choice, _ := r.ReadString('\n')
 	choice = strings.TrimSpace(choice)
 	ask := func(p string) string {
-		fmt.Fprint(stdout, p)
+		fmt.Fprint(stdout, yellow+p+reset)
 		s, _ := r.ReadString('\n')
 		return strings.TrimSpace(s)
 	}
@@ -73,12 +74,16 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	case "7":
 		return run([]string{"signals", "--help"}, stdout, stderr)
 	case "8":
-		fmt.Fprintln(stdout, "B0LA-HUNT3R — hunt the monsters, become the dragon.")
+		fmt.Fprintln(stdout, green+"B0LA-HUNT3R — hunt the monsters, become the dragon."+reset)
 		return 0
+	case "9":
+		// permplan (CLI 199) planning only: prompt for the
+		// request file, like [1]/[2] prompt for theirs.
+		return cmdPermplan([]string{ask("Permplan request file: ")}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, "Invalid choice. Please enter between 1 to 8 (0 to exit).")
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 9 (0 to exit)."+reset)
 		return 1
 	}
 }
