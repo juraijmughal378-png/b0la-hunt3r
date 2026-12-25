@@ -117,6 +117,9 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if sharedCredential(in.Owner, in.As) {
 		return Result{}, errors.New("stateverify: owner and accessed-as carry the same credential; writing as the owner would manufacture proof")
 	}
+	if err := identityOverrideRefusal(in.Owner, in.As); err != nil {
+		return Result{}, err
+	}
 	method := strings.ToUpper(strings.TrimSpace(in.Write.Method))
 	switch method {
 	case "PUT", "PATCH", "DELETE", "POST":
@@ -161,6 +164,18 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			if h.Present && authShaped(h.Name) {
 				return Result{}, fmt.Errorf("stateverify: recorded header %q carries auth material; identities supply auth, recorded requests must not", h.Name)
 			}
+		}
+	}
+	// The write/restore legs must invoke the verb they
+	// record: a tunnelled verb misbinds the finding class
+	// and cleanup shape, and a restore tunnelling DELETE
+	// destroys the canary during cleanup (lane E).
+	if err := legTunnelRefusal("write", in.Write); err != nil {
+		return Result{}, err
+	}
+	if in.Restore != nil {
+		if err := legTunnelRefusal("restore", *in.Restore); err != nil {
+			return Result{}, err
 		}
 	}
 

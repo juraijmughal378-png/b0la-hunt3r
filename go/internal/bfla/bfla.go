@@ -1053,6 +1053,28 @@ func substitute(s, marker string) string {
 	return strings.ReplaceAll(s, "{{marker}}", marker)
 }
 
+// foldMarker is substitute's inverse for binding: a
+// leg's fresh canary marker folds back to the
+// {{marker}} placeholder, so the bound identity is the
+// recorded template, not the per-leg proof material.
+func foldMarker(s, marker string) string {
+	if marker == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, marker, "{{marker}}")
+}
+
+// boundBodyHash hashes one leg's actually-sent request
+// body for FunctionBoundRun.RequestBodyHash, marker
+// folded first (2026-12-25, wave2 lane G). Exact bytes
+// otherwise: a re-serialised or swapped-object body
+// hashes differently and downgrades in the binder,
+// which is the safe direction. The raw body never
+// enters any output — only this digest leaves.
+func boundBodyHash(body, marker string) string {
+	return oracle.RequestBodyHash(foldMarker(body, marker))
+}
+
 // runLeg executes one identity's action leg, with admin
 // verify read-backs around it in state mode and a
 // restore/reset when the effect was achieved.
@@ -1074,15 +1096,19 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 	obs := legObs{}
 
 	if in.stateMode() {
-		pre, err := p.verifyRead(ctx, name+" verify (pre)", marker)
+		// Two agreeing admin reads: a single pre-state
+		// read can land before a background effect does,
+		// and the effect would then be attributed to
+		// this leg's action (lane E; stateverify's
+		// stability control is the same shape).
+		present, _, _, readable, err := p.verifyPair(ctx, name+" verify (pre)", marker, proof)
 		if err != nil {
 			return obs, replay.Result{}, marker, err
 		}
-		present, readable := verifyPresence(pre, proof)
 		if !readable {
 			obs.VerifyUnreadable = true
 			obs.Skipped = true
-			p.cleanup = append(p.cleanup, name+": pre-action verify unreadable; action not sent, pre-existing state unknown and left untouched")
+			p.cleanup = append(p.cleanup, name+": pre-action verify unreadable or flapping between two admin reads; action not sent, pre-existing state unknown and left untouched")
 			return obs, replay.Result{}, marker, nil
 		}
 		// Pre-state must be the un-effected state:
@@ -1146,25 +1172,37 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 	p.addLeg(name, identity.Label, res, proofMark)
 
 	if in.stateMode() {
-		post, err := p.verifyRead(ctx, name+" verify (post)", marker)
+		// Two agreeing admin reads: a single post-state
+		// read can be a stale replica showing the effect
+		// (or its absence) while the state has already
+		// moved — resurrection and replica lag flap
+		// exactly here (lane E).
+		present, first, second, readable, err := p.verifyPair(ctx, name+" verify (post)", marker, proof)
 		if err != nil {
 			return obs, res, marker, err
 		}
-		present, readable := verifyPresence(post, proof)
+		effect := func(p bool) bool {
+			if in.ExpectAbsent != "" {
+				return !p
+			}
+			return p
+		}
 		if !readable {
 			obs.VerifyUnreadable = true
+			obs.EffectPresent = effect(first) || effect(second)
 			// The action was sent but its effect cannot be
-			// read back: state may be left altered, so
-			// cleanup must not report verified.
+			// read back stably: state may be left altered,
+			// so cleanup must not report verified. If
+			// either read showed the effect, still attempt
+			// the restore/reset.
 			p.cleanupOK = false
-			p.cleanup = append(p.cleanup, name+": post-action verify unreadable; effect and cleanup state unknown, manual check required")
+			p.cleanup = append(p.cleanup, name+": post-action verify unreadable or flapping between two admin reads; effect and cleanup state unknown, manual check required")
+			if obs.EffectPresent && in.Restore != nil {
+				p.restore(ctx, name, marker, proof)
+			}
 			return obs, res, marker, nil
 		}
-		if in.ExpectAbsent != "" {
-			obs.EffectPresent = !present
-		} else {
-			obs.EffectPresent = present
-		}
+		obs.EffectPresent = effect(present)
 		if obs.EffectPresent {
 			p.restore(ctx, name, marker, proof)
 		}
@@ -1194,6 +1232,33 @@ func (p *probe) verifyRead(ctx context.Context, name, marker string) (replay.Res
 	}
 	p.addLeg(name, p.in.Admin.Label, res, mark)
 	return res, nil
+}
+
+// verifyPair fetches the verify URL twice as the admin
+// and reports the agreed presence. readable is false
+// when either read is unreadable or the two disagree
+// (flapping state: stale replica, resurrection, async
+// worker landing mid-verify) — a single read must not
+// prove setup, effect or cleanup (lane E, 2026-12-25;
+// mirrors stateverify's stability/settle/cleanup pairs).
+// first/second carry each read's raw presence so a
+// flapping post-state can still trigger a restore
+// attempt when either read showed the effect.
+func (p *probe) verifyPair(ctx context.Context, name, marker, proof string) (present, first, second, readable bool, err error) {
+	one, err := p.verifyRead(ctx, name, marker)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	two, err := p.verifyRead(ctx, name+" (re-read)", marker)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	first, readableOne := verifyPresence(one, proof)
+	second, readableTwo := verifyPresence(two, proof)
+	if !readableOne || !readableTwo || first != second {
+		return first, first, second, false, nil
+	}
+	return first, first, second, true, nil
 }
 
 // verifyPresence reports whether the proof value is in
@@ -1247,22 +1312,24 @@ func (p *probe) restore(ctx context.Context, legName, marker, proof string) {
 		return
 	}
 	p.addLeg(legName+" restore", in.Admin.Label, res, "-")
-	check, err := p.verifyRead(ctx, legName+" verify (cleanup)", marker)
+	// Two agreeing read-backs: one stale read showing the
+	// reset while the effect is back (or never left) must
+	// not verify cleanup (lane E).
+	present, first, second, readable, err := p.verifyPair(ctx, legName+" verify (cleanup)", marker, proof)
 	if err != nil {
 		p.cleanupOK = false
 		p.cleanup = append(p.cleanup, legName+": cleanup verification refused: "+err.Error())
 		return
 	}
-	present, readable := verifyPresence(check, proof)
 	reset := readable && ((in.ExpectAbsent != "" && present) || (in.ExpectAbsent == "" && !present))
 	if !reset {
 		p.cleanupOK = false
 		p.cleanup = append(p.cleanup, fmt.Sprintf(
-			"%s: CLEANUP FAILED, admin read-back status %d proofPresent=%v after restore; state may be left altered, manual cleanup required",
-			legName, check.Exchange.Status, present))
+			"%s: CLEANUP FAILED, admin read-backs disagree or show no reset after restore (proofPresent %v then %v); state may be left altered, manual cleanup required",
+			legName, first, second))
 		return
 	}
-	p.cleanup = append(p.cleanup, legName+": restore verified by admin read-back")
+	p.cleanup = append(p.cleanup, legName+": restore verified by two agreeing admin read-backs")
 }
 
 // Run executes the probe: admin baseline, low-privilege
@@ -1392,29 +1459,44 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// fresh leg's cache-buster is tolerated by the
 	// binder. Binding failures keep their named rule;
 	// only a plain non-reproduction is relabelled.
+	//
+	// Request-body binding (2026-12-25, wave2 lane G):
+	// a POST function carries its target object in the
+	// body — POST /admin/delete {"id":1} vs {"id":2} is
+	// the same method+URL acting on a different object,
+	// and method+URL binding alone would confirm the
+	// pair as one finding. Each leg therefore also
+	// binds the hash of the body it actually sent
+	// (Exchange.RequestBody, not the recorded template),
+	// with its fresh marker folded back to {{marker}}
+	// exactly as the URL is folded, so a templated
+	// canary body still binds while a swapped body
+	// object downgrades. The empty body binds too:
+	// RequestBodyHash("") is a real digest, supplied on
+	// both legs, so no leg can drop its body unnoticed.
 	boundURL := func(res replay.Result, marker string) string {
-		u := res.Exchange.URL
-		if marker != "" {
-			u = strings.ReplaceAll(u, marker, "{{marker}}")
-		}
-		return u
+		return foldMarker(res.Exchange.URL, marker)
 	}
 	outcome := oracle.ConfirmTwiceFunction(
 		oracle.FunctionBoundRun{
 			Decision: JudgeRun(first), Method: in.method(),
-			FunctionURL:    boundURL(lowRes, lowMarker),
-			ProofValueHash: p.res.ProofHash,
+			FunctionURL:     boundURL(lowRes, lowMarker),
+			ProofValueHash:  p.res.ProofHash,
+			RequestBodyHash: boundBodyHash(lowRes.Exchange.RequestBody, lowMarker),
 		},
 		oracle.FunctionBoundRun{
 			Decision: JudgeRun(second), Method: in.method(),
-			FunctionURL:    boundURL(low2Res, low2Marker),
-			ProofValueHash: p.res.ProofHash,
+			FunctionURL:     boundURL(low2Res, low2Marker),
+			ProofValueHash:  p.res.ProofHash,
+			RequestBodyHash: boundBodyHash(low2Res.Exchange.RequestBody, low2Marker),
 		},
 	)
 	decision := outcome.Decision
 	if decision.Verdict == oracle.Inconclusive && decision.Reproductions == 1 &&
 		decision.Rule != oracle.RuleFunctionBindingMismatch &&
 		decision.Rule != oracle.RuleFunctionBindingUnbound &&
+		decision.Rule != oracle.RuleRequestBindingMismatch &&
+		decision.Rule != oracle.RuleRequestBindingUnbound &&
 		decision.Rule != oracle.RuleProofValueMismatch &&
 		decision.Rule != oracle.RuleProofValueUnbound {
 		decision.Rule = RuleNotReproduced
@@ -1505,10 +1587,14 @@ func (p *probe) reflection(ctx context.Context) (echo, failed bool, res replay.R
 	// A refused control (401/403) never tested echo:
 	// it is not a clean control. A 404 with no echo is
 	// clean — the server processed the junk parameter
-	// and reflected nothing.
+	// and reflected nothing. Throttling, timing,
+	// proxy-auth and login-redirect answers likewise
+	// never tested echo (lane E).
 	failed = res.TransportErr != "" || res.Exchange.Status >= 500 ||
 		res.Exchange.Status == 401 || res.Exchange.Status == 403 ||
-		res.Exchange.Status == 0
+		res.Exchange.Status == 0 ||
+		(res.Exchange.Status >= 300 && res.Exchange.Status < 400) ||
+		systematicControlStatus(res.Exchange.Status)
 	mark := "no"
 	if echo {
 		mark = "yes"
@@ -1606,9 +1692,12 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 				return d
 			}
 			if obs.Unauth.TransportErr != "" || obs.Unauth.Status >= 500 ||
-				obs.Unauth.Status == 0 || obs.Unauth.Skipped || obs.Unauth.VerifyUnreadable {
+				obs.Unauth.Status == 0 || obs.Unauth.Skipped || obs.Unauth.VerifyUnreadable ||
+				systematicControlStatus(obs.Unauth.Status) {
 				// Status 0 / skipped: the control never
-				// ran, which is not a clean control.
+				// ran, which is not a clean control. A
+				// throttled/redirected control never judged
+				// public access either (lane E).
 				d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 				d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
 				return d
@@ -1707,10 +1796,12 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 			return d
 		}
 		if unauth.Skipped || unauth.VerifyUnreadable || unauth.TransportErr != "" ||
-			unauth.Status == 0 || unauth.Status >= 500 {
+			unauth.Status == 0 || unauth.Status >= 500 ||
+			systematicControlStatus(unauth.Status) {
 			// A crashed unauthenticated leg (5xx, no
 			// effect) is not a clean control, mirroring
-			// the response-proof rule.
+			// the response-proof rule; neither is a
+			// throttled/redirected one (lane E).
 			d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
 			d.Reason = "unauthenticated control could not be judged; public access cannot be ruled out"
 			return d
@@ -1727,11 +1818,45 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 	case low.Status >= 300 && low.Status < 400:
 		d.Verdict, d.Rule = oracle.Inconclusive, RuleRedirect
 		d.Reason = fmt.Sprintf("redirect status %d not followed and no verified effect; cannot judge", low.Status)
+	case low.Status == 202:
+		// Accepted asynchronously: the effect may land
+		// after the verify reads. No verified effect yet
+		// is not proof of enforcement (lane E; mirrors
+		// oracle.JudgeWrite's 202 rule).
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("low-privilege %s was accepted asynchronously (202) and the admin verify read-back shows no effect yet; settle/poll before judging", obs.Method)
+	case systematicControlStatus(low.Status):
+		// Throttling/timing/proxy-auth: the endpoint never
+		// judged authorization, so an unchanged state is
+		// not proof of enforcement and repeats identically
+		// on the second clean run (lane E).
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("admin verify read-back shows no effect, but the low-privilege %s was answered %d (throttling, timing or proxy-auth cannot be excluded); the endpoint never judged authorization — retry and re-run", obs.Method, low.Status)
 	default:
 		d.Verdict, d.Rule = oracle.NotConfirmed, RuleNoProof
 		d.Reason = fmt.Sprintf("admin verify read-back shows no privileged effect after the low-privilege %s (status %d); function was refused or no-op", obs.Method, low.Status)
 	}
 	return d
+}
+
+// systematicControlStatus reports statuses that never
+// judge authorization: proxy-auth (407), timing and
+// throttling (408/421/425/429), partial content (206)
+// and sub-200 non-acceptance. A control leg answered
+// this way is not a clean control, and a low-privilege
+// action answered this way with no verified effect is
+// not proof of enforcement (lane E, 2026-12-25;
+// mirrors the oracle's systematic-refusal set).
+// Genuine enforcement answers stay clean, including an
+// unauthenticated login redirect (3xx): a public
+// function would serve the unauthenticated leg, not
+// bounce it to login (wave52 boundary).
+func systematicControlStatus(status int) bool {
+	switch status {
+	case 206, 407, 408, 421, 425, 429:
+		return true
+	}
+	return status != 0 && status < 200
 }
 
 // isRefusal mirrors the oracle's refusal set against a

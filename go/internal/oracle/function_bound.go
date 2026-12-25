@@ -109,6 +109,18 @@ type FunctionBoundRun struct {
 	FunctionURL    string
 	ProofValue     string
 	ProofValueHash string
+	// RequestBodyHash binds the request body
+	// (2026-12-25 lane A), mirroring BoundRun: a POST
+	// function carries its target object in the body
+	// (POST /admin/delete {"id":1} vs {"id":2} is the
+	// same method+URL acting on a different object).
+	// Optional for legacy callers — but supplied on
+	// either run, both runs must supply and agree, or
+	// the pair downgrades. Callers whose body carries a
+	// fresh templated canary per leg hash the
+	// placeholder-folded body, as they already fold the
+	// URL. The raw body never enters any output.
+	RequestBodyHash string
 }
 
 // ConfirmTwiceFunction is ConfirmTwice plus method,
@@ -197,6 +209,25 @@ func ConfirmTwiceFunction(first, second FunctionBoundRun) BoundOutcome {
 			what, boundShortHash(firstBinding.Hash), boundShortHash(secondBinding.Hash)))
 	}
 
+	// Request-body binding: supplied on either run,
+	// both runs must supply and agree. A swapped body
+	// object is a different target, not a reproduction.
+	bodySupplied := strings.TrimSpace(first.RequestBodyHash) != "" ||
+		strings.TrimSpace(second.RequestBodyHash) != ""
+	if bodySupplied {
+		firstBody := strings.ToLower(strings.TrimSpace(first.RequestBodyHash))
+		secondBody := strings.ToLower(strings.TrimSpace(second.RequestBodyHash))
+		if !isSHA256Hex(firstBody) || !isSHA256Hex(secondBody) {
+			return downgrade(RuleRequestBindingUnbound,
+				"confirmed twice but a request-body hash is missing or not a SHA-256 hex digest; not reportable")
+		}
+		if firstBody != secondBody {
+			return downgrade(RuleRequestBindingMismatch, fmt.Sprintf(
+				"confirmed twice but not on the same function (request body differs: body sha256 %s vs %s); not reportable",
+				boundShortHash(firstBody), boundShortHash(secondBody)))
+		}
+	}
+
 	firstProof, proofErr := resolveProofHash(BoundRun{
 		ProofValue: first.ProofValue, ProofValueHash: first.ProofValueHash,
 	})
@@ -249,6 +280,11 @@ func ConfirmTwiceFunction(first, second FunctionBoundRun) BoundOutcome {
 	combined.Reason += fmt.Sprintf(
 		"; function binding matched (%s, function binding sha256 %s)",
 		firstMethod, boundShortHash(firstBinding.Hash))
+	if bodySupplied {
+		combined.Reason += fmt.Sprintf(
+			", request-body binding matched (body sha256 %s)",
+			boundShortHash(strings.ToLower(strings.TrimSpace(first.RequestBodyHash))))
+	}
 	if proofRequired {
 		combined.Reason += fmt.Sprintf(
 			", proof-value binding matched (proof sha256 %s)", boundShortHash(firstProof))
@@ -366,17 +402,26 @@ func stripFunctionCacheBuster(rawURL string) string {
 		return rawURL
 	}
 	fields := strings.Split(base[q+1:], "&")
-	kept := fields[:0]
-	removed := false
+	// ReplayFresh mints exactly one buster. Two or more
+	// buster-shaped fields were not minted as a set —
+	// a server may select on the extra one — so they
+	// bind literally instead of all being erased
+	// (2026-12-25 lane A).
+	busters := 0
 	for _, field := range fields {
 		if isFunctionCacheBusterField(field) {
-			removed = true
+			busters++
+		}
+	}
+	if busters != 1 {
+		return rawURL
+	}
+	kept := fields[:0]
+	for _, field := range fields {
+		if isFunctionCacheBusterField(field) {
 			continue
 		}
 		kept = append(kept, field)
-	}
-	if !removed {
-		return rawURL
 	}
 	if len(kept) == 0 {
 		return base[:q] + fragment

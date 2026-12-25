@@ -23,11 +23,7 @@ func snapshotReadSafe(read models.Exchange) bool {
 	// carries over would turn the owner snapshot into a
 	// tunnelled write on frameworks honouring them.
 	for _, h := range read.RequestHeaders {
-		if !h.Present {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(h.Name)) {
-		case "x-http-method-override", "x-method-override", "x-http-method":
+		if h.Present && methodOverrideHeader(h.Name) {
 			return false
 		}
 	}
@@ -74,6 +70,9 @@ func snapshotReadSafe(read models.Exchange) bool {
 			strings.EqualFold(name, "query[]") || strings.EqualFold(name, "operationName[]"):
 			return false
 		case strings.EqualFold(name, "_method") ||
+			strings.EqualFold(name, "method_override") ||
+			strings.EqualFold(strings.SplitN(name, "[", 2)[0], "_method") ||
+			strings.EqualFold(strings.SplitN(name, "[", 2)[0], "method_override") ||
 			strings.EqualFold(name, "extensions") ||
 			strings.EqualFold(name, "doc_id") ||
 			strings.EqualFold(name, "documentId") ||

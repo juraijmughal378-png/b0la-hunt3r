@@ -224,3 +224,13 @@ candidate-only, and a preflight checklist
 the run before traffic. Fake-server verified only; the
 real DVGA run still needs the operator's go-ahead.
 Operator page: `docs/dvga-operator-runbook.md`.
+
+Prep update (2026-12-25): `gid://service/Type/local`
+global IDs are recognised strictly across mutation,
+oracle binding and path inventory (service/type are
+part of the identity; never equated with base64 or raw
+spellings; signed `sgid://` refused). When the real
+run happens, record which ID dialect each path used —
+a confirmation under one dialect says nothing about
+the others. Real DVGA still needs the operator's
+go-ahead; nothing here is a third-party result.

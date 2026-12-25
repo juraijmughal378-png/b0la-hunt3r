@@ -58,7 +58,22 @@ package oracle
 //     case and leading zeros (GraphQL IDs are opaque;
 //     unlike URL path segments, no UUID/hex case folding),
 //     and a null, empty-string, empty-list or absent
-//     optional ID value is unbound — it names no object;
+//     optional ID value is unbound — it names no object.
+//     One spelling fold is made (2026-12-25): a string ID
+//     that strictly decodes as a Relay global ID binds by
+//     its canonical key, so the padded, unpadded, std- and
+//     URL-alphabet spellings of base64("Document:1") — one
+//     decoded Type:local pair, encoding is not a control —
+//     reproduce instead of downgrading a true confirmation
+//     to INCONCLUSIVE. The fold stops there: the raw local
+//     "1", the plain pair "Document:1", a gid://svc/
+//     Document/1 and another service's gid are all
+//     different identities from it and from each other
+//     (ambiguity stays a mismatch), a different type or
+//     local ID never folds, whitespace/non-canonical
+//     base64 spellings do not decode and bind verbatim,
+//     and a global-ID-shaped value outside ID position
+//     still binds verbatim in the template;
 //   - supplied variables the selected operation never
 //     references (extra variables), by name and value,
 //     with ID-shaped ones in the identity — except
@@ -119,6 +134,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/globalid"
 )
 
 // Rules for a GraphQL bound-confirmation failure. A
@@ -228,7 +245,11 @@ func ConfirmTwiceGraphQL(first, second GraphQLBoundRun) BoundOutcome {
 		return downgrade(RuleProofValueUnbound,
 			"confirmed twice but the second run's proof value cannot be bound ("+proofErr+"); not reportable")
 	}
+	// Markerless confirmations of ANY rule were bound
+	// by ConfirmTwice on field name alone; mirror
+	// ConfirmTwiceFunction (2026-12-25 lane A).
 	proofRequired := combined.Rule == RulePrivateValue ||
+		combined.MarkerHash == "" ||
 		firstProof != "" || secondProof != ""
 	if proofRequired && (firstProof == "" || secondProof == "") {
 		return downgrade(RuleProofValueUnbound,
@@ -294,6 +315,17 @@ func BindGraphQLRequest(endpointURL, requestBody string) (ObjectBinding, error) 
 	}
 	templates := []string{"b0la-graphql-template-v1", endpoint.TemplateHash}
 	identities := []string{"b0la-graphql-identity-v1", endpoint.ObjectHash}
+	// Paired identity (2026-12-25 lane A): each ID value
+	// prefixed by the full template shape of the
+	// selection/directive it sits in. Template+identity
+	// alone lose the pairing when two selections share a
+	// response key: a:node(id:1){x} a:node(id:2){y} and
+	// the ID-swapped form have the same template set and
+	// the same ID multiset, but touch different
+	// object/selection pairs. The paired component folds
+	// into Hash only, so TemplateHash/ObjectHash keep
+	// their diagnostic separation.
+	paired := []string{"b0la-graphql-paired-v1", endpoint.ObjectHash}
 	if batch {
 		templates = append(templates, "batch")
 		identities = append(identities, "batch")
@@ -302,17 +334,19 @@ func BindGraphQLRequest(endpointURL, requestBody string) (ObjectBinding, error) 
 		identities = append(identities, "single")
 	}
 	for _, env := range envelopes {
-		template, identity, err := canonicalGraphQLEnvelope(env)
+		template, identity, pairedIdentity, err := canonicalGraphQLEnvelope(env)
 		if err != nil {
 			return ObjectBinding{}, err
 		}
 		templates = append(templates, template)
 		identities = append(identities, identity)
+		paired = append(paired, pairedIdentity)
 	}
 	templateHash := hashParts(templates...)
 	objectHash := hashParts(identities...)
 	return ObjectBinding{
-		Hash:         hashParts("b0la-graphql-binding-v1", templateHash, objectHash),
+		Hash: hashParts("b0la-graphql-binding-v2", templateHash, objectHash,
+			hashParts(paired...)),
 		TemplateHash: templateHash,
 		ObjectHash:   objectHash,
 	}, nil
@@ -382,6 +416,12 @@ func isGraphQLCredentialKey(key string) bool {
 		"authorization", "private_key", "privatekey",
 		"session_id", "sessionid", "cookie":
 		return true
+	}
+	// An id-prefixed secret/password (idSecret) names an
+	// identity by its secret, like secretId: it binds.
+	// clientSecret / userPassword stay credentials.
+	if len(key) > 2 && key[:2] == "id" && key[2] >= 'A' && key[2] <= 'Z' {
+		return false
 	}
 	return strings.HasSuffix(lower, "password") ||
 		strings.HasSuffix(lower, "secret")
@@ -1629,17 +1669,40 @@ type gqlCanonicaliser struct {
 	referenced map[string]bool
 	reached    map[string]bool
 	identity   []string
-	expanded   int
+	// paired mirrors identity entry-for-entry, each
+	// entry additionally prefixed (bottom-up, as each
+	// enclosing selection/directive renders) by that
+	// selection's full template shape, so an ID stays
+	// paired with the selection that named it even when
+	// response keys collide. See BindGraphQLRequest.
+	paired   []string
+	expanded int
 	// unresolved renders variable references by name
 	// instead of resolving them; used only for fragment
 	// definitions the selected operation never reaches.
 	unresolved bool
 }
 
-func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
+// addIdentity records one ID value in both the plain
+// identity and the paired identity.
+func (c *gqlCanonicaliser) addIdentity(entry string) {
+	c.identity = append(c.identity, entry)
+	c.paired = append(c.paired, entry)
+}
+
+// prefixPaired prefixes every paired entry recorded
+// since mark with shape, pairing those IDs with the
+// selection/directive that just rendered.
+func (c *gqlCanonicaliser) prefixPaired(mark int, shape string) {
+	for i := mark; i < len(c.paired); i++ {
+		c.paired[i] = gqlPart("in", shape, c.paired[i])
+	}
+}
+
+func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, string, error) {
 	doc, err := parseGraphQLDocument(env.query)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	var op *gqlOperation
 	if env.operationName != "" {
@@ -1649,10 +1712,10 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 			}
 		}
 		if op == nil {
-			return "", "", errors.New("request body operationName selects no operation in the document")
+			return "", "", "", errors.New("request body operationName selects no operation in the document")
 		}
 	} else if len(doc.ops) != 1 {
-		return "", "", errors.New("request body has multiple operations and no operationName to select one")
+		return "", "", "", errors.New("request body has multiple operations and no operationName to select one")
 	} else {
 		op = doc.ops[0]
 	}
@@ -1671,11 +1734,11 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 
 	opDirectives, err := c.canonicalDirectives(op.directives, "operation")
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	rootSelections, err := c.canonicalSelectionSet(op.selections, true, "", nil)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 
 	// Fragment definitions the selected operation never
@@ -1690,12 +1753,12 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 		}
 		directives, err := c.canonicalDirectives(frag.directives, "fragment:"+name)
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		sels, err := c.canonicalSelectionSet(frag.selections, false,
 			"fragment:"+name, []string{name})
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		unused = append(unused, gqlPart("unused-fragment", name,
 			frag.typeCond, directives, sels))
@@ -1721,7 +1784,7 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 		rendered, err := c.canonicalJSONValue(env.variables[name],
 			"variables."+name, name, isGraphQLIDKey(name))
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		extraVars = append(extraVars, gqlPart("extra-variable", name, rendered))
 	}
@@ -1739,7 +1802,7 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 		rendered, err := c.canonicalJSONValue(pair.val,
 			"envelope."+pair.key, pair.key, isGraphQLIDKey(pair.key))
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
 		extraEnvelope = append(extraEnvelope,
 			gqlPart("extra-envelope", pair.key, rendered))
@@ -1751,7 +1814,9 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, error) {
 		gqlPart(extraEnvelope...))
 	identity := append([]string(nil), c.identity...)
 	sort.Strings(identity)
-	return template, gqlPart(identity...), nil
+	paired := append([]string(nil), c.paired...)
+	sort.Strings(paired)
+	return template, gqlPart(identity...), gqlPart(paired...), nil
 }
 
 // canonicalSelectionSet renders a selection set. Query
@@ -1764,10 +1829,21 @@ func (c *gqlCanonicaliser) canonicalSelectionSet(
 	sels []*gqlSelection, root bool, ctx string, fragStack []string,
 ) (string, error) {
 	rendered := make([]string, 0, len(sels))
-	for _, sel := range sels {
+	for i, sel := range sels {
+		mark := len(c.paired)
 		one, err := c.canonicalSelection(sel, root, ctx, fragStack)
 		if err != nil {
 			return "", err
+		}
+		if root && c.op.opType == "mutation" {
+			// Mutation root fields execute serially:
+			// pair each root selection's IDs with its
+			// ordinal, so swapping IDs between two
+			// same-shape root fields (a:del(id:1)
+			// a:del(id:2) reversed) is a different
+			// binding, not the same ID multiset.
+			c.prefixPaired(mark, gqlPart("mutation-root",
+				strconv.Itoa(i)))
 		}
 		rendered = append(rendered, one)
 	}
@@ -1798,6 +1874,7 @@ func (c *gqlCanonicaliser) canonicalSelection(
 		if !c.unresolved {
 			c.reached[sel.name] = true
 		}
+		mark := len(c.paired)
 		spreadDirectives, err := c.canonicalDirectives(sel.directives, ctx)
 		if err != nil {
 			return "", err
@@ -1814,9 +1891,12 @@ func (c *gqlCanonicaliser) canonicalSelection(
 		// The fragment name itself does not bind: a
 		// spread and the equivalent inline fragment are
 		// the same operation.
-		return gqlPart("fragment", frag.typeCond,
-			gqlPart(spreadDirectives, fragDirectives), inner), nil
+		shape := gqlPart("fragment", frag.typeCond,
+			gqlPart(spreadDirectives, fragDirectives), inner)
+		c.prefixPaired(mark, shape)
+		return shape, nil
 	case gqlSelInline:
+		mark := len(c.paired)
 		directives, err := c.canonicalDirectives(sel.directives, ctx)
 		if err != nil {
 			return "", err
@@ -1831,9 +1911,12 @@ func (c *gqlCanonicaliser) canonicalSelection(
 		}
 		// Same shape as an expanded spread, so a spread
 		// and the equivalent inline fragment bind alike.
-		return gqlPart("fragment", sel.typeCond,
-			gqlPart(directives, gqlPart()), inner), nil
+		shape := gqlPart("fragment", sel.typeCond,
+			gqlPart(directives, gqlPart()), inner)
+		c.prefixPaired(mark, shape)
+		return shape, nil
 	default: // field
+		mark := len(c.paired)
 		responseKey := sel.name
 		if sel.alias != "" {
 			responseKey = sel.alias
@@ -1855,8 +1938,10 @@ func (c *gqlCanonicaliser) canonicalSelection(
 				return "", err
 			}
 		}
-		return gqlPart("field", sel.alias, sel.name,
-			args, directives, inner), nil
+		shape := gqlPart("field", sel.alias, sel.name,
+			args, directives, inner)
+		c.prefixPaired(mark, shape)
+		return shape, nil
 	}
 }
 
@@ -1885,20 +1970,41 @@ func (c *gqlCanonicaliser) canonicalDirectives(
 	directives []gqlDirective, ctx string,
 ) (string, error) {
 	rendered := make([]string, 0, len(directives))
-	for _, directive := range directives {
+	for i, directive := range directives {
+		mark := len(c.paired)
 		args, err := c.canonicalArguments(directive.args,
 			ctx+"@"+directive.name)
 		if err != nil {
 			return "", err
 		}
-		rendered = append(rendered,
-			gqlPart("directive", directive.name, args))
+		shape := gqlPart("directive", directive.name, args)
+		// Pair directive IDs with the directive's
+		// position and shape: swapping IDs between two
+		// same-name directives is a different request.
+		c.prefixPaired(mark, gqlPart("directive-at",
+			strconv.Itoa(i), shape))
+		rendered = append(rendered, shape)
 	}
 	return gqlPart(rendered...), nil
 }
 
 var errGraphQLEmptyID = errors.New(
 	"GraphQL object ID value is null, empty or absent; it names no object")
+
+// canonicalGraphQLIDString renders one string ID value
+// for the identity. A value that strictly decodes as a
+// global ID binds by its canonical key (dialect, service,
+// type, local ID; UUID locals case-folded by the key), so
+// respellings of one encoded pair reproduce. Every other
+// string binds verbatim and case-sensitively — in
+// particular the raw local ID and the plain "Type:local"
+// pair never fold into the encoded form.
+func canonicalGraphQLIDString(s string) string {
+	if g, ok := globalid.Decode(s); ok {
+		return "global:" + g.Key()
+	}
+	return "string:" + s
+}
 
 // canonicalValue renders one GraphQL value. In ID
 // position (idContext) a scalar/list value goes to the
@@ -1927,24 +2033,19 @@ func (c *gqlCanonicaliser) canonicalValue(
 			if v.str == "" {
 				return "", errGraphQLEmptyID
 			}
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "string:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, canonicalGraphQLIDString(v.str)))
 			return "{id}", nil
 		case gqlValInt:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "number:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, "number:"+v.str))
 			return "{id}", nil
 		case gqlValFloat:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "number:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, "number:"+v.str))
 			return "{id}", nil
 		case gqlValBool:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "bool:"+strconv.FormatBool(v.boolean)))
+			c.addIdentity(gqlPart("id", ctx, "bool:"+strconv.FormatBool(v.boolean)))
 			return "{id}", nil
 		case gqlValEnum:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "enum:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, "enum:"+v.str))
 			return "{id}", nil
 		case gqlValList:
 			if len(v.elems) == 0 {
@@ -2028,8 +2129,7 @@ func (c *gqlCanonicaliser) canonicalVariable(
 ) (string, error) {
 	if c.unresolved {
 		if idContext {
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "variable:"+name))
+			c.addIdentity(gqlPart("id", ctx, "variable:"+name))
 			return "{id}", nil
 		}
 		return "variable:" + name, nil
@@ -2102,16 +2202,13 @@ func (c *gqlCanonicaliser) canonicalJSONValue(
 			if v.str == "" {
 				return "", errGraphQLEmptyID
 			}
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "string:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, canonicalGraphQLIDString(v.str)))
 			return "{id}", nil
 		case gqlJSONNumber:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "number:"+v.str))
+			c.addIdentity(gqlPart("id", ctx, "number:"+v.str))
 			return "{id}", nil
 		case gqlJSONBool:
-			c.identity = append(c.identity,
-				gqlPart("id", ctx, "bool:"+strconv.FormatBool(v.boolean)))
+			c.addIdentity(gqlPart("id", ctx, "bool:"+strconv.FormatBool(v.boolean)))
 			return "{id}", nil
 		case gqlJSONArray:
 			if len(v.elems) == 0 {

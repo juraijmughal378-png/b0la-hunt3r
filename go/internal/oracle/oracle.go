@@ -25,6 +25,7 @@
 package oracle
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -1056,9 +1057,15 @@ func bodyMarkers(body string) []string {
 	}
 	for _, variant := range decodedVariants(body) {
 		found := canary.FindMarkers(variant)
-		if lower := strings.ToLower(variant); lower != variant {
-			// Case-normalised spelling of the same marker.
-			found = append(found, canary.FindMarkers(lower)...)
+		// Case-normalised spelling of the same marker.
+		// The fold gate is exact (see
+		// containsMarkerPrefixFold): without a
+		// case-variant prefix, ToLower(variant) cannot
+		// hold a marker, so skip the full-body copy.
+		if containsMarkerPrefixFold(variant) {
+			if lower := strings.ToLower(variant); lower != variant {
+				found = append(found, canary.FindMarkers(lower)...)
+			}
 		}
 		for _, m := range found {
 			if !seen[m] {
@@ -1095,10 +1102,26 @@ func encodedTokenMarkers(body string) []string {
 			continue
 		}
 		decoded += len(token)
+		// A marker is 44 chars; a token under 59 chars
+		// decodes to at most 43 bytes (base64) or 29
+		// (hex), so it cannot hold one — skip its decode
+		// (budget accounting above stays as it was, so
+		// the exhaustion point does not move).
+		if len(token) < 59 {
+			continue
+		}
 		for _, raw := range decodeEncodedToken(token) {
-			out = append(out, canary.FindMarkers(string(raw))...)
-			if lower := strings.ToLower(string(raw)); lower != string(raw) {
-				out = append(out, canary.FindMarkers(lower)...)
+			str := string(raw)
+			out = append(out, canary.FindMarkers(str)...)
+			// ToLower on binary decoded bytes expands
+			// every invalid byte to U+FFFD — that was
+			// ~43% of CanonicalHash alloc space. The
+			// fold gate is exact (see
+			// containsMarkerPrefixFold).
+			if containsMarkerPrefixFold(str) {
+				if lower := strings.ToLower(str); lower != str {
+					out = append(out, canary.FindMarkers(lower)...)
+				}
 			}
 		}
 	}
@@ -1110,18 +1133,68 @@ func isEncodedTokenByte(c byte) bool {
 		c == '-' || c == '_'
 }
 
+// decodeEncodedToken returns the distinct decodings of
+// token (hex, then base64). Speed lane 2026-12-25: the
+// old form tried all four base64 encodings, allocating a
+// decoded copy per success — up to four identical copies
+// for a plain token. Exactly one attempt can produce a
+// distinct result: a token holding both std-only (+/)
+// and URL-only (-_) chars fails every alphabet; with
+// only one family's chars (or neither, where the
+// alphabets agree) that family decides; padding (=)
+// fails the raw encodings, no padding with len%4 != 0
+// fails the padded ones, and no padding with len%4 == 0
+// decodes identically under both. Callers dedupe
+// (bodyMarkers) or boolean-test (sharingNeedleIn), so
+// dropping duplicate copies changes nothing observable.
+// Hex is gated on an all-hex scan: DecodeString
+// allocates its output before validating.
 func decodeEncodedToken(token string) [][]byte {
 	var out [][]byte
-	if len(token)%2 == 0 {
+	hasStd, hasURL, hasPad, allHex := false, false, false, true
+	for i := 0; i < len(token); i++ {
+		switch c := token[i]; {
+		case c == '+' || c == '/':
+			hasStd, allHex = true, false
+		case c == '-' || c == '_':
+			hasURL, allHex = true, false
+		case c == '=':
+			hasPad, allHex = true, false
+		case ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F'):
+		default:
+			allHex = false
+		}
+	}
+	if allHex && len(token)%2 == 0 {
 		if raw, err := hex.DecodeString(token); err == nil {
 			out = append(out, raw)
 		}
 	}
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding, base64.URLEncoding,
-		base64.RawStdEncoding, base64.RawURLEncoding,
-	} {
-		if raw, err := enc.DecodeString(token); err == nil {
+	if hasStd && hasURL {
+		return out
+	}
+	var enc *base64.Encoding
+	switch {
+	case hasURL && (hasPad || len(token)%4 == 0):
+		enc = base64.URLEncoding
+	case hasURL:
+		enc = base64.RawURLEncoding
+	case hasPad || len(token)%4 == 0:
+		enc = base64.StdEncoding
+	default:
+		enc = base64.RawStdEncoding
+	}
+	if raw, err := enc.DecodeString(token); err == nil {
+		// Hex and base64 can only agree on the empty
+		// token, but keep the distinct-set promise
+		// exact rather than argued.
+		dup := false
+		for _, prev := range out {
+			if bytes.Equal(prev, raw) {
+				dup = true
+			}
+		}
+		if !dup {
 			out = append(out, raw)
 		}
 	}

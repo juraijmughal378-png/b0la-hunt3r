@@ -59,6 +59,9 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if sharedCredential(in.Owner, in.As) {
 		return MarkerlessResult{}, fmt.Errorf("owner and accessed-as carry the same credential; a self-delete would manufacture proof")
 	}
+	if err := identityOverrideRefusal(in.Owner, in.As); err != nil {
+		return MarkerlessResult{}, err
+	}
 	if rm := strings.ToUpper(strings.TrimSpace(in.Read.Method)); rm != "" && rm != "GET" && rm != "POST" && rm != "QUERY" {
 		return MarkerlessResult{}, fmt.Errorf("snapshot read method %q is not a read; refusing", rm)
 	}

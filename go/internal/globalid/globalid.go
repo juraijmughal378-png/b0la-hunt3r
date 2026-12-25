@@ -8,6 +8,23 @@
 // so a cross-identity global ID in a badly named variable
 // was invisible and mutate-plan could not re-encode a swap.
 //
+// It also recognises the URI dialect, gid://service/Type/
+// local-id (Shopify, GitLab, Rails GlobalID), added
+// 2026-12-25 after a probe showed such IDs invisible to
+// scanning, inventory and swap planning: a gid in a
+// cursor/ref variable harvested nothing and GenerateSwaps
+// returned no candidates. The two dialects are never
+// equated: gid://svc/Document/1, base64("Document:1") and
+// the raw local "1" may name the same object on a server
+// that accepts all three, but nothing in the value proves
+// that, so their Keys differ and any cross-dialect
+// candidate is flagged like a type confusion. The service
+// is part of a gid's identity for the same reason:
+// gid://a/Document/1 is not gid://b/Document/1. Signed
+// sgid:// values are never recognised — the signature
+// binds purpose/expiry, and a swapped local ID under one
+// is not a probe this package will mint.
+//
 // Recognition is deliberately strict, because base64 is
 // everywhere (cursors, hashes, tokens) and a loose decoder
 // would manufacture signals: canonical encoding only
@@ -59,6 +76,14 @@ const (
 	AlphabetURL = "url"
 )
 
+// Global ID dialects. Format is part of identity (see
+// Key): the same type/local pair in two dialects is two
+// keys, never silently one object.
+const (
+	FormatBase64 = "base64"
+	FormatGID    = "gid"
+)
+
 // Local ID shapes inside the Type:local pair.
 const (
 	LocalNumeric = "numeric"
@@ -68,15 +93,21 @@ const (
 
 // GlobalID is one decoded Relay-style global ID.
 type GlobalID struct {
-	Raw     string // candidate exactly as observed
-	Type    string // type prefix before the first colon
-	LocalID string // local object ID after the first colon
+	Raw string // candidate exactly as observed
+	// Format is FormatBase64 or FormatGID.
+	Format string
+	// Service is the gid:// authority ("shopify",
+	// "gitlab"); empty for the base64 dialect.
+	Service string
+	Type    string // type prefix / gid type segment
+	LocalID string // local object ID
 	Kind    string // LocalNumeric | LocalUUID | LocalOpaque
 	// Alphabet is the alphabet the candidate evidences:
 	// '-'/'_' prove URL, '+'/'/' prove std, and a value
 	// using neither is reported std (re-encoding it in
 	// std can only differ from a URL spelling when the
-	// replacement itself introduces '+' or '/').
+	// replacement itself introduces '+' or '/'). Empty
+	// for the gid dialect.
 	Alphabet string
 	Padded   bool // candidate carried '=' padding
 	// Nested is true when LocalID itself decodes as a
@@ -90,12 +121,17 @@ type GlobalID struct {
 // object encoded two ways has one key. UUID local IDs are
 // case-insensitive; numeric and opaque ones are not
 // normalised ("042" and "42" may be different objects).
+// Dialect and service are part of the key: a gid, a
+// base64 value and another service's gid naming the same
+// type/local pair are three keys, because equating them
+// would be a guess about one server's resolver.
 func (g GlobalID) Key() string {
 	local := g.LocalID
 	if g.Kind == LocalUUID {
 		local = strings.ToLower(local)
 	}
-	return g.Type + "\x00" + local
+	return g.Format + "\x00" + g.Service + "\x00" +
+		g.Type + "\x00" + local
 }
 
 // Encode builds a global ID for typeName/localID in the
@@ -113,18 +149,44 @@ func Encode(typeName, localID, alphabet string, padded bool) (string, bool) {
 	return enc.EncodeToString([]byte(typeName + ":" + localID)), true
 }
 
+// EncodeGID builds a gid://service/Type/local-id value.
+// Like Encode it reports false for any part Decode would
+// not recognise.
+func EncodeGID(service, typeName, localID string) (string, bool) {
+	if !validService(service) || !validGIDType(typeName) ||
+		!validLocal(localID) || strings.Contains(localID, "/") {
+		return "", false
+	}
+	return "gid://" + service + "/" + typeName + "/" + localID, true
+}
+
 // WithLocal re-encodes g naming a different local object
-// of the same type, preserving alphabet and padding: the
+// of the same type, preserving dialect (and, for base64,
+// alphabet and padding; for gid, the service): the
 // cross-identity swap value for a victim object.
 func (g GlobalID) WithLocal(localID string) (string, bool) {
-	return Encode(g.Type, localID, g.Alphabet, g.Padded)
+	return g.WithTypeLocal(g.Type, localID)
 }
 
 // WithType re-encodes g under a different type, preserving
-// alphabet and padding. This is the type-confusion shape;
-// callers must flag it, never auto-confirm it.
+// dialect. This is the type-confusion shape; callers must
+// flag it, never auto-confirm it.
 func (g GlobalID) WithType(typeName string) (string, bool) {
-	return Encode(typeName, g.LocalID, g.Alphabet, g.Padded)
+	return g.WithTypeLocal(typeName, g.LocalID)
+}
+
+// WithTypeLocal re-encodes g naming typeName/localID in
+// g's own dialect: a gid stays a gid under its own
+// service, a base64 value keeps its alphabet and padding.
+// Translating a victim identity observed in another
+// dialect into this shape is the caller's decision to
+// flag — the value alone does not prove the dialects
+// name the same object.
+func (g GlobalID) WithTypeLocal(typeName, localID string) (string, bool) {
+	if g.Format == FormatGID {
+		return EncodeGID(g.Service, typeName, localID)
+	}
+	return Encode(typeName, localID, g.Alphabet, g.Padded)
 }
 
 func encodingFor(alphabet string, padded bool) (*base64.Encoding, bool) {
@@ -142,11 +204,21 @@ func encodingFor(alphabet string, padded bool) (*base64.Encoding, bool) {
 }
 
 // Decode recognises one candidate string as a Relay-style
-// global ID. Anything that is not canonical base64 of a
-// strict Type:local shape reports false.
+// global ID: canonical base64 of a strict Type:local
+// shape, or a strict gid://service/Type/local value.
+// Anything else reports false — including the raw local
+// ID ("1"), the plain pair ("Document:1"), an uppercase
+// GID:// scheme, percent-encoded gid segments, and signed
+// sgid:// values. Those may still name an object on some
+// server; they are not shapes this package will reason
+// about, and treating them as distinct from every
+// recognised form is the conservative direction.
 func Decode(candidate string) (GlobalID, bool) {
 	if len(candidate) < 4 || len(candidate) > MaxCandidateLen {
 		return GlobalID{}, false
+	}
+	if strings.HasPrefix(candidate, "gid://") {
+		return decodeGID(candidate)
 	}
 	alphabet, padded, ok := classify(candidate)
 	if !ok {
@@ -180,13 +252,86 @@ func Decode(candidate string) (GlobalID, bool) {
 		return GlobalID{}, false
 	}
 	g := GlobalID{
-		Raw: candidate, Type: typeName, LocalID: localID,
+		Raw: candidate, Format: FormatBase64,
+		Type: typeName, LocalID: localID,
 		Kind: localKind(localID), Alphabet: alphabet, Padded: padded,
 	}
 	if _, nested := Decode(localID); nested {
 		g.Nested = true
 	}
 	return g, true
+}
+
+// decodeGID recognises gid://service/Type/local-id with
+// exactly three non-empty segments. Extra segments, a
+// trailing slash, a query/fragment and percent-escapes
+// are all rejected rather than normalised: each is a
+// spelling a server might resolve differently, and the
+// binder must not equate what it cannot prove equal.
+func decodeGID(candidate string) (GlobalID, bool) {
+	parts := strings.Split(candidate[len("gid://"):], "/")
+	if len(parts) != 3 {
+		return GlobalID{}, false
+	}
+	service, typeName, localID := parts[0], parts[1], parts[2]
+	if !validService(service) || !validGIDType(typeName) ||
+		!validLocal(localID) {
+		return GlobalID{}, false
+	}
+	g := GlobalID{
+		Raw: candidate, Format: FormatGID, Service: service,
+		Type: typeName, LocalID: localID, Kind: localKind(localID),
+	}
+	if _, nested := Decode(localID); nested {
+		g.Nested = true
+	}
+	return g, true
+}
+
+// validService: the gid authority as Shopify/GitLab/Rails
+// emit it — a lowercase token starting with a letter,
+// with single dot/dash/underscore separators. Case is
+// identity here: "Shopify" is not recognised rather than
+// folded into "shopify".
+func validService(s string) bool {
+	if s == "" || len(s) > MaxTypeLen {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	if last := s[len(s)-1]; last == '.' || last == '-' || last == '_' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z' || '0' <= c && c <= '9':
+		case c == '.' || c == '-' || c == '_':
+			if s[i-1] == '.' || s[i-1] == '-' || s[i-1] == '_' {
+				return false // no doubled separators
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validGIDType: a gid type segment, allowing Rails-style
+// namespaced model names ("Admin::User", "Ci::Pipeline")
+// that the base64 dialect cannot carry unambiguously.
+// Each namespace segment is a validType on its own.
+func validGIDType(s string) bool {
+	if s == "" || len(s) > MaxTypeLen {
+		return false
+	}
+	for _, segment := range strings.Split(s, "::") {
+		if !validType(segment) {
+			return false
+		}
+	}
+	return true
 }
 
 // classify decides alphabet and padding from the charset,
@@ -342,10 +487,13 @@ type SwapCandidate struct {
 // candidates for one observed global ID:
 //
 //   - same-type swap: victimLocalID re-encoded under the
-//     observed type, alphabet and padding. victimLocalID
+//     observed type in the observed dialect (base64
+//     alphabet/padding, or the gid service). victimLocalID
 //     may itself be a global ID; when it is, its local ID
-//     is used and a differing type makes the candidate a
-//     flagged type-confusion instead of a same-type swap.
+//     is used and a differing type — or a differing
+//     dialect or gid service, which is the same ambiguity
+//     one level up — makes the candidate a flagged
+//     type-confusion instead of a same-type swap.
 //   - type-confusion variants: the observed local ID
 //     re-encoded under each of confusionTypes (deduplicated,
 //     sorted, the observed type excluded), always flagged.
@@ -361,22 +509,40 @@ func GenerateSwaps(original, victimLocalID string, confusionTypes []string) []Sw
 	var out []SwapCandidate
 	if victimLocalID != "" {
 		victimType, victimLocal := g.Type, victimLocalID
+		// crossDialect: the victim was observed as a
+		// global ID in another dialect, or under another
+		// gid service. Translating it into the observed
+		// shape assumes the two name objects in one
+		// namespace — exactly what Key refuses to assume
+		// — so the candidate is flagged, and a victim
+		// with the same type/local pair is not dismissed
+		// as the same object.
+		crossDialect := false
+		sameObject := false
 		if vg, isGlobal := Decode(victimLocalID); isGlobal {
 			victimType, victimLocal = vg.Type, vg.LocalID
+			crossDialect = vg.Format != g.Format ||
+				vg.Service != g.Service
+			sameObject = vg.Key() == g.Key()
+		} else {
+			sameObject = victimLocal == g.LocalID ||
+				(g.Kind == LocalUUID && strings.EqualFold(victimLocal, g.LocalID))
 		}
-		sameObject := victimType == g.Type &&
-			(victimLocal == g.LocalID ||
-				(g.Kind == LocalUUID && strings.EqualFold(victimLocal, g.LocalID)))
 		if !sameObject {
-			if value, ok := Encode(victimType, victimLocal, g.Alphabet, g.Padded); ok {
+			if value, ok := g.WithTypeLocal(victimType, victimLocal); ok {
 				c := SwapCandidate{
 					Original: original, Value: value,
 					Type: victimType, LocalID: victimLocal,
 				}
-				if victimType == g.Type {
+				switch {
+				case victimType == g.Type && !crossDialect:
 					c.Kind = SwapSameType
 					c.Note = "same type, different local ID: replay as the other identity; oracle decides"
-				} else {
+				case victimType == g.Type:
+					c.Kind = SwapTypeConfusion
+					c.TypeConfusion = true
+					c.Note = "victim ID observed in a different global-ID dialect/service: cross-dialect probe, never auto-confirm"
+				default:
 					c.Kind = SwapTypeConfusion
 					c.TypeConfusion = true
 					c.Note = "victim ID names a different type: type-confusion probe, never auto-confirm"
@@ -388,7 +554,11 @@ func GenerateSwaps(original, victimLocalID string, confusionTypes []string) []Sw
 	seen := map[string]bool{g.Type: true}
 	types := []string{}
 	for _, t := range confusionTypes {
-		if !seen[t] && validType(t) {
+		valid := validType(t)
+		if g.Format == FormatGID {
+			valid = validGIDType(t)
+		}
+		if !seen[t] && valid {
 			seen[t] = true
 			types = append(types, t)
 		}

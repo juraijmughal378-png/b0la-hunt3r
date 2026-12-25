@@ -440,9 +440,11 @@ Gaps found by this audit, biggest first (status updated):
    carries SHA-256 of the redacted request/response, but the
    bodies themselves are (deliberately) not in the pack, so a
    reviewer cannot recompute them; they attest, they do not
-   prove. The only independent check is `replay.sh`, and it
-   replays only the accessed leg — not the owner baseline,
-   reproduction or control legs. Still open.
+   prove. The only independent check is `replay.sh` —
+   multi-leg since 2026-12-24 (owner/admin baseline, both
+   cross-identity runs, unauthenticated control;
+   state-changing findings still auto-replay one leg).
+   The exchange-hash attestation half stays open.
 3. ~~**Private-value-only proof cannot become a pack.**~~
    FIXED 2026-12-23 (schema v2 `proof` section, hash-bound;
    raw value never in any artefact). Residual: a
@@ -458,14 +460,19 @@ Gaps found by this audit, biggest first (status updated):
    (baseline/accessed/reproduction) even for a delete; the
    write section supplements them, it does not replace
    them with write-shaped legs.
-5. **No authenticity.** Nothing is signed and the tool
-   version in packs is still the constant `0.1.0`
-   (`evidence.ToolVersion`). Integrity (gap 1) is not
-   authenticity: whoever can rewrite the whole pack
-   directory can rebuild every hash, the manifest chain
-   and `generated_at`. Still open. Publishing the chain
-   hash out of band (report, commit, client email) closes
-   most of that without key management.
+5. **Authenticity — PARTLY CLOSED 2026-12-24/25.**
+   (At audit time nothing was signed; that sentence is
+   superseded.) The chain hash can now be Ed25519-signed
+   (`verify-pack --sign`, detached, env-only private
+   key) and verified against an out-of-band public key;
+   degenerate keys — small-order, off-subgroup and, since
+   2026-12-25, small-scalar (`A = [a]B`, forgeable by
+   anyone who tries small `a`) — are refused. Limits
+   stay: unsigned packs are integrity, not authenticity;
+   a key inside the pack proves nothing; `signed_at` is
+   the signer's clock claim, not a timestamp authority;
+   the tool version in packs is still the constant
+   `0.1.0` (`evidence.ToolVersion`).
 6. ~~Stale `proofcontract` package comment.~~ FIXED
    2026-12-23.
 
@@ -558,3 +565,39 @@ shared-declaration / systematic-refusal recognisers.
 `replay.sh` multi-leg, pack signing, BFLA/GraphQL
 second-run binding and per-run timestamps landed
 2026-12-24 (update section at top).
+
+## Update 2026-12-25 — binding and integrity hardening
+
+- **`evidence-index` Integrity column**: sealed
+  manifest-verified, legacy manifest-less and failed
+  packs no longer render identically; the column states
+  hash-chain integrity only, never authenticity.
+  Disguised verdict/rule contradictions (zero-width /
+  fullwidth / combining-mark spellings) and
+  secret-shaped assignments no longer index as Valid.
+- **`packsign` small-scalar refusal**: see gap 5 above.
+- **BFLA request-body binding + verify pairs**: both low
+  legs attest the hash of the placeholder-folded body
+  they sent (hash only, never the raw body), so
+  `POST /admin/delete {"id":1}` vs `{"id":2}` downgrades
+  instead of confirming as one finding; state proof
+  reads back in pre/post/cleanup verify pairs (two admin
+  fetches each), mirroring stateverify's stability pairs.
+- **`stateverify` method-tunnel gate**: identity
+  method-override headers and recorded write/restore
+  tunnels naming a different verb than recorded are
+  refused before traffic (a tunnel naming the recorded
+  verb stays allowed) — the effective verb must be the
+  verb the verdict binds.
+- **GraphQL `gid://service/Type/local` global IDs**
+  recognised strictly (service and type are part of the
+  identity; never equated with base64 `Type:local`, the
+  raw local ID, another service or another type;
+  signed `sgid://` never recognised) across mutation,
+  oracle binding and path inventory.
+- **`permplan` is CLI 199**: spec-driven role-pair
+  permutation planner, planning only — no traffic, a
+  plan row is not a finding.
+- Still open, unchanged: real DVGA, real Autorize
+  benchmark, first client. None of the above was
+  exercised against a live third-party target.

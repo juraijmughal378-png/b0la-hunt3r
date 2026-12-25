@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/globalid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
@@ -167,7 +168,25 @@ func GlobalID(id string) string {
 	return base64.StdEncoding.EncodeToString([]byte("Document:" + id))
 }
 
+// decodeGlobalID resolves the lab's global-ID dialects to
+// a local document ID: base64("Document:<id>") — decoded
+// laxly, as many real resolvers do (padding optional,
+// surrounding whitespace and embedded newlines tolerated,
+// non-canonical trailing bits accepted; the canary marker,
+// not the spelling, is what the oracle judges) — and the
+// strict URI dialect gid://lab/Document/<id> (added
+// 2026-12-25, Shopify/GitLab shape). A gid naming another
+// service or type does not resolve here, exactly as a
+// base64 User:<id> does not: type/service confusion must
+// stay a null, never a served document.
 func decodeGlobalID(gid string) (string, bool) {
+	if strings.HasPrefix(gid, "gid://") {
+		g, ok := globalid.Decode(gid)
+		if !ok || g.Service != "lab" || g.Type != "Document" {
+			return "", false
+		}
+		return g.LocalID, true
+	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(gid))
 	if err != nil {
 		raw, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(gid))

@@ -477,3 +477,21 @@ recording template). Summary:
 5. Record the run in `labs/verification/` with date,
    DVGA version and per-path verdicts before claiming
    third-party GraphQL proof anywhere.
+
+## Global-ID dialect `gid://` (2026-12-25)
+
+The `gid://service/Type/local-id` dialect (Shopify/
+GitLab style) is now recognised alongside base64
+`Type:local`: mutation swaps only the local segment,
+keeping service and type; oracle binding and path
+inventory treat service and type as part of the
+identity. Dialects are never equated — `gid://svc/Document/1`,
+base64 `Document:1` and raw `1` are three different
+spellings until a target proves otherwise, and
+`gid://a/Document/1` is not `gid://b/Document/1`.
+Recognition is strict (exact lowercase scheme, no
+percent-encoded segments, no extra/trailing segments,
+query or fragment), and signed `sgid://` values are
+never recognised — the signature is the authorisation.
+Unit/lab-fixture proven only; the real DVGA run above
+is still operator-gated and unclaimed.

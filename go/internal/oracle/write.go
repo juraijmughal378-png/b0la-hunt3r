@@ -343,6 +343,25 @@ func maskCaseVariantMarkers(s string) string {
 	if len(s) > maxDecodeBytes {
 		return s
 	}
+	// Fast path (speed lane 2026-12-25): with no
+	// case-variant marker prefix, or no ASCII uppercase
+	// at all, the fold below returns s unchanged — skip
+	// its two full-body copies. The prefix is lowercase
+	// ASCII, so it occurs in the ASCII-folded copy iff
+	// it occurs in s under ASCII folding.
+	if !containsMarkerPrefixFold(s) {
+		return s
+	}
+	hasUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			hasUpper = true
+			break
+		}
+	}
+	if !hasUpper {
+		return s
+	}
 	// ASCII-only fold: the marker alphabet is ASCII, and
 	// strings.ToLower does not preserve byte length
 	// (U+023A expands 2->3 bytes, U+212A shrinks 3->1),
@@ -380,19 +399,55 @@ func maskCaseVariantMarkers(s string) string {
 	return b.String()
 }
 
+// containsMarkerPrefixFold reports whether s contains
+// the canary marker prefix under ASCII case folding. It
+// gates the strings.ToLower scans in bodyMarkers /
+// encodedTokenMarkers / maskCaseVariantMarkers: a marker
+// in ToLower(s) needs its prefix there, and the only
+// non-ASCII runes Go lowercases to ASCII are U+0130->i
+// and U+212A->k (verified exhaustively over all runes,
+// speed lane 2026-12-25) — neither letter occurs in the
+// prefix or in hex entropy, and invalid UTF-8 lowercases
+// to U+FFFD. So a lowered marker's bytes all came from
+// contiguous ASCII bytes of s, i.e. this gate is exact:
+// false proves ToLower(s) holds no marker.
+func containsMarkerPrefixFold(s string) bool {
+	prefix := canary.MarkerPrefix
+	for i := 0; i+len(prefix) <= len(s); {
+		j := strings.IndexAny(s[i:], "bB")
+		if j < 0 || i+j+len(prefix) > len(s) {
+			return false
+		}
+		start := i + j
+		match := true
+		for k := 1; k < len(prefix); k++ {
+			c := s[start+k]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != prefix[k] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+		i = start + 1
+	}
+	return false
+}
+
 func stripVolatile(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
-		keys := make([]string, 0, len(t))
-		for k := range t {
+		// No key sort: the result is a map and
+		// json.Marshal sorts map keys itself.
+		out := make(map[string]any, len(t))
+		for k, val := range t {
 			if !isVolatileKey(k) {
-				keys = append(keys, k)
+				out[k] = stripVolatile(val)
 			}
-		}
-		sort.Strings(keys)
-		out := make(map[string]any, len(keys))
-		for _, k := range keys {
-			out[k] = stripVolatile(t[k])
 		}
 		return out
 	case []any:
@@ -1688,11 +1743,25 @@ func writeRefusalShape(body string) bool {
 // isVolatileKey matches volatile keys case/underscore-
 // insensitively (UpdatedAt, lastModifiedAt, traceId…)
 // so a timestamp spelling variant cannot confirm.
+// volatileKeyNorm strips _/- after lowercasing. Hoisted:
+// building a Replacer per key was ~15% of CanonicalHash
+// alloc space (speed lane 2026-12-25). A Replacer is
+// safe for concurrent use.
+var volatileKeyNorm = strings.NewReplacer("_", "", "-", "")
+
 func isVolatileKey(k string) bool {
 	if volatileKeys[k] {
 		return true
 	}
-	norm := strings.NewReplacer("_", "", "-", "").Replace(strings.ToLower(k))
+	// Fast path: a key already lowercase ASCII with no
+	// _/- normalises to itself.
+	norm := k
+	for i := 0; i < len(k); i++ {
+		if c := k[i]; c >= 0x80 || (c >= 'A' && c <= 'Z') || c == '_' || c == '-' {
+			norm = volatileKeyNorm.Replace(strings.ToLower(k))
+			break
+		}
+	}
 	switch norm {
 	case "updatedat", "modifiedat", "lastmodified", "lastmodifiedat",
 		"datemodified", "traceid", "correlationid", "requestid",

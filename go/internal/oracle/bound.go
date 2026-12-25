@@ -301,7 +301,15 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 		return downgrade(RuleProofValueUnbound,
 			"confirmed twice but the second run's proof value cannot be bound ("+proofErr+"); not reportable")
 	}
+	// Markerless confirmations of ANY rule (not only
+	// private-value) were bound by ConfirmTwice on field
+	// name alone: a state proof naming field "name" with
+	// no marker hash reproduced whatever value decided
+	// each run. Mirror ConfirmTwiceFunction: the
+	// proof-value hash is mandatory whenever MarkerHash
+	// is empty (2026-12-25 lane A).
 	proofRequired := combined.Rule == RulePrivateValue ||
+		combined.MarkerHash == "" ||
 		firstProof != "" || secondProof != ""
 	if proofRequired && (firstProof == "" || secondProof == "") {
 		return downgrade(RuleProofValueUnbound,

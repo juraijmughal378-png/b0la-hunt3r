@@ -131,7 +131,7 @@ func Plan(entries []graphql.Entry) []Probe {
 			RootField:     field,
 			Endpoint:      endpoint,
 			IDVariables:   identNames(e.IDVariables),
-			GlobalIDTypes: identNames(e.GlobalIDTypes),
+			GlobalIDTypes: typeNames(e.GlobalIDTypes),
 			Signal:        stripControls(strings.TrimSpace(e.Verdict)),
 		}
 		// Order matters: delete naming and mutation win
@@ -246,13 +246,33 @@ func scrubEndpoint(raw string) string {
 }
 
 // identNames copies only valid GraphQL names: ID variable
-// names and global-ID type names are identifiers by
-// contract, and anything else is unusable in a plan and
-// must not ride into printed output.
+// names are identifiers by contract, and anything else is
+// unusable in a plan and must not ride into printed output.
 func identNames(in []string) []string {
 	var out []string
 	for _, name := range in {
 		if name = strings.TrimSpace(name); fieldNameRe.MatchString(name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// typeNames copies global-ID type names, which are not
+// always GraphQL names: a gid type may be a namespaced
+// model name ("Admin::User") and a base64 type prefix may
+// carry dots/dashes ("app.User"). Dropping those (the old
+// identNames behaviour) silently removed the type from
+// the plan, so FilterType could not match the very paths
+// that carried it. Segments must still be name-like, so
+// nothing unprintable rides into plan output.
+var typeNameRe = regexp.MustCompile(
+	`^[_A-Za-z][_0-9A-Za-z]*((::|[.-])[_A-Za-z][_0-9A-Za-z]*)*$`)
+
+func typeNames(in []string) []string {
+	var out []string
+	for _, name := range in {
+		if name = strings.TrimSpace(name); typeNameRe.MatchString(name) {
 			out = append(out, name)
 		}
 	}

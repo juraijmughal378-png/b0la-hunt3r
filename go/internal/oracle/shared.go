@@ -143,14 +143,19 @@ func (s *sharingDecl) finalise() {
 
 // maxSharingBodyBytes bounds the sharing parse: a body
 // larger than this is judged by the other controls
-// alone rather than parsed unbounded.
-const maxSharingBodyBytes = 1 << 20
+// alone rather than parsed unbounded. It matches the
+// replay capture cap (4 MiB, maxDecodeBytes): at the
+// old 1 MiB a shared object padded into the 1-4 MiB
+// window confirmed because its declaration was never
+// parsed (2026-12-25 lane A).
+const maxSharingBodyBytes = maxDecodeBytes
 
 // maxSharingNodes bounds the sharing walk. It must
 // exceed any node count a maxSharingBodyBytes body can
 // carry, or a declaration after a huge sibling array is
 // never reached and a shared object confirms (lane AX).
-const maxSharingNodes = 1 << 20
+// A 4 MiB body carries at most ~2M minimal nodes.
+const maxSharingNodes = 1 << 22
 
 // parseSharingBody parses with UseNumber: numeric
 // sharee ids above 2^53 (snowflakes) must not round
@@ -178,6 +183,14 @@ func sharingForNeedle(body, needle string) sharingDecl {
 		return sharingDecl{}
 	}
 	lowerNeedle := strings.ToLower(needle)
+	matcher := newControlMatcher(needle)
+	// Budget for decoding base64/hex candidate tokens
+	// while hunting an encoded needle (see
+	// sharingNeedleIn).
+	tokenBudget := 1 << 20
+	needleIn := func(t string) bool {
+		return sharingNeedleIn(t, needle, lowerNeedle, matcher, &tokenBudget)
+	}
 	var out sharingDecl
 	nodes := 0
 	var walk func(v any) bool // reports subtree contains needle
@@ -188,11 +201,11 @@ func sharingForNeedle(body, needle string) sharingDecl {
 		}
 		switch t := v.(type) {
 		case string:
-			return containsFold(t, needle, lowerNeedle)
+			return needleIn(t)
 		case map[string]any:
 			contains := false
 			for k, e := range t {
-				if containsFold(k, needle, lowerNeedle) {
+				if needleIn(k) {
 					contains = true
 				}
 				if walk(e) {
@@ -346,8 +359,21 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 		switch normaliseSharingKey(k) {
 		case "visibility", "accesslevel", "privacy",
 			"sharingmode", "sharemode", "audience":
-			if str, ok := v.(string); ok {
-				pub, pubWrite := visibilityDecl(str)
+			// A word, or a list of words
+			// ("visibility":["public"]).
+			words := []string{}
+			switch t := v.(type) {
+			case string:
+				words = append(words, t)
+			case []any:
+				for _, e := range t {
+					if str, ok := e.(string); ok {
+						words = append(words, str)
+					}
+				}
+			}
+			for _, word := range words {
+				pub, pubWrite := visibilityDecl(word)
 				out.Public = out.Public || pub
 				out.PublicWrite = out.PublicWrite || pubWrite
 			}
@@ -358,6 +384,19 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			switch t := v.(type) {
 			case map[string]any:
 				mergeSharing(&out, sharingDeclOf(t))
+				// Inside a sharing/access object a
+				// users/people/accounts list names
+				// the sharees ({"sharing":{"users":
+				// ["bob"]}}); at the top level those
+				// keys are too generic to read that
+				// way (2026-12-25 lane A).
+				for nk, nv := range t {
+					switch normaliseSharingKey(nk) {
+					case "users", "people", "accounts",
+						"identities", "userids":
+						collectSharingNames(nv, &out, true)
+					}
+				}
 			case string:
 				pub, pubWrite := visibilityDecl(t)
 				out.Public = out.Public || pub
@@ -365,10 +404,19 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			}
 		case "ispublic", "public", "publiclyvisible",
 			"sharedpublicly", "issharedpublicly",
-			"ispubliclyaccessible", "publiclyaccessible":
+			"ispubliclyaccessible", "publiclyaccessible",
+			"anyonecanedit", "publicwrite", "publiceditable":
 			if truthySharingValue(v) {
 				out.Public = true
 				out.PublicWrite = true
+			}
+		case "publicread", "anyonecanview", "anyonecanread",
+			"worldreadable", "publicview", "ispublicread":
+			// Explicitly read-only public forms as
+			// boolean keys: public-read legitimises a
+			// read, never a write/delete.
+			if truthySharingValue(v) {
+				out.Public = true
 			}
 		case "viewers", "canview", "canread",
 			"readonlyusers", "commenters", "sharedviewers",
@@ -387,7 +435,10 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			"authorisedusers", "sharedwithids",
 			"shareduserids", "grantedusers",
 			"sharedwithuserids", "grantedto",
-			"sharedtousers":
+			"sharedtousers", "accesscontrol",
+			"accesscontrols", "collaboratorids",
+			"collaboratorid", "sharedwithpeople",
+			"sharedpeople", "sharedaccounts":
 			// Capability unstated: ambiguous, counts as
 			// a write grant unless an entry bounds it.
 			collectSharingNames(v, &out, true)
@@ -521,9 +572,47 @@ func entryCapability(t map[string]any) int {
 			if truthySharingValue(e) {
 				bound(0)
 			}
+		case "action", "actions":
+			// ACL-style bounding ({"principal":"bob",
+			// "effect":"allow","action":"read"}): a
+			// read action legitimises a read, not a
+			// delete. The strongest stated action
+			// wins; an unrecognised action word
+			// bounds nothing.
+			var words []string
+			switch val := e.(type) {
+			case string:
+				words = append(words, val)
+			case []any:
+				for _, a := range val {
+					if str, ok := a.(string); ok {
+						words = append(words, str)
+					}
+				}
+			}
+			strongest := 1
+			for i, w := range words {
+				if c := grantCapability(w); i == 0 || c > strongest {
+					strongest = c
+				}
+			}
+			if len(words) > 0 {
+				bound(strongest)
+			}
 		case "expiresat", "validuntil", "expiry", "expires":
 			if str, ok := e.(string); ok && expiryPast(str) {
 				capability = -1
+			}
+			// Epoch-seconds expiry: a value already
+			// past in seconds is past in any unit;
+			// a millisecond value stays future-dated
+			// read as seconds, so it bounds nothing
+			// (safe direction).
+			if n, ok := e.(json.Number); ok {
+				if secs, err := n.Int64(); err == nil &&
+					secs > 0 && secs < time.Now().Unix() {
+					capability = -1
+				}
 			}
 		}
 	}
@@ -738,6 +827,54 @@ func containsFold(s, needle, lowerNeedle string) bool {
 		return true
 	}
 	return strings.Contains(strings.ToLower(s), lowerNeedle)
+}
+
+// sharingNeedleIn reports whether one JSON string (or
+// key) carries the needle in any spelling the proof
+// itself accepts: raw/case-variant, percent/entity/
+// literal-escaped/fullwidth (the control matcher), a
+// whole-value base64/hex encoding, or a base64/hex
+// blob wrapping the needle with other data (the form
+// bodyMarkers decodes to confirm a canary). The old
+// raw-substring check missed every encoded form, so a
+// shared/public object serving its marker or private
+// value encoded confirmed as BOLA (2026-12-25 lane A).
+// Token decoding is budgeted across the whole walk.
+func sharingNeedleIn(t, needle, lowerNeedle string,
+	matcher valueMatcher, tokenBudget *int) bool {
+	if containsFold(t, needle, lowerNeedle) {
+		return true
+	}
+	// Every encoded spelling is at least as long as the
+	// needle, so a shorter string cannot carry it.
+	if len(t) < len(needle) {
+		return false
+	}
+	if matcher.controlContains(t) {
+		return true
+	}
+	for i := 0; i < len(t) && *tokenBudget > 0; {
+		if !isEncodedTokenByte(t[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(t) && isEncodedTokenByte(t[j]) {
+			j++
+		}
+		token := t[i:j]
+		i = j
+		if len(token) < 16 || len(token) > 8192 {
+			continue
+		}
+		*tokenBudget -= len(token)
+		for _, raw := range decodeEncodedToken(token) {
+			if containsFold(string(raw), needle, lowerNeedle) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sharingNameHash binds a sharee name without storing
