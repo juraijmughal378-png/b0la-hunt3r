@@ -1,15 +1,61 @@
 """Core data model for B0LA-HUNT3R (see DESIGN.md)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit, urlunsplit
+
+_ID_SEGMENT_RE = re.compile(
+    r"^(?:-?\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+    r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24})$"
+)
+
+
+def redacted_url(raw_url: str) -> str:
+    """Render a URL safe to print/report (Go `models.RedactURL`
+    parity): userinfo, query and fragment dropped — credentials
+    ride in all three — and ID-shaped or long token-shaped path
+    segments folded to ``{id}``. Scheme and host are kept."""
+    try:
+        parts = urlsplit(raw_url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "/"
+    segments = [
+        "{id}" if _ID_SEGMENT_RE.match(seg) or len(seg) >= 20 else seg
+        for seg in parts.path.split("/")
+    ]
+    path = "/".join(segments) or "/"
+    if not host:
+        return path
+    if ":" in host:  # IPv6 literal
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port else host
+    return urlunsplit((parts.scheme.lower(), netloc, path, "", ""))
+
+
+def redacted_endpoint(source: str) -> str:
+    """`redacted_url` for a ``"<METHOD> <url>"`` source endpoint."""
+    method, sep, rest = source.partition(" ")
+    if sep and ("://" in rest or rest.startswith("/")):
+        return f"{method} {redacted_url(rest)}"
+    if "://" in source or source.startswith("/"):
+        return redacted_url(source)
+    return source
 
 
 @dataclass
 class Identity:
-    """One provisioned test account. Auth material stays local, never logged."""
+    """One provisioned test account. Auth material stays local, never logged.
+
+    `repr` excludes the auth material (Go lane T parity): a stray
+    log/print of an Identity must not leak its credential. The
+    fields themselves remain readable programmatically.
+    """
     label: str
-    auth_headers: dict[str, str] = field(default_factory=dict)
-    cookies: dict[str, str] = field(default_factory=dict)
+    auth_headers: dict[str, str] = field(default_factory=dict, repr=False)
+    cookies: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -17,7 +63,15 @@ class OwnedObject:
     object_id: str
     owner_label: str
     source_endpoint: str
-    canary_marker: str | None = None
+    canary_marker: str | None = field(default=None, repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"OwnedObject(object_id={self.object_id!r}, "
+            f"owner_label={self.owner_label!r}, "
+            f"source_endpoint={redacted_endpoint(self.source_endpoint)!r}, "
+            f"canary_marker={'<redacted>' if self.canary_marker else None!r})"
+        )
 
 
 @dataclass
@@ -52,17 +106,34 @@ class ObjectRef:
     object_id: str
     family: str
     content_hash: str | None = None
-    core_projection: tuple[tuple[str, object], ...] | None = None
+    # Scalar values of the object itself: never rendered.
+    core_projection: tuple[tuple[str, object], ...] | None = field(
+        default=None, repr=False
+    )
 
 
 @dataclass
 class Exchange:
+    """One recorded exchange. `repr` is a summary only — redacted
+    URL, body sizes instead of bodies (login passwords and session
+    tokens live in bodies) — matching Go's Exchange rendering.
+    The recorder's on-disk export keeps its own full-fidelity
+    shape and is unaffected."""
     identity_label: str
     method: str
     url: str
     status: int
-    request_body: str = ""
-    response_body: str = ""
+    request_body: str = field(default="", repr=False)
+    response_body: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"Exchange(identity_label={self.identity_label!r}, "
+            f"method={self.method!r}, url={redacted_url(self.url)!r}, "
+            f"status={self.status!r}, "
+            f"request_body_bytes={len(self.request_body)}, "
+            f"response_body_bytes={len(self.response_body)})"
+        )
 
 
 @dataclass
@@ -72,8 +143,18 @@ class Finding:
     owner_label: str
     accessed_as: str
     endpoint: str
-    canary_marker: str | None
+    canary_marker: str | None = field(repr=False)
     reproductions: int = 0
+
+    def __repr__(self) -> str:
+        return (
+            f"Finding(title={self.title!r}, "
+            f"owner_label={self.owner_label!r}, "
+            f"accessed_as={self.accessed_as!r}, "
+            f"endpoint={redacted_endpoint(self.endpoint)!r}, "
+            f"canary_marker={'<redacted>' if self.canary_marker else None!r}, "
+            f"reproductions={self.reproductions!r})"
+        )
 
 
 @dataclass
@@ -117,8 +198,15 @@ class SessionValue:
     in form fields, query parameters and JSON bodies alike.
     """
     name: str
-    value: str
+    # Session material: readable programmatically, never rendered.
+    value: str = field(repr=False)
     source_endpoint: str
+
+    def __repr__(self) -> str:
+        return (
+            f"SessionValue(name={self.name!r}, value='<redacted>', "
+            f"source_endpoint={redacted_endpoint(self.source_endpoint)!r})"
+        )
 
 
 @dataclass

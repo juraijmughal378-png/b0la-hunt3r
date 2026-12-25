@@ -33,7 +33,12 @@ import copy
 import json
 import secrets
 
-from .models import Exchange, PropertyProbe, PropertyProbeResult
+from .models import (
+    Exchange,
+    PropertyProbe,
+    PropertyProbeResult,
+    redacted_url,
+)
 from .recorder import Recorder
 
 _UPDATE_METHODS = {"POST", "PUT", "PATCH"}
@@ -177,12 +182,12 @@ class MassAssignProber:
         exchange = self._recorder.request("GET", reread_url)
         if exchange.status != 200:
             raise ValueError(
-                f"Re-read of {reread_url} returned {exchange.status}, not 200; "
+                f"Re-read of {redacted_url(reread_url)} returned {exchange.status}, not 200; "
                 "probe verdicts would be unverifiable."
             )
         parsed = _parse_json_object(exchange.response_body)
         if parsed is None:
-            raise ValueError(f"Re-read of {reread_url} did not return a JSON object.")
+            raise ValueError(f"Re-read of {redacted_url(reread_url)} did not return a JSON object.")
         return parsed
 
     def _probe_one(

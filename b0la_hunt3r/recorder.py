@@ -8,8 +8,10 @@ carries the label of the identity that produced it (see models.py).
 Every request is scope-checked through `scope.Scope` *before* any traffic
 is sent — an out-of-scope URL raises `OutOfScopeError` and nothing is
 recorded. The recording can be exported as HAR-like JSON for offline
-ownership building and benchmarking; auth material (headers, cookies)
-is never written to the export. Traffic captured elsewhere (a real
+ownership building and benchmarking; auth headers and cookies
+are never written to the export. URLs and bodies are verbatim,
+though — a login body or a token in a query string rides along,
+so an export file is sensitive and must be handled as such. Traffic captured elsewhere (a real
 browser, Burp, mitmproxy) enters through `load_har`, which converts a
 HAR 1.2 file into the same `Exchange` shape — headers and cookies from
 the capture are dropped by construction, never imported.
@@ -97,7 +99,8 @@ class Recorder:
         """Write the recording as HAR-like JSON.
 
         The file is a list of objects with only the `Exchange` fields.
-        Auth material is never exported: headers and cookies stay out.
+        Headers and cookies stay out; URLs and bodies are verbatim,
+        so the export can still carry secrets that rode in them.
         """
         dump_exchanges(self._exchanges, path)
 
@@ -115,7 +118,7 @@ class Recorder:
 def dump_exchanges(exchanges: list[Exchange], path: str | Path) -> None:
     """Write exchanges in the `Recorder.export` format: a JSON list
     of objects with only the `Exchange` fields — no headers, no
-    cookies, no auth material."""
+    cookies. URLs and bodies are verbatim (see `Recorder.export`)."""
     records = [
         {field: getattr(exchange, field) for field in _EXCHANGE_FIELDS}
         for exchange in exchanges

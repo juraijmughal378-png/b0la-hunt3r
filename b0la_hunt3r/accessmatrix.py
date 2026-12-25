@@ -49,6 +49,69 @@ WILDCARD = "*"
 
 _REFUSAL_STATUSES = (401, 403, 404)
 
+_ENVELOPE_KEYS = frozenset({
+    "items", "item", "data", "results", "result", "records", "record",
+    "entries", "entry", "list", "rows", "row", "content", "payload",
+    "response", "node", "nodes", "edges", "edge",
+})
+
+
+def _is_element_identity_field(field: str) -> bool:
+    """Whether a body field path names the identity of an element
+    itself: a bare ``id``/``_id``, or ``id`` under recognised
+    envelope keys (``items.id``, ``data.items.id``). Any other key
+    in the chain — ``owner.id``, ``thing_id`` — names a different
+    object and never counts as this object's content (Go parity)."""
+    parts = field.split(".")
+    if parts[-1].lower() not in ("id", "_id"):
+        return False
+    return all(part.lower() in _ENVELOPE_KEYS for part in parts[:-1])
+
+
+def _usable_canary(marker: str | None) -> bool:
+    """Whether a canary marker is strong enough to be content
+    proof on its own. A whitespace, very short, periodic or
+    sequential marker ("a", "42", "aaaaaaaa", "abababab",
+    "12345678") appears in unrelated bodies, so substring presence
+    would fabricate a policy_violation; such a marker is ignored
+    and the ID-based content check decides instead (Go parity)."""
+    if not marker:
+        return False
+    needle = marker.strip()
+    if len(needle) < 8 or len(set(needle)) < 4:
+        return False
+    for period in range(1, len(needle) // 2 + 1):
+        if all(
+            needle[i] == needle[i - period]
+            for i in range(period, len(needle))
+        ):
+            return False
+    steps = {ord(b) - ord(a) for a, b in zip(needle, needle[1:])}
+    return steps not in ({1}, {-1})
+
+
+def _is_shared_object(ownership: OwnershipMap, obj: OwnedObject) -> bool:
+    """Shared downgrade for the matrix: a shared family counts
+    only when it names this object itself — its own family, the
+    detail path of a list-learned object, or an element-identity
+    field under its family. A nested ``owner.id`` shared sighting
+    never downgrades the object (Go `isSharedObject` parity)."""
+    family = endpoint_family(obj.source_endpoint, obj.object_id)
+    for shared_family in ownership.shared_families(obj.object_id):
+        if shared_family == family:
+            return True
+        if (
+            shared_family == f"{family}/{{id}}"
+            and family != "{id}"
+            and not family.endswith("/{id}")
+        ):
+            return True
+        if shared_family.startswith(f"{family}#") and (
+            _is_element_identity_field(shared_family[len(family) + 1:])
+        ):
+            return True
+    return False
+
 
 class AccessMatrix:
     """The derived expected-access matrix: one `AccessExpectation`
@@ -168,7 +231,7 @@ def build_access_matrix(
     expectations: list[AccessExpectation] = []
     seen: set[tuple[str, str, str, str, str]] = set()
     for obj in objects:
-        shared = ownership.is_shared(obj.object_id, obj.source_endpoint)
+        shared = _is_shared_object(ownership, obj)
         for label in labels:
             if label == obj.owner_label:
                 expected, basis = ALLOWED, "owner"
@@ -215,8 +278,9 @@ def response_contains_object(obj: OwnedObject, exchange: Exchange) -> bool:
     shell, metadata-only, an error payload) does not count, which
     is exactly what makes "2xx but no content" inconclusive rather
     than a violation in `classify_access`."""
-    if obj.canary_marker:
-        return obj.canary_marker in exchange.response_body
+    if _usable_canary(obj.canary_marker):
+        # Recording padding is not part of the marker.
+        return obj.canary_marker.strip() in exchange.response_body
     if not exchange.response_body:
         return False
     family = endpoint_family(obj.source_endpoint, obj.object_id)
@@ -231,7 +295,9 @@ def response_contains_object(obj: OwnedObject, exchange: Exchange) -> bool:
     for ref in extract_object_refs(probe):
         if ref.object_id != obj.object_id:
             continue
-        if ref.family.startswith(f"{family}#"):
+        if ref.family.startswith(f"{family}#") and _is_element_identity_field(
+            ref.family[len(family) + 1:]
+        ):
             return True
         if ref.family == family and not url_has_id:
             return True

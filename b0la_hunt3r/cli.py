@@ -46,7 +46,7 @@ from .exposure import scan_exchanges
 from .identities import IdentityConfigError, load_identities
 from .idanalysis import profile_families
 from .jwtclaims import compare_inventories, inventory_for_identity
-from .models import Exchange
+from .models import Exchange, redacted_url
 from .ownership import OwnershipMap
 from .recorder import dump_exchanges, load_exchanges, load_har
 from .scope import OutOfScopeError, Scope
@@ -341,7 +341,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                 f"object {verdict.object_id} (expected {verdict.expected})"
             )
             print(
-                f"      {exchange.method} {exchange.url} "
+                f"      {exchange.method} {redacted_url(exchange.url)} "
                 f"-> HTTP {exchange.status}"
             )
             print(f"      {verdict.detail}")

@@ -39,7 +39,7 @@ import re
 from dataclasses import dataclass, field
 
 from .coverage import operation_for_url, spec_operations
-from .models import Exchange, ExposureFinding, Operation
+from .models import Exchange, ExposureFinding, Operation, redacted_url
 
 # Field-name tokens that mark a value as sensitive. Matched against
 # whole tokens of a field name (split on _/- and camelCase humps),
@@ -311,7 +311,8 @@ def _add_finding(
         dedup[key] = ExposureFinding(
             identity_label=exchange.identity_label,
             method=exchange.method,
-            url=exchange.url,
+            # Findings land in reports: never carry URL credentials.
+            url=redacted_url(exchange.url),
             operation=operation,
             field_path=field_path,
             kind=kind,

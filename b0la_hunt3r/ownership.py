@@ -188,6 +188,56 @@ def _ids_from_body(
     _ids_from_json(parsed, "", None, out)
 
 
+def _is_id_field(key: str) -> bool:
+    lowered = key.lower()
+    return lowered == "id" or lowered.endswith("_id")
+
+
+# Envelope keys describe the response, not the object: a body
+# carrying only these (and ID fields) is a shell (Go parity).
+_ENVELOPE_ONLY_KEYS = frozenset(
+    {"success", "ok", "error", "errors", "message", "code", "meta"}
+)
+
+
+def _has_content_scalar(value: object, key: str = "", *, envelope: bool) -> bool:
+    if isinstance(value, dict):
+        return any(
+            _has_content_scalar(item, child, envelope=envelope)
+            for child, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(
+            _has_content_scalar(item, key, envelope=envelope) for item in value
+        )
+    if value is None:
+        return False
+    if _is_id_field(key):
+        return False
+    return not (envelope and key.lower() in _ENVELOPE_ONLY_KEYS)
+
+
+def _body_carries_object_content(body: str) -> bool:
+    """Whether a response body carries object content worth
+    fingerprinting for shared marking. A JSON shell — empty,
+    ``{}``, ``{"id": 7}``, ``{"success": true}``, ``[]``, ``null``,
+    a bare bool/number — carries none: identical shells received
+    by two identities prove both got a shell, not that the object
+    is public (Go ownership lane M, 2026-12-23). Non-JSON text
+    and a bare JSON string are content, as before."""
+    if not body.strip():
+        return False
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return True
+    if isinstance(parsed, str):
+        return bool(parsed.strip())
+    if not isinstance(parsed, (dict, list)):
+        return False
+    return _has_content_scalar(parsed, envelope=True)
+
+
 def extract_object_refs(exchange: Exchange) -> list[ObjectRef]:
     """Candidate object IDs from one exchange, each with its family
     and a fingerprint of the object's content, deduplicated by
@@ -197,9 +247,14 @@ def extract_object_refs(exchange: Exchange) -> list[ObjectRef]:
     `#` + field path; content = the containing JSON object)."""
     endpoint = f"{exchange.method} {exchange.url}"
     base_family = endpoint_family(endpoint)
-    response_digest = hashlib.sha256(
-        exchange.response_body.encode("utf-8")
-    ).hexdigest()
+    # A shell body carries no object content, so a path ref into
+    # one gets no content hash for shared marking (see
+    # `_body_carries_object_content`).
+    response_digest = (
+        hashlib.sha256(exchange.response_body.encode("utf-8")).hexdigest()
+        if _body_carries_object_content(exchange.response_body)
+        else None
+    )
     refs: list[ObjectRef] = []
     for segment in urlparse(exchange.url).path.split("/"):
         if segment and _is_id_shaped(segment):
@@ -211,19 +266,20 @@ def extract_object_refs(exchange: Exchange) -> list[ObjectRef]:
     for body in (exchange.request_body, exchange.response_body):
         triples: list[tuple[str, str, dict | None]] = []
         _ids_from_body(body, triples)
-        body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         for object_id, field_path, container in triples:
             family = f"{base_family}#{field_path}" if field_path else base_family
-            digest = (
-                _content_digest(container)
-                if container is not None
-                else body_digest
-            )
-            core = (
-                _core_projection(container)
-                if container is not None
-                else None
-            )
+            # A slice holding only ID fields (or a bare ID string)
+            # carries no object content: identical copies prove
+            # both identities saw the ID, not that the object is
+            # public, so it gets no hash/core for shared marking.
+            if container is not None and _has_content_scalar(
+                container, envelope=False
+            ):
+                digest: str | None = _content_digest(container)
+                core = _core_projection(container)
+            else:
+                digest = None
+                core = None
             refs.append(ObjectRef(object_id, family, digest, core))
 
     seen: set[tuple[str, str]] = set()
@@ -324,8 +380,23 @@ class OwnershipMap:
             )
             if obj is not None:
                 learned.append(obj)
-        if exchange.method.upper() == "GET" and 200 <= exchange.status < 300:
-            for ref in refs:
+        if (
+            exchange.method.upper() == "GET"
+            and 200 <= exchange.status < 300
+            and exchange.response_body.strip()
+        ):
+            # Shared marking is about content RECEIVED: re-extract
+            # without the request body so identical requests cannot
+            # mark a private object shared, and a request slice
+            # cannot shadow the response slice of the same family.
+            received = Exchange(
+                identity_label=exchange.identity_label,
+                method=exchange.method,
+                url=exchange.url,
+                status=exchange.status,
+                response_body=exchange.response_body,
+            )
+            for ref in extract_object_refs(received):
                 if ref.content_hash is not None:
                     self._note_fetch(
                         ref.object_id,
@@ -531,6 +602,17 @@ class OwnershipMap:
                 for oid, fam in self._shared
             )
         return any(oid == object_id for oid, _ in self._shared)
+
+    def shared_families(self, object_id: str) -> list[str]:
+        """Every endpoint family in which `object_id` is marked
+        shared, sorted. The family is the scope of the marking: a
+        shared sighting as a nested `owner.id` (family
+        ``…#owner.id``) says nothing about the object itself, and
+        callers deciding a shared downgrade need the family to
+        tell the two apart (Go lane M, 2026-12-23)."""
+        return sorted(
+            family for oid, family in self._shared if oid == object_id
+        )
 
     def shared_objects(self) -> list[OwnedObject]:
         """Every object marked shared (see `is_shared`), in
