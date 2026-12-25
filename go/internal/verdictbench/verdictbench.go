@@ -57,6 +57,16 @@ import (
 // internal/bench.
 const MaxIterations = 10000
 
+// MaxCases caps the corpus, matching the verdict /
+// manifest caps in autorizeimport and benchmanifest:
+// a benchmark arm is hundreds of cases, and the
+// timing loop multiplies cases by iterations.
+const MaxCases = 10000
+
+// MaxCaseIDRunes caps a case ID, matching the
+// 128-char ID cap in the manifest/verdict importers.
+const MaxCaseIDRunes = 128
+
 // DefaultIterations is the CLI timing repetition count.
 const DefaultIterations = 200
 
@@ -95,6 +105,39 @@ type Metrics struct {
 	Recall         *float64
 	F1             *float64
 	FlagsPerTP     *float64
+	// Wilson 95% CIs for precision and recall
+	// (protocol §8: small N, no bare point estimate
+	// reading as certainty). Nil exactly when the
+	// matching ratio is undefined.
+	PrecisionWilson95 *Interval
+	RecallWilson95    *Interval
+}
+
+// Interval is a Wilson score confidence interval
+// for a proportion, in [0,1].
+type Interval struct {
+	Low  float64
+	High float64
+}
+
+// wilson95 is the Wilson score interval for x
+// successes in n trials at z=1.959964 (95%). Nil
+// when n is 0: the proportion itself is undefined
+// there, so its interval is too.
+func wilson95(x, n int) *Interval {
+	if n <= 0 || x < 0 || x > n {
+		return nil
+	}
+	const z = 1.959963984540054
+	nf := float64(n)
+	prop := float64(x) / nf
+	den := 1 + z*z/nf
+	centre := (prop + z*z/(2*nf)) / den
+	half := z * math.Sqrt(prop*(1-prop)/nf+z*z/(4*nf*nf)) / den
+	return &Interval{
+		Low:  math.Max(0, centre-half),
+		High: math.Min(1, centre+half),
+	}
 }
 
 // CaseResult is the per-case appendix row.
@@ -199,13 +242,22 @@ func score(outcomes []outcome, treat treatment) Metrics {
 		r := float64(m.TruePositives) / float64(vulnerableScored)
 		m.Recall = &r
 	}
-	if m.Precision != nil && m.Recall != nil {
+	// F1 is exactly 0 when every positive claim is
+	// wrong (precision 0), even if recall is undefined
+	// (all-safe corpus): the worst score must not hide
+	// behind recall's n/a — the autorizeimport /
+	// benchmanifest rule. It stays nil only when
+	// precision itself is undefined (no positive
+	// claims at all).
+	if m.Precision != nil && (m.Recall != nil || *m.Precision == 0) {
 		f := 0.0
-		if *m.Precision+*m.Recall > 0 {
+		if m.Recall != nil && *m.Precision+*m.Recall > 0 {
 			f = 2 * *m.Precision * *m.Recall / (*m.Precision + *m.Recall)
 		}
 		m.F1 = &f
 	}
+	m.PrecisionWilson95 = wilson95(m.TruePositives, m.TruePositives+m.FalsePositives)
+	m.RecallWilson95 = wilson95(m.TruePositives, vulnerableScored)
 	if m.TruePositives > 0 {
 		flags := float64(m.TruePositives+m.FalsePositives) / float64(m.TruePositives)
 		m.FlagsPerTP = &flags
@@ -217,10 +269,13 @@ func similarityClass(r similarity.Result) outcomeClass {
 	switch r.Verdict {
 	case similarity.Bypassed:
 		return classPositive
-	case similarity.EnforcedUnknown:
-		return classIndeterminate
-	default:
+	case similarity.NotBypassed:
 		return classNegative
+	default:
+		// EnforcedUnknown, and any verdict outside the
+		// known vocabulary: indeterminate, never
+		// silently a true/false negative.
+		return classIndeterminate
 	}
 }
 
@@ -242,10 +297,17 @@ func oracleClass(d oracle.Decision) outcomeClass {
 	switch {
 	case d.Reportable && d.Verdict == oracle.Confirmed:
 		return classPositive
-	case d.Verdict == oracle.Inconclusive:
-		return classIndeterminate
-	default:
+	case d.Verdict == oracle.NotConfirmed:
 		return classNegative
+	case d.Verdict == oracle.Confirmed:
+		// Confirmed but not reportable (downgraded):
+		// a decided non-finding, as before.
+		return classNegative
+	default:
+		// Inconclusive, and any verdict outside the
+		// known vocabulary: indeterminate, never
+		// silently a true/false negative.
+		return classIndeterminate
 	}
 }
 
@@ -257,6 +319,9 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	if len(cases) == 0 {
 		return Report{}, errors.New("no cases to benchmark")
 	}
+	if len(cases) > MaxCases {
+		return Report{}, fmt.Errorf("too many cases (%d > %d cap)", len(cases), MaxCases)
+	}
 	if iterations < 1 || iterations > MaxIterations {
 		return Report{}, fmt.Errorf("iterations must be between 1 and %d, got %d", MaxIterations, iterations)
 	}
@@ -267,10 +332,14 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	seen := map[string]bool{}
 	for _, c := range cases {
 		if c.ID == "" || !utf8.ValidString(c.ID) ||
-			strings.TrimSpace(c.ID) != c.ID ||
+			utf8.RuneCountInString(c.ID) > MaxCaseIDRunes ||
+			strings.ContainsFunc(c.ID, unicode.IsSpace) ||
 			strings.ContainsFunc(c.ID, reportUnsafe) {
-			return Report{}, fmt.Errorf("case ID %q is empty, padded, not valid UTF-8 or carries control characters", c.ID)
+			return Report{}, fmt.Errorf("case ID %q is empty, over %d runes, carries whitespace/control characters, or is not valid UTF-8", c.ID, MaxCaseIDRunes)
 		}
+		// Exact duplicates only: offline corpus IDs are
+		// exact strings, never spreadsheet-folded, so
+		// case-differing IDs stay distinct (wave 28).
 		if seen[c.ID] {
 			return Report{}, fmt.Errorf("duplicate case ID %q", c.ID)
 		}
@@ -467,13 +536,44 @@ func clampCount(n int) int {
 	return n
 }
 
+func formatWilson(iv *Interval) string {
+	if iv == nil {
+		return ""
+	}
+	return fmt.Sprintf(" [Wilson 95%% CI %s-%s]",
+		formatMetric(&iv.Low, 0, 1), formatMetric(&iv.High, 0, 1))
+}
+
 func metricsLine(label string, m Metrics) string {
-	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s, recall %s, F1 %s, flags/TP %s\n",
+	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s%s, recall %s%s, F1 %s, flags/TP %s\n",
 		label, clampCount(m.TruePositives), clampCount(m.FalsePositives),
 		clampCount(m.FalseNegatives), clampCount(m.TrueNegatives),
 		clampCount(m.Indeterminate), formatMetric(m.Precision, 0, 1),
-		formatMetric(m.Recall, 0, 1), formatMetric(m.F1, 0, 1),
+		formatWilson(m.PrecisionWilson95),
+		formatMetric(m.Recall, 0, 1), formatWilson(m.RecallWilson95),
+		formatMetric(m.F1, 0, 1),
 		formatMetric(m.FlagsPerTP, 0, 1e19))
+}
+
+// formatMs / formatUs render timing figures without
+// manufacturing a zero: a nonzero elapsed that rounds to
+// "0.000" ms (or "0.00" us/case) prints "<0.001" (or
+// "<0.01"), so a fast judge never reads as literally
+// instantaneous. An exact zero still prints as zero.
+func formatMs(v float64) string {
+	text := fmt.Sprintf("%.3f", v)
+	if v > 0 && text == "0.000" {
+		return "<0.001"
+	}
+	return text
+}
+
+func formatUs(v float64) string {
+	text := fmt.Sprintf("%.2f", v)
+	if v > 0 && text == "0.00" {
+		return "<0.01"
+	}
+	return text
 }
 
 // Text renders the report as the CLI prints it. Every
@@ -487,6 +587,13 @@ func (r Report) Text() string {
 	// render the clamped shape Run would have produced.
 	corpus := clampCount(r.CorpusSize)
 	if corpus < len(r.Cases) {
+		corpus = len(r.Cases)
+	}
+	if len(r.Cases) > 0 && corpus > len(r.Cases) {
+		// Run always lists every case it scored; an
+		// inflated CorpusSize beside a short case list
+		// would shrink the per-case timing denominator
+		// and manufacture a faster figure.
 		corpus = len(r.Cases)
 	}
 	vulnerable := clampCount(r.VulnerableCount)
@@ -514,10 +621,10 @@ func (r Report) Text() string {
 		return float64(elapsed) / float64(time.Microsecond) /
 			float64(iterations) / float64(corpus)
 	}
-	fmt.Fprintf(&b, "  timing (judging only, %d iterations, machine-local): similarity %.3f ms total, %.2f us/case; oracle %.3f ms total, %.2f us/case\n",
+	fmt.Fprintf(&b, "  timing (judging only, %d iterations, machine-local): similarity %s ms total, %s us/case; oracle %s ms total, %s us/case\n",
 		iterations,
-		float64(simElapsed)/float64(time.Millisecond), perCase(simElapsed),
-		float64(oracleElapsed)/float64(time.Millisecond), perCase(oracleElapsed))
+		formatMs(float64(simElapsed)/float64(time.Millisecond)), formatUs(perCase(simElapsed)),
+		formatMs(float64(oracleElapsed)/float64(time.Millisecond)), formatUs(perCase(oracleElapsed)))
 	b.WriteString("  per-case verdicts (GT = ground truth vulnerable):\n")
 	cases := append([]CaseResult(nil), r.Cases...)
 	sort.SliceStable(cases, func(i, j int) bool { return cases[i].ID < cases[j].ID })
@@ -532,6 +639,6 @@ func (r Report) Text() string {
 			foldControls(string(c.OracleVerdict)), foldControls(c.OracleRule),
 			c.OracleReportable)
 	}
-	b.WriteString("  note: second clean run re-judges the same recorded cross response (determinism model, not a live re-request); network and rate-limiter costs are not measured here.\n")
+	b.WriteString("  note: second clean run re-judges the same recorded cross response (determinism model, not a live re-request); oracle timing therefore covers two judgements per case (plus a fresh-session replay where present) against one similarity judgement, so the per-case figures are not like-for-like unit costs; network and rate-limiter costs are not measured here.\n")
 	return b.String()
 }

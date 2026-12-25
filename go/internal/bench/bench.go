@@ -24,6 +24,7 @@ package bench
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -115,10 +116,14 @@ func ParseArgs(argv []string) (Args, error) {
 			if hasHostileChars(arg) {
 				return Args{}, errors.New("export file name carries control or format characters")
 			}
-			if seenExports[arg] {
+			// Compare cleaned paths: "a.json", "./a.json"
+			// and "dir/../a.json" are one recording, and
+			// loading it twice would double the exchange
+			// count and halve the per-exchange figure.
+			if seenExports[filepath.Clean(arg)] {
 				return Args{}, errors.New("duplicate export file (it would be loaded twice)")
 			}
-			seenExports[arg] = true
+			seenExports[filepath.Clean(arg)] = true
 			args.Exports = append(args.Exports, arg)
 		}
 	}
@@ -211,6 +216,19 @@ func (r Result) PerExchangeMs() float64 {
 		float64(r.clampedIterations()) / float64(r.Exchanges)
 }
 
+// formatMs renders a millisecond figure at three decimals
+// without manufacturing a zero: a nonzero elapsed that
+// rounds to "0.000" prints "<0.001", so a fast run never
+// reads as literally instantaneous. An exact zero (a coarse
+// or fake clock) still prints "0.000".
+func formatMs(v float64) string {
+	text := fmt.Sprintf("%.3f", v)
+	if v > 0 && text == "0.000" {
+		return "<0.001"
+	}
+	return text
+}
+
 // Text renders the result as the CLI prints it. Every line
 // except the three timing lines is deterministic.
 func (r Result) Text() string {
@@ -235,9 +253,9 @@ func (r Result) Text() string {
 	if total < 0 {
 		total = 0
 	}
-	fmt.Fprintf(&b, "  total: %.3f ms\n", float64(total)/float64(time.Millisecond))
-	fmt.Fprintf(&b, "  per iteration: %.3f ms\n", r.PerIterationMs())
-	fmt.Fprintf(&b, "  per exchange: %.3f ms\n", r.PerExchangeMs())
+	fmt.Fprintf(&b, "  total: %s ms\n", formatMs(float64(total)/float64(time.Millisecond)))
+	fmt.Fprintf(&b, "  per iteration: %s ms\n", formatMs(r.PerIterationMs()))
+	fmt.Fprintf(&b, "  per exchange: %s ms\n", formatMs(r.PerExchangeMs()))
 	b.WriteString("  note: timing is local to this machine and run; counts are deterministic. Signals are not findings.\n")
 	return b.String()
 }

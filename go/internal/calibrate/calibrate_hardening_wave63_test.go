@@ -87,18 +87,19 @@ func TestWave63EncodedLookalikesNeverMatch(t *testing.T) {
 	// A lone-surrogate escape collapses to U+FFFD in Go;
 	// it must not match a literal replacement character
 	// (previously this manufactured a false positive).
+	// Lane V 2026-12-25: Parse now validates entries, so
+	// rejection may land at parse time instead of
+	// Analyze. Either stage must reject; never match.
 	cases, err := ParseTruth([]byte(
 		`{"schema_version":1,"cases":[{"id":"c1","module":"m","subject":"\ud800","expected":"quiet"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	signals, err := ParseSignals([]byte(
-		"{\"schema_version\":1,\"signals\":[{\"module\":\"m\",\"verdict\":\"v\",\"subject\":\"�\",\"loud\":true}]}"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Analyze(cases, signals); err == nil {
-		t.Fatal("replacement-character identities must be rejected, not matched")
+	if err == nil {
+		signals, serr := ParseSignals([]byte(
+			"{\"schema_version\":1,\"signals\":[{\"module\":\"m\",\"verdict\":\"v\",\"subject\":\"�\",\"loud\":true}]}"))
+		if serr == nil {
+			if _, aerr := Analyze(cases, signals); aerr == nil {
+				t.Fatal("replacement-character identities must be rejected, not matched")
+			}
+		}
 	}
 	// Raw invalid UTF-8 is rejected at parse time instead
 	// of being rewritten to U+FFFD.

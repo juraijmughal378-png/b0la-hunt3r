@@ -1,6 +1,7 @@
 package mlrank
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -159,12 +160,21 @@ func jaccard(a, b map[string]bool) float64 {
 	return float64(inter) / float64(union)
 }
 
-// Extract builds unlabelled feature rows (Label set to
-// defended as placeholder — caller assigns truth) from
+// Extract builds unlabelled feature rows (Label is
+// LabelUnlabelled until the caller assigns oracle/truth
+// — never a placeholder negative) from
 // recorded exchanges: one row per method+template that
 // has an owner view. owner/other/anon are identity
 // labels in the export ("anon"/"" counts as anonymous).
 func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
+	// Identity collisions would silently merge roles:
+	// owner==other drops the other view, owner/other
+	// named "anon" merges with the anonymous view.
+	if owner == "" || other == "" || owner == other ||
+		owner == "anon" || owner == "anonymous" ||
+		other == "anon" || other == "anonymous" {
+		return nil, fmt.Errorf("mlrank: owner/other identity labels collide")
+	}
 	type group struct {
 		method, template string
 		id               IDType
@@ -265,18 +275,91 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 		fill("other", "other")
 		fill("anon", "anon")
 		rows = append(rows, Row{Features: f,
-			Label: LabelDefended, Source: "export"})
+			Label: LabelUnlabelled, Source: "export"})
 	}
 	return rows, nil
 }
 
 // ParseExport reads the project export JSON format.
+// Extra fields are tolerated (real exports carry
+// request_body), but trailing values, a null document
+// and duplicate object keys are rejected: Go's decoder
+// silently keeps the last duplicate, so a file a
+// reviewer reads as identity_label=alice could extract
+// as bob and flip owner/other roles.
 func ParseExport(data []byte) ([]Exchange, error) {
-	var ex []Exchange
-	if err := json.Unmarshal(data, &ex); err != nil {
+	if err := rejectDuplicateKeys(data); err != nil {
 		return nil, fmt.Errorf("mlrank: parse export: %w", err)
 	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	var ex []Exchange
+	if err := decoder.Decode(&ex); err != nil {
+		return nil, fmt.Errorf("mlrank: parse export: invalid JSON")
+	}
+	if ex == nil {
+		return nil, fmt.Errorf("mlrank: parse export: not an array")
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("mlrank: parse export: trailing JSON value")
+	}
 	return ex, nil
+}
+
+// rejectDuplicateKeys scans the JSON token stream for
+// duplicate (case-folded) keys in any object.
+func rejectDuplicateKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	return scanJSONValue(decoder, 0)
+}
+
+func scanJSONValue(decoder *json.Decoder, depth int) error {
+	if depth > 64 {
+		return fmt.Errorf("JSON nested too deeply")
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return fmt.Errorf("invalid JSON")
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]struct{}{}
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return fmt.Errorf("invalid JSON")
+			}
+			key, _ := keyToken.(string)
+			folded := strings.ReplaceAll(strings.ToLower(key), "ſ", "s")
+			if _, dup := seen[folded]; dup {
+				return fmt.Errorf("duplicate JSON object key")
+			}
+			seen[folded] = struct{}{}
+			if err := scanJSONValue(decoder, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return fmt.Errorf("invalid JSON")
+		}
+		return nil
+	case '[':
+		for decoder.More() {
+			if err := scanJSONValue(decoder, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return fmt.Errorf("invalid JSON")
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid JSON")
+	}
 }
 
 // Candidate is an extracted row plus its path template

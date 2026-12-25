@@ -29,6 +29,13 @@ const (
 	LabelDefended  Label = "defended"  // other identity correctly refused
 	LabelPublic    Label = "public"    // intentionally public data
 	LabelShared    Label = "shared"    // intentionally shared (forum/feed)
+	// LabelUnlabelled marks an extracted candidate no
+	// oracle/truth has judged yet. It is NOT a negative:
+	// CSV renders its label_binary empty, and ranking
+	// metrics over unlabelled rows are undefined (NaN),
+	// so an unjudged candidate can never be silently
+	// trained or scored as "defended".
+	LabelUnlabelled Label = "unlabelled"
 )
 
 // Binary maps a label to the ranking target: 1 only for
@@ -42,6 +49,18 @@ func (l Label) Binary() int {
 }
 
 func (l Label) Valid() bool {
+	switch l {
+	case LabelConfirmed, LabelDefended, LabelPublic, LabelShared,
+		LabelUnlabelled:
+		return true
+	}
+	return false
+}
+
+// GroundTruth reports whether the label is an actual
+// judged class (oracle/truth/synthetic generation), as
+// opposed to an unlabelled extracted candidate.
+func (l Label) GroundTruth() bool {
 	switch l {
 	case LabelConfirmed, LabelDefended, LabelPublic, LabelShared:
 		return true
@@ -97,8 +116,12 @@ type Row struct {
 	Source   string    `json:"source"`
 }
 
-// Validate checks schema conformance and rejects any
-// non-finite feature (a NaN would poison training).
+// Validate checks schema conformance: finite features
+// inside their schema ranges (a NaN or an impossible
+// value would poison training), a known label, and a
+// provenance token that cannot break out of its CSV
+// column (a source carrying a comma/newline could forge
+// extra dataset rows, e.g. a fake confirmed synthetic).
 func (r Row) Validate() error {
 	if len(r.Features) != len(FeatureNames) {
 		return fmt.Errorf("mlrank: %d features, schema has %d",
@@ -108,9 +131,70 @@ func (r Row) Validate() error {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("mlrank: feature %s not finite", FeatureNames[i])
 		}
+		if err := checkFeatureRange(FeatureNames[i], v); err != nil {
+			return err
+		}
 	}
 	if !r.Label.Valid() {
 		return fmt.Errorf("mlrank: invalid label %q", r.Label)
+	}
+	if !validSource(r.Source) {
+		return fmt.Errorf("mlrank: invalid source provenance")
+	}
+	return nil
+}
+
+// validSource: provenance is one bare token
+// ("synthetic", "synthetic-v2", "lab-holdout", "export").
+// Anything with CSV/log metacharacters is rejected
+// rather than escaped, so provenance stays exact.
+func validSource(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func checkFeatureRange(name string, v float64) error {
+	bad := func() error {
+		return fmt.Errorf("mlrank: feature %s out of schema range", name)
+	}
+	integral := v == math.Trunc(v)
+	switch name {
+	case "method_write", "method_delete", "path_user_token",
+		"path_admin_token", "path_collection", "graphql",
+		"status_owner_2xx", "status_other_2xx", "status_anon_2xx",
+		"status_other_401_403", "status_other_404":
+		if v != 0 && v != 1 {
+			return bad()
+		}
+	case "id_type":
+		if !integral || v < 0 || v > float64(IDHash) {
+			return bad()
+		}
+	case "path_depth":
+		if !integral || v < 0 || v > 10000 {
+			return bad()
+		}
+	case "length_ratio_other", "length_ratio_anon":
+		if v < 0 || v > 2 {
+			return bad()
+		}
+	case "key_overlap_other", "key_overlap_anon":
+		if v < 0 || v > 1 {
+			return bad()
+		}
+	case "private_keys_owner", "private_keys_other",
+		"private_keys_anon", "owner_key_count", "signal_count":
+		if !integral || v < 0 || v > 100000 {
+			return bad()
+		}
 	}
 	return nil
 }
@@ -127,22 +211,30 @@ func (r Row) CSV() string {
 	for _, v := range r.Features {
 		parts = append(parts, fmt.Sprintf("%.6g", v))
 	}
-	parts = append(parts, string(r.Label),
-		fmt.Sprint(r.Label.Binary()), r.Source)
+	binary := fmt.Sprint(r.Label.Binary())
+	if r.Label == LabelUnlabelled {
+		binary = "" // unjudged is not a negative
+	}
+	parts = append(parts, string(r.Label), binary, r.Source)
 	return strings.Join(parts, ",")
 }
 
 // Stats summarises a dataset for the dataset card.
 type Stats struct {
-	Rows      int
-	ByLabel   map[Label]int
+	Rows    int
+	ByLabel map[Label]int
+	// BySource keeps provenance next to the counts, so
+	// synthetic rows can never be quoted as real ones.
+	BySource  map[string]int
 	Positives int
 }
 
 func Summarise(rows []Row) Stats {
-	s := Stats{Rows: len(rows), ByLabel: map[Label]int{}}
+	s := Stats{Rows: len(rows), ByLabel: map[Label]int{},
+		BySource: map[string]int{}}
 	for _, r := range rows {
 		s.ByLabel[r.Label]++
+		s.BySource[r.Source]++
 		s.Positives += r.Label.Binary()
 	}
 	return s

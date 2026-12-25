@@ -16,6 +16,9 @@ import "math/rand"
 // reports): state-changing BOLA is 41.7% of confirmed,
 // GraphQL global-ID abuse is systematic.
 func Generate(seed int64, n int) []Row {
+	if n <= 0 {
+		return []Row{} // negative n panicked make()
+	}
 	rng := rand.New(rand.NewSource(seed))
 	rows := make([]Row, 0, n)
 	for i := 0; i < n; i++ {

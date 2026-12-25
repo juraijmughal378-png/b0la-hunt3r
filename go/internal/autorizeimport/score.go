@@ -118,6 +118,36 @@ type Confusion struct {
 	Safe       int `json:"safe"`
 }
 
+// Interval is a Wilson score confidence interval
+// for a proportion, in [0,1]. Protocol §8 requires
+// Wilson 95% CIs for precision/recall at benchmark
+// sample sizes: a bare 1.000 on three cases must not
+// read as certainty.
+type Interval struct {
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
+}
+
+// wilson95 is the Wilson score interval for x
+// successes in n trials at z=1.959964 (95%). Nil
+// when n is 0: the proportion itself is undefined
+// there, so its interval is too.
+func wilson95(x, n int) *Interval {
+	if n <= 0 || x < 0 || x > n {
+		return nil
+	}
+	const z = 1.959963984540054
+	nf := float64(n)
+	prop := float64(x) / nf
+	den := 1 + z*z/nf
+	centre := (prop + z*z/(2*nf)) / den
+	half := z * math.Sqrt(prop*(1-prop)/nf+z*z/(4*nf*nf)) / den
+	return &Interval{
+		Low:  math.Max(0, centre-half),
+		High: math.Min(1, centre+half),
+	}
+}
+
 // Metrics derived from a Confusion. A nil pointer
 // means the denominator was zero: the metric is
 // undefined, not 0 and not 1. Precision with no
@@ -159,6 +189,11 @@ type Metrics struct {
 	UncertainRate *float64 `json:"uncertain_rate"`
 	// Coverage = Matched/Total.
 	Coverage *float64 `json:"coverage"`
+	// Wilson 95% CIs for precision (TP/(TP+FP)) and
+	// recall (TP/all vulnerable), protocol §8. Nil
+	// exactly when the matching ratio is undefined.
+	PrecisionWilson95 *Interval `json:"precision_wilson_95"`
+	RecallWilson95    *Interval `json:"recall_wilson_95"`
 }
 
 // ClassScore is one class's confusion + metrics.
@@ -289,13 +324,15 @@ func scoreRatio(num, den int) *float64 {
 
 func metricsFor(c Confusion) Metrics {
 	m := Metrics{
-		Precision:       scoreRatio(c.TP, c.TP+c.FP),
-		Recall:          scoreRatio(c.TP, c.Vulnerable),
-		DecidedRecall:   scoreRatio(c.TP, c.TP+c.FN),
-		Specificity:     scoreRatio(c.TN, c.TN+c.FP),
-		AccuracyDecided: scoreRatio(c.TP+c.TN, c.TP+c.FP+c.TN+c.FN),
-		UncertainRate:   scoreRatio(c.Uncertain, c.Matched),
-		Coverage:        scoreRatio(c.Matched, c.Total),
+		Precision:         scoreRatio(c.TP, c.TP+c.FP),
+		Recall:            scoreRatio(c.TP, c.Vulnerable),
+		DecidedRecall:     scoreRatio(c.TP, c.TP+c.FN),
+		Specificity:       scoreRatio(c.TN, c.TN+c.FP),
+		AccuracyDecided:   scoreRatio(c.TP+c.TN, c.TP+c.FP+c.TN+c.FN),
+		UncertainRate:     scoreRatio(c.Uncertain, c.Matched),
+		Coverage:          scoreRatio(c.Matched, c.Total),
+		PrecisionWilson95: wilson95(c.TP, c.TP+c.FP),
+		RecallWilson95:    wilson95(c.TP, c.Vulnerable),
 	}
 	// F1 needs precision; recall may be undefined only
 	// when there are no vulnerable cases, which forces
@@ -655,11 +692,11 @@ func ParseGroundTruth(r io.Reader) ([]GroundTruth, error) {
 	return out, nil
 }
 
-// fmtMetric/fmtRate render a metric for the report.
-// ScoreVerdicts only produces finite ratios in
-// [0,1] or nil; a hand-built BenchmarkScore carrying
-// NaN/Inf must not print "NaN" into a benchmark
-// report as if it were a measured value.
+// fmtMetric renders a non-ratio metric (flags per
+// TP, which legitimately exceeds 1) for the report.
+// ScoreVerdicts only produces finite values or nil;
+// a hand-built score carrying NaN/Inf or a negative
+// figure must not print it as a measured value.
 func fmtMetric(m *float64) string {
 	if m == nil {
 		return "n/a (undefined: denominator 0)"
@@ -667,17 +704,88 @@ func fmtMetric(m *float64) string {
 	if math.IsNaN(*m) || math.IsInf(*m, 0) {
 		return "n/a (non-finite)"
 	}
+	if *m < 0 {
+		return "n/a (out of range)"
+	}
 	return fmt.Sprintf("%.3f", *m)
 }
 
-func fmtRate(m *float64) string {
+// fmtRatio renders a proportion in [0,1]. Rounding
+// must not manufacture an endpoint: 2499/2500 =
+// 0.9996 beside FP 1 is "<1.000", never "1.000", and
+// a defined 0.0004 beside TP > 0 is ">0.000", never
+// "0.000" (the verdictbench rule). Exact endpoints
+// stay exact; out-of-range hand-built values are
+// n/a, not clamped into a perfect score.
+func fmtRatio(m *float64) string {
 	if m == nil {
 		return "n/a (undefined: denominator 0)"
 	}
 	if math.IsNaN(*m) || math.IsInf(*m, 0) {
 		return "n/a (non-finite)"
 	}
-	return fmt.Sprintf("%.3f (%.1f%%)", *m, *m*100)
+	if *m < 0 || *m > 1 {
+		return "n/a (out of range)"
+	}
+	text := fmt.Sprintf("%.3f", *m)
+	if *m > 0 && text == "0.000" {
+		return ">0.000"
+	}
+	if *m < 1 && text == "1.000" {
+		return "<1.000"
+	}
+	return text
+}
+
+// fmtWilson renders a Wilson interval with the same
+// endpoint honesty as fmtRatio, or "" when absent
+// (hand-built scores may carry none).
+func fmtWilson(iv *Interval) string {
+	if iv == nil {
+		return ""
+	}
+	return fmt.Sprintf(" [Wilson 95%% CI %s-%s]",
+		fmtRatio(&iv.Low), fmtRatio(&iv.High))
+}
+
+func fmtRate(m *float64) string {
+	ratio := fmtRatio(m)
+	if m == nil || math.IsNaN(*m) || math.IsInf(*m, 0) || *m < 0 || *m > 1 {
+		return ratio
+	}
+	pct := fmt.Sprintf("%.1f%%", *m*100)
+	if *m > 0 && pct == "0.0%" {
+		pct = ">0.0%"
+	}
+	if *m < 1 && pct == "100.0%" {
+		pct = "<100.0%"
+	}
+	return fmt.Sprintf("%s (%s)", ratio, pct)
+}
+
+// clampConfusion keeps a hand-built score's negative
+// counts out of the report, as verdictbench.Text
+// clamps its counts; ScoreVerdicts output is already
+// non-negative and renders unchanged.
+func clampCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func clampConfusion(c Confusion) Confusion {
+	clamp := clampCount
+	c.TP, c.FP, c.TN, c.FN = clamp(c.TP), clamp(c.FP), clamp(c.TN), clamp(c.FN)
+	c.Uncertain = clamp(c.Uncertain)
+	c.UncertainVulnerable = clamp(c.UncertainVulnerable)
+	c.UncertainSafe = clamp(c.UncertainSafe)
+	c.Missing = clamp(c.Missing)
+	c.MissingVulnerable = clamp(c.MissingVulnerable)
+	c.MissingSafe = clamp(c.MissingSafe)
+	c.Matched, c.Total = clamp(c.Matched), clamp(c.Total)
+	c.Vulnerable, c.Safe = clamp(c.Vulnerable), clamp(c.Safe)
+	return c
 }
 
 // mdCell neutralises Markdown injection in the only
@@ -718,7 +826,7 @@ func mdCellList(ids []string) string {
 // escaped (mdCell) so even a hand-built score cannot
 // inject Markdown structure into the report.
 func (s BenchmarkScore) Markdown() string {
-	c := s.Confusion
+	c := clampConfusion(s.Confusion)
 	var b strings.Builder
 	b.WriteString("## Autorize verdicts vs ground truth\n\n")
 	b.WriteString("Labels only: verdict labels supplied by the operator, scored against " +
@@ -728,7 +836,7 @@ func (s BenchmarkScore) Markdown() string {
 		"authenticity; it only shows the labels match a seal recorded before the run.\n\n")
 	fmt.Fprintf(&b, "Ground truth: %d case(s) (%d vulnerable, %d safe). "+
 		"Matched verdicts: %d. Missing: %d. Extra (no ground truth, excluded): %d.\n\n",
-		c.Total, c.Vulnerable, c.Safe, c.Matched, c.Missing, s.Extra)
+		c.Total, c.Vulnerable, c.Safe, c.Matched, c.Missing, clampCount(s.Extra))
 
 	b.WriteString("| Outcome | Count | Meaning |\n")
 	b.WriteString("|---|---:|---|\n")
@@ -740,21 +848,21 @@ func (s BenchmarkScore) Markdown() string {
 		c.Uncertain, c.UncertainVulnerable, c.UncertainSafe)
 	fmt.Fprintf(&b, "| Missing | %d | no verdict — never judged, not counted as enforced (%d vulnerable, %d safe) |\n",
 		c.Missing, c.MissingVulnerable, c.MissingSafe)
-	fmt.Fprintf(&b, "| Extra | %d | verdict with no ground-truth case — listed below, excluded from all counts above |\n\n", s.Extra)
+	fmt.Fprintf(&b, "| Extra | %d | verdict with no ground-truth case — listed below, excluded from all counts above |\n\n", clampCount(s.Extra))
 
 	b.WriteString("| Metric | Value | Denominator |\n")
 	b.WriteString("|---|---:|---|\n")
-	fmt.Fprintf(&b, "| Precision | %s | TP/(TP+FP) = %d/%d |\n",
-		fmtMetric(s.Precision), c.TP, c.TP+c.FP)
-	fmt.Fprintf(&b, "| Recall | %s | TP/all vulnerable = %d/%d (uncertain and missing vulnerable cases stay in the denominator: not found) |\n",
-		fmtMetric(s.Recall), c.TP, c.Vulnerable)
+	fmt.Fprintf(&b, "| Precision | %s%s | TP/(TP+FP) = %d/%d |\n",
+		fmtRatio(s.Precision), fmtWilson(s.PrecisionWilson95), c.TP, c.TP+c.FP)
+	fmt.Fprintf(&b, "| Recall | %s%s | TP/all vulnerable = %d/%d (uncertain and missing vulnerable cases stay in the denominator: not found) |\n",
+		fmtRatio(s.Recall), fmtWilson(s.RecallWilson95), c.TP, c.Vulnerable)
 	fmt.Fprintf(&b, "| Decided recall | %s | TP/(TP+FN) = %d/%d (decided verdicts only; report alongside recall, never instead of it) |\n",
-		fmtMetric(s.DecidedRecall), c.TP, c.TP+c.FN)
-	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall; exactly 0 when every positive claim is wrong, even if recall is undefined |\n", fmtMetric(s.F1))
+		fmtRatio(s.DecidedRecall), c.TP, c.TP+c.FN)
+	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall; exactly 0 when every positive claim is wrong, even if recall is undefined |\n", fmtRatio(s.F1))
 	fmt.Fprintf(&b, "| Specificity | %s | TN/(TN+FP) = %d/%d |\n",
-		fmtMetric(s.Specificity), c.TN, c.TN+c.FP)
+		fmtRatio(s.Specificity), c.TN, c.TN+c.FP)
 	fmt.Fprintf(&b, "| Accuracy (decided only) | %s | (TP+TN)/(TP+FP+TN+FN) = %d/%d; uncertain/missing excluded |\n",
-		fmtMetric(s.AccuracyDecided), c.TP+c.TN, c.TP+c.FP+c.TN+c.FN)
+		fmtRatio(s.AccuracyDecided), c.TP+c.TN, c.TP+c.FP+c.TN+c.FN)
 	fmt.Fprintf(&b, "| Uncertain rate | %s | uncertain/matched = %d/%d |\n",
 		fmtRate(s.UncertainRate), c.Uncertain, c.Matched)
 	fmt.Fprintf(&b, "| Coverage | %s | matched/ground truth = %d/%d |\n\n",
@@ -771,7 +879,7 @@ func (s BenchmarkScore) Markdown() string {
 	for _, r := range uncertainSensitivity(c) {
 		fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %s | %s | %s | %s |\n",
 			r.Treatment, r.TP, r.FP, r.TN, r.FN, r.Uncertain, r.TriageFlags,
-			fmtMetric(r.Precision), fmtMetric(r.Recall), fmtMetric(r.F1),
+			fmtRatio(r.Precision), fmtRatio(r.Recall), fmtRatio(r.F1),
 			fmtMetric(r.FlagsPerTP))
 	}
 	b.WriteString("\nPrimary treatment is `triage_flag` (uncertain = flag requiring human triage); " +
@@ -784,10 +892,11 @@ func (s BenchmarkScore) Markdown() string {
 		b.WriteString("| Class | Total | Vuln | TP | FP | TN | FN | Uncertain | Missing | Precision | Recall | F1 |\n")
 		b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 		for _, cs := range s.ByClass {
+			cc := clampConfusion(cs.Confusion)
 			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |\n",
-				mdCell(cs.Class), cs.Total, cs.Vulnerable, cs.TP, cs.FP, cs.TN, cs.FN,
-				cs.Uncertain, cs.Missing,
-				fmtMetric(cs.Precision), fmtMetric(cs.Recall), fmtMetric(cs.F1))
+				mdCell(cs.Class), cc.Total, cc.Vulnerable, cc.TP, cc.FP, cc.TN, cc.FN,
+				cc.Uncertain, cc.Missing,
+				fmtRatio(cs.Precision), fmtRatio(cs.Recall), fmtRatio(cs.F1))
 		}
 		b.WriteString("\nPer-class uncertain/missing follow the same rule: neither correct nor a false positive, and never judged respectively.\n\n")
 	}

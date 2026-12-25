@@ -15,6 +15,9 @@ import "math/rand"
 //   - cache-leak / collection-leak shapes
 //   - signal_count decorrelated (heuristic noise)
 func GenerateV2(seed int64, n int) []Row {
+	if n <= 0 {
+		return []Row{} // negative n panicked make()
+	}
 	rng := rand.New(rand.NewSource(seed))
 	rows := make([]Row, 0, n)
 	for i := 0; i < n; i++ {

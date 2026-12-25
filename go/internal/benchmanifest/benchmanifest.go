@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -76,13 +77,35 @@ type Case struct {
 // owner, not a second unit); endpoint template and
 // object ref stay case-sensitive, as URL paths and
 // object IDs are.
-func (c Case) key() string {
-	// Collapse internal whitespace runs too: "alice
-	// smith" and "alice  smith" are one identity, not
-	// two units that dodge duplicate detection.
-	fold := func(s string) string {
-		return strings.ToLower(strings.Join(strings.Fields(s), " "))
+// foldLabel is the comparison fold for label fields
+// (lab, owner, attacker, access type, arm names):
+// case, whitespace runs, full-width ASCII forms
+// ("ａｌｉｃｅ" is alice, not a second identity),
+// long s, and combining marks ("alice\u0301" is not a
+// distinct attacker from alice) all fold together, so
+// a disguised spelling cannot dodge duplicate-unit,
+// owner/attacker, or duplicate-arm checks. Displayed
+// values are never rewritten; only comparisons fold.
+func foldLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '\uff01' && r <= '\uff5e' {
+			r -= 0xfee0 // full-width ASCII -> ASCII
+		}
+		switch {
+		case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r):
+			// combining mark: dropped
+		case r == 'ſ':
+			b.WriteByte('s')
+		default:
+			b.WriteRune(r)
+		}
 	}
+	return strings.ToLower(strings.Join(strings.Fields(b.String()), " "))
+}
+
+func (c Case) key() string {
+	fold := foldLabel
 	return strings.Join([]string{fold(c.Lab),
 		strings.ToUpper(strings.TrimSpace(c.Method)),
 		strings.TrimSpace(c.EndpointTemplate),
@@ -94,7 +117,7 @@ func (c Case) key() string {
 // and spreadsheets fold case and surrounding space,
 // so IDs differing only by those are one ID.
 func foldID(id string) string {
-	return strings.ToLower(strings.Join(strings.Fields(id), " "))
+	return foldLabel(id)
 }
 
 // validCaseID is the case-ID charset shared with
@@ -412,6 +435,37 @@ func NormaliseLabel(label string) (string, bool) {
 	return "", false
 }
 
+// Interval is a Wilson score confidence interval
+// for a proportion, in [0,1]. Protocol §8 requires
+// Wilson 95% CIs for precision/recall at benchmark
+// sample sizes: a bare 1.000 on three cases must not
+// read as certainty.
+type Interval struct {
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
+}
+
+// wilson95 is the Wilson score interval for x
+// successes in n trials at z=1.959964 (95%). Nil
+// when n is 0: the proportion itself is undefined
+// there, so its interval is too — never [0,1]
+// dressed as a measurement, and never [0,0].
+func wilson95(x, n int) *Interval {
+	if n <= 0 || x < 0 || x > n {
+		return nil
+	}
+	const z = 1.959963984540054
+	nf := float64(n)
+	p := float64(x) / nf
+	den := 1 + z*z/nf
+	centre := (p + z*z/(2*nf)) / den
+	half := z * math.Sqrt(p*(1-p)/nf+z*z/(4*nf*nf)) / den
+	return &Interval{
+		Low:  math.Max(0, centre-half),
+		High: math.Min(1, centre+half),
+	}
+}
+
 // Score is one tool's confusion matrix against sealed
 // ground truth. Indeterminate is its own bucket;
 // Flags counts positives + indeterminates (triage
@@ -431,6 +485,11 @@ type Score struct {
 	Precision     *float64 `json:"precision"`
 	Recall        *float64 `json:"recall"`
 	F1            *float64 `json:"f1"`
+	// Wilson 95% CIs for precision (TP/(TP+FP)) and
+	// recall (TP/all vulnerable), protocol §8. Nil
+	// exactly when the matching ratio is undefined.
+	PrecisionWilson95 *Interval `json:"precision_wilson_95"`
+	RecallWilson95    *Interval `json:"recall_wilson_95"`
 	// Flags = positives + indeterminates (triage cost);
 	// FlagsPerTP is flags per true positive, the
 	// protocol's operator-cost metric. Nil when TP is
@@ -438,6 +497,31 @@ type Score struct {
 	// infinity JSON cannot carry) or none were (0/0).
 	Flags      int      `json:"flags"`
 	FlagsPerTP *float64 `json:"flags_per_tp"`
+}
+
+// MarshalJSON forces the honesty labels on every
+// serialised score, hand-built ones included, as
+// autorizeimport.BenchmarkScore does: this package
+// scores operator-supplied verdict labels against
+// operator-authored ground truth and never runs
+// Autorize (or any tool), so no JSON consumer can
+// read a score as a real Autorize result or as
+// authenticated. A seal is a sha256 hash, not a
+// signature.
+func (s Score) MarshalJSON() ([]byte, error) {
+	type Alias Score
+	return json.Marshal(struct {
+		Alias
+		LabelsOnly            bool   `json:"labels_only"`
+		AutorizeRunByThisTool bool   `json:"autorize_run_by_this_tool"`
+		GroundTruthProvenance string `json:"ground_truth_provenance"`
+	}{
+		Alias:                 Alias(s),
+		LabelsOnly:            true,
+		AutorizeRunByThisTool: false,
+		GroundTruthProvenance: "operator-authored labels supplied to the scorer; " +
+			"a seal is a sha256 hash of the label set, not a signature or authenticity",
+	})
 }
 
 // ScoreExternal scores verdicts (case ID -> label)
@@ -507,6 +591,8 @@ func (m Manifest) ScoreExternal(verdicts map[string]string) (Score, error) {
 		}
 	}
 	sc.Recall = ratio(sc.TP, vuln)
+	sc.PrecisionWilson95 = wilson95(sc.TP, sc.TP+sc.FP)
+	sc.RecallWilson95 = wilson95(sc.TP, vuln)
 	if sc.Precision != nil && sc.Recall != nil {
 		// Precision=recall=0 (positive claims, all
 		// wrong) is F1=0, not n/a: the worst score must

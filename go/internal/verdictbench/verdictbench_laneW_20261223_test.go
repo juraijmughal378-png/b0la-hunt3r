@@ -130,8 +130,15 @@ func TestLaneWScoreDenominatorsAndUndefined(t *testing.T) {
 	}
 	noVulnerable := score([]outcome{{vulnerable: false, class: classPositive}},
 		treatIndeterminateSeparate)
-	if noVulnerable.Recall != nil || noVulnerable.F1 != nil {
-		t.Errorf("no-vulnerable metrics define recall/F1: %+v", noVulnerable)
+	if noVulnerable.Recall != nil {
+		t.Errorf("no-vulnerable metrics define recall: %+v", noVulnerable)
+	}
+	// F1 is exactly 0 here (2026-12-25 alignment with
+	// autorizeimport/benchmanifest): every positive
+	// claim was wrong, and the worst score must not
+	// hide behind recall's n/a.
+	if noVulnerable.F1 == nil || *noVulnerable.F1 != 0 {
+		t.Errorf("no-vulnerable F1 = %v, want defined 0", noVulnerable.F1)
 	}
 	if noVulnerable.Precision == nil || *noVulnerable.Precision != 0 {
 		t.Errorf("no-vulnerable precision = %v, want defined 0", noVulnerable.Precision)

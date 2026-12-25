@@ -117,8 +117,17 @@ type Entry struct {
 	Detail  string
 }
 
+// ReportNote travels with every Report so the numbers
+// cannot be quoted without their scope: seeded signal
+// calibration, not findings and not a benchmark claim
+// about real targets.
+const ReportNote = "seeded calibration only: signals matched " +
+	"against labelled ground truth; not findings, not " +
+	"oracle-confirmed vulnerabilities, not a real-target benchmark"
+
 // Report is the complete calibration result.
 type Report struct {
+	Note              string
 	Overall           Metrics
 	Modules           []ModuleReport
 	FalsePositives    []Entry
@@ -257,6 +266,12 @@ func decodeStrict(data []byte, target any) error {
 }
 
 // ParseTruth parses and validates a ground-truth file.
+// Every case is normalised/validated here, not only in
+// Analyze: previously a case with expected=
+// "confirmed-finding" and empty id/module/subject
+// parsed cleanly, so a caller using Parse alone held
+// labels that looked like findings. Returned cases are
+// the normalised copies Analyze would score.
 func ParseTruth(data []byte) ([]Case, error) {
 	var file TruthFile
 	if err := decodeStrict(data, &file); err != nil {
@@ -271,10 +286,22 @@ func ParseTruth(data []byte) ([]Case, error) {
 	if file.Cases == nil {
 		return nil, fmt.Errorf("ground truth cases must be an array")
 	}
-	return file.Cases, nil
+	if len(file.Cases) > maxCases {
+		return nil, fmt.Errorf("ground truth exceeds size cap")
+	}
+	cases := make([]Case, len(file.Cases))
+	for i, raw := range file.Cases {
+		c, err := normaliseCase(raw)
+		if err != nil {
+			return nil, err
+		}
+		cases[i] = c
+	}
+	return cases, nil
 }
 
-// ParseSignals parses and validates an observed-signal file.
+// ParseSignals parses and validates an observed-signal
+// file, normalising every signal (see ParseTruth).
 func ParseSignals(data []byte) ([]Signal, error) {
 	var file SignalsFile
 	if err := decodeStrict(data, &file); err != nil {
@@ -286,7 +313,18 @@ func ParseSignals(data []byte) ([]Signal, error) {
 	if file.Signals == nil {
 		return nil, fmt.Errorf("signals must be an array")
 	}
-	return file.Signals, nil
+	if len(file.Signals) > maxSignals {
+		return nil, fmt.Errorf("signals exceed size cap")
+	}
+	signals := make([]Signal, len(file.Signals))
+	for i, raw := range file.Signals {
+		sig, err := normaliseSignal(raw)
+		if err != nil {
+			return nil, err
+		}
+		signals[i] = sig
+	}
+	return signals, nil
 }
 
 // validIdentity rejects identity text that could forge
@@ -432,6 +470,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		return Report{}, fmt.Errorf("calibration input exceeds size cap")
 	}
 	report := Report{
+		Note:              ReportNote,
 		Modules:           []ModuleReport{},
 		FalsePositives:    []Entry{},
 		FalseNegatives:    []Entry{},

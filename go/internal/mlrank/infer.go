@@ -52,13 +52,74 @@ func LoadModel(data []byte) (*Model, error) {
 	if len(m.Trees) == 0 {
 		return nil, fmt.Errorf("mlrank: weights contain no trees")
 	}
+	if len(m.Trees) > maxTrees {
+		return nil, fmt.Errorf("mlrank: weights contain too many trees")
+	}
+	// Validate every node now, at load: a split feature
+	// outside the schema panicked Score, a malformed
+	// node silently scored 0 (priority 0.5), and leaf
+	// magnitudes near float overflow made the summed
+	// score saturate to the wrong sign. Real exported
+	// weights are ~10^2 trees, depth <30, |leaf| ~1.
+	nodes := 0
+	for i := range m.Trees {
+		if err := validateNode(&m.Trees[i], 0, &nodes); err != nil {
+			return nil, err
+		}
+	}
 	return &m, nil
+}
+
+const (
+	maxTrees         = 10000
+	maxTreeDepth     = 128
+	maxTreeNodes     = 1000000
+	maxLeafMagnitude = 1e4
+)
+
+func validateNode(n *node, depth int, nodes *int) error {
+	*nodes++
+	if depth > maxTreeDepth || *nodes > maxTreeNodes {
+		return fmt.Errorf("mlrank: weights tree too large")
+	}
+	if n.LeafValue != nil {
+		if n.SplitFeature != nil || n.Threshold != nil ||
+			n.Left != nil || n.Right != nil {
+			return fmt.Errorf("mlrank: weights node is both leaf and split")
+		}
+		if math.IsNaN(*n.LeafValue) || math.IsInf(*n.LeafValue, 0) ||
+			math.Abs(*n.LeafValue) > maxLeafMagnitude {
+			return fmt.Errorf("mlrank: weights leaf value out of range")
+		}
+		return nil
+	}
+	if n.SplitFeature == nil || n.Threshold == nil ||
+		n.Left == nil || n.Right == nil {
+		return fmt.Errorf("mlrank: weights split node incomplete")
+	}
+	if *n.SplitFeature < 0 || *n.SplitFeature >= len(FeatureNames) {
+		return fmt.Errorf("mlrank: weights split feature out of range")
+	}
+	if math.IsNaN(*n.Threshold) || math.IsInf(*n.Threshold, 0) {
+		return fmt.Errorf("mlrank: weights threshold not finite")
+	}
+	if n.DecisionType != "" && n.DecisionType != "<=" &&
+		n.DecisionType != ">" {
+		return fmt.Errorf("mlrank: weights decision type unsupported")
+	}
+	if err := validateNode(n.Left, depth+1, nodes); err != nil {
+		return err
+	}
+	return validateNode(n.Right, depth+1, nodes)
 }
 
 func (n *node) eval(features []float64) float64 {
 	for n.LeafValue == nil {
 		if n.SplitFeature == nil || n.Threshold == nil ||
 			n.Left == nil || n.Right == nil {
+			return 0
+		}
+		if *n.SplitFeature < 0 || *n.SplitFeature >= len(features) {
 			return 0
 		}
 		v := features[*n.SplitFeature]
@@ -82,11 +143,28 @@ func (m *Model) Score(features []float64) (float64, error) {
 		return 0, fmt.Errorf("mlrank: %d features, schema %d",
 			len(features), len(FeatureNames))
 	}
+	for i, v := range features {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			// A NaN feature silently took the right
+			// branch at every split and produced a
+			// plausible-looking priority.
+			return 0, fmt.Errorf(
+				"mlrank: feature %s not finite", FeatureNames[i])
+		}
+	}
 	sum := 0.0
 	for i := range m.Trees {
 		sum += m.Trees[i].eval(features)
 	}
-	return 1 / (1 + math.Exp(-sum)), nil
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, fmt.Errorf("mlrank: score sum not finite")
+	}
+	// Numerically stable sigmoid.
+	if sum >= 0 {
+		return 1 / (1 + math.Exp(-sum)), nil
+	}
+	e := math.Exp(sum)
+	return e / (1 + e), nil
 }
 
 // Ranked pairs a row with its priority.
@@ -114,12 +192,21 @@ func (m *Model) Rank(rows []Row) ([]Ranked, error) {
 
 // PrecisionAtK measures ranking quality on labelled
 // rows: fraction of top-k that are oracle-confirmed.
+// Undefined (k<=0, empty, any unlabelled/invalid row in
+// the top-k, non-finite score) returns NaN, never 0:
+// precision over unjudged candidates is not a claim.
 func PrecisionAtK(ranked []Ranked, k int) float64 {
+	if k <= 0 || len(ranked) == 0 {
+		return math.NaN()
+	}
 	if k > len(ranked) {
 		k = len(ranked)
 	}
-	if k <= 0 {
-		return 0
+	for _, r := range ranked[:k] {
+		if !r.Row.Label.GroundTruth() ||
+			math.IsNaN(r.Score) || math.IsInf(r.Score, 0) {
+			return math.NaN()
+		}
 	}
 	hits := 0
 	for _, r := range ranked[:k] {
@@ -146,6 +233,9 @@ func TestsToFirstConfirmed(ranked []Ranked) int {
 // the first k confirmed rows (testing effort to collect
 // k proofs). Returns -1 if fewer than k exist.
 func MeanTestsToFirstKConfirmed(ranked []Ranked, k int) float64 {
+	if k <= 0 {
+		return -1
+	}
 	sum, found := 0, 0
 	for i, r := range ranked {
 		if r.Row.Label == LabelConfirmed {
