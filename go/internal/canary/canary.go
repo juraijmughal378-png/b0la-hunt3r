@@ -23,6 +23,7 @@ package canary
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -615,22 +616,50 @@ func FindMarkers(body string) []string {
 // (ſ~s, K~k) must not slip a gate, so false is a proof
 // of absence only for pure-ASCII text.
 func containsFoldASCII(s, needle string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return true
+	if needle == "" {
+		return true
+	}
+	// Candidate enumeration (wave6 lane AE): a fold match
+	// must carry needle[k] folded at offset k, so only
+	// positions holding that byte (either case for a
+	// letter) can start a match. Choosing the rarest
+	// needle byte keeps verification rare on marker-free
+	// text; every candidate is still verified in full, and
+	// the non-ASCII rule above is tracked in the same
+	// single pass, so the result is identical to the old
+	// two-pass naive scan for every input.
+	k := 0
+	for i := 1; i < len(needle); i++ {
+		if foldNeedleRarity(needle[i]) < foldNeedleRarity(needle[k]) {
+			k = i
 		}
 	}
-	if len(needle) > len(s) {
-		return false
+	lo := needle[k]
+	hi := lo
+	if 'a' <= lo && lo <= 'z' {
+		hi = lo - 'a' + 'A'
 	}
-	for i := 0; i+len(needle) <= len(s); i++ {
+	nonASCII := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			nonASCII = true
+			continue
+		}
+		if c != lo && c != hi {
+			continue
+		}
+		start := i - k
+		if start < 0 || start+len(needle) > len(s) {
+			continue
+		}
 		match := true
 		for j := 0; j < len(needle); j++ {
-			c := s[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
+			d := s[start+j]
+			if 'A' <= d && d <= 'Z' {
+				d += 'a' - 'A'
 			}
-			if c != needle[j] {
+			if d != needle[j] {
 				match = false
 				break
 			}
@@ -639,7 +668,27 @@ func containsFoldASCII(s, needle string) bool {
 			return true
 		}
 	}
-	return false
+	return nonASCII
+}
+
+// foldNeedleRarity ranks needle bytes by rough frequency
+// in English/JSON text (lower = rarer = better candidate
+// anchor). Only the choice of anchor depends on it, never
+// correctness.
+func foldNeedleRarity(c byte) int {
+	switch c {
+	case 'e':
+		return 12
+	case 'a', 'i', 'o', 'n', 'r', 't', 'l', 's':
+		return 11
+	case 'u', 'd', 'c', 'm':
+		return 10
+	case 'p', 'g', 'h', 'b', 'f', 'y', 'w', 'k':
+		return 5
+	case 'v', 'x', 'z', 'j', 'q':
+		return 2
+	}
+	return 1 // digits and punctuation anchor best
 }
 
 // maskExactMarkerSpellings replaces exact marker
@@ -693,6 +742,145 @@ func maskExactMarkerSpellings(s string) string {
 	return out.String()
 }
 
+// maskTransformedMarkers masks marker spellings a
+// transforming app plausibly echoes that the decoded
+// view does not collapse (2026-12-25): ROT13, reversed,
+// and hex byte pairs separated by space/colon/hyphen/
+// comma (optionally 0x-prefixed). Each is gated on its
+// recognisable prefix shape and replaced only when the
+// transformed text actually contains a marker, so benign
+// text is byte-identical.
+func maskTransformedMarkers(s string) string {
+	const markerLen = len(MarkerPrefix) + MarkerEntropyBytes*2
+	if containsFoldASCII(s, "pnanel") {
+		rot := []byte(s)
+		for i, c := range rot {
+			switch {
+			case 'a' <= c && c <= 'z':
+				rot[i] = 'a' + (c-'a'+13)%26
+			case 'A' <= c && c <= 'Z':
+				rot[i] = 'A' + (c-'A'+13)%26
+			}
+		}
+		lower := strings.ToLower(string(rot))
+		if idx := strings.Index(lower, MarkerPrefix); idx >= 0 &&
+			idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
+			s = s[:idx] + "canary-sha256:" +
+				Hash(lower[idx:idx+markerLen]) + s[idx+markerLen:]
+			// Lengths changed; restart on the new string
+			// only if another ROT13 prefix remains.
+			if containsFoldASCII(s, "pnanel") {
+				return maskTransformedMarkers(s)
+			}
+		}
+	}
+	if containsFoldASCII(s, "yranac") {
+		rev := make([]byte, len(s))
+		for i := 0; i < len(s); i++ {
+			rev[len(s)-1-i] = s[i]
+		}
+		lower := strings.ToLower(string(rev))
+		if idx := strings.Index(lower, MarkerPrefix); idx >= 0 &&
+			idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
+			start := len(s) - idx - markerLen
+			s = s[:start] + "canary-sha256:" +
+				Hash(lower[idx:idx+markerLen]) + s[start+markerLen:]
+			if containsFoldASCII(s, "yranac") {
+				return maskTransformedMarkers(s)
+			}
+		}
+	}
+	return maskSeparatedHexMarkers(s)
+}
+
+// maskSeparatedHexMarkers masks a hex echo spelled as
+// separated byte pairs ("62:30:6c:...", "62 30 6c ...",
+// "0x62,0x30,..."). A run of at least 44 pairs is decoded
+// and replaced only when the decoding contains a marker.
+func maskSeparatedHexMarkers(s string) string {
+	if len(s) < 44*3-1 || !strings.ContainsAny(s, " :,-") {
+		return s
+	}
+	isHex := func(c byte) bool {
+		_, ok := hexDigit(c)
+		return ok
+	}
+	// parseRun parses a run of separated byte pairs from
+	// i, returning the decoded bytes (only when collect),
+	// the pair count and the end offset. The first pass
+	// never collects (wave6 lane AE): a run shorter than
+	// a marker cannot mask anything, so marker-free text
+	// pays no allocation for its many short hex-looking
+	// words; a long-enough run is re-parsed collecting,
+	// which is deterministic and yields the same count
+	// and end offset.
+	parseRun := func(i int, collect bool) ([]byte, int, int) {
+		var raw []byte
+		pairs := 0
+		j := i
+		for {
+			k := j
+			if k+2 <= len(s) && s[k] == '0' &&
+				(s[k+1] == 'x' || s[k+1] == 'X') {
+				k += 2
+			}
+			if k+2 > len(s) || !isHex(s[k]) || !isHex(s[k+1]) {
+				break
+			}
+			if collect {
+				hi, _ := hexDigit(s[k])
+				lo, _ := hexDigit(s[k+1])
+				raw = append(raw, hi<<4|lo)
+			}
+			pairs++
+			j = k + 2
+			// One separator, then another pair must follow.
+			if j < len(s) && (s[j] == ' ' || s[j] == ':' ||
+				s[j] == ',' || s[j] == '-') {
+				next := j + 1
+				if next < len(s) && s[next] == ' ' {
+					next++
+				}
+				probe := next
+				if probe+2 <= len(s) && s[probe] == '0' &&
+					(s[probe+1] == 'x' || s[probe+1] == 'X') {
+					probe += 2
+				}
+				if probe+2 <= len(s) && isHex(s[probe]) &&
+					isHex(s[probe+1]) &&
+					(probe+2 == len(s) || !isHex(s[probe+2])) {
+					j = next
+					continue
+				}
+			}
+			break
+		}
+		return raw, pairs, j
+	}
+	for i := 0; i+2 <= len(s); i++ {
+		if i > 0 && isAlphanumericByte(s[i-1]) {
+			continue
+		}
+		_, pairs, j := parseRun(i, false)
+		if pairs >= len(MarkerPrefix)+MarkerEntropyBytes*2 {
+			raw, _, _ := parseRun(i, true)
+			if markers := FindMarkers(
+				strings.ToLower(string(raw))); len(markers) > 0 {
+				return s[:i] + "canary-sha256:" + Hash(markers[0]) +
+					maskSeparatedHexMarkers(s[j:])
+			}
+		}
+		if pairs >= 2 {
+			// A marker run starting inside this run would
+			// already have decoded above; skip past it so
+			// a long benign separated-hex string is one
+			// linear scan, not a parse per pair.
+			i = j - 1
+		}
+	}
+	return s
+}
+
 // MaskMarkers replaces every canary marker in s — in any
 // spelling decodeMarkerView collapses — with its hash
 // form, so traces, recordings and evidence never carry a
@@ -721,6 +909,7 @@ func MaskMarkers(s string) string {
 	// upper-case substrings first; separator and encoded
 	// spellings still go through the view pass below.
 	s = maskExactMarkerSpellings(s)
+	s = maskTransformedMarkers(s)
 	// Gate: every marker spelling contains "canary" in
 	// some case, a '%', '&' or '\\' (encoded characters),
 	// or a non-ASCII byte (fullwidth/homoglyph/zero-width
@@ -843,6 +1032,20 @@ var encodedMarkerSignatures = []string{
 	"YjBsYS1jYW5hcnkt", "IwbGEtY2FuYXJ5", "iMGxhLWNhbmFyeS",
 	"QjBMQS1DQU5BUlkt", "IwTEEtQ0FOQVJZL", "CMExBLUNBTkFSWS",
 	"62306c612d63616e6172792d", "42304c412d43414e4152592d",
+	// Base32 / base32hex at each of the five byte
+	// alignments (2026-12-25): the stable substring wholly
+	// determined by the marker prefix, as above.
+	"MIYGYYJNMNQW", "RDA3DBFVRWC3", "EMDMMEWWGYLO",
+	"YRQNRQS2Y3BN", "CGBWGCLLDMFX",
+	"C8O6OO9DCDGM", "H30R315LHM2R", "4C3CC4MM6OBE",
+	"OHGDHGIQOR1D", "261M62BB3C5N",
+	// Double-base64 at each alignment: the outer encoding
+	// of the inner prefix signature.
+	"WWpCc1lTMWpZ", "lqQnNZUzFqWV", "ZakJzWVMxall",
+	// UTF-16LE/BE base64: "b\x00"+"0\x00"+... and the
+	// byte-swapped spelling, at each alignment.
+	"YgAwAGwAYQAt", "IAMABsAGEALQ", "iADAAbABhAC0",
+	"AGIAMABsAGEA", "BiADAAbABhAC", "AYgAwAGwAYQA",
 }
 
 // encodedMarkerSignaturesLower is encodedMarkerSignatures
@@ -857,16 +1060,161 @@ var encodedMarkerSignaturesLower = func() []string {
 	return out
 }()
 
+// encodedSignatureAutomaton is an Aho-Corasick automaton
+// over encodedMarkerSignaturesLower (wave6 lane AE,
+// 2026-12-25). The previous scan rescanned the whole body
+// once per signature with a naive case-folding search —
+// ~59% of oracle CanonicalHash time on marker-free bodies,
+// the common case. The automaton answers the identical
+// question ("does the ASCII-folded s contain any
+// signature?") in one pass: transitions are completed for
+// every alphabet byte, a byte outside the signature
+// alphabet ([0-9a-z] after folding) cannot be part of any
+// signature so it resets to the root, and a state is
+// accepting exactly when some signature is a suffix of
+// the text consumed so far. If a future signature ever
+// leaves that alphabet, ok is false and the old scan runs
+// unchanged, so adding a signature cannot silently break
+// the gate.
+var encodedSignatureAutomaton = buildEncodedSignatureAutomaton()
+
+type encodedSignatureAC struct {
+	next   [][36]int32
+	out    []bool
+	ok     bool
+	always bool // an empty signature matches everything
+}
+
+func signatureAlphabetIndex(c byte) int {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0')
+	case 'a' <= c && c <= 'z':
+		return int(c-'a') + 10
+	}
+	return -1
+}
+
+// signatureByteIndex maps a raw input byte to its folded
+// automaton alphabet index, -1 for an ASCII byte outside
+// the alphabet, and -2 for a non-ASCII byte.
+var signatureByteIndex = func() (table [256]int8) {
+	for i := range table {
+		table[i] = -1
+		if i >= 0x80 {
+			table[i] = -2
+		}
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		table[c] = int8(signatureAlphabetIndex(c))
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		table[c] = int8(signatureAlphabetIndex(c))
+		table[c-'a'+'A'] = table[c]
+	}
+	return table
+}()
+
+func buildEncodedSignatureAutomaton() encodedSignatureAC {
+	ac := encodedSignatureAC{ok: true}
+	newNode := func() int32 {
+		var row [36]int32
+		for i := range row {
+			row[i] = -1
+		}
+		ac.next = append(ac.next, row)
+		ac.out = append(ac.out, false)
+		return int32(len(ac.next) - 1)
+	}
+	newNode() // root = 0
+	for _, sig := range encodedMarkerSignaturesLower {
+		if sig == "" {
+			ac.always = true
+			continue
+		}
+		state := int32(0)
+		for i := 0; i < len(sig); i++ {
+			idx := signatureAlphabetIndex(sig[i])
+			if idx < 0 {
+				return encodedSignatureAC{ok: false}
+			}
+			if ac.next[state][idx] < 0 {
+				ac.next[state][idx] = newNode()
+			}
+			state = ac.next[state][idx]
+		}
+		ac.out[state] = true
+	}
+	// Breadth-first failure links, completing every
+	// transition so the scan never walks failure chains.
+	fail := make([]int32, len(ac.next))
+	queue := make([]int32, 0, len(ac.next))
+	for idx := 0; idx < 36; idx++ {
+		child := ac.next[0][idx]
+		if child < 0 {
+			ac.next[0][idx] = 0
+		} else {
+			fail[child] = 0
+			queue = append(queue, child)
+		}
+	}
+	for len(queue) > 0 {
+		state := queue[0]
+		queue = queue[1:]
+		if ac.out[fail[state]] {
+			ac.out[state] = true
+		}
+		for idx := 0; idx < 36; idx++ {
+			child := ac.next[state][idx]
+			if child < 0 {
+				ac.next[state][idx] = ac.next[fail[state]][idx]
+			} else {
+				fail[child] = ac.next[fail[state]][idx]
+				queue = append(queue, child)
+			}
+		}
+	}
+	return ac
+}
+
 // encodedSignatureHit reports whether s carries an
 // encoded-prefix signature under case folding, exactly as
-// the previous Contains/ToLower scan did, but without
-// allocating a lower-cased copy of s on the ASCII path
-// (the hot scrub path). Non-ASCII text keeps the old
-// ToLower scan: Unicode lower-casing can fold a rune
-// onto an ASCII signature letter (Kelvin sign to k), and
-// preserving that hit semantics exactly matters more
-// than the allocation on that rarer path.
+// the previous Contains/ToLower scan did, but in one
+// automaton pass on the ASCII path (the hot scrub path)
+// and without allocating a lower-cased copy of s.
+// Non-ASCII text keeps the old ToLower scan: Unicode
+// lower-casing can fold a rune onto an ASCII signature
+// letter (Kelvin sign to k), and preserving that hit
+// semantics exactly matters more than the allocation on
+// that rarer path. A hit found before the first
+// non-ASCII byte is still a hit under the old scan:
+// ToLower maps the ASCII bytes of that occurrence onto
+// the lower-case signature, so returning early cannot
+// change the answer.
 func encodedSignatureHit(s string) bool {
+	ac := &encodedSignatureAutomaton
+	if ac.ok {
+		if ac.always {
+			return true
+		}
+		state := int32(0)
+		for i := 0; i < len(s); i++ {
+			idx := signatureByteIndex[s[i]]
+			if idx < 0 {
+				if idx == -2 { // non-ASCII byte
+					goto unicodePath
+				}
+				state = 0
+				continue
+			}
+			state = ac.next[state][idx]
+			if ac.out[state] {
+				return true
+			}
+		}
+		return false
+	}
+unicodePath:
 	ascii := true
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
@@ -1175,7 +1523,7 @@ func encodedCandidateStarts(token string) []int {
 				break
 			}
 			idx += at
-			for delta := -3; delta <= 0; delta++ {
+			for delta := -8; delta <= 0; delta++ {
 				if start := idx + delta; start > 0 && !seen[start] {
 					seen[start] = true
 					starts = append(starts, start)
@@ -1200,6 +1548,37 @@ func maskEncodedCandidate(token string) (string, bool) {
 		if raw, err := hex.DecodeString(hexToken); err == nil {
 			if masked, ok := decodedMarkerHash(raw); ok {
 				return masked, true
+			}
+		}
+	}
+	// Base32 spelling (standard or hex alphabet, any
+	// case, padded or not; 2026-12-25). The token may
+	// carry glued text after the echo, so bounded prefix
+	// lengths around the 72-char minimum echo are tried
+	// as well as the whole token.
+	if len(token) >= 71 {
+		upper := strings.ToUpper(token)
+		// 71 chars is the unpadded 44-byte echo (72 with
+		// its single '=' pad, which tokenisation strips).
+		lengths := []int{len(upper)}
+		for _, n := range []int{71, 72, 79, 80, 87, 88, 95, 96} {
+			if n < len(upper) {
+				lengths = append(lengths, n)
+			}
+		}
+		for _, n := range lengths {
+			variant := upper[:n]
+			variant += strings.Repeat("=", (8-len(variant)%8)%8)
+			for _, enc := range []*base32.Encoding{
+				base32.StdEncoding, base32.HexEncoding,
+			} {
+				raw, err := enc.DecodeString(variant)
+				if err != nil {
+					continue
+				}
+				if masked, ok := decodedMarkerHash(raw); ok {
+					return masked, true
+				}
 			}
 		}
 	}
@@ -1246,6 +1625,21 @@ func maskEncodedCandidate(token string) (string, bool) {
 // carries the hash form is not marker material and does
 // not count: the hash form is the allowed report form.
 func decodedMarkerHash(raw []byte) (string, bool) {
+	// A UTF-16LE/BE echo decodes to the marker with a NUL
+	// beside every byte; stripping NULs recovers the
+	// spelling (2026-12-25). A marker split by NULs in
+	// any other way is the same recoverable material.
+	if strings.IndexByte(string(raw), 0) >= 0 {
+		stripped := make([]byte, 0, len(raw))
+		for _, b := range raw {
+			if b != 0 {
+				stripped = append(stripped, b)
+			}
+		}
+		if markers := FindMarkers(strings.ToLower(string(stripped))); len(markers) > 0 {
+			return "canary-sha256:" + Hash(markers[0]), true
+		}
+	}
 	if markers := FindMarkers(strings.ToLower(string(raw))); len(markers) > 0 {
 		return "canary-sha256:" + Hash(markers[0]), true
 	}
@@ -1818,6 +2212,20 @@ var (
 // slashes, as browsers treat them in special-scheme URLs. The
 // errors name no part of the value.
 func checkEndpointCredentials(what, endpoint string) error {
+	// A bare JWT or provider-secret-shaped segment (a
+	// reset token in a path, a token pasted as the object
+	// id) is credential material even with no parameter
+	// name attached (2026-12-25); it would print in every
+	// cleanup list and export. Ordinary object ids
+	// (numeric, UUID, slug) are unaffected.
+	for _, seg := range strings.FieldsFunc(endpoint, func(r rune) bool {
+		return r == '/' || r == '?' || r == '#' || r == '&' ||
+			r == ';' || r == '=' || r == ' ' || r == '\t'
+	}) {
+		if jwtShapedSegment(seg) || secretPrefixedSegment(seg) {
+			return fmt.Errorf("%s must not carry credential parameters", what)
+		}
+	}
 	// Fullwidth spellings (ｔｏｋｅｎ＝…, user：pass＠host) are
 	// folded first so they cannot slip past the ASCII scan.
 	scan := strings.ReplaceAll(foldFullwidth(endpoint), "\\", "/")
@@ -1920,6 +2328,61 @@ func checkEndpointCredentials(what, endpoint string) error {
 		variant = unescaped
 	}
 	return nil
+}
+
+// jwtShapedSegment reports whether seg is a three-part
+// base64url token whose header decodes to a JSON object
+// naming an alg — a JWT, not a dotted slug or version.
+func jwtShapedSegment(seg string) bool {
+	parts := strings.Split(seg, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) < 8 {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if !isAlphanumericByte(c) && c != '-' && c != '_' &&
+				c != '+' && c != '/' && c != '=' {
+				return false
+			}
+		}
+	}
+	header := strings.NewReplacer("+", "-", "/", "_").Replace(
+		strings.TrimRight(parts[0], "="))
+	raw, err := base64.RawURLEncoding.DecodeString(header)
+	if err != nil {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	for key := range obj {
+		if strings.EqualFold(key, "alg") {
+			return true
+		}
+	}
+	return false
+}
+
+// secretPrefixedSegment reports whether seg starts with a
+// known provider credential prefix.
+func secretPrefixedSegment(seg string) bool {
+	lower := strings.ToLower(seg)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
+		"aiza", "ya29.",
+	} {
+		if strings.HasPrefix(lower, prefix) && len(seg) > len(prefix)+4 {
+			return true
+		}
+	}
+	return false
 }
 
 // sensitiveEndpointParam reports whether a parameter name

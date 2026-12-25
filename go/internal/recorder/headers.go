@@ -250,16 +250,24 @@ func SanitizeHeaders(in []models.HeaderRecord) []models.HeaderRecord {
 // unlabelled secret in a policy value remains
 // indistinguishable from a directive — stated limit.
 var (
-	allowlistedCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|refresh|access)[a-z0-9_-]*)=[^&\s;,>"']+`)
+	allowlistedCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*)=[^&\s;,>"']+`)
 	allowlistedBearerRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	// Colon-shaped credential text ("password: …") in a
 	// policy value, with no '=' pair to key on (lane B).
-	allowlistedCredColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|authorization|auth|oauth|session|cookie|signature|hmac|jwt|otp|credential|refresh|access)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
+	allowlistedCredColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|authorization|auth|oauth|session|cookie|signature|hmac|jwt|otp|credential|refresh|access|pass|pin)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
 )
+
+// Segment-bounded pass/pin pairs ("pin=1234",
+// "user_pass=…"): the substring pair pattern above
+// cannot name them without also matching compass /
+// pinterest, so they get their own bounded shape
+// (lane J 2026-12-25).
+var allowlistedPassPinPairRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:pass|pin)(?:[-_][a-z0-9]+)*)=[^&\s;,>"']+`)
 
 func scrubAllowlistedValue(v string) string {
 	v = canary.MaskMarkers(scrubUserinfo(v))
 	v = allowlistedBearerRe.ReplaceAllString(v, "$1 REDACTED")
+	v = allowlistedPassPinPairRe.ReplaceAllString(v, "$1=REDACTED")
 	v = allowlistedCredPairRe.ReplaceAllString(v, "$1=REDACTED")
 	return allowlistedCredColonRe.ReplaceAllString(v, "$1: REDACTED")
 }

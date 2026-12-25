@@ -26,6 +26,8 @@ package sessionvalues
 
 import (
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -148,6 +150,19 @@ func IsSessionField(name string) bool {
 		return false
 	}
 	for _, marker := range sessionMarkers {
+		if strings.Contains(normalised, marker) {
+			return true
+		}
+	}
+	// Long exact names with a suffix ("session_token_value",
+	// "request_verification_token_field") are the same
+	// session field (2026-12-25); short names stay exact
+	// so a bare "token" still never matches.
+	for _, marker := range []string{
+		"authenticitytoken", "requestverificationtoken",
+		"antiforgerytoken", "synchronizertoken",
+		"sessiontoken", "verificationtoken",
+	} {
 		if strings.Contains(normalised, marker) {
 			return true
 		}
@@ -317,6 +332,49 @@ type SessionValueStore struct {
 // NewSessionValueStore returns an empty store.
 func NewSessionValueStore() *SessionValueStore {
 	return &SessionValueStore{values: make(map[string]models.SessionValue)}
+}
+
+// String renders the store count-only (2026-12-25):
+// default struct formatting would print every learned
+// session value into a log line.
+func (s *SessionValueStore) String() string {
+	if s == nil {
+		return "SessionValueStore{nil}"
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return fmt.Sprintf("SessionValueStore{Fields:%d}", len(s.values))
+}
+
+// GoString keeps %#v formatting count-only too.
+func (s *SessionValueStore) GoString() string { return s.String() }
+
+// MarshalJSON exports the store count-only; learned
+// values are session material, never export payload.
+func (s *SessionValueStore) MarshalJSON() ([]byte, error) {
+	if s == nil {
+		return []byte("null"), nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return json.Marshal(struct {
+		Fields int `json:"fields"`
+	}{Fields: len(s.values)})
+}
+
+// MarshalText renders the store count-only as a scalar.
+func (s *SessionValueStore) MarshalText() ([]byte, error) {
+	return []byte(s.String()), nil
+}
+
+// LogValue is the structured-logging form: count-only.
+func (s *SessionValueStore) LogValue() slog.Value {
+	if s == nil {
+		return slog.StringValue("SessionValueStore{nil}")
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slog.GroupValue(slog.Int("fields", len(s.values)))
 }
 
 // Observe learns from one recorded exchange's response.
@@ -792,6 +850,13 @@ func displayHost(host string) string {
 // credential-shaped glued segments (user:secret,
 // password=secret, email addresses).
 func displaySegment(seg string) string {
+	// A percent-encoded spelling is judged decoded
+	// (2026-12-25): "alice%3Ahunter2" is the same
+	// credential-bearing segment as "alice:hunter2".
+	if decoded, err := url.PathUnescape(seg); err == nil &&
+		decoded != seg && displaySegment(decoded) == "{redacted}" {
+		return "{redacted}"
+	}
 	if isIDSegment(seg) {
 		return "{id}"
 	}
@@ -807,7 +872,7 @@ func displaySegment(seg string) string {
 	for _, sep := range []string{":", "="} {
 		if i := strings.Index(seg, sep); i > 0 {
 			name, value := seg[:i], seg[i+1:]
-			if credentialName(name) || len(value) >= 8 ||
+			if credentialName(name) || len(value) >= 4 ||
 				models.IsTokenPathSegment(value) {
 				return "{redacted}"
 			}

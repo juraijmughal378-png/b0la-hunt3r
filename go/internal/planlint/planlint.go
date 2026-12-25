@@ -400,16 +400,30 @@ func Lint(plan Plan) []Problem {
 			trimmed := strings.TrimSpace(who)
 			if trimmed == "" || trimmed != who || len(who) > 128 ||
 				strings.ContainsFunc(who, func(r rune) bool {
-					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+					// Lane N: a non-ASCII space (NBSP and
+					// kin) inside a label is a disguise
+					// for the plain-space identity a
+					// normalising runner would match.
+					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+						(unicode.Is(unicode.Zs, r) && r != ' ')
 				}) {
 				add(label, SeverityError, "shared_with entries must be non-empty identity labels without padding or control characters")
 				break
 			}
-			if sharedSeen[strings.ToLower(who)] {
+			// Duplicate judgement folds fullwidth ASCII
+			// ("ｂｏｂ" == "bob") as well as case: a
+			// disguised second listing is still twice.
+			folded := strings.Map(func(r rune) rune {
+				if r >= '！' && r <= '～' {
+					r = r - '！' + '!'
+				}
+				return unicode.ToLower(r)
+			}, who)
+			if sharedSeen[folded] {
 				add(label, SeverityError, "shared_with lists an identity twice")
 				break
 			}
-			sharedSeen[strings.ToLower(who)] = true
+			sharedSeen[folded] = true
 		}
 		if len(check.SharedWith) > 0 {
 			add(label, SeverityWarning,
@@ -718,9 +732,27 @@ func lintWrite(add addFunc, label string, check Check) {
 		if restoreMethod == "" {
 			restoreMethod = "PUT" // runner default
 		}
-		putOrPatch := method == "PUT" || method == "PATCH" ||
-			restoreMethod == "PUT" || restoreMethod == "PATCH"
-		if putOrPatch && !strings.Contains(check.RestoreBody, markerPlaceholder) {
+		// Lane N: a restore leg aimed at a destructive
+		// custom action destroys the canary it claims
+		// to re-plant. It was accepted clean, so a
+		// "restored" check silently had no second run.
+		// (A DELETE restore_method stays clean per the
+		// wave-58 pinned spec: deliberate cleanup.)
+		if act := destructiveActionSegment(check.RestoreURL); act != "" &&
+			act != "restore" && act != "undelete" {
+			add(label, SeverityWarning,
+				"restore_url targets a destructive action (%s): the restore leg would mutate or delete the canary instead of re-planting it, so no second clean run can confirm the finding", act)
+		}
+		// Marker re-plant: PUT/PATCH as before, and
+		// POST/POST too (lane N) — a POST write restored
+		// by a markerless POST leaves no canary either.
+		// A DELETE write restored by POST re-creates the
+		// object and needs no marker warning (spec).
+		replants := method == "PUT" || method == "PATCH" ||
+			restoreMethod == "PUT" || restoreMethod == "PATCH" ||
+			(method == "POST" && restoreMethod == "POST")
+		if replants && restoreMethod != "DELETE" &&
+			!strings.Contains(check.RestoreBody, markerPlaceholder) {
 			add(label, SeverityWarning,
 				"restore_url is set but restore_body does not contain {{marker}}: the restored object would not carry the canary, so no second clean run can confirm the finding")
 		}
@@ -750,6 +782,12 @@ var destructiveWords = map[string]bool{
 	// destructive QUERY body value in readbody).
 	"approve": true, "reject": true, "restore": true,
 	"undelete": true,
+	// Lane N (2026-12-25): erase/deactivate/disable/
+	// cancel/refund/void/suspend mutate just as delete
+	// does; a read leg naming one was accepted clean.
+	"erase": true, "deactivate": true, "disable": true,
+	"cancel": true, "refund": true, "void": true,
+	"suspend": true,
 }
 
 // actionWords splits s into lower-cased words on every
@@ -804,9 +842,14 @@ func decodeSegment(seg string) string {
 // action, or a method-tunnel name carrying a mutating
 // method, returns the offending word.
 func carrierAction(name, value string) string {
-	switch strings.ToLower(strings.TrimSpace(name)) {
+	// Lane N: bracketed ("action[]"), underscore-prefixed
+	// ("_action") and do/task carrier spellings named the
+	// same destructive action and were accepted clean.
+	normalised := strings.TrimSuffix(strings.TrimSpace(name), "[]")
+	normalised = strings.TrimLeft(strings.ToLower(normalised), "_-")
+	switch normalised {
 	case "action", "operation", "op", "cmd", "command",
-		"verb", "intent":
+		"verb", "intent", "do", "task":
 		for _, w := range actionWords(value) {
 			if destructiveWords[w] {
 				return w
@@ -1081,10 +1124,11 @@ func queryBodyDestructiveAction(method, body string) bool {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, val := range t {
-				switch strings.ToLower(strings.TrimSpace(k)) {
+				switch strings.TrimLeft(strings.TrimSuffix(
+					strings.ToLower(strings.TrimSpace(k)), "[]"), "_-") {
 				case "action", "operation", "op", "cmd",
 					"command", "verb", "type", "kind",
-					"intent":
+					"intent", "do", "task":
 					if valueHas(val) {
 						return true
 					}

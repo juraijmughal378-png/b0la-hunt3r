@@ -130,8 +130,20 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 	// the caller's (proxy/dialer/TLS) cannot reroute a live
 	// recorder, and cap an unbounded timeout.
 	clone.Jar = nil
-	if transport, ok := clone.Transport.(*http.Transport); ok {
-		clone.Transport = transport.Clone()
+	// Direct traffic only (lane J 2026-12-25, the
+	// replay precedent): a nil Transport would fall
+	// back to http.DefaultTransport and its environment
+	// proxy, and a supplied *http.Transport kept its
+	// preset Proxy — either routes this identity's auth
+	// through a proxy outside the allowlist while the
+	// scope check judged only the target URL.
+	switch transport := clone.Transport.(type) {
+	case nil:
+		clone.Transport = &http.Transport{Proxy: nil}
+	case *http.Transport:
+		direct := transport.Clone()
+		direct.Proxy = nil
+		clone.Transport = direct
 	}
 	if clone.Timeout <= 0 || clone.Timeout > 2*time.Minute {
 		clone.Timeout = 30 * time.Second
@@ -189,6 +201,20 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 	method = strings.ToUpper(strings.TrimSpace(method))
 	if method == "" {
 		method = http.MethodGet
+	}
+	// Known verbs only (lane J 2026-12-25): the write
+	// verbs stay available because this call is the
+	// operator's own seeding/probe action (massassign),
+	// but TRACE/CONNECT/PURGE/custom verbs — refused
+	// by replay even under its write opt-in — must not
+	// go on the wire from here either.
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions,
+		"QUERY", http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete:
+	default:
+		return models.Exchange{}, fmt.Errorf(
+			"method %s is not allowed for recording", method)
 	}
 	if _, err := r.scope.Check(url); err != nil {
 		return models.Exchange{}, err
@@ -445,6 +471,7 @@ func credentialKey(name string) bool {
 	for _, seg := range segments {
 		switch seg {
 		case "password", "passwd", "pwd", "passphrase", "passcode",
+			"pass", "pin",
 			"token", "secret", "authorization", "auth", "cookie",
 			"session", "credential", "credentials", "signature",
 			"authentication", "csrf", "xsrf",
@@ -460,6 +487,10 @@ func credentialKey(name string) bool {
 	for _, marker := range []string{
 		"password", "passphrase", "token", "secret",
 		"apikey", "privatekey", "accesskey", "sessionid",
+		// Lane J 2026-12-25: magic_link /
+		// verification_code / reset_code exported
+		// their values verbatim.
+		"magiclink", "verificationcode", "resetcode",
 	} {
 		if strings.Contains(joined, marker) {
 			return true
@@ -566,14 +597,15 @@ func scrubJSONCredentials(v any) bool {
 var (
 	// "password": "…" / 'token': '…' in non-JSON text.
 	bodyJSONPairRe = regexp.MustCompile(
-		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp)[a-z0-9_-]*["']\s*:\s*)["'][^"']*["']`)
+		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["']\s*:\s*)["'][^"']*["']`)
 	// password: … plain-text form (Bearer handled below).
 	bodyColonPairRe = regexp.MustCompile(
-		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|api[_-]?key)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
+		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|api[_-]?key|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
 )
 
 func scrubTextCredentials(s string) string {
 	s = allowlistedBearerRe.ReplaceAllString(s, "$1 REDACTED")
+	s = allowlistedPassPinPairRe.ReplaceAllString(s, "$1=REDACTED")
 	s = bodyJSONPairRe.ReplaceAllString(s, `${1}"REDACTED"`)
 	s = bodyColonPairRe.ReplaceAllString(s, "${1}REDACTED")
 	return allowlistedCredPairRe.ReplaceAllString(s, "$1=REDACTED")
@@ -1167,6 +1199,22 @@ func scrubLoadedURL(raw string) string {
 	return scrubUserinfo(raw)
 }
 
+// urlCodeParam reports whether a URL parameter name
+// carries a code segment (code, verification_code,
+// reset-code): in a URL that is an OAuth/verification
+// credential, unlike a bare "code" body field, which is
+// usually a status or country code and stays evidence
+// (lane J 2026-12-25).
+func urlCodeParam(name string) bool {
+	for _, seg := range strings.FieldsFunc(strings.ToLower(name),
+		func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
+		if seg == "code" {
+			return true
+		}
+	}
+	return false
+}
+
 // scrubCredentialURLParams redacts values of credential-
 // named parameters after '?' (pairs split on '&' or ';')
 // and matrix parameters after ';' in the path. Names are
@@ -1183,7 +1231,7 @@ func scrubCredentialURLParams(raw string) string {
 		if err != nil {
 			decoded = name
 		}
-		if credentialKey(decoded) {
+		if credentialKey(decoded) || urlCodeParam(decoded) {
 			return name + "=REDACTED"
 		}
 		return pair

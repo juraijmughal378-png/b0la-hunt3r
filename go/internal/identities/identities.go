@@ -560,6 +560,9 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 	if label == "" {
 		return models.Identity{}, configError("%s has a missing or empty 'label'.", where)
 	}
+	if len(label) > 256 {
+		return models.Identity{}, configError("%s label is too long (over 256 bytes); refusing a label that would bloat every report and error that names it.", where)
+	}
 	for _, r := range label {
 		// Combining marks (NFD spellings, variation
 		// selectors), non-ASCII spaces and fullwidth
@@ -584,7 +587,7 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 	}
 	seenKey := labelKey(label)
 	if seenLabels[seenKey] {
-		return models.Identity{}, configError("Duplicate identity label '%s' in %s.", label, where)
+		return models.Identity{}, configError("Duplicate identity label '%s' in %s.", safeLabel(label), where)
 	}
 	seenLabels[seenKey] = true
 
@@ -608,13 +611,13 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 		// wearing a label (review 2026-12-23).
 		return models.Identity{}, configError(
 			"Identity '%s' has no auth material: set non-empty 'auth_headers' and/or 'cookies'.",
-			label,
+			safeLabel(label),
 		)
 	}
 	if emptyPrincipal(id) {
 		return models.Identity{}, configError(
 			"Identity '%s' carries an empty credential value (a scheme word or empty session cookie); refusing material that would ride as anonymous.",
-			label,
+			safeLabel(label),
 		)
 	}
 	if err := checkTypoFields(m, where); err != nil {
@@ -663,7 +666,7 @@ func parseRole(m map[any]any, where, label string) (string, error) {
 	if !ok {
 		return "", configError(
 			"Identity '%s' has a non-string 'role' in %s; want admin, user or anonymous.",
-			label, where)
+			safeLabel(label), where)
 	}
 	role := strings.ToLower(strings.TrimSpace(s))
 	if !models.ValidRole(role) {
@@ -672,7 +675,7 @@ func parseRole(m map[any]any, where, label string) (string, error) {
 		// error output or logs.
 		return "", configError(
 			"Identity '%s' has unknown role in %s; want admin, user or anonymous (or omit 'role').",
-			label, where)
+			safeLabel(label), where)
 	}
 	return role, nil
 }
@@ -839,14 +842,82 @@ var homoglyphFold = map[rune]rune{
 
 // safeLabel folds control/format characters to spaces
 // so an unvalidated label cannot forge log lines or
-// terminal escapes when echoed in an error.
+// terminal escapes when echoed in an error. A
+// credential-shaped label (provider prefix, JWT shape,
+// email, long token-shaped run) is redacted whole
+// (2026-12-25): a secret pasted into the label slot
+// must not land in error output or logs.
 func safeLabel(label string) string {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return label
+	}
+	lower := strings.ToLower(label)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
+		"aiza", "ya29.", "bearer ",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return "{redacted}"
+		}
+	}
+	if strings.Contains(label, "@") ||
+		strings.Count(label, ".") == 2 &&
+			!strings.ContainsAny(label, " \t") && len(label) >= 24 {
+		return "{redacted}"
+	}
+	if len(label) > 64 {
+		return "{redacted}"
+	}
+	// Long separator-free letter+digit run: token-shaped.
+	if len(label) >= 20 {
+		var letter, digit, separator bool
+		for _, r := range label {
+			switch {
+			case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+				letter = true
+			case r >= '0' && r <= '9':
+				digit = true
+			default:
+				separator = true
+			}
+		}
+		if letter && digit && !separator {
+			return "{redacted}"
+		}
+	}
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
-	}, strings.TrimSpace(label))
+	}, label)
+}
+
+// safeFieldEcho renders a config field/header/cookie
+// name for an error: a plausible short name prints, a
+// long or credential-shaped one (a secret pasted into
+// name position, e.g. "token_<secret>") is redacted
+// (2026-12-25).
+func safeFieldEcho(name string) string {
+	if len(name) > 32 || safeLabel(name) == "{redacted}" {
+		return "{redacted}"
+	}
+	// A credential word carrying a long suffix is a
+	// secret in name position ("token_<secret>"), not a
+	// field name worth printing.
+	lower := strings.ToLower(name)
+	for _, word := range []string{
+		"token", "secret", "password", "passwd", "apikey",
+		"credential", "session", "auth",
+	} {
+		if strings.Contains(lower, word) && len(name) > len(word)+8 {
+			return "{redacted}"
+		}
+	}
+	return name
 }
 
 // parseStrMap coerces a YAML mapping to map[string]string; absent
@@ -875,7 +946,7 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 		if seen[strings.ToLower(ks)] {
 			return nil, configError(
 				"%s contains duplicate name '%s' in different cases; only one would ride, nondeterministically.",
-				where, ks)
+				where, safeFieldEcho(ks))
 		}
 		seen[strings.ToLower(ks)] = true
 		vs, ok := val.(string)
@@ -1092,7 +1163,7 @@ func checkTypoFields(m map[any]any, where string) error {
 				// name the exact field instead.
 				return configError(
 					"%s contains field %q; field names are case-sensitive — use '%s'.",
-					where, ks, k)
+					where, safeFieldEcho(ks), k)
 			}
 		}
 		if unreadAuthField(normalised) {
@@ -1106,7 +1177,7 @@ func checkTypoFields(m map[any]any, where string) error {
 			// value is never echoed.
 			return configError(
 				"%s contains field %q, which the loader does not read; refusing to silently ignore credential material — use 'auth_headers' or 'cookies'.",
-				where, ks)
+				where, safeFieldEcho(ks))
 		}
 		for _, k := range known {
 			nk := normaliseFieldName(k)
@@ -1118,7 +1189,7 @@ func checkTypoFields(m map[any]any, where string) error {
 				// escaped, never raw.
 				return configError(
 					"%s contains field %q, which looks like a misspelling of '%s'; refusing to silently ignore it.",
-					where, ks, k)
+					where, safeFieldEcho(ks), k)
 			}
 		}
 	next:

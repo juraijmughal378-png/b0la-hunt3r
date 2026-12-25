@@ -97,7 +97,7 @@ func foldControls(s string) string {
 // The label is quoted so a label carrying field syntax
 // ("alice, Role:admin") cannot forge a second field.
 func (i Identity) String() string {
-	return "Identity{Label:" + strconv.Quote(foldControls(i.Label)) + ", Role:" + i.EffectiveRole() +
+	return "Identity{Label:" + strconv.Quote(foldControls(i.safeLabel())) + ", Role:" + i.EffectiveRole() +
 		", AuthHeaders:<redacted>, Cookies:<redacted>}"
 }
 
@@ -111,7 +111,7 @@ func (i Identity) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Label string
 		Role  string
-	}{Label: i.Label, Role: i.Role})
+	}{Label: i.safeLabel(), Role: i.safeRole()})
 }
 
 // OwnedObject is one object attributed to the identity that owns it.

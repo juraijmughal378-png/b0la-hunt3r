@@ -95,13 +95,25 @@ type Options struct {
 // replaying identity's own headers and is populated only
 // for KindHeader mutations (nil otherwise). Description
 // names the swapped location without embedding either ID.
+// SafetyClass/RequiresAllowWrites/OracleJudge carry the
+// same gating contract as round 2 PlanEntry (2026-12-25
+// lane N): a DELETE recording, a safe verb tunnelling a
+// write (_method=DELETE, action=delete) or a destructive
+// custom-action URL (/notes/42/delete) is destructive,
+// gated and write-judged — never an unlabelled variant a
+// consumer could replay as a read. The destructive label
+// is also appended to Description so serialised plans
+// that copy only the description still carry it.
 type Mutation struct {
-	Kind        string
-	Method      string
-	URL         string
-	Body        string
-	Headers     map[string]string
-	Description string
+	Kind                string
+	Method              string
+	URL                 string
+	Body                string
+	Headers             map[string]string
+	Description         string
+	SafetyClass         string
+	RequiresAllowWrites bool
+	OracleJudge         string
 }
 
 // commonIDHeaders are the header names treated as object
@@ -171,6 +183,30 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 		out = append(out, m)
 	}
 	base := Mutation{Method: original, URL: ex.URL, Body: ex.RequestBody}
+	// Effective-verb labelling (lane N): the recorded
+	// method, any embedded override/action carrier in
+	// URL/body, a recorded override header, and a
+	// destructive custom-action URL all decide the class.
+	probe := PlanEntry{Method: original, URL: ex.URL, Body: ex.RequestBody}
+	for _, h := range ex.RequestHeaders {
+		if h.Present && overrideCarrierNames[normalizeHeaderName(strings.TrimSpace(h.Name))] {
+			if probe.Headers == nil {
+				probe.Headers = map[string]string{}
+			}
+			probe.Headers[strings.TrimSpace(h.Name)] = h.Value
+		}
+	}
+	base.SafetyClass, base.RequiresAllowWrites, base.OracleJudge =
+		safetyForEntry(probe)
+	labelDestructive := base.SafetyClass == SafetyDestructive
+	origAdd := add
+	add = func(m Mutation) {
+		if labelDestructive &&
+			!strings.Contains(m.Description, "destructive") {
+			m.Description += " (destructive, requires allow-writes, write oracle)"
+		}
+		origAdd(m)
+	}
 
 	parts := splitURL(ex.URL)
 	for _, hit := range pathHits(parts.path, ownerID) {
@@ -193,9 +229,10 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 		m.Description = fmt.Sprintf("swap owner ID in query parameter %q", cleanName(hit.name))
 		add(m)
 	}
-	bodyHits := appendNonOverlapping(
-		globalIDHits(ex.RequestBody, ownerID, otherID, opts.IncludeTypeConfusion),
-		jsonHits(ex.RequestBody, ownerID, otherID))
+	globalHits, claimed := globalIDHits(
+		ex.RequestBody, ownerID, otherID, opts.IncludeTypeConfusion)
+	bodyHits := appendNonOverlapping(globalHits,
+		dropOverlapping(jsonHits(ex.RequestBody, ownerID, otherID), claimed))
 	sort.Slice(bodyHits, func(i, j int) bool { return bodyHits[i].start < bodyHits[j].start })
 	for _, hit := range bodyHits {
 		if len(out) >= MaxMutations {
@@ -439,24 +476,57 @@ func appendNonOverlapping(base, extra []hit) []hit {
 	return base
 }
 
+// dropOverlapping removes hits overlapping a claimed span
+// (both lists in document order). A whole-string global ID
+// naming the owner claims its span even when no swap
+// candidate is emitted for it (confusion not opted in,
+// unencodable victim): the plain substring swap must not
+// mangle the plaintext local ID inside a gid value into
+// gid://svc/Type/<whole victim ID> (2026-12-25).
+func dropOverlapping(hits, claimed []hit) []hit {
+	if len(claimed) == 0 {
+		return hits
+	}
+	out := hits[:0]
+	i := 0
+	for _, h := range hits {
+		for i < len(claimed) && claimed[i].end <= h.start {
+			i++
+		}
+		if i < len(claimed) && h.start < claimed[i].end &&
+			claimed[i].start < h.end {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
 // globalIDHits finds whole-string Relay global IDs in
 // JSON string values naming the owner object and builds
 // the re-encoded replacement. The owner may be given as
 // the local ID ("42" matches an encoded User:42) or as a
 // global ID in any alphabet/padding spelling; the other
 // ID may be a local ID (re-encoded under the observed
-// type) or a global ID (same type: re-encoded in the
-// observed spelling; different type: type-confusion,
-// opt-in only). Embedded-in-a-larger-string values are
-// not touched: a GraphQL global ID is a whole value.
-func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
+// type) or a global ID (same type and dialect: re-encoded
+// in the observed spelling; different type, dialect or
+// gid service: type-confusion, opt-in only). The gid://
+// dialect is recognised too (2026-12-25): the replacement
+// keeps the observed service. Embedded-in-a-larger-string
+// values are not touched: a GraphQL global ID is a whole
+// value.
+// The second result is the claimed spans: every
+// whole-string global ID naming the owner, candidate or
+// not (see dropOverlapping).
+func globalIDHits(body, ownerID, otherID string, includeConfusion bool) ([]hit, []hit) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') || !json.Valid([]byte(trimmed)) {
-		return nil
+		return nil, nil
 	}
 	ownerGlobal, ownerIsGlobal := globalid.Decode(ownerID)
 	otherGlobal, otherIsGlobal := globalid.Decode(otherID)
-	var hits []hit
+	credSpans := credentialJSONSpans(body)
+	var hits, claimed []hit
 	for i := 0; i < len(body); {
 		if body[i] != '"' {
 			i++
@@ -464,30 +534,39 @@ func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
 		}
 		end := scanJSONString(body, i)
 		if end < 0 {
-			return hits
+			return hits, claimed
 		}
 		if !isJSONKey(body, end) {
 			// Gate before decoding (Lane F perf): a
-			// global ID is a base64-alphabet token, so a
-			// plain (unescaped) string value carrying any
-			// other byte — prose, most titles — cannot be
-			// one and is not JSON-unmarshalled just to
-			// find out. An unescaped value is its own
-			// decoding; only an escaped spelling needs
-			// Unmarshal.
+			// base64 global ID is a base64-alphabet token
+			// and a gid carries its scheme, so a plain
+			// (unescaped) string value matching neither
+			// shape — prose, most titles — cannot be one
+			// and is not JSON-unmarshalled just to find
+			// out. An unescaped value is its own decoding;
+			// only an escaped spelling needs Unmarshal.
 			inner := body[i+1 : end-1]
 			value, plausible := inner, true
 			if strings.Contains(inner, `\`) {
 				if err := json.Unmarshal([]byte(body[i:end]), &value); err != nil {
 					plausible = false
 				}
-			} else if len(inner) < 4 || !base64Alphabet(inner) {
+			} else if len(inner) < 4 ||
+				(!base64Alphabet(inner) &&
+					!strings.HasPrefix(inner, "gid://")) {
 				plausible = false
 			}
 			if plausible {
-				if h, ok := globalIDHit(value, ownerID, otherID,
+				h, emit, claims := globalIDHit(value, ownerID, otherID,
 					ownerGlobal, ownerIsGlobal, otherGlobal, otherIsGlobal,
-					includeConfusion); ok {
+					includeConfusion)
+				if claims {
+					claimed = append(claimed, hit{start: i + 1, end: end - 1})
+				}
+				// A global ID under a credential key is
+				// claimed (no plain mangling) but never
+				// emitted as a swap (lane N).
+				if emit && !inSpans(i+1, end-1, credSpans) {
 					h.start, h.end = i+1, end-1
 					hits = append(hits, h)
 				}
@@ -495,7 +574,7 @@ func globalIDHits(body, ownerID, otherID string, includeConfusion bool) []hit {
 		}
 		i = end
 	}
-	return hits
+	return hits, claimed
 }
 
 // base64Alphabet reports whether every byte of s is in
@@ -513,60 +592,77 @@ func base64Alphabet(s string) bool {
 	return true
 }
 
+// globalIDHit reports the candidate hit, whether to emit
+// it, and whether the value claims its span (it is a
+// whole-string global ID naming the owner, so no plain
+// substring swap may touch inside it).
 func globalIDHit(value, ownerID, otherID string,
 	ownerGlobal globalid.GlobalID, ownerIsGlobal bool,
 	otherGlobal globalid.GlobalID, otherIsGlobal bool,
-	includeConfusion bool) (hit, bool) {
+	includeConfusion bool) (hit, bool, bool) {
 	g, ok := globalid.Decode(value)
 	if !ok {
-		return hit{}, false
+		return hit{}, false, false
 	}
 	if ownerIsGlobal {
 		if g.Key() != ownerGlobal.Key() {
-			return hit{}, false
+			return hit{}, false, false
 		}
 	} else if g.LocalID != ownerID &&
 		!(g.Kind == globalid.LocalUUID && strings.EqualFold(g.LocalID, ownerID)) {
-		return hit{}, false
+		return hit{}, false, false
 	}
 	if otherIsGlobal {
 		if otherGlobal.Key() == g.Key() {
-			return hit{}, false // same object
+			return hit{}, false, true // same object
 		}
-		replacement, ok := globalid.Encode(otherGlobal.Type, otherGlobal.LocalID, g.Alphabet, g.Padded)
+		replacement, ok := g.WithTypeLocal(otherGlobal.Type, otherGlobal.LocalID)
 		if !ok {
-			return hit{}, false
+			return hit{}, false, true
 		}
-		if otherGlobal.Type == g.Type {
+		// Same type is not enough: a victim observed in
+		// another dialect or under another gid service
+		// translated into the observed shape is the
+		// cross-dialect ambiguity, gated like a type
+		// confusion.
+		if otherGlobal.Type == g.Type &&
+			otherGlobal.Format == g.Format &&
+			otherGlobal.Service == g.Service {
 			return hit{
 				what: "string", replacement: jsonStringInner(replacement, false),
 				kind:        KindGlobalID,
 				description: fmt.Sprintf("swap owner ID in JSON global-id field (type %s, re-encoded)", g.Type),
-			}, true
+			}, true, true
 		}
 		if !includeConfusion {
-			return hit{}, false
+			return hit{}, false, true
+		}
+		description := fmt.Sprintf(
+			"TYPE-CONFUSION probe, never auto-confirm: swap JSON global-id field type %s -> %s (re-encoded)",
+			g.Type, otherGlobal.Type)
+		if otherGlobal.Type == g.Type {
+			description = fmt.Sprintf(
+				"TYPE-CONFUSION probe, never auto-confirm: swap JSON global-id field type %s across global-ID dialect/service (re-encoded)",
+				g.Type)
 		}
 		return hit{
 			what: "string", replacement: jsonStringInner(replacement, false),
-			kind: KindGlobalIDTypeConfusion,
-			description: fmt.Sprintf(
-				"TYPE-CONFUSION probe, never auto-confirm: swap JSON global-id field type %s -> %s (re-encoded)",
-				g.Type, otherGlobal.Type),
-		}, true
+			kind:        KindGlobalIDTypeConfusion,
+			description: description,
+		}, true, true
 	}
 	if otherID == g.LocalID {
-		return hit{}, false
+		return hit{}, false, true
 	}
 	replacement, ok := g.WithLocal(otherID)
 	if !ok {
-		return hit{}, false
+		return hit{}, false, true
 	}
 	return hit{
 		what: "string", replacement: jsonStringInner(replacement, false),
 		kind:        KindGlobalID,
 		description: fmt.Sprintf("swap owner ID in JSON global-id field (type %s, re-encoded)", g.Type),
-	}, true
+	}, true, true
 }
 
 // findOccurrences returns the non-overlapping,
@@ -717,9 +813,188 @@ func pathHits(path, ownerID string) []hit {
 	return hits
 }
 
+// credentialFieldName reports whether a query/form/JSON
+// field name names credential material rather than an
+// object reference (2026-12-25 lane N). Swapping the
+// owner ID inside a password/token/api-key field tests
+// authentication plumbing, can lock accounts, and can
+// manufacture proof — the same reason credential headers
+// are never swapped. Whole-word matching on separator and
+// camel humps: "access_token", "user[password]",
+// "apiKey" and "csrf-token" count; "author_id" and
+// "monkey_id" do not. A bare "key" is an object key and
+// stays swappable; "api_key"/"access_key"/"private_key"
+// do not.
+// fieldWords splits a field/segment name into lower-cased
+// words on non-alphanumeric separators and camel humps.
+func fieldWords(name string) []string {
+	var words []string
+	var cur []rune
+	prevLower := false
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			prevLower = false
+			continue
+		}
+		if prevLower && r >= 'A' && r <= 'Z' {
+			flush()
+		}
+		cur = append(cur, r)
+		prevLower = r >= 'a' && r <= 'z'
+	}
+	flush()
+	return words
+}
+
+func credentialFieldName(name string) bool {
+	words := fieldWords(name)
+	joined := strings.Join(words, "")
+	switch joined {
+	case "password", "passwd", "pwd", "passphrase",
+		"secret", "clientsecret", "apisecret", "apikey",
+		"accesskey", "privatekey", "secretkey",
+		"accesstoken", "refreshtoken", "idtoken",
+		"authtoken", "sessiontoken", "csrftoken",
+		"xsrftoken", "token", "auth", "authorization",
+		"cookie", "session", "sessionid", "jsessionid",
+		"phpsessid", "otp", "totp", "pin", "cvv", "cvc",
+		"ssn", "credential", "credentials", "bearer",
+		"jwt", "csrf", "xsrf", "hmac", "signature", "sig":
+		return true
+	}
+	for _, w := range words {
+		switch w {
+		case "password", "passwords", "passwd", "pwd",
+			"passphrase", "secret", "secrets",
+			"credential", "credentials", "token", "tokens",
+			"auth", "authorization", "cookie", "cookies",
+			"session", "sessions", "otp", "totp", "cvv", "cvc",
+			"ssn", "csrf", "xsrf", "jwt", "bearer",
+			"hmac":
+			return true
+		}
+	}
+	// "<qualifier>_key": api/access/private/secret/
+	// encryption/master/signing key is credential
+	// material; a bare or object "key" is not.
+	for i, w := range words {
+		if w == "key" && i > 0 {
+			switch words[i-1] {
+			case "api", "access", "private", "secret",
+				"encryption", "master", "signing":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// credentialJSONSpans returns the spans of JSON scalar
+// values sitting under a credential-named key at any
+// depth ({"nested":{"access_token":"42"}},
+// {"passwords":["42"]}, {"credentials":{"value":"42"}}),
+// so neither the plain nor the global-ID swap touches
+// them. Keys are JSON-decoded, so an escaped spelling
+// ("pass\u0077ord") counts too.
+func credentialJSONSpans(body string) []hit {
+	type frame struct {
+		obj          bool
+		cred         bool // this container sits under a credential key
+		pendingCred  bool // next value in this object is credential
+		expectingKey bool
+	}
+	var spans []hit
+	var stack []frame
+	valueCred := func() bool {
+		if len(stack) == 0 {
+			return false
+		}
+		top := stack[len(stack)-1]
+		if top.obj {
+			return top.pendingCred
+		}
+		return top.cred
+	}
+	afterValue := func() {
+		if len(stack) > 0 && stack[len(stack)-1].obj {
+			stack[len(stack)-1].expectingKey = true
+			stack[len(stack)-1].pendingCred = stack[len(stack)-1].cred
+		}
+	}
+	for i := 0; i < len(body); {
+		switch c := body[i]; {
+		case c == '{' || c == '[':
+			stack = append(stack, frame{
+				obj: c == '{', cred: valueCred(),
+				pendingCred: valueCred(), expectingKey: c == '{',
+			})
+			i++
+		case c == '}' || c == ']':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			afterValue()
+			i++
+		case c == '"':
+			end := scanJSONString(body, i)
+			if end < 0 {
+				return spans
+			}
+			if len(stack) > 0 && stack[len(stack)-1].obj &&
+				stack[len(stack)-1].expectingKey && isJSONKey(body, end) {
+				var key string
+				if json.Unmarshal([]byte(body[i:end]), &key) != nil {
+					key = body[i+1 : end-1]
+				}
+				top := &stack[len(stack)-1]
+				top.pendingCred = top.cred || credentialFieldName(key)
+				top.expectingKey = false
+			} else {
+				if valueCred() {
+					spans = append(spans, hit{start: i + 1, end: end - 1})
+				}
+				afterValue()
+			}
+			i = end
+		case c == '-' || ('0' <= c && c <= '9'):
+			end := scanJSONNumber(body, i)
+			if end > i {
+				if valueCred() {
+					spans = append(spans, hit{start: i, end: end})
+				}
+				afterValue()
+				i = end
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return spans
+}
+
+func inSpans(start, end int, spans []hit) bool {
+	for _, s := range spans {
+		if start >= s.start && end <= s.end {
+			return true
+		}
+	}
+	return false
+}
+
 // pairHits finds owner ID occurrences in the values of
 // '&'-separated key=value pairs (a URL query or a form
-// body), with offsets into pairs. Keys are never matched.
+// body), with offsets into pairs. Keys are never matched,
+// and neither are credential-named fields (lane N).
 // When requireFormShape is set, a pair without '=' or
 // with an empty key disqualifies the whole string, so
 // plain text is not mistaken for form data. Query strings
@@ -731,7 +1006,10 @@ func pairHits(pairs, ownerID string, requireFormShape bool) []hit {
 	}
 	var hits []hit
 	for offset := 0; offset <= len(pairs); {
-		end := strings.IndexByte(pairs[offset:], '&')
+		// ';' separates pairs on some stacks too: without
+		// it "?a=1;access_token=42" judged the credential
+		// value as part of a's value and swapped it.
+		end := strings.IndexAny(pairs[offset:], "&;")
 		var pair string
 		var pairEnd int
 		if end < 0 {
@@ -748,8 +1026,23 @@ func pairHits(pairs, ownerID string, requireFormShape bool) []hit {
 			}
 		} else {
 			name := pair[:eq]
-			if decoded, err := url.QueryUnescape(name); err == nil {
+			// Decode repeatedly for the credential
+			// judgement: a double-encoded name
+			// (%2570assword) is still read as the
+			// credential field by a decoding stack.
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(name)
+				if err != nil || decoded == name {
+					break
+				}
 				name = decoded
+			}
+			if credentialFieldName(name) {
+				if end < 0 {
+					break
+				}
+				offset = pairEnd + 1
+				continue
 			}
 			for _, h := range findOccurrences(pair[eq+1:], escapedNeedles(ownerID)) {
 				h.start += offset + eq + 1
@@ -800,6 +1093,7 @@ func jsonHits(body, ownerID, otherID string) []hit {
 		}
 	}
 	replacement := jsonStringInner(otherID, false)
+	credSpans := credentialJSONSpans(body)
 	var hits []hit
 	for i := 0; i < len(body); {
 		switch c := body[i]; {
@@ -813,6 +1107,9 @@ func jsonHits(body, ownerID, otherID string) []hit {
 				for _, h := range findOccurrences(inner, needles) {
 					h.start += i + 1
 					h.end += i + 1
+					if inSpans(h.start, h.end, credSpans) {
+						continue // credential field: never swap
+					}
 					h.what = "string"
 					h.replacement = replacement
 					hits = append(hits, h)
@@ -821,7 +1118,8 @@ func jsonHits(body, ownerID, otherID string) []hit {
 			i = end
 		case c == '-' || ('0' <= c && c <= '9'):
 			end := scanJSONNumber(body, i)
-			if end > i && numericEqual(body[i:end], ownerID) && validJSONNumber(otherID) {
+			if end > i && numericEqual(body[i:end], ownerID) && validJSONNumber(otherID) &&
+				!inSpans(i, end, credSpans) {
 				hits = append(hits, hit{
 					start: i, end: end, what: "number",
 					replacement: otherID,

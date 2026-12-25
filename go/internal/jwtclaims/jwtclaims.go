@@ -401,14 +401,35 @@ func InventoryForIdentity(identity models.Identity) *models.JwtClaimInventory {
 	sort.Strings(authz)
 	sort.Strings(ids)
 	algorithm := algorithmFromHeader(header)
+	// Every exp spelling counts (2026-12-25): case and
+	// homoglyph variants ("EXP", "еxp") are read as
+	// expiry by some verifiers, so
+	// HasExpiry is true only when an exp spelling exists
+	// and every spelling is a positive NumericDate. A
+	// dead or unparseable spelling keeps the identity on
+	// the NoExpiry list rather than hiding it.
 	hasExpiry := false
-	if exp, ok := payload["exp"]; ok {
+	seenExpiry := false
+	for key, exp := range payload {
+		if !strings.EqualFold(foldLookalikes(key), "exp") {
+			continue
+		}
+		seenExpiry = true
+		positive := false
+		// NumericDate only, as pinned: a quoted exp is
+		// not an expiry, and an overflowing number
+		// (1e999 -> +Inf) still names one.
 		if n, ok := exp.(json.Number); ok {
 			if f, _ := n.Float64(); f > 0 {
-				hasExpiry = true
+				positive = true
 			}
 		}
+		if !positive {
+			seenExpiry = false
+			break
+		}
 	}
+	hasExpiry = seenExpiry
 	return &models.JwtClaimInventory{
 		IdentityLabel: normalizeLabel(identity.Label),
 		Claims:        entries,
@@ -674,7 +695,10 @@ func tokenShapedName(name string) bool {
 func algorithmFromHeader(header map[string]any) string {
 	keys := make([]string, 0, len(header))
 	for key := range header {
-		if strings.EqualFold(key, "alg") {
+		// Homoglyph/fullwidth spellings ("аlg") fold to
+		// the plain name (2026-12-25): a "none" hiding
+		// behind a Cyrillic а is still recorded worst-first.
+		if strings.EqualFold(foldLookalikes(key), "alg") {
 			keys = append(keys, key)
 		}
 	}

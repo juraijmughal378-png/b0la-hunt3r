@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -73,6 +74,129 @@ type LoginFlow struct {
 	CookieNames []string
 }
 
+// String renders a flow without credential material
+// (2026-12-25): the login URL prints as scheme://host/path
+// only — query, fragment and userinfo never ride into a
+// log line via %v.
+func (f LoginFlow) String() string {
+	return "LoginFlow{Label:" + sanitizeForError(f.Label) +
+		", LoginURL:" + displayLoginURL(f.LoginURL) +
+		", TokenJSONPath:" + sanitizeForError(f.TokenJSONPath) +
+		", HeaderName:" + sanitizeForError(f.HeaderName) + "}"
+}
+
+// GoString keeps %#v formatting redacted too.
+func (f LoginFlow) GoString() string { return f.String() }
+
+// LogValue is the structured-logging form: redacted URL.
+func (f LoginFlow) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("label", sanitizeForError(f.Label)),
+		slog.String("login_url", displayLoginURL(f.LoginURL)),
+		slog.String("token_json_path", sanitizeForError(f.TokenJSONPath)),
+		slog.String("header_name", sanitizeForError(f.HeaderName)),
+	)
+}
+
+// MarshalJSON exports a flow with the login URL reduced
+// to its display form (2026-12-25): the exported fields
+// otherwise serialise the raw URL — query credential,
+// userinfo and all — into any JSON export or log payload
+// carrying a LoginFlow, the exact leak String/LogValue
+// already close. Field names keep the default spelling.
+func (f LoginFlow) MarshalJSON() ([]byte, error) {
+	cookies := make([]string, 0, len(f.CookieNames))
+	for _, name := range f.CookieNames {
+		cookies = append(cookies, sanitizeForError(name))
+	}
+	return json.Marshal(struct {
+		Label         string
+		LoginURL      string
+		TokenJSONPath string
+		HeaderName    string
+		BearerPrefix  bool
+		CookieNames   []string
+	}{
+		Label:         sanitizeForError(f.Label),
+		LoginURL:      displayLoginURL(f.LoginURL),
+		TokenJSONPath: sanitizeForError(f.TokenJSONPath),
+		HeaderName:    sanitizeForError(f.HeaderName),
+		BearerPrefix:  f.BearerPrefix,
+		CookieNames:   cookies,
+	})
+}
+
+// MarshalText renders a flow redacted as a scalar, so
+// YAML/TOML-style exports and map keys are safe too.
+func (f LoginFlow) MarshalText() ([]byte, error) {
+	return []byte(f.String()), nil
+}
+
+// displayLoginURL renders scheme://host/path, dropping
+// userinfo, query and fragment. Token-shaped host labels
+// and path segments redact too (2026-12-25): a signed
+// login URL carries its credential in the path
+// (/login/<token>), and the display form must not print
+// it into a log line. Ordinary route words stay readable.
+func displayLoginURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "{redacted}"
+	}
+	host := u.Host
+	if !strings.Contains(host, ":") || u.Port() != "" {
+		hostname := u.Hostname()
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if models.IsTokenPathSegment(label) || len(label) > 63 {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+		if port := u.Port(); port != "" {
+			host += ":" + port
+		}
+	}
+	segments := strings.Split(u.EscapedPath(), "/")
+	for i, segment := range segments {
+		if segment == "" {
+			continue
+		}
+		if name, _, ok := strings.Cut(segment, "="); ok &&
+			credentialQueryParam(name) {
+			segments[i] = name + "={redacted}"
+			continue
+		}
+		if models.IsTokenPathSegment(segment) || len(segment) > 64 ||
+			secretShapedSegment(segment) {
+			segments[i] = "{redacted}"
+		}
+	}
+	return u.Scheme + "://" + host + strings.Join(segments, "/")
+}
+
+// secretShapedSegment reports whether a login-URL path
+// segment looks like a planted credential rather than a
+// route word: long, and mixing letters with digits (or
+// dotted JWT shape). Display-only, so a long tenant slug
+// redacting is a cosmetic cost, never a functional one.
+func secretShapedSegment(segment string) bool {
+	if len(segment) < 16 {
+		return false
+	}
+	var letter, digit bool
+	for i := 0; i < len(segment); i++ {
+		c := segment[i]
+		switch {
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+			letter = true
+		case c >= '0' && c <= '9':
+			digit = true
+		}
+	}
+	return letter && digit
+}
+
 // Credentials are the login credentials for one identity. Both labs
 // use email + password.
 type Credentials struct {
@@ -89,6 +213,32 @@ func (c Credentials) String() string {
 
 // GoString keeps %#v formatting redacted too.
 func (c Credentials) GoString() string { return c.String() }
+
+// MarshalJSON exports credentials password-redacted
+// (2026-12-25): the exported fields otherwise serialise
+// the live password into any JSON export or log payload
+// that happens to carry a Credentials value.
+func (c Credentials) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}{Email: sanitizeForError(c.Email), Password: "<redacted>"})
+}
+
+// MarshalText renders credentials redacted as a scalar,
+// so YAML/TOML-style exports and map keys are safe too
+// (yaml.v3 honours TextMarshaler).
+func (c Credentials) MarshalText() ([]byte, error) {
+	return []byte(c.String()), nil
+}
+
+// LogValue is the structured-logging form: redacted.
+func (c Credentials) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("email", sanitizeForError(c.Email)),
+		slog.String("password", "<redacted>"),
+	)
+}
 
 // LoginError is returned when a login fails. It carries the label, the
 // HTTP status when one was received (0 when the failure happened
@@ -139,6 +289,38 @@ func validLabel(label string) bool {
 		}
 	}
 	return true
+}
+
+// labelFoldKey is the identity-label comparison key
+// (2026-12-25): case, fullwidth and Cyrillic/Greek
+// homoglyph spellings of one label ("alice", "ALICE",
+// "аlice" with a Cyrillic а) are one identity in every
+// report, so they must not register as two sessions —
+// the identities loader already folds labels this way,
+// and the session manager must not be the weaker door.
+func labelFoldKey(label string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			r -= 0xfee0
+		}
+		if folded, ok := labelHomoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, strings.ToLower(label))
+}
+
+var labelHomoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'А': 'a', 'В': 'b', 'Е': 'e', 'К': 'k', 'М': 'm', 'Н': 'h',
+	'О': 'o', 'Р': 'p', 'С': 'c', 'Т': 't', 'Х': 'x', 'І': 'i',
+	'Ј': 'j', 'Ѕ': 's',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h', 'Ι': 'i', 'Κ': 'k',
+	'Μ': 'm', 'Ν': 'n', 'Ο': 'o', 'Ρ': 'p', 'Τ': 't', 'Χ': 'x',
+	'Ζ': 'z', 'ſ': 's', 'ı': 'i',
 }
 
 // validateCredentials checks credential shape before any
@@ -192,6 +374,25 @@ func (f LoginFlow) Validate() error {
 	if u.User != nil || u.Fragment != "" || u.RawFragment != "" {
 		return &LoginError{Label: f.Label, Reason: "login flow login URL carries userinfo or a fragment"}
 	}
+	// A credential in the login URL query (?token=...,
+	// ?api_key=...) prints wherever the URL is recorded
+	// and rides to proxies/logs; credentials belong in
+	// the POST body this flow already sends (2026-12-25).
+	// The raw query is scanned pair by pair on both "&"
+	// and ";" separators: url.Values drops ";" pairs as
+	// malformed, but plenty of servers split on them, so
+	// "?next=/home;pwd=..." must not slip the check.
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		key, _, _ := strings.Cut(pair, "=")
+		if decoded, derr := url.QueryUnescape(key); derr == nil {
+			key = decoded
+		}
+		if credentialQueryParam(key) {
+			return &LoginError{Label: f.Label, Reason: "login flow login URL carries a credential query parameter"}
+		}
+	}
 	if strings.TrimSpace(f.TokenJSONPath) == "" {
 		return &LoginError{Label: f.Label, Reason: "login flow has an empty token JSON path"}
 	}
@@ -244,6 +445,46 @@ func (f LoginFlow) Validate() error {
 		seenCookies[name] = true
 	}
 	return nil
+}
+
+// credentialQueryParam reports whether a query parameter
+// name names credential material (token/secret/password/
+// api-key/auth/session/signature/code families, separator
+// and camelCase spellings folded).
+func credentialQueryParam(key string) bool {
+	var b strings.Builder
+	for _, r := range strings.ToLower(key) {
+		if r >= 0xff01 && r <= 0xff5e {
+			r -= 0xfee0 // fullwidth spelling of the same name
+		}
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	name := b.String()
+	for _, word := range []string{
+		"token", "secret", "password", "passwd", "apikey",
+		"session", "signature", "credential", "authcode",
+		"accesskey", "privatekey",
+		// Bare and compound spellings the first list
+		// missed (2026-12-25): ?pwd=, ?passcode=,
+		// ?bearer=, ?authorization=, ?refresh=,
+		// ?client_assertion= all carry the credential
+		// itself, not a hint about one.
+		"pwd", "passcode", "passphrase", "bearer",
+		"authorization", "cookie", "assertion", "refresh",
+	} {
+		if strings.Contains(name, word) {
+			return true
+		}
+	}
+	// otp as a word part (otp, otp_code, userotp), never
+	// glued inside an ordinary word (footpath).
+	if strings.HasPrefix(name, "otp") || strings.HasSuffix(name, "otp") {
+		return true
+	}
+	return name == "auth" || name == "code" || name == "key" ||
+		name == "sig" || name == "jwt"
 }
 
 // isToken reports whether s is an RFC 9110 token (valid
@@ -359,6 +600,14 @@ func Login(client *http.Client, flow LoginFlow, creds Credentials, s *scope.Scop
 // string found there. The token value itself is never included in an
 // error.
 func extractToken(body []byte, path string) (string, error) {
+	// Duplicate JSON keys are a parser differential:
+	// first-wins and last-wins readers disagree on which
+	// token was issued, so the response is refused
+	// rather than planting one reader's token
+	// (2026-12-25).
+	if !noDuplicateJSONKeys(body) {
+		return "", fmt.Errorf("login response has duplicate JSON keys")
+	}
 	var doc any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return "", fmt.Errorf("login response is not valid JSON")
@@ -416,31 +665,123 @@ func deadJWTReason(token string) string {
 	if len(parts) != 3 {
 		return ""
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	// Standard-alphabet spellings (+/) decode to the same
+	// payload as base64url; an expired token must not
+	// slip the check by alphabet (2026-12-25).
+	segment := strings.NewReplacer("+", "-", "/", "_").Replace(
+		strings.TrimRight(parts[1], "="))
+	payload, err := base64.RawURLEncoding.DecodeString(segment)
 	if err != nil {
-		payload, err = base64.URLEncoding.DecodeString(parts[1])
-		if err != nil {
-			return ""
-		}
+		return ""
 	}
-	var claims map[string]any
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	// Every top-level exp/nbf spelling counts, worst
+	// first: duplicate keys and case variants ("EXP")
+	// are read differently by different verifiers, so a
+	// dead reading anywhere makes the token dead here.
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return ""
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return ""
 	}
 	now := float64(time.Now().Unix())
-	if exp, ok := claimTime(claims["exp"]); ok && exp <= now {
-		return "is already expired"
-	}
-	if nbf, ok := claimTime(claims["nbf"]); ok && nbf > now {
-		return "is not yet valid"
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, _ := keyTok.(string)
+		var value any
+		if err := dec.Decode(&value); err != nil {
+			return ""
+		}
+		switch strings.ToLower(key) {
+		case "exp":
+			if exp, ok := claimTime(value); ok && exp <= now {
+				return "is already expired"
+			}
+		case "nbf":
+			if nbf, ok := claimTime(value); ok && nbf > now {
+				return "is not yet valid"
+			}
+		}
 	}
 	return ""
+}
+
+// noDuplicateJSONKeys walks one JSON value and reports
+// whether every object in it has distinct keys. A
+// malformed value reports false; the caller's decode
+// then fails on its own terms — except the duplicate
+// check runs first, so malformed JSON is reported as
+// duplicate keys. To keep the errors honest, a syntax
+// error during the walk reports true (not a duplicate
+// finding) and lets Unmarshal name the real problem.
+func noDuplicateJSONKeys(raw []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	dup, syntaxErr := walkJSONKeys(dec)
+	return syntaxErr || !dup
+}
+
+func walkJSONKeys(dec *json.Decoder) (dup, syntaxErr bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, true
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false, false
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, true
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return false, true
+			}
+			if seen[key] {
+				dup = true
+			}
+			seen[key] = true
+			d, se := walkJSONKeys(dec)
+			dup = dup || d
+			if se {
+				return dup, true
+			}
+		}
+	case '[':
+		for dec.More() {
+			d, se := walkJSONKeys(dec)
+			dup = dup || d
+			if se {
+				return dup, true
+			}
+		}
+	default:
+		return false, true
+	}
+	if _, err := dec.Token(); err != nil {
+		return dup, true
+	}
+	return dup, false
 }
 
 // claimTime reads a NumericDate claim spelled as a JSON
 // number or a quoted number (some issuers quote them).
 func claimTime(v any) (float64, bool) {
 	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
 	case float64:
 		return n, true
 	case string:
@@ -524,6 +865,53 @@ func NewSessionManager(client *http.Client, s *scope.Scope) *SessionManager {
 	}
 }
 
+// String renders the manager count-only (2026-12-25):
+// default struct formatting would print the credential
+// map and every live identity's token.
+func (m *SessionManager) String() string {
+	if m == nil {
+		return "SessionManager{nil}"
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return fmt.Sprintf("SessionManager{Labels:%d, Live:%d}",
+		len(m.flows), len(m.current))
+}
+
+// GoString keeps %#v formatting count-only too.
+func (m *SessionManager) GoString() string { return m.String() }
+
+// MarshalJSON exports the manager count-only.
+func (m *SessionManager) MarshalJSON() ([]byte, error) {
+	if m == nil {
+		return []byte("null"), nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return json.Marshal(struct {
+		Labels int `json:"labels"`
+		Live   int `json:"live"`
+	}{Labels: len(m.flows), Live: len(m.current)})
+}
+
+// MarshalText renders the manager count-only as a scalar.
+func (m *SessionManager) MarshalText() ([]byte, error) {
+	return []byte(m.String()), nil
+}
+
+// LogValue is the structured-logging form: count-only.
+func (m *SessionManager) LogValue() slog.Value {
+	if m == nil {
+		return slog.StringValue("SessionManager{nil}")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slog.GroupValue(
+		slog.Int("labels", len(m.flows)),
+		slog.Int("live", len(m.current)),
+	)
+}
+
 // Add registers a login flow with its credentials. A duplicate label
 // or an invalid flow is an error; nothing is stored then.
 func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
@@ -542,6 +930,11 @@ func (m *SessionManager) Add(flow LoginFlow, creds Credentials) error {
 	m.ensureMapsLocked()
 	if _, exists := m.flows[flow.Label]; exists {
 		return &LoginError{Label: flow.Label, Reason: "duplicate session label"}
+	}
+	for other := range m.flows {
+		if labelFoldKey(other) == labelFoldKey(flow.Label) {
+			return &LoginError{Label: flow.Label, Reason: "session label is a lookalike of label " + other + "; refusing label confusion"}
+		}
 	}
 	// Same account under two labels on one host is one
 	// principal: rotating per-login tokens would evade the
@@ -897,10 +1290,10 @@ func ParseLoginFlows(data any) ([]LoginFlow, error) {
 		if err != nil {
 			return nil, err
 		}
-		if seen[flow.Label] {
+		if seen[labelFoldKey(flow.Label)] {
 			return nil, &LoginError{Label: flow.Label, Reason: fmt.Sprintf("duplicate login flow label '%s' in %s", flow.Label, where)}
 		}
-		seen[flow.Label] = true
+		seen[labelFoldKey(flow.Label)] = true
 		flows = append(flows, flow)
 	}
 	return flows, nil
@@ -1030,6 +1423,11 @@ func ParseCredentials(data any) (map[string]Credentials, error) {
 			Credentials{Email: email, Password: password}); err != nil {
 			return nil, err
 		}
+		for other := range creds {
+			if labelFoldKey(other) == labelFoldKey(label) {
+				return nil, &LoginError{Label: label, Reason: "credentials label is a lookalike of another label; refusing label confusion"}
+			}
+		}
 		creds[label] = Credentials{Email: email, Password: password}
 	}
 	return creds, nil
@@ -1081,7 +1479,12 @@ func credentialValue(v string) string {
 	if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
 		v = strings.TrimSpace(v[7:])
 	}
-	return v
+	// Quoting and base64 padding spellings of one token
+	// are one credential (2026-12-25): "abc==" in a
+	// header and abc in a cookie must not masquerade as
+	// two principals.
+	v = strings.Trim(v, "\"'")
+	return strings.TrimRight(v, "=")
 }
 
 func sharesCredential(a, b models.Identity) bool {

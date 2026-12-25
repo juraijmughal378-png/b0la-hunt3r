@@ -307,8 +307,11 @@ func containsFoldASCII(s, needle string) bool {
 // the scan the gate exists to skip; results are the
 // same either way.
 func mayContainOverrideCarrier(s string) bool {
-	return containsFoldASCII(s, "_method") ||
-		containsFoldASCII(s, "_override") ||
+	// "method" alone (lane N): ?method=DELETE and a JSON
+	// "method" member are override carriers some stacks
+	// honour (planlint already treats method= as a
+	// tunnel), and neither contains "_method".
+	return containsFoldASCII(s, "method") ||
 		strings.Contains(s, "%") ||
 		strings.Contains(s, `\u`)
 }
@@ -328,8 +331,7 @@ func pairOverrideValues(pairs string) []string {
 		if decoded, err := url.QueryUnescape(key); err == nil {
 			key = decoded
 		}
-		if !strings.EqualFold(key, "_method") &&
-			!strings.EqualFold(key, "method_override") {
+		if !isOverrideKey(key) {
 			continue
 		}
 		if decoded, err := url.QueryUnescape(raw); err == nil {
@@ -541,11 +543,23 @@ func scanJSONValueEnd(body string, start int) int {
 	}
 }
 
-// isOverrideKey reports whether a JSON member name is a
-// method-override carrier spelling.
+// isOverrideKey reports whether a JSON member or
+// query/form pair name is a method-override carrier
+// spelling. Lane N adds the spellings planlint already
+// treats as tunnels — a bare "method", bracketed
+// "_method[]" (PHP/Rails array params) and the override
+// header names riding as parameters — each of which
+// previously classified a GET tunnelling DELETE as safe.
 func isOverrideKey(key string) bool {
-	return strings.EqualFold(key, "_method") ||
-		strings.EqualFold(key, "method_override")
+	key = strings.TrimSpace(key)
+	key = strings.TrimSuffix(key, "[]")
+	switch strings.ToLower(key) {
+	case "_method", "method_override", "method",
+		"x-http-method-override", "x-method-override",
+		"x-http-method", "x-original-http-method":
+		return true
+	}
+	return false
 }
 
 // skipJSONRest consumes the remainder of a JSON container
@@ -573,13 +587,200 @@ func skipJSONRest(dec *json.Decoder, opening json.Delim) error {
 	return nil
 }
 
+// destructiveActionWords name state-changing custom
+// actions as a whole word in a path segment or an
+// action-carrier value (mirrors planlint, lane N adds
+// erase/deactivate/disable/cancel/refund/void/suspend).
+// Whole-word only: "deleted-items" stays clean.
+var destructiveActionWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true,
+	"wipe": true, "purge": true, "transfer": true,
+	"grant": true, "revoke": true, "reset": true,
+	"share": true, "archive": true, "publish": true,
+	"duplicate": true, "clone": true, "star": true,
+	"pin": true, "approve": true, "reject": true,
+	"restore": true, "undelete": true, "erase": true,
+	"deactivate": true, "disable": true, "cancel": true,
+	"refund": true, "void": true, "suspend": true,
+}
+
+func hasDestructiveWord(s string) bool {
+	for _, w := range fieldWords(s) {
+		if destructiveActionWords[w] {
+			return true
+		}
+	}
+	return false
+}
+
+// actionCarrierName reports whether a parameter/member
+// name carries a custom action (action=delete and kin,
+// bracketed or underscore-prefixed spellings included).
+func actionCarrierName(name string) bool {
+	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
+	name = strings.TrimLeft(strings.ToLower(name), "_-")
+	switch name {
+	case "action", "operation", "op", "cmd", "command",
+		"verb", "intent", "do", "task":
+		return true
+	}
+	return false
+}
+
+func pairActionDestructive(pairs string) bool {
+	for _, pair := range strings.FieldsFunc(pairs,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, _ := strings.Cut(pair, "=")
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
+		if actionCarrierName(name) && hasDestructiveWord(value) {
+			return true
+		}
+	}
+	return false
+}
+
+func idLikeSeg(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	digits := true
+	for _, r := range seg {
+		if r < '0' || r > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return true
+	}
+	if len(seg) < 16 {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+// urlDestructiveAction reports whether a URL (or a
+// shape path) names a destructive custom action: an
+// action carrier in the query, a matrix carrier, or a
+// destructive segment in the action zone after the
+// first object id (or the last segment when there is
+// no id). A GET to /notes/42/delete deletes on plenty
+// of stacks; labelling it safe/read was the lane N hole.
+func urlDestructiveAction(raw string) bool {
+	parts := splitURL(raw)
+	if pairActionDestructive(parts.query) {
+		return true
+	}
+	var segs []string
+	for _, seg := range strings.Split(parts.path, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		segs = append(segs, seg)
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		if _, matrix, hasMatrix := strings.Cut(seg, ";"); hasMatrix &&
+			pairActionDestructive(matrix) {
+			return true
+		}
+	}
+	candidates := segs[len(segs)-1:]
+	for i, seg := range segs {
+		name, _, _ := strings.Cut(seg, ";")
+		if decoded, err := url.PathUnescape(name); err == nil {
+			name = decoded
+		}
+		if idLikeSeg(name) {
+			if i+1 < len(segs) {
+				candidates = segs[i+1:]
+			} else {
+				candidates = nil
+			}
+			break
+		}
+	}
+	if len(segs) >= 2 {
+		if words := fieldWords(segs[len(segs)-1]); len(words) == 1 {
+			switch words[0] {
+			case "confirm", "confirmation", "execute",
+				"perform", "proceed", "apply":
+				candidates = append([]string{segs[len(segs)-2]}, candidates...)
+			}
+		}
+	}
+	for _, seg := range candidates {
+		name, _, _ := strings.Cut(seg, ";")
+		for i := 0; i < 3; i++ {
+			decoded, err := url.PathUnescape(name)
+			if err != nil || decoded == name {
+				break
+			}
+			name = decoded
+		}
+		for _, ext := range []string{".json", ".xml", ".html"} {
+			if strings.HasSuffix(strings.ToLower(name), ext) {
+				name = name[:len(name)-len(ext)]
+				break
+			}
+		}
+		if hasDestructiveWord(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyActionDestructive reports whether a body carries
+// an action carrier naming a destructive action
+// (form action=delete, JSON {"action":"delete"}).
+func bodyActionDestructive(e PlanEntry) bool {
+	body := strings.TrimSpace(strings.TrimPrefix(e.Body, "\ufeff"))
+	if body == "" {
+		return false
+	}
+	if strings.HasPrefix(body, "{") {
+		found := false
+		scanTopLevelJSONMembers(body, func(key, rawValue string) bool {
+			if actionCarrierName(key) && hasDestructiveWord(rawValue) {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	return pairActionDestructive(body)
+}
+
 // safetyForEntry classifies an entry by every verb that
 // could act on replay: the carrier Method, the
 // TargetMethod, and any embedded override payload. The
 // entry is safe/read only when all of them are safe
 // verbs; a write carrier tunnelling a safe target, or a
 // safe carrier carrying _method=DELETE, is destructive,
-// gated and write-judged (wave 9C).
+// gated and write-judged (wave 9C). A destructive
+// custom-action URL or action carrier is destructive
+// too, whatever the verb (lane N).
 func safetyForEntry(e PlanEntry) (class string, requiresAllowWrites bool, judge string) {
 	return safetyForEmbedded(e, embeddedOverrideVerbs(e))
 }
@@ -596,6 +797,9 @@ func safetyForEmbedded(e PlanEntry, embedded []string) (class string, requiresAl
 		if !isSafeVerb(verb) {
 			return SafetyDestructive, true, JudgeWrite
 		}
+	}
+	if urlDestructiveAction(e.URL) || bodyActionDestructive(e) {
+		return SafetyDestructive, true, JudgeWrite
 	}
 	return SafetySafe, false, JudgeRead
 }
@@ -1044,9 +1248,9 @@ func bodySwapHits(ex models.Exchange, ownerID, otherID string) []hit {
 	// Linear merge + sort.Slice (Lane F): the old
 	// overlapsAny-per-hit scan and insertion sort were
 	// both quadratic in hit count.
-	hits := appendNonOverlapping(
-		globalIDHits(ex.RequestBody, ownerID, otherID, false),
-		jsonHits(ex.RequestBody, ownerID, otherID))
+	globalHits, claimed := globalIDHits(ex.RequestBody, ownerID, otherID, false)
+	hits := appendNonOverlapping(globalHits,
+		dropOverlapping(jsonHits(ex.RequestBody, ownerID, otherID), claimed))
 	if len(hits) > 0 {
 		sort.Slice(hits, func(i, j int) bool {
 			return hits[i].start < hits[j].start

@@ -315,6 +315,25 @@ func objectTemplate(rawURL string) (template, resource string, ok bool) {
 		if isAuthSegment(seg) {
 			return "", "", false
 		}
+		// Lane N: an invite/share link carries its
+		// credential in the path (/invite/<token>,
+		// /share/<token>). Drafting read+PUT/PATCH/
+		// DELETE against it both leaks the token into
+		// the saved plan and plans writes on a bearer
+		// link, not an owned object. A numeric invite
+		// resource (/invites/42) and a trailing share
+		// action (/notes/42/share) stay draftable:
+		// only a long token after the prefix refuses.
+		if i+1 < len(segments) {
+			switch strings.Join(segmentWords(seg), "") {
+			case "invite", "invitation", "share",
+				"publiclink", "downloadlink":
+				next := segments[i+1]
+				if len(next) >= 20 && isIDSegment(next) {
+					return "", "", false
+				}
+			}
+		}
 		if isIDSegment(seg) {
 			lastID = i
 		}
@@ -443,6 +462,11 @@ var sensitiveQueryWords = map[string]bool{
 	"secretkey": true, "sessionid": true,
 	"sessiontoken": true, "jsessionid": true,
 	"phpsessid": true,
+	// Lane N (2026-12-25): refresh/hmac/hash/digest/
+	// nonce/mac values leaked verbatim into drafted
+	// plans (query, matrix and QUERY-body forms).
+	"refresh": true, "hmac": true, "hash": true,
+	"digest": true, "nonce": true, "mac": true,
 }
 
 func sensitiveParam(name string) bool {

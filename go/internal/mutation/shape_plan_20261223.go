@@ -239,6 +239,61 @@ func shapeSafetyForVerb(method string) ShapeSafety {
 	}
 }
 
+// shapePathTier classifies what a shape path itself
+// would do regardless of verb (2026-12-25 lane N): a
+// tunnelled verb in the query (_method=DELETE) or a
+// destructive custom-action segment/carrier
+// (/notes/42/delete, ?action=delete) makes even a GET
+// entry state-changing or destructive — previously a
+// QUERY entry over ?_method=DELETE planned read-only
+// and AutoSafe. Returns "" when the path is inert.
+func shapePathTier(path string) ShapeSafety {
+	parts := splitURL(path)
+	for _, verb := range pairOverrideValues(parts.query) {
+		if !isSafeVerb(strings.ToUpper(strings.TrimSpace(verb))) {
+			if strings.EqualFold(strings.TrimSpace(verb), "DELETE") {
+				return ShapeDestructive
+			}
+			return ShapeStateChanging
+		}
+	}
+	if urlDestructiveAction(path) {
+		// Delete-shaped actions confirm by absence;
+		// other state actions (share/approve/…) by
+		// owner-side state change.
+		for _, w := range fieldWords(path) {
+			switch w {
+			case "delete", "remove", "destroy", "wipe",
+				"purge", "erase":
+				return ShapeDestructive
+			}
+		}
+		return ShapeStateChanging
+	}
+	return ""
+}
+
+// shapeEffectiveTier is the worse of the verb tier and
+// the path tier.
+func shapeEffectiveTier(method, path string) ShapeSafety {
+	tier := shapeSafetyForVerb(method)
+	rank := func(s ShapeSafety) int {
+		switch s {
+		case ShapeReadOnly:
+			return 0
+		case ShapeStateChanging:
+			return 1
+		case ShapeDestructive:
+			return 2
+		}
+		return -1
+	}
+	if pt := shapePathTier(path); rank(pt) > rank(tier) {
+		return pt
+	}
+	return tier
+}
+
 func shapeOracleFor(safety ShapeSafety) OracleBinding {
 	switch safety {
 	case ShapeReadOnly:
@@ -450,7 +505,7 @@ func shapeVerbEntries(shape RequestShape, original string, opts ShapePlanOptions
 		if verb == original {
 			continue
 		}
-		safety := shapeSafetyForVerb(verb)
+		safety := shapeEffectiveTier(verb, shape.Path)
 		if safety == ShapeDestructive && opts.OmitDestructive {
 			continue
 		}
@@ -508,7 +563,7 @@ func shapeContentTypeEntries(shape RequestShape, original, essence string, opts 
 	if shape.BodyKind == BodyNone {
 		return nil
 	}
-	safety := shapeSafetyForVerb(original)
+	safety := shapeEffectiveTier(original, shape.Path)
 	if safety == ShapeDestructive && opts.OmitDestructive {
 		return nil
 	}
@@ -615,7 +670,7 @@ func ValidateShapePlanEntry(e ShapePlanEntry) error {
 	if !validBodyKind(e.BodyKind) {
 		return fmt.Errorf("shape plan entry body kind %q is unknown", e.BodyKind)
 	}
-	if want := shapeSafetyForVerb(e.Method); e.Safety != want {
+	if want := shapeEffectiveTier(e.Method, e.Path); e.Safety != want {
 		return fmt.Errorf("shape plan entry safety %q understates or overstates verb %s (want %q)",
 			e.Safety, e.Method, want)
 	}

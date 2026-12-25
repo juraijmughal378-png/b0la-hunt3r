@@ -189,8 +189,43 @@ func sanitizedQueryBody(body string) string {
 // parser might honour ("Bearer\tx", "bearer:x"), not
 // only the single-space spelling. A bare scheme name
 // ("basic", "basic-auth") is a filter value, not a
-// credential, and passes.
+// credential, and passes. Lane N: a JWT (three
+// base64url segments, header starting eyJ) or a known
+// secret-token prefix (sk-, ghp_, AKIA…, xoxb-…) in an
+// innocuous-named parameter (?state=eyJ…) is credential
+// material too and must not ride a drafted plan.
 func credentialShaped(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "eyJ") {
+		parts := strings.Split(trimmed, ".")
+		if len(parts) == 3 {
+			jwt := true
+			for _, part := range parts {
+				if len(part) < 4 {
+					jwt = false
+					break
+				}
+				for _, r := range part {
+					if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+						r >= '0' && r <= '9' || r == '-' || r == '_') {
+						jwt = false
+						break
+					}
+				}
+			}
+			if jwt {
+				return true
+			}
+		}
+	}
+	for _, prefix := range []string{
+		"sk-", "ghp_", "gho_", "github_pat_", "xoxb-",
+		"xoxp-", "AKIA", "-----BEGIN",
+	} {
+		if strings.HasPrefix(trimmed, prefix) && len(trimmed) > len(prefix)+8 {
+			return true
+		}
+	}
 	lower := strings.ToLower(s)
 	for _, scheme := range []string{"bearer", "basic"} {
 		for from := 0; ; {

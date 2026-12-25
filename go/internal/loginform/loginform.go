@@ -338,11 +338,47 @@ func resolve(page *url.URL, action string) *url.URL {
 	if action == "" {
 		return page
 	}
+	action = browserAuthoritySpelling(page, action)
 	ref, err := parsePageURL(action)
 	if err != nil {
 		return nil
 	}
 	return page.ResolveReference(ref)
+}
+
+// browserAuthoritySpelling rewrites the WHATWG authority
+// spellings Go's parser reads as a same-host path, so a
+// password form cannot hide its real destination behind
+// extra slashes or a bare scheme colon (2026-12-25):
+//
+//   - "///evil.example/x" and "////evil.example/x" (and
+//     the backslash spellings cleanURLRef already folded
+//     to slashes): a browser's special-authority state
+//     skips every slash and takes evil.example as host.
+//   - "https:////evil.example/x": same, after the scheme.
+//   - "https:evil.example/x" / "https:/evil.example/x"
+//     on an http page (scheme differs from the base): a
+//     browser takes evil.example as the authority. On an
+//     https page the same spelling is a same-host path
+//     and is left alone, as is "https:/x" there.
+func browserAuthoritySpelling(page *url.URL, action string) string {
+	if strings.HasPrefix(action, "///") {
+		return "//" + strings.TrimLeft(action, "/")
+	}
+	scheme := urlSchemeOf(action)
+	if scheme != "http" && scheme != "https" {
+		return action
+	}
+	rest := action[len(scheme)+1:]
+	if strings.HasPrefix(rest, "///") {
+		return scheme + "://" + strings.TrimLeft(rest, "/")
+	}
+	if !strings.EqualFold(page.Scheme, scheme) &&
+		!strings.HasPrefix(rest, "//") && rest != "" &&
+		!strings.HasPrefix(rest, "?") && !strings.HasPrefix(rest, "#") {
+		return scheme + "://" + strings.TrimLeft(rest, "/")
+	}
+	return action
 }
 
 // resolveAction resolves an action against the document

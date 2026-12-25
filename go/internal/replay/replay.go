@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -287,8 +288,13 @@ func methodTunnelVerb(rawURL, body string) string {
 	}
 	verbs = append(verbs, tunnelVerbsIn(body)...)
 	// JSON bodies carry the override as a field on
-	// frameworks that read it from parsed input.
-	for _, m := range jsonMethodOverrideRe.FindAllStringSubmatch(body, -1) {
+	// frameworks that read it from parsed input. Judge
+	// the \uXXXX-decoded spelling too: a JSON parser
+	// reads "\u005fmethod" as "_method" and
+	// "DEL\u0045TE" as DELETE, so the raw-text pattern
+	// alone let the tunnel through (lane J 2026-12-25).
+	for _, m := range jsonMethodOverrideRe.FindAllStringSubmatch(
+		decodeJSONUnicodeEscapes(body), -1) {
 		if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
 			verbs = append(verbs, v)
 		}
@@ -305,6 +311,138 @@ func methodTunnelVerb(rawURL, body string) string {
 }
 
 var jsonMethodOverrideRe = regexp.MustCompile(`(?i)["']_method["']\s*:\s*["']([^"']+)["']`)
+
+var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
+// decodeJSONUnicodeEscapes folds \uXXXX escapes to the
+// runes a JSON parser would produce, for tunnel scanning
+// only; the body sent is never rewritten.
+func decodeJSONUnicodeEscapes(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	return jsonUnicodeEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
+		var n int
+		for _, c := range m[2:] {
+			n *= 16
+			switch {
+			case c >= '0' && c <= '9':
+				n += int(c - '0')
+			case c >= 'a' && c <= 'f':
+				n += int(c-'a') + 10
+			default:
+				n += int(c-'A') + 10
+			}
+		}
+		if n == 0 {
+			return "\x00"
+		}
+		return string(rune(n))
+	})
+}
+
+// graphQLCarrierUnsafe reports whether a GraphQL
+// operation carrier outside the JSON body — URL query,
+// path matrix parameters, or a form-encoded body, the
+// GraphQL-over-HTTP GET shape — could make a safe verb
+// execute a mutation or an unknown persisted operation
+// (lane J 2026-12-25: the body gate alone sent
+// GET /graphql?query=mutation{...} with no write
+// opt-in). Every occurrence is judged; duplicate
+// carriers refuse, as servers disagree on first-vs-last
+// wins. A single query document is judged by the same
+// strict envelope gate as a POST snapshot body,
+// variables included.
+func graphQLCarrierUnsafe(rawURL, body string) bool {
+	var pairs []string
+	path := rawURL
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			pairs = append(pairs, seg[i+1:])
+		}
+	}
+	if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+		q := rawURL[i+1:]
+		if j := strings.IndexByte(q, '#'); j >= 0 {
+			q = q[:j]
+		}
+		pairs = append(pairs, q)
+	}
+	if trimmed := strings.TrimSpace(body); trimmed != "" &&
+		trimmed[0] != '{' && trimmed[0] != '[' {
+		pairs = append(pairs, body)
+	}
+	var docs, opNames, variables []string
+	for _, list := range pairs {
+		for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, hasValue := strings.Cut(pair, "=")
+			if !hasValue {
+				continue
+			}
+			if un, err := url.QueryUnescape(name); err == nil {
+				name = un
+			}
+			if un, err := url.QueryUnescape(value); err == nil {
+				value = un
+			}
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "query":
+				docs = append(docs, value)
+			case "mutation":
+				return true
+			case "operationname":
+				opNames = append(opNames, value)
+			case "variables":
+				variables = append(variables, value)
+			case "documentid", "document_id", "docid", "doc_id":
+				// A persisted-operation reference: what
+				// it executes is unknowable from here.
+				return true
+			case "extensions":
+				flat := strings.NewReplacer("_", "", "-", "").
+					Replace(strings.ToLower(value))
+				if strings.Contains(flat, "persistedquery") {
+					return true
+				}
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return false
+	}
+	if len(docs) > 1 || len(opNames) > 1 || len(variables) > 1 {
+		return true
+	}
+	envelope := map[string]json.RawMessage{}
+	doc, err := json.Marshal(docs[0])
+	if err != nil {
+		return true
+	}
+	envelope["query"] = doc
+	if len(opNames) == 1 {
+		name, err := json.Marshal(opNames[0])
+		if err != nil {
+			return true
+		}
+		envelope["operationName"] = name
+	}
+	if len(variables) == 1 {
+		if !json.Valid([]byte(variables[0])) {
+			return true
+		}
+		envelope["variables"] = json.RawMessage(variables[0])
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return true
+	}
+	return !readbody.IsGraphQLQueryBody(string(raw))
+}
 
 func tunnelVerbsIn(pairs string) []string {
 	var out []string
@@ -522,6 +660,14 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		(method == "QUERY" || readbody.IsGraphQLShaped(recorded.RequestBody)) &&
 		!readbody.IsSafeReadBody(method, recorded.RequestBody) {
 		return Result{}, fmt.Errorf("%w: %s read leg carries a mutation-shaped body (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
+	}
+	// The same mutation can ride outside the body:
+	// GraphQL-over-HTTP GET puts the document in the
+	// URL query (or matrix/form carriers), where the
+	// body gate never saw it (lane J 2026-12-25).
+	if !e.allowWrites && NonDestructive(method) &&
+		graphQLCarrierUnsafe(recorded.URL, recorded.RequestBody) {
+		return Result{}, fmt.Errorf("%w: %s read leg carries a mutation-shaped GraphQL carrier (opt in with AllowStateChanging)", ErrMethodNotAllowed, method)
 	}
 	// A method-override header smuggled in the identity
 	// material would turn a safe replay into a write
@@ -781,7 +927,7 @@ func authShaped(name string) bool {
 			"csrf", "xsrf", "pwd", "passphrase", "authenticate",
 			"authentication", "authorisation", "oauth", "oidc",
 			"openid", "saml", "assertion", "hmac", "sid", "sig",
-			"sess", "sessid", "pass", "digest", "totp", "mfa",
+			"sess", "sessid", "pass", "pin", "digest", "totp", "mfa",
 			"code", "passcode", "authcode",
 			// Proxy-asserted identity spellings (GCP IAP /
 			// Cloudflare Access authenticated-user, Azure
@@ -820,7 +966,7 @@ func sensitiveParam(name string) bool {
 			"session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp",
 			"apikey", "key", "private", "sid", "pwd",
-			"csrf", "xsrf", "code", "passphrase", "authentication",
+			"csrf", "xsrf", "code", "passphrase", "pin", "authentication",
 			"authorisation", "oauth", "oidc", "openid", "saml",
 			"assertion", "hmac", "pass", "digest", "totp", "mfa",
 			"passcode", "authcode", "refresh", "access",
@@ -2049,14 +2195,14 @@ var (
 	// in another spelling (echo review 2026-12-23): a
 	// value class stopping at ',' or ';' left the tail
 	// of a secret containing one standing in the trace.
-	headerCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
+	headerCredPairRe = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|oauth|session|cookie|signature|hmac|api[_-]?key|sid|jwt|otp|code|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access|pass|pin)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
 	// Colon-shaped credential text ("password: …",
 	// "token: …") in an ordinary header value or body,
 	// with no '=' pair to key on (wave 9A). The
 	// credential word must be a whole name segment, so
 	// prose like "author: …" or "tokenize: …" stays
 	// readable.
-	credColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[ _-]?key|authorization|authentication|auth|oauth|session|cookie|signature|hmac|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)`)
+	credColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[ _-]?key|authorization|authentication|auth|oauth|session|cookie|signature|hmac|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access|pass|pin)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s>"']+)`)
 	// Bearer/Basic material standing in an ordinary header
 	// value or body, with no credential name to key on.
 	// The token charset is not alphanumerics only: a
@@ -2094,13 +2240,32 @@ func scrubCredPairs(s string) string {
 	})
 }
 
+// Lane X (2026-12-25, test speed): every guard below is
+// a necessary character for its pattern, so skipping a
+// pattern whose guard fails cannot change the result —
+// it only avoids running a large case-insensitive NFA
+// over a multi-megabyte body that cannot match (a 4 MiB
+// run of one letter took ~12s in maskBodySecrets alone).
 func scrubHeaderValueSecrets(v string) string {
-	v = headerUserinfoRe.ReplaceAllString(v, "${1}REDACTED@")
-	v = bearerMaterialRe.ReplaceAllString(v, "$1 REDACTED")
-	v = scrubCredPairs(v)
-	v = headerCredPairRe.ReplaceAllString(v, "$1=REDACTED")
-	v = credColonRe.ReplaceAllString(v, "$1: REDACTED")
-	return credBareKeyRe.ReplaceAllString(v, "${1}${2}${3}${4}REDACTED${5}")
+	if strings.Contains(v, "://") {
+		v = headerUserinfoRe.ReplaceAllString(v, "${1}REDACTED@")
+	}
+	if strings.ContainsAny(v, " \t\n\f\r") {
+		v = bearerMaterialRe.ReplaceAllString(v, "$1 REDACTED")
+	}
+	if strings.ContainsAny(v, "=%") {
+		v = scrubCredPairs(v)
+	}
+	if strings.Contains(v, "=") {
+		v = headerCredPairRe.ReplaceAllString(v, "$1=REDACTED")
+	}
+	if strings.Contains(v, ":") {
+		v = credColonRe.ReplaceAllString(v, "$1: REDACTED")
+	}
+	if strings.Contains(v, ":") && strings.ContainsAny(v, "\"'") {
+		v = credBareKeyRe.ReplaceAllString(v, "${1}${2}${3}${4}REDACTED${5}")
+	}
+	return v
 }
 
 // Credential fields inside trace bodies (JSON, XML or
@@ -2111,19 +2276,19 @@ func scrubHeaderValueSecrets(v string) string {
 // A key with a space ("api key") is the same field again
 // (echo review 2026-12-23).
 var (
-	bodyJSONSecretRe    = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*")(?:\\.|[^"\\])*(")`)
-	bodyJSONNonStringRe = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*)(?:-?\d[\d.eE+-]*|true|false|\[[^\]]*\]|\{[^}]*\})`)
-	bodyXMLSecretRe     = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)(\s[^>]*)?>[^<]*</[a-z0-9_:-]+>`)
+	bodyJSONSecretRe    = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*")(?:\\.|[^"\\])*(")`)
+	bodyJSONNonStringRe = regexp.MustCompile(`(?i)(["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']\s*:\s*)(?:-?\d[\d.eE+-]*|true|false|\[[^\]]*\]|\{[^}]*\})`)
+	bodyXMLSecretRe     = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)(\s[^>]*)?>[^<]*</[a-z0-9_:-]+>`)
 	// <token value="…"/> carries the credential in an
 	// attribute under a benign name (echo review).
-	bodyXMLValueAttrRe = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)\b[^>]*?\bvalue\s*=\s*(?:"[^"]*"|'[^']*')`)
-	bodyFormSecretRe   = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
+	bodyXMLValueAttrRe = regexp.MustCompile(`(?i)<((?:[a-z0-9_-]+:)?(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_-]*)\b[^>]*?\bvalue\s*=\s*(?:"[^"]*"|'[^']*')`)
+	bodyFormSecretRe   = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access|pass|pin)[a-z0-9_.-]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^&\s>"']+)`)
 	// A credential key whose value is a container
 	// ({"token": {"nested": "…"}}) needs bracket
 	// matching, not a [^}]* pattern that stops at the
 	// first inner close and leaves the secret standing
 	// (echo review).
-	bodyJSONContainerKeyRe = regexp.MustCompile(`(?i)((?:["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']|[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*:\s*)([\[{])`)
+	bodyJSONContainerKeyRe = regexp.MustCompile(`(?i)((?:["'](?:[a-z0-9_. -]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)["']|[a-z0-9_.-]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_.-]*)\s*:\s*)([\[{])`)
 )
 
 // maskJSONCredentialContainers replaces the whole
@@ -2198,20 +2363,44 @@ var bodyJSONEscapedKeyRe = regexp.MustCompile(`(?i)(["'][^"']*\\u[0-9a-f]{4}[^"'
 // truncated at end of body with no closing quote. This
 // catch-all runs last in both scrubbers; over-redaction
 // is trace-only.
-var credBareKeyRe = regexp.MustCompile(`(?i)\b([a-z0-9_. -]*(?:password|passwd|passphrase|passcode|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)(["'])(\s*:\s*)(["'])(?:\\.|[^"\\])*(["']|$)`)
+var credBareKeyRe = regexp.MustCompile(`(?i)\b([a-z0-9_. -]*(?:password|passwd|passphrase|passcode|pass|pin|token|secret|api[ _-]?key|authorization|auth|session|cookie|signature|hmac|oauth|saml|jwt|otp|credential|auth[_-]?code|verification[_-]?code|reset[_-]?code|magic[_-]?link|private[_-]?key|access[_-]?key|pwd|sid|csrf|xsrf|bearer|refresh|access)[a-z0-9_. -]*)(["'])(\s*:\s*)(["'])(?:\\.|[^"\\])*(["']|$)`)
 
 func maskBodySecrets(s string) string {
-	s = bearerMaterialRe.ReplaceAllString(s, "$1 REDACTED")
-	s = maskJSONCredentialContainers(s)
-	s = bodyJSONEscapedKeyRe.ReplaceAllString(s, "${1}REDACTED${2}")
-	s = bodyJSONSecretRe.ReplaceAllString(s, "${1}REDACTED${2}")
-	s = bodyJSONNonStringRe.ReplaceAllString(s, `${1}"REDACTED"`)
-	s = bodyXMLValueAttrRe.ReplaceAllString(s, `<$1 value="REDACTED"`)
-	s = bodyXMLSecretRe.ReplaceAllString(s, "<$1$2>REDACTED</$1>")
-	s = credColonRe.ReplaceAllString(s, "$1: REDACTED")
-	s = scrubCredPairs(s)
-	s = bodyFormSecretRe.ReplaceAllString(s, "$1=REDACTED")
-	return credBareKeyRe.ReplaceAllString(s, "${1}${2}${3}${4}REDACTED${5}")
+	// Necessary-character guards (see
+	// scrubHeaderValueSecrets): each pattern needs the
+	// punctuation tested for, so a body without it —
+	// the oversize-response shape — skips the scan
+	// with an identical result.
+	if strings.ContainsAny(s, " \t\n\f\r") {
+		s = bearerMaterialRe.ReplaceAllString(s, "$1 REDACTED")
+	}
+	if strings.Contains(s, ":") && strings.ContainsAny(s, "[{") {
+		s = maskJSONCredentialContainers(s)
+	}
+	if strings.Contains(s, "\\") {
+		s = bodyJSONEscapedKeyRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	}
+	if strings.Contains(s, ":") && strings.ContainsAny(s, "\"'") {
+		s = bodyJSONSecretRe.ReplaceAllString(s, "${1}REDACTED${2}")
+		s = bodyJSONNonStringRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	}
+	if strings.Contains(s, "<") {
+		s = bodyXMLValueAttrRe.ReplaceAllString(s, `<$1 value="REDACTED"`)
+		s = bodyXMLSecretRe.ReplaceAllString(s, "<$1$2>REDACTED</$1>")
+	}
+	if strings.Contains(s, ":") {
+		s = credColonRe.ReplaceAllString(s, "$1: REDACTED")
+	}
+	if strings.ContainsAny(s, "=%") {
+		s = scrubCredPairs(s)
+	}
+	if strings.Contains(s, "=") {
+		s = bodyFormSecretRe.ReplaceAllString(s, "$1=REDACTED")
+	}
+	if strings.Contains(s, ":") && strings.ContainsAny(s, "\"'") {
+		s = credBareKeyRe.ReplaceAllString(s, "${1}${2}${3}${4}REDACTED${5}")
+	}
+	return s
 }
 
 func urlBearingHeader(name string) bool {

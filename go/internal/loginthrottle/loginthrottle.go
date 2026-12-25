@@ -156,6 +156,12 @@ type Entry struct {
 	// Only identities with at least one failure appear;
 	// the map is empty (never nil) when none failed.
 	Failures map[string]int
+	// EndpointFailures is the failure total for this
+	// endpoint across every recorded verb (2026-12-25):
+	// a throttle keys on the account/source, not the
+	// verb, so failures split across POST/PUT spellings
+	// of one login must still reach the threshold.
+	EndpointFailures int
 	// Throttled counts 429 / lockout-shaped responses.
 	Throttled int
 	Hits      int   // recorded exchanges in the group
@@ -188,10 +194,35 @@ func (e Entry) subject() string {
 
 // displayMethod folds a recorded method to the letters
 // and dashes a verb carries; a secret-shaped or
-// oversized value renders {redacted}.
+// oversized value renders {redacted}. Fullwidth and
+// homoglyph spellings fold to the verb they imitate
+// (2026-12-25): "ＰＯＳＴ" is POST, and grouping it
+// apart would split the failure count below threshold.
 func displayMethod(method string) string {
+	method = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x2069 ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := methodHomoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, method)
 	method = strings.ToUpper(strings.TrimSpace(method))
-	if method == "" {
+	if method == "" || method == "{REDACTED}" {
+		if method == "{REDACTED}" {
+			return "{redacted}"
+		}
 		return ""
 	}
 	if containsSecretShape(method) || len(method) > 16 {
@@ -203,6 +234,19 @@ func displayMethod(method string) string {
 		}
 		return -1
 	}, method)
+}
+
+var methodHomoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+	'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I',
+	'Ј': 'J', 'Ѕ': 'S',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
+	'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X',
+	'Ζ': 'Z', 'ſ': 's', 'ı': 'i',
 }
 
 // scrubEndpoint applies segment hygiene to an endpoint
@@ -306,8 +350,12 @@ func (e Entry) failureBreakdown() string {
 func (e Entry) Detail() string {
 	switch e.Verdict {
 	case VerdictNoThrottleObserved:
-		return fmt.Sprintf("%s: %d failed login attempt(s) (401/403; per identity %s) with no 429 or lockout-shaped response observed — signal only: failures may be spread across identities or time and headers are not judged by this module, so check throttling/lockout live; fix if confirmed: rate-limit and lock out repeated failures per account and source",
-			e.subject(), e.TotalFailures(), e.failureBreakdown())
+		across := ""
+		if e.EndpointFailures > e.TotalFailures() {
+			across = fmt.Sprintf(" (%d across all verbs on this endpoint)", e.EndpointFailures)
+		}
+		return fmt.Sprintf("%s: %d failed login attempt(s)%s (401/403; per identity %s) with no 429 or lockout-shaped response observed — signal only: failures may be spread across identities or time and headers are not judged by this module, so check throttling/lockout live; fix if confirmed: rate-limit and lock out repeated failures per account and source",
+			e.subject(), e.TotalFailures(), across, e.failureBreakdown())
 	case VerdictFewFailures:
 		return fmt.Sprintf("%s: %d failed login attempt(s) (401/403; per identity %s) and no 429 or lockout-shaped response — below the %d-failure threshold, too few to judge whether throttling exists",
 			e.subject(), e.TotalFailures(), e.failureBreakdown(), FailureThreshold)
@@ -356,13 +404,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		method = strings.Map(func(r rune) rune {
-			if (r >= 'A' && r <= 'Z') || r == '-' {
-				return r
-			}
-			return -1
-		}, method)
+		// The stored method is the display form: a
+		// secret-shaped or oversized recorded "method"
+		// must not ride into Entry exports verbatim
+		// just because Detail redacts it (2026-12-25),
+		// and verb spellings fold to one group.
+		method := displayMethod(ex.Method)
 		endpoint := endpointTemplate(parsed)
 		key := method + "\x00" + endpoint
 		agg, ok := groups[key]
@@ -397,15 +444,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.entry.Throttled++
 		}
 	}
+	// Endpoint totals across verbs: the threshold judges
+	// the login surface, so 4 POST + 4 PUT failures on
+	// one endpoint is the same unthrottled shape as 8
+	// POST failures (2026-12-25). A throttled response
+	// under any verb suppresses the cross-verb loud
+	// verdict; a group that alone reaches the threshold
+	// with no throttle of its own stays loud.
+	endpointFailures := map[string]int{}
+	endpointThrottled := map[string]int{}
+	for _, agg := range groups {
+		endpointFailures[agg.entry.Endpoint] += agg.entry.TotalFailures()
+		endpointThrottled[agg.entry.Endpoint] += agg.entry.Throttled
+	}
 	out := []Entry{}
 	for _, agg := range groups {
 		entry := agg.entry
 		entry.Identities = sortedKeys(agg.identities)
 		entry.Statuses = sortedStatuses(agg.statuses)
+		entry.EndpointFailures = endpointFailures[entry.Endpoint]
 		switch {
 		case entry.Throttled > 0:
 			entry.Verdict = VerdictThrottleObserved
-		case entry.TotalFailures() >= FailureThreshold:
+		case entry.TotalFailures() >= FailureThreshold ||
+			entry.EndpointFailures >= FailureThreshold &&
+				endpointThrottled[entry.Endpoint] == 0:
 			entry.Verdict = VerdictNoThrottleObserved
 		case entry.TotalFailures() > 0:
 			entry.Verdict = VerdictFewFailures

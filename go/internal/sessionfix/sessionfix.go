@@ -72,9 +72,12 @@
 //     never silently treated as "rotated fine".
 //
 // Login-shaped means a POST whose template carries a
-// login/signin/authenticate segment; logout-shaped means
-// any method whose template carries a logout/signout
-// segment. A login "success" is a 2xx or 3xx response —
+// login/signin/logon/sign-on/authenticate segment, or a
+// POST/PUT/PATCH creating a session resource (auth,
+// session(s), auth/token, oauth/token, oauth2/token);
+// logout-shaped means any method whose template carries
+// a logout/signout/logoff/sign-off segment. A login
+// "success" is a 2xx or 3xx response —
 // recordings do not say whether credentials were accepted,
 // so a served login POST that actually failed validation
 // can look like a success here; that is exactly why this
@@ -367,17 +370,36 @@ func isLoginSuccess(ex models.Exchange, template string) bool {
 
 // isLoginShaped is the status-free login shape.
 func isLoginShaped(ex models.Exchange, template string) bool {
-	if normalizeMethod(ex.Method) != "POST" {
-		return false
-	}
-	if hasSegment(template, "login", "signin", "authenticate") {
+	method := normalizeMethod(ex.Method)
+	if method == "POST" &&
+		hasSegment(template, "login", "signin", "logon", "signon", "authenticate") {
 		return true
 	}
-	// POST /session(s) and POST /auth create a session in
-	// common framework shapes.
+	// Session-creation resources: POST /session(s),
+	// POST /auth and the token pairs auth/token,
+	// oauth/token, oauth2/token (the loginthrottle
+	// sibling list). PUT/PATCH on the same resources is
+	// the unknown-verb spelling of the same creation in
+	// several frameworks, so it counts too — a rotation
+	// judgement must not be evadable by verb choice
+	// (2026-12-25). The login segment itself stays
+	// POST-only: PUT /login is a profile update shape,
+	// and GET /login is the login page, not a success.
+	switch method {
+	case "POST", "PUT", "PATCH":
+	default:
+		return false
+	}
 	switch lastSegment(template) {
 	case "auth", "session", "sessions":
 		return true
+	}
+	parts := strings.Split(strings.Trim(template, "/"), "/")
+	if len(parts) >= 2 && strings.EqualFold(parts[len(parts)-1], "token") {
+		switch strings.ToLower(parts[len(parts)-2]) {
+		case "auth", "oauth", "oauth2":
+			return true
+		}
 	}
 	return false
 }
@@ -391,7 +413,7 @@ func lastSegment(template string) string {
 // a logout/signout segment, or DELETE on a session
 // resource.
 func isLogout(ex models.Exchange, template string) bool {
-	if hasSegment(template, "logout", "signout") {
+	if hasSegment(template, "logout", "signout", "logoff", "signoff") {
 		return true
 	}
 	if normalizeMethod(ex.Method) != "DELETE" {

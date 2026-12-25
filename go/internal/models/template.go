@@ -225,6 +225,16 @@ func foldPathSegment(segment string) string {
 	if gluedIDSegment(segment) {
 		return "{id}"
 	}
+	// Short credential-shaped glued segments (lane T,
+	// 2026-12-25): "alice:hunter2", "password=hunter2",
+	// "token=abc123", "users;jsessionid=abc123" are
+	// below every token/ID length rule above, yet the
+	// value half is a live credential. Judged after the
+	// opaque/glued rules so an ID-shaped value keeps
+	// its "{id}" rendering.
+	if credentialGluedSegment(segment) {
+		return "{redacted}"
+	}
 	// A separator-bearing segment whose parts are only
 	// opaque-ID-sized (a base64 token split by '/' or
 	// '\' into two halves) is judged part by part:
@@ -895,6 +905,57 @@ func gluedIDSegment(segment string) bool {
 	return false
 }
 
+// credentialGluedSegment reports whether a segment
+// carries a short credential glued to a name:
+// "user:password" colon form, or a sensitive
+// "name=value" pair (matrix parameters included, so
+// "users;jsessionid=abc123" counts). Percent-encoded
+// and lookalike spellings are judged decoded. Ordinary
+// glued route structure ("page=2", "sort=created_at",
+// ":id", a numeric time) is not credential-shaped.
+func credentialGluedSegment(segment string) bool {
+	if normalized := normalizeLookalikes(segment); normalized != segment {
+		if credentialGluedSegment(normalized) {
+			return true
+		}
+		segment = normalized
+	}
+	if decoded, err := url.PathUnescape(segment); err == nil && decoded != segment {
+		if credentialGluedSegment(decoded) {
+			return true
+		}
+	}
+	// Sensitive name=value, in any ;- or &-separated part.
+	for _, part := range strings.FieldsFunc(segment, func(r rune) bool {
+		return r == ';' || r == '&'
+	}) {
+		if i := strings.Index(part, "="); i > 0 && i < len(part)-1 {
+			if sensitiveHeaderName(part[:i]) {
+				return true
+			}
+		}
+	}
+	// user:password — one colon, both halves present,
+	// value long enough to be a password, neither half
+	// a bare number (a time or ratio is not a login).
+	// A plain alpha:alpha pair is route structure
+	// ("admin:panel", "status:active"), pinned by the
+	// inventory suites: the password half must carry a
+	// digit, symbol or mixed case, or the user half
+	// must itself name a credential.
+	if i := strings.Index(segment, ":"); i > 0 &&
+		strings.Index(segment[i+1:], ":") < 0 {
+		user, password := segment[:i], segment[i+1:]
+		if len(password) >= 4 && !isNumeric(user) &&
+			!isNumeric(password) &&
+			!strings.ContainsAny(segment, "@/?# \t") &&
+			(passwordShaped(password) || sensitiveHeaderName(user)) {
+			return true
+		}
+	}
+	return false
+}
+
 // foldHostLabels lowercases a host and folds any
 // token-shaped label (a secret riding in a subdomain)
 // to "{redacted}". A long label the path rule would
@@ -1047,4 +1108,27 @@ var htmlTagNames = map[string]bool{
 	"object": true, "p": true, "script": true, "span": true,
 	"style": true, "svg": true, "table": true, "title": true,
 	"video": true,
+}
+
+// passwordShaped reports whether a colon-pair value
+// half looks like a password rather than a route word:
+// a digit, a symbol, or mixed case. Plain lower-case
+// alpha ("panel", "active") is route structure.
+func passwordShaped(v string) bool {
+	var upper, lower bool
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= '0' && c <= '9':
+			return true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c == '-' || c == '_':
+		default:
+			return true
+		}
+	}
+	return upper && lower
 }
