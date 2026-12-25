@@ -714,14 +714,34 @@ func displaySegment(seg string) (display string, hasID, exact bool) {
 			return "{redacted}", false, false
 		}
 	}
-	if models.IsTokenPathSegment(seg) {
-		return "{redacted}", false, false
-	}
 	// user:password spellings: the value half is a
 	// credential however short. Plain word pairs
-	// (en:us, admin:panel) stay route structure.
-	if name, value, ok := strings.Cut(seg, ":"); ok &&
-		value != "" && credentialNames[strings.ToLower(foldString(name))] {
+	// (en:us, admin:panel) stay route structure — the
+	// shared token folder now folds colon pairs
+	// wholesale (2026-12-25), so judge the pair here
+	// first: a credential name or secret-shaped value
+	// folds, a plain pair renders as itself.
+	if name, value, ok := strings.Cut(seg, ":"); ok && value != "" &&
+		!strings.Contains(value, ":") {
+		if credentialNames[strings.ToLower(foldString(name))] ||
+			hasSecretPrefix(value) {
+			return "{redacted}", false, false
+		}
+		plain := true
+		for _, part := range []string{name, value} {
+			for i := 0; i < len(part); i++ {
+				c := part[i]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c >= '0' && c <= '9' || c == '-' || c == '_') {
+					plain = false
+				}
+			}
+		}
+		if plain && !isIDShaped(seg) {
+			return seg, false, false
+		}
+	}
+	if models.IsTokenPathSegment(seg) {
 		return "{redacted}", false, false
 	}
 	if isIDShaped(seg) {
@@ -941,6 +961,10 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 		hasID              bool
 	}
 	urlCache := map[string]urlInfo{}
+	opsByMethod := map[string][]models.Operation{}
+	for _, op := range operations {
+		opsByMethod[op.Method] = append(opsByMethod[op.Method], op)
+	}
 	norm := make([]normalized, len(exchanges))
 	distinct := map[string]*normalized{}
 	distinctList := []*normalized{}
@@ -995,6 +1019,20 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 			}
 			urlCache[ex.URL] = info
 		}
+		if method == "HEAD" &&
+			coverage.OperationForURL(opsByMethod["HEAD"], "HEAD", info.path) == nil &&
+			coverage.OperationForURL(opsByMethod["GET"], "GET", info.path) != nil {
+			// HEAD is GET without a body and frameworks
+			// serve it from the GET handler; specs
+			// rarely declare it (2026-12-25). A HEAD
+			// recording on a declared GET route is
+			// that operation exercised, not a shadow
+			// route beside a zombie GET. A declared
+			// HEAD operation still wins its own
+			// recordings, and a HEAD on no declared
+			// route stays shadow.
+			method = "GET"
+		}
 		norm[i] = normalized{
 			method: method, identity: identity, path: info.path,
 			templateKey: info.key, template: info.display,
@@ -1010,10 +1048,6 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 	// Exercised operations, via coverage over the
 	// distinct normalised exchanges and only the
 	// operations whose method was recorded at all.
-	opsByMethod := map[string][]models.Operation{}
-	for _, op := range operations {
-		opsByMethod[op.Method] = append(opsByMethod[op.Method], op)
-	}
 	exercised := make([]bool, len(operations))
 	if len(distinctList) > 0 && len(operations) > 0 {
 		methodsPresent := map[string]bool{}

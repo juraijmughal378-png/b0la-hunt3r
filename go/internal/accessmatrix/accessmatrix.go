@@ -100,8 +100,10 @@ func usableCanary(marker string) bool {
 		return false
 	}
 	distinct := map[rune]bool{}
+	freq := map[rune]int{}
 	for _, r := range runes {
 		distinct[r] = true
+		freq[r]++
 	}
 	if len(distinct) < 4 {
 		return false
@@ -112,7 +114,169 @@ func usableCanary(marker string) bool {
 	// characters repeated or walked in order appears in
 	// unrelated bodies just as "abababab" does (lane M,
 	// 2026-12-23). A real random marker is neither.
-	return !isPeriodicRunes(runes) && !isSequentialRunes(runes)
+	if isPeriodicRunes(runes) || isSequentialRunes(runes) {
+		return false
+	}
+	// The same applies to the spellings a human picks when
+	// asked for a marker (lane AF, 2026-12-25): a date
+	// ("2026-12-25"), a common word with a short tail
+	// ("password123", "welcome123", hex-speak
+	// "deadbeefcafe"), a keyboard walk ("qwerty1234"), a
+	// sequential run covering half the marker
+	// ("abcdefgh1", "hello12345"), a doubled monotonic
+	// walk ("1122334455"), interleaved walks
+	// ("a1b2c3d4e5"), or one character dominating
+	// ("aaaaaaab1c"). Each appears in unrelated bodies, so
+	// substring presence fabricates a violation. A long
+	// random token containing such a fragment (the usual
+	// "b0la-canary-<hex>") stays usable: the checks below
+	// only fire when the weak pattern dominates.
+	// Dominance only condemns a short marker: a long
+	// zero-padded hex token is still an exact, unique
+	// string however many zeros it carries.
+	if len(runes) <= 16 {
+		for _, n := range freq {
+			if n*2 > len(runes) {
+				return false
+			}
+		}
+	}
+	if isDateLikeRunes(runes) || isMonotonicRunes(runes) ||
+		isInterleavedWalk(runes) || commonWordDominated(runes) {
+		return false
+	}
+	if run := longestWalkRun(runes); run >= 5 && run*2 >= len(runes) {
+		return false
+	}
+	return true
+}
+
+// isDateLikeRunes reports whether runes is only digits and
+// date/time separators: "2026-12-25", "20261225",
+// "12/25/2026" — a value unrelated bodies carry daily.
+func isDateLikeRunes(runes []rune) bool {
+	for _, r := range runes {
+		if r >= '0' && r <= '9' {
+			continue
+		}
+		switch r {
+		case '-', '/', '.', ':', '_', ' ':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isMonotonicRunes reports whether every step is 0 or +1
+// (or 0 or -1): "1122334455" walks in order with repeats.
+func isMonotonicRunes(runes []rune) bool {
+	up, down := true, true
+	for i := 1; i < len(runes); i++ {
+		switch runes[i] - runes[i-1] {
+		case 0:
+		case 1:
+			down = false
+		case -1:
+			up = false
+		default:
+			return false
+		}
+	}
+	return up || down
+}
+
+// isInterleavedWalk reports whether the even and odd
+// positions each walk sequentially: "a1b2c3d4e5" is two
+// interleaved sequences, not entropy.
+func isInterleavedWalk(runes []rune) bool {
+	if len(runes) < 8 {
+		return false
+	}
+	for parity := 0; parity < 2; parity++ {
+		var sub []rune
+		for i := parity; i < len(runes); i += 2 {
+			sub = append(sub, runes[i])
+		}
+		if len(sub) < 4 || !isSequentialRunes(sub) {
+			return false
+		}
+	}
+	return true
+}
+
+// commonMarkerWords are words a human-chosen marker is
+// built from; a marker that is one of these plus at most
+// four other alphanumeric characters is guessable text
+// that appears in unrelated bodies, not a canary.
+var commonMarkerWords = []string{
+	"password", "passwd", "welcome", "letmein", "changeme",
+	"success", "secret", "default", "hello", "admin",
+	"login", "monkey", "dragon", "sunshine", "master",
+	"shadow", "football", "baseball", "superman",
+	"canary", "test",
+	"dead", "beef", "cafe", "face", "babe", "feed",
+}
+
+func commonWordDominated(runes []rune) bool {
+	alnum := make([]rune, 0, len(runes))
+	for _, r := range runes {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			alnum = append(alnum, unicode.ToLower(r))
+		}
+	}
+	s := string(alnum)
+	matched := false
+	for _, word := range commonMarkerWords {
+		if strings.Contains(s, word) {
+			matched = true
+			s = strings.ReplaceAll(s, word, "")
+		}
+	}
+	return matched && len(s) <= 4
+}
+
+// longestWalkRun returns the longest run of consecutive
+// runes walking in one direction: codepoint steps of +1
+// or -1 ("abcdefgh", "54321"), or adjacent keys on one
+// keyboard row ("qwerty", "asdfgh", "zxcvbn").
+func longestWalkRun(runes []rune) int {
+	best, run := 1, 1
+	var step rune
+	for i := 1; i < len(runes); i++ {
+		d := runes[i] - runes[i-1]
+		if (d == 1 || d == -1) && d == step {
+			run++
+		} else if d == 1 || d == -1 {
+			run, step = 2, d
+		} else {
+			run, step = 1, 0
+		}
+		if run > best {
+			best = run
+		}
+	}
+	lowered := strings.ToLower(string(runes))
+	for _, row := range []string{"qwertyuiop", "asdfghjkl", "zxcvbnm"} {
+		for _, dir := range []string{row, reverseString(row)} {
+			for start := 0; start < len(dir); start++ {
+				for end := start + 5; end <= len(dir); end++ {
+					if end-start > best && strings.Contains(lowered, dir[start:end]) {
+						best = end - start
+					}
+				}
+			}
+		}
+	}
+	return best
+}
+
+func reverseString(s string) string {
+	runes := []rune(s)
+	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+		runes[i], runes[j] = runes[j], runes[i]
+	}
+	return string(runes)
 }
 
 // isPeriodicRunes reports whether runes is a repetition
@@ -266,12 +430,34 @@ func (m *AccessMatrix) ExpectationFor(identityLabel string, obj models.OwnedObje
 	}
 	identityLabel = normalizeIdentityLabel(identityLabel)
 	var first *models.AccessExpectation
+	bases := map[string]bool{}
 	for i, exp := range m.expectations {
 		if exp.IdentityLabel == identityLabel && canonicalObjectID(exp.ObjectID) == canonicalObjectID(obj.ObjectID) && exp.SourceEndpoint == obj.SourceEndpoint {
+			bases[exp.Basis] = true
 			if first == nil {
 				c := m.expectations[i]
 				first = &c
 			} else if exp.Expected != first.Expected {
+				return nil
+			}
+		}
+	}
+	if first != nil {
+		// The cell must agree with the object it is being
+		// applied to: a same-ID/same-endpoint object whose
+		// owner differs from the owner the matrix was
+		// derived from (a stale or foreign object) would
+		// otherwise fabricate a violation against its own
+		// owner ("bob does not own this object (bob
+		// does)"). Ownership-derived bases are the only
+		// ones that can contradict the owner; a shared or
+		// override cell legitimately differs.
+		if owner := normalizeIdentityLabel(obj.OwnerLabel); owner != "" &&
+			len(bases) == 1 {
+			if identityLabel == owner && bases["non-owner"] {
+				return nil
+			}
+			if identityLabel != owner && bases["owner"] {
 				return nil
 			}
 		}
@@ -781,6 +967,38 @@ func refExplainsObject(family string, ref models.ObjectRef) bool {
 	return collectionBridge(family, ref) || collectionNamedField(family, ref)
 }
 
+// hostKey normalises a URL's host for comparison: lower-case
+// hostname, with a non-default port kept and the scheme's
+// default port dropped. "" when the URL carries no host.
+func hostKey(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if port == "" ||
+		(strings.EqualFold(parsed.Scheme, "http") && port == "80") ||
+		(strings.EqualFold(parsed.Scheme, "https") && port == "443") {
+		return host
+	}
+	return host + ":" + port
+}
+
+// hostsDiffer reports whether the exchange hit a different
+// host than the object's source endpoint ("<METHOD> <url>").
+// A relative URL on either side carries no host evidence and
+// never differs.
+func hostsDiffer(obj models.OwnedObject, exchange models.Exchange) bool {
+	fields := strings.Fields(obj.SourceEndpoint)
+	if len(fields) == 0 {
+		return false
+	}
+	source := hostKey(fields[len(fields)-1])
+	hit := hostKey(exchange.URL)
+	return source != "" && hit != "" && source != hit
+}
+
 // VerdictsForExchange classifies every map-known object one
 // recorded exchange touched, for the identity that made it: one
 // verdict per distinct object (ID + source endpoint) extracted
@@ -809,12 +1027,22 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 	objectKey := func(obj models.OwnedObject) string {
 		return obj.ObjectID + "\x00" + obj.SourceEndpoint
 	}
-	for _, ref := range ownership.ExtractObjectRefs(exchange) {
+	// Refs are extracted without the request body: an ID
+	// only the request supplied (POST /api/things with
+	// {"id":42} refused 403) never tested access to the
+	// object, so it earns no verdict — least of all an
+	// as_expected enforcement reading (lane AF,
+	// 2026-12-25). Path IDs and response-body IDs still
+	// earn theirs, and content proof already ignored the
+	// request body.
+	received := exchange
+	received.RequestBody = ""
+	for _, ref := range ownership.ExtractObjectRefs(received) {
 		candidates, ok := byID[canonicalObjectID(ref.ObjectID)]
 		if !ok {
 			continue
 		}
-		var obj *models.OwnedObject
+		var obj, fallback *models.OwnedObject
 		for i, candidate := range candidates {
 			if verdicted[objectKey(candidate)] {
 				continue
@@ -822,21 +1050,52 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			family := ownership.EndpointFamily(candidate.SourceEndpoint, candidate.ObjectID)
 			// The candidate whose family actually explains
 			// this ref wins over a bare-ID namesake from
-			// another collection.
+			// another collection; among explained
+			// candidates, one learned from the exchange's
+			// own host wins over a same-path namesake on
+			// another host.
 			if refExplainsObject(family, ref) {
-				obj = &candidates[i]
-				break
+				if fallback == nil {
+					fallback = &candidates[i]
+				}
+				if !hostsDiffer(candidate, exchange) {
+					obj = &candidates[i]
+					break
+				}
 			}
+		}
+		if obj == nil {
+			obj = fallback
 		}
 		if obj == nil {
 			continue
 		}
 		verdicted[objectKey(*obj)] = true
-		verdicts = append(verdicts, ClassifyAccess(
+		content := ResponseContainsObject(*obj, exchange)
+		verdict := ClassifyAccess(
 			matrix, *obj,
-			exchange.IdentityLabel, exchange.Status,
-			ResponseContainsObject(*obj, exchange),
-		))
+			exchange.IdentityLabel, exchange.Status, content,
+		)
+		if !content && verdict.Verdict == "as_expected" {
+			// A refusal that never tested object access
+			// must not read as enforcement: an OPTIONS /
+			// TRACE / CONNECT exchange (CORS preflight,
+			// diagnostics) is refused or answered without
+			// touching the object, and a refusal from a
+			// different host than the object's source
+			// endpoint says nothing about this object.
+			// Content-bearing responses keep their verdict
+			// above: leaked content is leaked anywhere.
+			if method := strings.ToUpper(strings.TrimSpace(exchange.Method)); method == "OPTIONS" ||
+				method == "TRACE" || method == "CONNECT" {
+				verdict.Verdict = "inconclusive"
+				verdict.Detail = fmt.Sprintf("HTTP %d on a %s request does not test object access", exchange.Status, method)
+			} else if hostsDiffer(*obj, exchange) {
+				verdict.Verdict = "inconclusive"
+				verdict.Detail = fmt.Sprintf("HTTP %d came from a different host than the object's source endpoint, so it does not test this object", exchange.Status)
+			}
+		}
+		verdicts = append(verdicts, verdict)
 	}
 	for _, obj := range objects {
 		if !usableCanary(obj.CanaryMarker) || verdicted[objectKey(obj)] {

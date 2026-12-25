@@ -216,7 +216,9 @@ func profileRank(profile differ.Profile) int {
 
 // Validate checks the structural invariants Score relies on:
 // unique non-empty IDs (compared after trimming, so IDs
-// differing only by surrounding space collide), a known
+// differing only by surrounding space collide, and free
+// of control/format characters), no duplicated body pair
+// under the same profile in either order, a known
 // kind consistent with ExpectEqual, non-blank bodies that
 // actually differ as raw strings (an identical or
 // whitespace-only pair calibrates nothing), and a
@@ -226,13 +228,31 @@ func profileRank(profile differ.Profile) int {
 // rejected here.
 func Validate(pairs []Pair) error {
 	seen := map[string]bool{}
+	type pairKey struct {
+		profile differ.Profile
+		lo, hi  string
+	}
+	seenPairs := map[pairKey]string{}
 	for _, pair := range pairs {
 		id := strings.TrimSpace(pair.ID)
+		lo, hi := pair.A, pair.B
+		if hi < lo {
+			lo, hi = hi, lo
+		}
+		key := pairKey{pair.Profile, lo, hi}
 		switch {
 		case id == "":
 			return fmt.Errorf("differcorpus: pair with empty ID")
 		case seen[id]:
 			return fmt.Errorf("differcorpus: duplicate pair ID %q", pair.ID)
+		case strings.ContainsFunc(pair.ID, reportUnsafe):
+			return fmt.Errorf("differcorpus: pair ID %q carries control or format characters", pair.ID)
+		case seenPairs[key] != "":
+			// Same bodies under the same profile (in
+			// either order) under a second ID double-
+			// weights one calibration point in every
+			// accuracy figure.
+			return fmt.Errorf("differcorpus: pair %q duplicates the bodies of pair %q under the same profile", pair.ID, seenPairs[key])
 		case strings.TrimSpace(pair.A) == "" || strings.TrimSpace(pair.B) == "":
 			return fmt.Errorf("differcorpus: pair %q has an empty body", pair.ID)
 		case pair.A == pair.B:
@@ -248,8 +268,18 @@ func Validate(pairs []Pair) error {
 				pair.ID, pair.ContentType, pair.Profile)
 		}
 		seen[id] = true
+		seenPairs[key] = pair.ID
 	}
 	return nil
+}
+
+// reportUnsafe reports whether r can forge or reorder
+// scorecard text: control characters (including the C1
+// range), bidi/zero-width format characters, and the
+// Unicode line/paragraph separators.
+func reportUnsafe(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		r == '\u2028' || r == '\u2029'
 }
 
 // Summary renders the report as a short deterministic
@@ -260,13 +290,33 @@ func Validate(pairs []Pair) error {
 // escape in any of them must not forge extra scorecard
 // lines or rewrite the line above.
 func (r Report) Summary() string {
+	// A hand-built Report can carry impossible figures
+	// (passed > total, accuracy 2.5, negative failure
+	// counts); render the clamped shape Score would
+	// have produced, deriving accuracy from the counts
+	// rather than trusting the stored field.
+	clampLine := func(total, passed, falseEqual, falseDifferent int) (int, int, float64, int, int) {
+		if total < 0 {
+			total = 0
+		}
+		passed = min(max(passed, 0), total)
+		falseEqual = min(max(falseEqual, 0), total)
+		falseDifferent = min(max(falseDifferent, 0), total)
+		accuracy := 0.0
+		if total > 0 {
+			accuracy = float64(passed) / float64(total)
+		}
+		return total, passed, accuracy, falseEqual, falseDifferent
+	}
 	var out strings.Builder
+	total, passed, accuracy, falseEqual, falseDifferent :=
+		clampLine(r.Total, r.Passed, r.FalseEqual, r.FalseDifferent)
 	fmt.Fprintf(&out, "differ corpus: %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
-		r.Passed, r.Total, r.Accuracy, r.FalseEqual, r.FalseDifferent)
+		passed, total, accuracy, falseEqual, falseDifferent)
 	for _, score := range r.ByProfile {
+		t, p, a, fe, fd := clampLine(score.Total, score.Passed, score.FalseEqual, score.FalseDifferent)
 		fmt.Fprintf(&out, "  %-4s %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
-			oneLine(string(score.Profile)), score.Passed, score.Total, score.Accuracy,
-			score.FalseEqual, score.FalseDifferent)
+			oneLine(string(score.Profile)), p, t, a, fe, fd)
 	}
 	for _, failure := range r.Failures {
 		fmt.Fprintf(&out, "  FAIL %s (%s, %s): expected equal=%v, got equal=%v\n",
@@ -277,14 +327,15 @@ func (r Report) Summary() string {
 	return out.String()
 }
 
-// oneLine replaces every control character (newline,
-// carriage return, tab, ESC, …) with a space, so a
-// caller-supplied string interpolated into Summary
-// stays on its own line and cannot inject terminal
-// escapes. Invalid UTF-8 becomes U+FFFD via Map.
+// oneLine replaces every report-unsafe character
+// (control, bidi/zero-width format, line/paragraph
+// separators) with a space, so a caller-supplied string
+// interpolated into Summary stays on its own line and
+// cannot inject terminal escapes or reorder text.
+// Invalid UTF-8 becomes U+FFFD via Map.
 func oneLine(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if reportUnsafe(r) {
 			return ' '
 		}
 		return r

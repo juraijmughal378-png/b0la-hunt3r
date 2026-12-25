@@ -228,7 +228,12 @@ func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 		default:
 			return // lists (and anything else) are not descended into
 		}
-		if path == "" || isVolatileKey(key) {
+		if path == "" || isVolatileKey(key) || envelopeOnlyKeys[strings.ToLower(key)] {
+			// Envelope leaves (success/message/code/…) are
+			// not object content: a core of
+			// {success:true, message:"ok"} matching across
+			// identities is two shells agreeing, not a
+			// public object (lane AF, 2026-12-25).
 			return
 		}
 		// A flat "a_b" leaf and a nested a.b leaf share one
@@ -441,14 +446,19 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 			if triple.fieldPath != "" {
 				family = baseFamily + "#" + triple.fieldPath
 			}
-			// A slice holding only ID fields (or a bare ID
-			// string) carries no object content: identical
-			// copies prove both identities saw the ID, not
-			// that the object is public, so it gets no
-			// content hash for shared marking.
+			// A slice holding only ID fields and envelope
+			// keys (or a bare ID string) carries no object
+			// content: identical copies of
+			// {"id":42,"success":true} prove both identities
+			// saw a shell, not that the object is public, so
+			// it gets no content hash for shared marking —
+			// the same shell rule the path-ID body already
+			// had (lane AF, 2026-12-25; before this, an
+			// envelope-only list slice marked the private
+			// detail object shared and downgraded it).
 			digest := ""
 			var core []models.CoreProjectionPair
-			if triple.container != nil && hasNonIDScalar(triple.container, "") {
+			if triple.container != nil && hasContentScalar(triple.container, "") {
 				digest = contentDigest(triple.container)
 				core = coreProjection(triple.container)
 			}
@@ -505,10 +515,12 @@ func bodyCarriesObjectContent(body string) bool {
 var envelopeOnlyKeys = map[string]bool{
 	"success": true, "ok": true, "error": true, "errors": true,
 	"message": true, "code": true, "meta": true,
+	"status": true, "result": true,
 }
 
-// hasContentScalar is hasNonIDScalar with envelope-only keys
-// also excluded: {"success":true} is not object content.
+// hasContentScalar reports whether a JSON value carries any
+// scalar content under a non-ID, non-envelope field name:
+// {"success":true} is not object content.
 func hasContentScalar(value any, key string) bool {
 	switch v := value.(type) {
 	case *jsonx.Object:
@@ -529,31 +541,6 @@ func hasContentScalar(value any, key string) bool {
 		return false
 	default:
 		return !isIDField(key) && !envelopeOnlyKeys[strings.ToLower(key)]
-	}
-}
-
-// hasNonIDScalar reports whether a JSON value carries any
-// scalar content under a non-ID field name.
-func hasNonIDScalar(value any, key string) bool {
-	switch v := value.(type) {
-	case *jsonx.Object:
-		for _, childKey := range v.Keys {
-			if hasNonIDScalar(v.Values[childKey], childKey) {
-				return true
-			}
-		}
-		return false
-	case []any:
-		for _, item := range v {
-			if hasNonIDScalar(item, key) {
-				return true
-			}
-		}
-		return false
-	case nil:
-		return false
-	default:
-		return !isIDField(key)
 	}
 }
 

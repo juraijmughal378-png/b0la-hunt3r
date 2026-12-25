@@ -41,9 +41,12 @@
 //   - auth: auth_matches_single / auth_weaker_than_single /
 //     auth_stronger_than_single / no_single_sibling.
 //   - visibility: partial_success_visible (a 207 is declared
-//     or was observed, or the recordings show mixed statuses)
+//     or was observed, or the recordings show mixed success
+//     and per-item failure statuses — a whole-request
+//     401/403/405/429 failure for an identity that also
+//     succeeded does not count)
 //     / per_item_auth_unverifiable (no 207 anywhere and no
-//     mixed statuses — the per-item decisions are invisible)
+//     per-item mixed statuses — the decisions are invisible)
 //     / unexercised (no recording hit the operation, so the
 //     traffic half is unknown; the spec half is still
 //     reported).
@@ -140,6 +143,70 @@ func safeMethod(method string) string {
 	return b.String()
 }
 
+// secretSegment reports a credential-shaped segment the
+// shared folder does not fold (2026-12-25): provider key
+// prefixes and AKIA/ASIA/AIza key IDs at key length, as
+// shadow already treats them. An AKIA… segment printed
+// verbatim in BulkOp.Operation.Path and Detail before.
+// The bare-letter prefixes need a separator-free
+// alphanumeric run, so asia-pacific stays a route word.
+func secretSegment(seg string) bool {
+	lowered := strings.ToLower(seg)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+	} {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lowered, "hf_") && len(seg) >= 20 {
+		return true
+	}
+	if len(seg) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if !strings.HasPrefix(lowered, prefix) {
+				continue
+			}
+			alnum := true
+			for i := 0; i < len(seg); i++ {
+				c := seg[i]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c >= '0' && c <= '9') {
+					alnum = false
+					break
+				}
+			}
+			if alnum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sanitizeOperation renders a spec operation safe to carry
+// on a BulkOp: the returned struct is printed by callers,
+// so a secret-shaped path segment or operationId must not
+// ride through raw (2026-12-25). Normal operations render
+// unchanged.
+func sanitizeOperation(op models.Operation) models.Operation {
+	op.Path = safeDetailPath(op.Path)
+	if secretSegment(op.OperationID) ||
+		models.IsTokenPathSegment(op.OperationID) {
+		op.OperationID = "{redacted}"
+	} else {
+		op.OperationID = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, op.OperationID)
+	}
+	return op
+}
+
 // safeDetailPath renders a spec path for Detail: query and
 // fragment dropped, control/format runes neutralised, and
 // token-shaped segments folded via models.RedactPath.
@@ -152,7 +219,13 @@ func safeDetailPath(path string) string {
 	}); i >= 0 {
 		path = path[:i]
 	}
-	path = models.RedactPath(path)
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if secretSegment(part) {
+			parts[i] = "{redacted}"
+		}
+	}
+	path = models.RedactPath(strings.Join(parts, "/"))
 	if runes := []rune(path); len(runes) > 512 {
 		path = string(runes[:512]) + "…"
 	}
@@ -177,9 +250,9 @@ func (b BulkOp) Detail() string {
 	visibility := ""
 	switch b.Visibility {
 	case VisibilityVisible:
-		visibility = "per-item outcomes are visible (a 207 multi-status is declared or was observed, or the recordings show mixed statuses)"
+		visibility = "per-item outcomes are visible (a 207 multi-status is declared or was observed, or the recordings show mixed success and per-item failure statuses)"
 	case VisibilityUnverifiable:
-		visibility = "per-item outcomes are NOT visible — no 207 is declared or observed and no mixed statuses appear, so the server's per-item authorisation decisions cannot be checked from outside"
+		visibility = "per-item outcomes are NOT visible — no 207 is declared or observed and no per-item mixed statuses appear, so the server's per-item authorisation decisions cannot be checked from outside"
 	default:
 		visibility = "no recording exercised this operation, so the traffic half is unknown"
 	}
@@ -1093,6 +1166,9 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		observed207 bool
 		saw2xx      bool
 		saw4xx      bool
+		sawItem4xx  bool
+		successIDs  map[string]bool
+		authRefused map[string]bool
 	}
 	byOp := map[string]*traffic{}
 	for _, ex := range exchanges {
@@ -1103,9 +1179,11 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		key := op.Method + " " + op.Path
 		t, ok := byOp[key]
 		if !ok {
-			t = &traffic{}
+			t = &traffic{successIDs: map[string]bool{},
+				authRefused: map[string]bool{}}
 			byOp[key] = t
 		}
+		identity := strings.ToLower(strings.TrimSpace(ex.IdentityLabel))
 		t.hits++
 		if n := batchSize(ex.RequestBody); n > t.maxBatch {
 			t.maxBatch = n
@@ -1115,9 +1193,28 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		}
 		if ex.Status >= 200 && ex.Status < 300 {
 			t.saw2xx = true
+			t.successIDs[identity] = true
 		}
 		if ex.Status >= 400 && ex.Status < 500 {
 			t.saw4xx = true
+			// A whole-request failure for the same
+			// identity that also succeeded says nothing
+			// about per-item decisions (2026-12-25):
+			// 401/403 refuse the caller (an expired
+			// token, then a login), 405 the method, 429
+			// the rate. MixedStatuses stays the literal
+			// record; visibility needs a per-item-shaped
+			// failure, or an auth refusal of a different
+			// identity than one that succeeded — that
+			// does show an authorisation decision
+			// differing by caller.
+			switch ex.Status {
+			case 401, 403:
+				t.authRefused[identity] = true
+			case 405, 429:
+			default:
+				t.sawItem4xx = true
+			}
 		}
 	}
 
@@ -1139,16 +1236,27 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 			continue
 		}
 		b := BulkOp{
-			Operation:   op,
+			Operation:   sanitizeOperation(op),
 			Shape:       shape,
 			ItemKind:    itemKind,
 			Declared207: declares207(details),
 		}
+		itemMixed := false
 		if t := byOp[op.Method+" "+op.Path]; t != nil {
 			b.Hits = t.hits
 			b.MaxBatch = t.maxBatch
 			b.Observed207 = t.observed207
 			b.MixedStatuses = t.saw2xx && t.saw4xx
+			itemMixed = t.saw2xx && t.sawItem4xx
+			if !itemMixed {
+				for refused := range t.authRefused {
+					for succeeded := range t.successIDs {
+						if refused != succeeded {
+							itemMixed = true
+						}
+					}
+				}
+			}
 		}
 		// Auth comparison against the single-item sibling.
 		if sib := findSibling(operations, op, func(candidate models.Operation) int {
@@ -1156,7 +1264,7 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 				operationDetails(spec, candidate.Method, candidate.Path), spec)
 			return rank
 		}); sib != nil {
-			sibCopy := *sib
+			sibCopy := sanitizeOperation(*sib)
 			b.Sibling = &sibCopy
 			bulkRank, bulkSchemes := declaredAuth(details, spec)
 			sibDetails := operationDetails(spec, sib.Method, sib.Path)
@@ -1190,7 +1298,7 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		switch {
 		case b.Hits == 0:
 			b.Visibility = VisibilityUnexercised
-		case b.Declared207 || b.Observed207 || b.MixedStatuses:
+		case b.Declared207 || b.Observed207 || itemMixed:
 			b.Visibility = VisibilityVisible
 		default:
 			b.Visibility = VisibilityUnverifiable

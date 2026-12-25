@@ -261,6 +261,10 @@ func producerPathOK(path string) bool {
 // into a returned graph or field set (the CLI prints both
 // verbatim). Matched as substrings, case-insensitively.
 var secretPrefixes = []string{
+	// Plain sk- / sk_live / rk_live included 2026-12-25:
+	// a sk-… path segment printed verbatim in edges and
+	// Via before, though shadow/exposure fold it.
+	"sk-", "sk_live", "rk_live",
 	"sk-live-", "sk-proj-", "sk-ant-", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 	"xoxa-", "xoxs-", "hf_", "akia", "asia", "aiza",
@@ -353,14 +357,124 @@ func producerIDFields(spec map[string]any, operation models.Operation) map[strin
 		}
 	}
 	fields := make(map[string]bool)
-	for _, schema := range responseSchemas(spec, operation) {
+	schemas := responseSchemas(spec, operation)
+	for _, schema := range schemas {
 		for pair := range exposure.DeclaredFieldPairs(schema, components) {
 			if producerPathOK(pair.Path) && isIDLike(pair.Name) {
 				fields[pair.Name] = true
 			}
 		}
 	}
+	// A declared id field that cannot carry an identifier
+	// manufactures a false-covered consumer (2026-12-25):
+	// type boolean/object/array/null, or writeOnly (never
+	// returned). DeclaredFieldPairs carries names only, so
+	// re-walk the schemas judging type/writeOnly at
+	// producer paths; a field also declared scalar/untyped
+	// somewhere (union representations) stays a producer.
+	qualified := map[string]bool{}
+	disqualified := map[string]bool{}
+	steps := 0
+	var walk func(node map[string]any, path string, depth int)
+	walk = func(node map[string]any, path string, depth int) {
+		if node == nil || depth > 128 || steps >= 100000 {
+			return
+		}
+		steps++
+		if ref, ok := node["$ref"].(string); ok {
+			if target := resolveLocalRef(spec, ref); target != nil {
+				walk(target, path, depth+1)
+			}
+		}
+		for _, key := range []string{"allOf", "oneOf", "anyOf"} {
+			if branches, ok := node[key].([]any); ok {
+				for _, branch := range branches {
+					if branchMap, ok := branch.(map[string]any); ok {
+						walk(branchMap, path, depth+1)
+					}
+				}
+			}
+		}
+		if items, ok := node["items"].(map[string]any); ok {
+			child := "[*]"
+			if path != "" {
+				child = path + "[*]"
+			}
+			walk(items, child, depth+1)
+		}
+		properties, _ := node["properties"].(map[string]any)
+		names := make([]string, 0, len(properties))
+		for name := range properties {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			sub, _ := properties[name].(map[string]any)
+			if producerPathOK(path) && isIDLike(name) {
+				judged := sub
+				if ref, ok := sub["$ref"].(string); ok {
+					if target := resolveLocalRef(spec, ref); target != nil {
+						// Sibling keywords beside $ref
+						// win over the target's.
+						merged := make(map[string]any, len(target)+len(sub))
+						for k, v := range target {
+							merged[k] = v
+						}
+						for k, v := range sub {
+							if k != "$ref" {
+								merged[k] = v
+							}
+						}
+						judged = merged
+					}
+				}
+				if writeOnly, _ := judged["writeOnly"].(bool); writeOnly {
+					disqualified[name] = true
+				} else if scalarIDType(judged["type"]) {
+					qualified[name] = true
+				} else {
+					disqualified[name] = true
+				}
+			}
+			child := name
+			if path != "" {
+				child = path + "." + name
+			}
+			walk(sub, child, depth+1)
+		}
+	}
+	for _, schema := range schemas {
+		walk(schema, "", 0)
+	}
+	for name := range disqualified {
+		if !qualified[name] {
+			delete(fields, name)
+		}
+	}
 	return fields
+}
+
+// scalarIDType reports whether a schema type can carry an
+// identifier: string/integer/number, an untyped schema, or
+// a 3.1 type list containing one of those. Boolean, object,
+// array and null cannot.
+func scalarIDType(raw any) bool {
+	switch t := raw.(type) {
+	case nil:
+		return true
+	case string:
+		return t == "string" || t == "integer" || t == "number"
+	case []any:
+		for _, entry := range t {
+			if s, ok := entry.(string); ok &&
+				(s == "string" || s == "integer" || s == "number") {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 // operationDetails finds an operation's spec node, tolerating

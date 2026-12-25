@@ -80,16 +80,38 @@ func matchFoldAt(s string, i int, needle string, specials bool) bool {
 // after from, or -1. Needle's first letter must not be s or k
 // (their fold variants are multibyte and would need candidate
 // search too); every needle used here satisfies that.
+//
+// Lane S perf (2026-12-25): candidate starts are found with
+// strings.IndexByte (SIMD memchr) for the lower/upper first
+// byte instead of a naive per-byte loop — this ran ~19
+// whole-body scans per 500KB text body and was ~12% flat CPU.
+// The candidate set and order are exactly the naive loop's:
+// ASCII first/upper bytes only, verified by matchFoldAt.
 func foldIndex(s, needle string, from int, specials bool) int {
 	first := needle[0]
 	upper := first - 'a' + 'A'
-	for i := from; i < len(s); i++ {
-		if s[i] != first && s[i] != upper {
-			continue
+	for from < len(s) {
+		rest := s[from:]
+		i := strings.IndexByte(rest, first)
+		// The upper search is bounded by the lower hit:
+		// unbounded, a needle whose upper byte is absent
+		// rescans to end-of-string at every candidate
+		// (quadratic on a large body; Lane S profile).
+		limit := len(rest)
+		if i >= 0 {
+			limit = i
 		}
+		if j := strings.IndexByte(rest[:limit], upper); j >= 0 {
+			i = j
+		}
+		if i < 0 {
+			return -1
+		}
+		i += from
 		if matchFoldAt(s, i, needle, specials) {
 			return i
 		}
+		from = i + 1
 	}
 	return -1
 }
@@ -136,9 +158,17 @@ func replaceAtFoldCandidates(s string, anchored *regexp.Regexp, needles []string
 		return s
 	}
 	sort.Ints(starts)
+	// Lane S perf: the builder is only started when a
+	// replacement actually differs from its match. A pass
+	// over already-masked text (authGeneric/bearer seeing
+	// "Bearer <secret>") previously rebuilt the whole body
+	// byte-identically. Consumed-match skipping (pos) is
+	// unchanged either way; written tracks what the builder
+	// has emitted so far.
 	var out strings.Builder
 	pos := 0
-	matched := false
+	written := 0
+	changed := false
 	last := -1
 	for _, p := range starts {
 		if p < pos || p == last {
@@ -152,18 +182,22 @@ func replaceAtFoldCandidates(s string, anchored *regexp.Regexp, needles []string
 		if loc == nil {
 			continue
 		}
-		if !matched {
-			out.Grow(len(s))
-			matched = true
+		match := s[p : p+loc[1]]
+		if replacement := replace(match, loc); replacement != match {
+			if !changed {
+				out.Grow(len(s))
+				changed = true
+			}
+			out.WriteString(s[written:p])
+			out.WriteString(replacement)
+			written = p + loc[1]
 		}
-		out.WriteString(s[pos:p])
-		out.WriteString(replace(s[p:p+loc[1]], loc))
 		pos = p + loc[1]
 	}
-	if !matched {
+	if !changed {
 		return s
 	}
-	out.WriteString(s[pos:])
+	out.WriteString(s[written:])
 	return out.String()
 }
 
@@ -198,8 +232,18 @@ func buildSecretNameSet() map[string]bool {
 	if i < 0 || j <= i {
 		return nil
 	}
+	return expandNameAlternatives(
+		strings.Split(pat[i+3:j], "|"))
+}
+
+// expandNameAlternatives expands pattern alternatives made
+// of lowercase letters/digits, [_-]? / [_-] separators, \.
+// and optional letters into every spelling they can take.
+// Nil if an alternative uses a construct it does not
+// understand.
+func expandNameAlternatives(alts []string) map[string]bool {
 	set := make(map[string]bool)
-	for _, alt := range strings.Split(pat[i+3:j], "|") {
+	for _, alt := range alts {
 		variants := []string{""}
 		for k := 0; k < len(alt); {
 			var options []string
@@ -275,6 +319,56 @@ func foldLowerName(s string, buf []byte) ([]byte, bool) {
 	return buf, true
 }
 
+// secretNameTrie is secretNames as a reversed trie (Lane S
+// perf, 2026-12-25): candidate names ending at a separator
+// are found by walking backwards from the name's last byte,
+// instead of fold-lowering and map-looking-up every one of
+// the ~25 substrings ending there (foldLowerName + map
+// access were ~9% of DiffText500K CPU). A name containing a
+// ſ/K fold variant is not in the trie walk's alphabet, so a
+// non-ASCII byte in the window falls back to the substring
+// loop below for that separator. Nil when secretNames is.
+type secretNameEdge struct {
+	c     byte
+	child int
+}
+
+type secretNameNode struct {
+	next     []secretNameEdge
+	terminal bool
+}
+
+var secretNameTrie = buildSecretNameTrie()
+
+func buildSecretNameTrie() []secretNameNode {
+	if secretNames == nil {
+		return nil
+	}
+	nodes := []secretNameNode{{}}
+	for name := range secretNames {
+		node := 0
+		for i := len(name) - 1; i >= 0; i-- {
+			c := name[i]
+			child := -1
+			for _, e := range nodes[node].next {
+				if e.c == c {
+					child = e.child
+					break
+				}
+			}
+			if child < 0 {
+				child = len(nodes)
+				nodes = append(nodes, secretNameNode{})
+				nodes[node].next = append(nodes[node].next,
+					secretNameEdge{c: c, child: child})
+			}
+			node = child
+		}
+		nodes[node].terminal = true
+	}
+	return nodes
+}
+
 // replaceSecretKey is secretKeyRe.ReplaceAllStringFunc with
 // the original callback, computed via candidate windows.
 // Every match contains its [:=] separator; scanning back from
@@ -288,8 +382,18 @@ func foldLowerName(s string, buf []byte) ([]byte, bool) {
 // leading-quote start before each. Trying candidates in
 // ascending order finds exactly the matches the whole-body
 // scan finds.
+// secretKeyStart is one candidate match start. manual marks
+// a start found by the ASCII trie walk, where the name is
+// known to be a secretNames spelling and the match can be
+// parsed directly (parseSecretKeyAt) instead of running the
+// anchored mega-regex; fallback starts keep the regex.
+type secretKeyStart struct {
+	pos    int
+	manual bool
+}
+
 func replaceSecretKey(s string) string {
-	var starts []int
+	var starts []secretKeyStart
 	var buf [32]byte
 	for q := 0; q < len(s); q++ {
 		if s[q] != ':' && s[q] != '=' {
@@ -310,6 +414,51 @@ func replaceSecretKey(s string) string {
 		if end < 0 {
 			continue
 		}
+		if secretNameTrie != nil {
+			// Reversed-trie walk (see secretNameTrie).
+			// The 27-byte and minimum-3 bounds match the
+			// substring loop below exactly.
+			node := 0
+			ascii := true
+			for p := end; p >= 0 && p > end-27; p-- {
+				c := s[p]
+				if c >= 0x80 {
+					ascii = false
+					break
+				}
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				child := -1
+				for _, e := range secretNameTrie[node].next {
+					if e.c == c {
+						child = e.child
+						break
+					}
+				}
+				if child < 0 {
+					break
+				}
+				node = child
+				if secretNameTrie[node].terminal &&
+					end-p+1 >= 3 {
+					if p > 0 && (s[p-1] == '"' ||
+						s[p-1] == '\'') {
+						starts = append(starts,
+							secretKeyStart{p - 1, true})
+					}
+					starts = append(starts,
+						secretKeyStart{p, true})
+				}
+			}
+			if ascii {
+				continue
+			}
+			// Non-ASCII in the window: a fold-variant
+			// name (paſſword) may start at or before
+			// it. Fall through to the substring loop;
+			// duplicate starts are deduped after sort.
+		}
 		if secretNames != nil {
 			lo := end - 26
 			if lo < 0 {
@@ -325,9 +474,11 @@ func replaceSecretKey(s string) string {
 					continue
 				}
 				if p > 0 && (s[p-1] == '"' || s[p-1] == '\'') {
-					starts = append(starts, p-1)
+					starts = append(starts,
+						secretKeyStart{p - 1, false})
 				}
-				starts = append(starts, p)
+				starts = append(starts,
+					secretKeyStart{p, false})
 			}
 			continue
 		}
@@ -338,50 +489,179 @@ func replaceSecretKey(s string) string {
 		for p := lo; p <= end; p++ {
 			if c := s[p]; c == '"' || c == '\'' || c >= 0x80 ||
 				isSecretNameFirst(c) {
-				starts = append(starts, p)
+				starts = append(starts,
+					secretKeyStart{p, false})
 			}
 		}
 	}
 	if len(starts) == 0 {
 		return s
 	}
-	sort.Ints(starts)
+	sort.Slice(starts, func(i, j int) bool {
+		if starts[i].pos != starts[j].pos {
+			return starts[i].pos < starts[j].pos
+		}
+		return starts[i].manual && !starts[j].manual
+	})
+	// Lazy builder as in replaceAtFoldCandidates (Lane S):
+	// an already-masked assignment does not rebuild the body.
 	var out strings.Builder
 	pos := 0
-	matched := false
+	written := 0
+	changed := false
 	last := -1
-	for _, p := range starts {
+	for _, start := range starts {
+		p := start.pos
 		if p < pos || p == last {
 			continue
 		}
 		last = p
-		loc := secretKeyAnchoredRe.FindStringSubmatchIndex(s[p:])
-		if loc == nil {
-			continue
+		var matchEnd, group1End, valueStart, valueEnd int
+		if start.manual {
+			var ok bool
+			matchEnd, group1End, valueStart, valueEnd, ok =
+				parseSecretKeyAt(s, p)
+			if !ok {
+				continue
+			}
+		} else {
+			loc := secretKeyAnchoredRe.FindStringSubmatchIndex(s[p:])
+			if loc == nil {
+				continue
+			}
+			matchEnd = p + loc[1]
+			group1End = p + loc[3]
+			valueStart = p + loc[4]
+			valueEnd = p + loc[5]
 		}
-		match := s[p : p+loc[1]]
-		replacement := secretKeyReplacement(match, loc, s[p+loc[1]:])
-		if !matched {
-			out.Grow(len(s))
-			matched = true
+		match := s[p:matchEnd]
+		replacement := secretKeyReplacement(match,
+			s[p:group1End], s[valueStart:valueEnd],
+			s[matchEnd:])
+		if replacement != match {
+			if !changed {
+				out.Grow(len(s))
+				changed = true
+			}
+			out.WriteString(s[written:p])
+			out.WriteString(replacement)
+			written = matchEnd
 		}
-		out.WriteString(s[pos:p])
-		out.WriteString(replacement)
-		pos = p + loc[1]
+		pos = matchEnd
 	}
-	if !matched {
+	if !changed {
 		return s
 	}
-	out.WriteString(s[pos:])
+	out.WriteString(s[written:])
 	return out.String()
+}
+
+// parseSecretKeyAt parses a secretKeyRe match at p without
+// the regex, for trie candidates (Lane S perf: the anchored
+// ~100-alternative (?i) regex at every genuine secret name
+// was the largest remaining text-path cost). The candidate
+// guarantees the maximal name-charset run at p (after an
+// optional quote) folds to a secretNames spelling ending
+// where the separator scan found it, so the regex match at
+// p — if any — has exactly that name: a shorter alternative
+// would need a quote/space/separator right after it, but
+// the run continues there, and a longer one would need
+// name characters past the run. What remains is the fixed
+// pattern tail, parsed exactly:
+//
+//	["']? NAME ["']? \s* [:=] \s* VALUE
+//	VALUE = "(\\.|[^"\\])*" | '(\\.|[^'\\])*' | [^\s,;&}\]<]+
+//
+// with regex \s = [\t\n\f\r ] and "." excluding newline
+// (a backslash-newline inside quotes defeats the quoted
+// alternative, falling back to the unquoted run). Returns
+// the match end, group-1 end and value span as absolute
+// offsets, or ok=false for no match.
+func parseSecretKeyAt(s string, p int) (matchEnd, group1End, valueStart, valueEnd int, ok bool) {
+	i := p
+	if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+		i++
+	}
+	nameStart := i
+	for i < len(s) {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '_' || c == '-' ||
+			c == '.') {
+			break
+		}
+		i++
+	}
+	if i == nameStart {
+		return 0, 0, 0, 0, false
+	}
+	if i < len(s) && (s[i] == '"' || s[i] == '\'') {
+		i++
+	}
+	for i < len(s) && isRegexSpace(s[i]) {
+		i++
+	}
+	if i >= len(s) || (s[i] != ':' && s[i] != '=') {
+		return 0, 0, 0, 0, false
+	}
+	i++
+	for i < len(s) && isRegexSpace(s[i]) {
+		i++
+	}
+	group1End = i
+	if i >= len(s) {
+		return 0, 0, 0, 0, false
+	}
+	valueEnd = -1
+	if s[i] == '"' || s[i] == '\'' {
+		quote := s[i]
+		j := i + 1
+		for j < len(s) {
+			switch s[j] {
+			case '\\':
+				if j+1 >= len(s) || s[j+1] == '\n' {
+					j = len(s)
+				} else {
+					j += 2
+				}
+			case quote:
+				valueEnd = j + 1
+				j = len(s)
+			default:
+				j++
+			}
+		}
+	}
+	if valueEnd < 0 {
+		j := i
+		for j < len(s) {
+			c := s[j]
+			if isRegexSpace(c) || c == ',' || c == ';' ||
+				c == '&' || c == '}' || c == ']' ||
+				c == '<' {
+				break
+			}
+			j++
+		}
+		if j == i {
+			return 0, 0, 0, 0, false
+		}
+		valueEnd = j
+	}
+	return valueEnd, group1End, i, valueEnd, true
+}
+
+func isRegexSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' ||
+		c == '\f' || c == '\r'
 }
 
 // secretKeyReplacement is the original secretKeyRe callback:
 // mask the value, except an already-masked value or a scheme
 // word after Authorization: (the credential after it is
 // masked by the bearer/auth passes).
-func secretKeyReplacement(match string, loc []int, rest string) string {
-	value := strings.Trim(match[loc[4]:loc[5]], `"'`)
+func secretKeyReplacement(match, group1, rawValue, rest string) string {
+	value := strings.Trim(rawValue, `"'`)
 	if value == MaskSecret {
 		return match
 	}
@@ -390,10 +670,21 @@ func secretKeyReplacement(match string, loc []int, rest string) string {
 	// CustomScheme <secret>") keeps its scheme word; a
 	// scheme-less value has no masked credential after it
 	// and is masked itself.
-	if containsFold(match[loc[2]:loc[3]], "authorization", true) &&
+	// Lane S perf: gate the fold scan on the name's first
+	// letter (after the optional quote); "authorization"
+	// has no s/k, so no fold variant can start it.
+	name := group1
+	if len(name) > 0 && (name[0] == '"' || name[0] == '\'') {
+		name = name[1:]
+	}
+	if len(name) >= len("authorization") &&
+		(name[0] == 'a' || name[0] == 'A') &&
+		containsFold(group1, "authorization", true) &&
 		strings.HasPrefix(strings.TrimLeft(rest, " \t"), MaskSecret) {
 		return match
 	}
+	// No length gate here: EqualFold matches fold variants
+	// of different byte length ("HawK" == "hawk").
 	for _, scheme := range []string{
 		"bearer", "basic", "token", "apikey", "api-key",
 		"digest", "hawk", "aws4-hmac-sha256",
@@ -402,7 +693,7 @@ func secretKeyReplacement(match string, loc []int, rest string) string {
 			return match
 		}
 	}
-	return match[loc[2]:loc[3]] + MaskSecret
+	return group1 + MaskSecret
 }
 
 func isHexByte(c byte) bool {
@@ -412,23 +703,36 @@ func isHexByte(c byte) bool {
 
 // maskTextUUIDs is textUUIDRe.ReplaceAllString(s, MaskUUID):
 // fixed 36-byte shape, leftmost non-overlapping.
+//
+// Lane S perf: every match has '-' at offset 8, so candidate
+// starts are 8 bytes before a '-' (found with IndexByte)
+// instead of testing every byte offset. Candidates ascend
+// with the dashes and starts inside a consumed match are
+// skipped, exactly the leftmost non-overlapping sequence.
 func maskTextUUIDs(s string) string {
 	var out strings.Builder
 	pos := 0
 	matched := false
-	for i := 0; i+36 <= len(s); {
-		if isUUIDAt(s, i) {
+	for from := 0; ; {
+		i := strings.IndexByte(s[from:], '-')
+		if i < 0 {
+			break
+		}
+		q := from + i
+		from = q + 1
+		p := q - 8
+		if p < pos || p+36 > len(s) {
+			continue
+		}
+		if isUUIDAt(s, p) {
 			if !matched {
 				out.Grow(len(s))
 				matched = true
 			}
-			out.WriteString(s[pos:i])
+			out.WriteString(s[pos:p])
 			out.WriteString(MaskUUID)
-			i += 36
-			pos = i
-			continue
+			pos = p + 36
 		}
-		i++
 	}
 	if !matched {
 		return s
@@ -494,13 +798,21 @@ func maskLongHexRuns(s string) string {
 // A match the gate rejects is still consumed, as
 // ReplaceAllStringFunc consumes it.
 func maskTextISOTimes(s string) string {
+	// Lane S perf: '-' candidates via IndexByte, and the
+	// builder starts only when a match is actually masked
+	// (a gate-rejected match is still consumed via pos,
+	// but does not rebuild the body byte-identically).
 	var out strings.Builder
 	pos := 0
-	matched := false
-	for q := 4; q < len(s); q++ {
-		if s[q] != '-' {
-			continue
+	written := 0
+	changed := false
+	for from := 4; from < len(s); {
+		i := strings.IndexByte(s[from:], '-')
+		if i < 0 {
+			break
 		}
+		q := from + i
+		from = q + 1
 		p := q - 4
 		if p < pos {
 			continue
@@ -520,22 +832,21 @@ func maskTextISOTimes(s string) string {
 			continue
 		}
 		match := s[p : p+loc[1]]
-		if !matched {
-			out.Grow(len(s))
-			matched = true
-		}
-		out.WriteString(s[pos:p])
-		if validISOTime(match) {
+		if validISOTime(match) && !scheduleContextBefore(s, p) {
+			if !changed {
+				out.Grow(len(s))
+				changed = true
+			}
+			out.WriteString(s[written:p])
 			out.WriteString(MaskTime)
-		} else {
-			out.WriteString(match)
+			written = p + loc[1]
 		}
 		pos = p + loc[1]
 	}
-	if !matched {
+	if !changed {
 		return s
 	}
-	out.WriteString(s[pos:])
+	out.WriteString(s[written:])
 	return out.String()
 }
 
@@ -545,9 +856,11 @@ func maskTextISOTimes(s string) string {
 // ", " preceded by an upper-then-lower weekday shape. A match
 // the gate rejects is still consumed.
 func maskTextRFC1123(s string) string {
+	// Lazy builder as in maskTextISOTimes (Lane S).
 	var out strings.Builder
 	pos := 0
-	matched := false
+	written := 0
+	changed := false
 	for from := 0; ; {
 		i := strings.Index(s[from:], ", ")
 		if i < 0 {
@@ -569,21 +882,76 @@ func maskTextRFC1123(s string) string {
 			continue
 		}
 		match := s[p : p+loc[1]]
-		if !matched {
-			out.Grow(len(s))
-			matched = true
-		}
-		out.WriteString(s[pos:p])
-		if validRFC1123(match) {
+		if validRFC1123(match) && !scheduleContextBefore(s, p) {
+			if !changed {
+				out.Grow(len(s))
+				changed = true
+			}
+			out.WriteString(s[written:p])
 			out.WriteString(MaskTime)
-		} else {
-			out.WriteString(match)
+			written = p + loc[1]
 		}
 		pos = p + loc[1]
 	}
-	if !matched {
+	if !changed {
 		return s
 	}
-	out.WriteString(s[pos:])
+	out.WriteString(s[written:])
+	return out.String()
+}
+
+// replaceLongCodeQuery is longCodeQueryRe.ReplaceAllString
+// with "${1}"+MaskSecret, computed via candidate windows
+// (Lane S perf, 2026-12-25): every match starts with '?' or
+// '&', so the anchored form is attempted only there instead
+// of scanning the whole body with a (?i) alternation — that
+// scan was ~29% of DiffText500K CPU. Candidates ascend and
+// starts inside a consumed match are skipped, exactly the
+// leftmost non-overlapping sequence ReplaceAllString
+// produces; the builder starts only on an actual change
+// (a replacement always differs: the value is 16+ chars,
+// MaskSecret is not).
+func replaceLongCodeQuery(s string) string {
+	var starts []int
+	for _, sep := range []byte{'?', '&'} {
+		for from := 0; ; {
+			i := strings.IndexByte(s[from:], sep)
+			if i < 0 {
+				break
+			}
+			starts = append(starts, from+i)
+			from += i + 1
+		}
+	}
+	if len(starts) == 0 {
+		return s
+	}
+	sort.Ints(starts)
+	var out strings.Builder
+	pos := 0
+	written := 0
+	changed := false
+	for _, p := range starts {
+		if p < pos {
+			continue // inside a consumed match
+		}
+		loc := longCodeQueryAnchoredRe.FindStringSubmatchIndex(s[p:])
+		if loc == nil {
+			continue
+		}
+		if !changed {
+			out.Grow(len(s))
+			changed = true
+		}
+		out.WriteString(s[written:p])
+		out.WriteString(s[p+loc[2] : p+loc[3]])
+		out.WriteString(MaskSecret)
+		written = p + loc[1]
+		pos = written
+	}
+	if !changed {
+		return s
+	}
+	out.WriteString(s[written:])
 	return out.String()
 }

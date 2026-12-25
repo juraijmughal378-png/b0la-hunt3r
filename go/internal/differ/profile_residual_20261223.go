@@ -48,6 +48,14 @@ func jsonProfileMaskForKey(key, parentKey string) string {
 	}
 	snake := snakeKey(key)
 	parentSnake := snakeKey(parentKey)
+	// GraphQL/Apollo extensions.tracing.duration
+	// (2026-12-25): a bare duration is content, but a
+	// duration child of a tracing/timing object measures
+	// the fetch. Numeric-only via the timing guard.
+	if snake == "duration" && hasAnyToken(
+		keyTokens(parentSnake), "tracing", "timing") {
+		return MaskElapsed
+	}
 	switch {
 	case isExperimentAssignmentKey(snake, parentSnake):
 		return MaskExperiment
@@ -161,7 +169,10 @@ func experimentContext(tokens []string) bool {
 func isServerHostnameKey(snake, parentSnake string) bool {
 	tokens := keyTokens(snake)
 	parent := keyTokens(parentSnake)
-	guard := []string{"owner", "private", "tenant", "customer", "user", "account"}
+	guard := []string{"owner", "private", "tenant", "customer", "user", "account",
+		// hostname_notes is prose about a machine, not the
+		// rotating hostname itself (2026-12-25).
+		"note", "notes", "description", "comment", "comments"}
 	if hasAnyToken(tokens, guard...) || hasAnyToken(parent, guard...) {
 		return false
 	}

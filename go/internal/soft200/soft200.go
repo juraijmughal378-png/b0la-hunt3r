@@ -2233,9 +2233,15 @@ func writeCanonical(b *strings.Builder, v any, depth int) bool {
 			}
 			writeQuoted(b, k)
 			b.WriteByte(':')
-			if volatileKeys[foldKey(k)] {
+			if fk := foldKey(k); volatileKeys[fk] &&
+				volatileValueMasks(fk, t[k]) {
 				// Mask the rotating value, keep presence:
-				// absent vs present stays different.
+				// absent vs present stays different. Only a
+				// value shaped like the rotation masks
+				// (2026-12-25): a container, prose or a bool
+				// under a volatile label is content/state
+				// and recurses below, so it cannot
+				// manufacture identical-body proof.
 				b.WriteString("<volatile>")
 				continue
 			}
@@ -2292,7 +2298,7 @@ var (
 // identities' tokens.
 func normaliseText(s string) string {
 	s = uuidRe.ReplaceAllString(s, "<uuid>")
-	s = isoTimeRe.ReplaceAllString(s, "<time>")
+	s = maskTextISOTimes(s)
 	return strings.Join(strings.Fields(s), " ")
 }
 

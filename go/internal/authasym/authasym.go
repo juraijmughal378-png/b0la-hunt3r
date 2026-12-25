@@ -132,10 +132,13 @@ func cleanDetail(value string) string {
 		parts := strings.Split(b.String(), "/")
 		for i, part := range parts {
 			parts[i] = stripSegmentTail(part)
+			if secretSegment(parts[i]) {
+				parts[i] = "{redacted}"
+			}
 		}
 		return models.RedactPath(strings.Join(parts, "/"))
 	}
-	if models.IsTokenPathSegment(value) {
+	if secretSegment(value) || models.IsTokenPathSegment(value) {
 		return "{redacted}"
 	}
 	return value
@@ -612,6 +615,58 @@ func stripSegmentTail(seg string) string {
 	return seg[:cut]
 }
 
+// plainColonPair reports a plain word:word segment
+// (v1:beta, admin:panel, en:us): route structure, not a
+// credential pair. The shared folder now folds colon
+// pairs wholesale (2026-12-25), which grouped v1:beta as
+// a parameter resource; a credential name (user:…,
+// token:…) or a secret-shaped value still folds.
+func plainColonPair(seg string) bool {
+	name, value, ok := strings.Cut(seg, ":")
+	if !ok || strings.Contains(value, ":") || name == "" || value == "" {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "user", "username", "root", "login", "password",
+		"passwd", "pwd", "pass", "secret", "token", "auth",
+		"apikey", "api-key", "credential", "credentials",
+		"session", "sid", "bearer", "basic", "authorization":
+		return false
+	}
+	if secretSegment(value) {
+		return false
+	}
+	for _, part := range []string{name, value} {
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// foldSegmentPart is models.FoldPathSegment with the
+// plain-colon-pair and glued-parameter-suffix spellings
+// (-:slug, .[slug]) kept: they are template structure
+// this package groups by, not values.
+func foldSegmentPart(part string) string {
+	if plainColonPair(part) {
+		return part
+	}
+	if len(part) > 2 && strings.ContainsRune("-_.", rune(part[0])) {
+		rest := part[1:]
+		if strings.HasPrefix(rest, ":") && plainColonPair("x"+rest) ||
+			strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") ||
+			strings.HasPrefix(rest, "<") && strings.HasSuffix(rest, ">") {
+			return part
+		}
+	}
+	return models.FoldPathSegment(part)
+}
+
 // sanitizeParamSegment keeps a parameter template's shape
 // ({id}.json stays) without letting it smuggle a secret:
 // a template whose name is not a plain identifier (it
@@ -626,8 +681,8 @@ func sanitizeParamSegment(seg string) string {
 		// literal (wave38).
 		if name != "" && !validParamName(name) ||
 			strings.ContainsAny(prefix+suffix, "=@") ||
-			models.FoldPathSegment(prefix) != prefix ||
-			models.FoldPathSegment(suffix) != suffix ||
+			foldSegmentPart(prefix) != prefix ||
+			foldSegmentPart(suffix) != suffix ||
 			regexConstraintSecret(seg) {
 			return "{id}"
 		}
@@ -666,7 +721,7 @@ func sanitizeParamSegment(seg string) string {
 	}
 	suffix := rest.String()
 	if strings.ContainsAny(suffix, "=@") ||
-		models.FoldPathSegment(suffix) != suffix {
+		foldSegmentPart(suffix) != suffix {
 		return "{id}"
 	}
 	return out.String()
@@ -775,9 +830,55 @@ func decodeUnreserved(seg string) string {
 	return b.String()
 }
 
+// secretSegment reports a credential-shaped segment the
+// shared folder does not fold (2026-12-25): provider key
+// prefixes and AKIA/ASIA/AIza key IDs at key length, as
+// shadow already treats them. An AKIA… segment printed
+// verbatim in Asymmetry.Path and Detail before. The
+// bare-letter prefixes need a separator-free alphanumeric
+// run, so asia-pacific stays a route word.
+func secretSegment(seg string) bool {
+	lowered := strings.ToLower(seg)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+	} {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lowered, "hf_") && len(seg) >= 20 {
+		return true
+	}
+	if len(seg) >= 16 {
+		for _, prefix := range []string{"akia", "asia", "aiza"} {
+			if !strings.HasPrefix(lowered, prefix) {
+				continue
+			}
+			alnum := true
+			for i := 0; i < len(seg); i++ {
+				c := seg[i]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c >= '0' && c <= '9') {
+					alnum = false
+					break
+				}
+			}
+			if alnum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // foldIDSegment folds a concrete identifier segment to
 // {id}; route words and short numbers are untouched.
 func foldIDSegment(seg string) string {
+	if secretSegment(seg) {
+		return "{redacted}"
+	}
 	if len(seg) >= 10 && isAllDigits(seg) {
 		return "{id}"
 	}
@@ -798,7 +899,7 @@ func foldIDSegment(seg string) string {
 			return "{id}"
 		}
 	}
-	return models.FoldPathSegment(seg)
+	return foldSegmentPart(seg)
 }
 
 func isAllDigits(s string) bool {

@@ -78,6 +78,12 @@ var SensitiveNameTokens = map[string]bool{
 	"passphrase": true, "passcode": true, "sessionid": true,
 	"accesskey": true, "totp": true, "seedphrase": true,
 	"mnemonic": true,
+	// 2026-12-25: disguised-label gaps — a session cookie,
+	// JWT, bearer value or signing/encryption/secret key
+	// is credential material under any of these names.
+	"cookie": true, "sessioncookie": true, "jwt": true,
+	"bearer": true, "secretkey": true, "encryptionkey": true,
+	"signingkey": true,
 }
 
 // homoglyphs folds lookalike letters (Cyrillic and Greek
@@ -389,6 +395,95 @@ func IsSensitiveName(name string) bool {
 		}
 	}
 	return false
+}
+
+// metadataTokens mark a field as describing a sensitive
+// field rather than carrying it (2026-12-25, the piileak
+// rule): passwordChangedAt, hasPassword, tokenType,
+// hashAlgorithm and secretQuestion are inventory, not the
+// secret itself, and reporting them sensitive_field
+// overclaims an exposure.
+var metadataTokens = map[string]bool{
+	"changed": true, "verified": true, "count": true,
+	"hint": true, "question": true, "policy": true,
+	"required": true, "enabled": true, "exists": true,
+	"present": true, "length": true, "expires": true,
+	"expiry": true, "created": true, "updated": true,
+	"less": true, "type": true, "status": true,
+	"set": true, "expired": true, "revoked": true,
+	"version": true, "algorithm": true,
+}
+
+// sensitiveMaterial reports whether a sensitive-named
+// field actually carries material in this response: a
+// metadata name, a descriptor name (apiKeyId, ssnLast4),
+// or an empty/null/masked/boolean/empty-container value
+// exposes nothing, however the field is named. A numeric
+// value stays material (a PIN or OTP serialised as a
+// number), as does a non-empty container. The value is
+// judged, never stored or printed.
+func sensitiveMaterial(name string, value any) bool {
+	tokens := FieldNameTokens(name)
+	hasReset, hasToken := false, false
+	for _, tok := range tokens {
+		hasReset = hasReset || tok == "reset"
+		hasToken = hasToken || tok == "token"
+	}
+	// A reset token is the credential itself, not
+	// metadata about one: passwordResetToken stays loud.
+	if hasReset && !hasToken {
+		return false
+	}
+	if len(tokens) > 1 && tokens[0] == "has" {
+		return false
+	}
+	for _, tok := range tokens {
+		if metadataTokens[tok] {
+			return false
+		}
+	}
+	if len(tokens) > 1 && strings.Join(tokens, "") != "sessionid" {
+		switch tokens[len(tokens)-1] {
+		case "id", "prefix", "suffix", "last4", "lastfour":
+			return false
+		}
+	}
+	switch v := value.(type) {
+	case nil, bool:
+		return false
+	case string:
+		return !emptyOrMasked(v)
+	case []any:
+		return len(v) > 0
+	case *jsonx.Object:
+		return len(v.Keys) > 0
+	default:
+		return true
+	}
+}
+
+// emptyOrMasked reports whether a string value carries no
+// material: empty, null-spelled, or a mask run
+// (********, ••••). A short value is material, not a mask,
+// and a partial mask keeping a tail (••••1234) is too.
+func emptyOrMasked(value string) bool {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "null", "none", "redacted", "[redacted]", "<redacted>":
+		return true
+	}
+	if len([]rune(v)) < 4 {
+		return false
+	}
+	for _, r := range v {
+		if !strings.ContainsRune("*•·xX-._", r) {
+			return false
+		}
+	}
+	return true
 }
 
 // ResponseSchema returns the declared JSON response schema for
@@ -829,6 +924,22 @@ func declaredFieldPairs(schema map[string]any, components map[string]any) (map[F
 		}
 		properties, _ := node["properties"].(map[string]any)
 		for _, name := range sortedKeys(properties) {
+			// A writeOnly property is never returned and
+			// a false schema forbids the field outright
+			// (2026-12-25): neither declares a response
+			// field, so neither can false-cover an
+			// exposed value as "declared by design" nor
+			// feed depgraph a producer identifier.
+			if sub, ok := properties[name].(map[string]any); ok {
+				if resolved := resolve(sub, components, make(map[string]bool)); resolved != nil {
+					if writeOnly, _ := resolved["writeOnly"].(bool); writeOnly {
+						continue
+					}
+				}
+			}
+			if forbidden, ok := properties[name].(bool); ok && !forbidden {
+				continue
+			}
 			pairs[FieldPair{path, escapePathComponent(name)}] = true
 			child := joinFieldPath(path, name)
 			switch sub := properties[name].(type) {
@@ -1040,7 +1151,7 @@ func (c *declaredChecker) declaredBasic(pair FieldPair) bool {
 // programmatically terminates instead of recursing forever.
 func ResponseFieldPairs(body any) []FieldPair {
 	pairs := []FieldPair{}
-	responseFieldPairsEach(body, func(pair FieldPair, _, _ string) {
+	responseFieldPairsEach(body, func(pair FieldPair, _, _ string, _ any) {
 		pairs = append(pairs, pair)
 	})
 	return pairs
@@ -1053,6 +1164,9 @@ func ResponseFieldPairs(body any) []FieldPair {
 // email-shaped keys fold to "{redacted}", ID- and SSN-shaped
 // keys to "{id}"; ordinary field names pass through.
 func redactFieldComponent(name string) string {
+	if containsSecretShape(name) {
+		return "{redacted}"
+	}
 	if isIDSegment(name) || isSSNSegment(name) {
 		return "{id}"
 	}
@@ -1083,8 +1197,10 @@ func isSSNSegment(segment string) bool {
 // key's secret value and a dotted key cannot read as
 // nesting. The third is the raw field name, which the
 // sensitive-name check judges (escaping must not hide a
-// token). Matching uses the escaped pair.
-func responseFieldPairsEach(body any, fn func(FieldPair, string, string)) {
+// token). Matching uses the escaped pair. The fourth
+// argument is the field's value, judged only for whether
+// sensitive material is present — never stored or printed.
+func responseFieldPairsEach(body any, fn func(FieldPair, string, string, any)) {
 	var walk func(node any, path, display string, depth int)
 	walk = func(node any, path, display string, depth int) {
 		if depth > maxResponseDepth {
@@ -1098,7 +1214,7 @@ func responseFieldPairsEach(body any, fn func(FieldPair, string, string)) {
 				if display != "" {
 					childDisplay = display + "." + childDisplay
 				}
-				fn(FieldPair{path, escapePathComponent(name)}, childDisplay, name)
+				fn(FieldPair{path, escapePathComponent(name)}, childDisplay, name, v.Values[name])
 				walk(v.Values[name], child, childDisplay, depth+1)
 			}
 		case []any:
@@ -1162,7 +1278,7 @@ func normalizeMethod(method string) string {
 // however they were labelled (the fieldvis/shadow rule).
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
-	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
 }
 
@@ -1175,6 +1291,32 @@ func containsSecretShape(s string) bool {
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
 			return true
+		}
+	}
+	// AKIA/ASIA/AIza key IDs glued after other text
+	// (2026-12-25): the prefix plus a key-length
+	// alphanumeric run, as shadow judges them. An AKIA…
+	// segment printed verbatim in a finding URL before.
+	for _, prefix := range []string{"akia", "asia", "aiza"} {
+		for i := strings.Index(lowered, prefix); i >= 0; {
+			rest := s[i+len(prefix):]
+			run := 0
+			for run < len(rest) {
+				c := rest[run]
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+					c >= '0' && c <= '9') {
+					break
+				}
+				run++
+			}
+			if len(prefix)+run >= 16 {
+				return true
+			}
+			next := strings.Index(lowered[i+1:], prefix)
+			if next < 0 {
+				break
+			}
+			i += 1 + next
 		}
 	}
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
@@ -1309,7 +1451,9 @@ func redactFindingURL(raw string) string {
 	}
 	segments := strings.Split(path, "/")
 	for i, segment := range segments {
-		if isIDSegment(segment) {
+		if containsSecretShape(segment) {
+			segments[i] = "{redacted}"
+		} else if isIDSegment(segment) {
 			segments[i] = "{id}"
 		}
 	}
@@ -1438,7 +1582,7 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 		// so a folded pair cannot hide an undeclared twin.
 		seen := make(map[[3]string]bool)
 		counted := make(map[[2]string]bool)
-		responseFieldPairsEach(body, func(pair FieldPair, fieldPath, rawName string) {
+		responseFieldPairsEach(body, func(pair FieldPair, fieldPath, rawName string, value any) {
 			addOnce := func(kind string, declaredFlag *bool) {
 				flag := "unknown"
 				if declaredFlag != nil {
@@ -1462,7 +1606,7 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 			if declared != nil && !declared.declared(pair) {
 				addOnce("undeclared_field", boolPtr(false))
 			}
-			if IsSensitiveName(rawName) {
+			if IsSensitiveName(rawName) && sensitiveMaterial(rawName, value) {
 				var declaredFlag *bool
 				if declared != nil {
 					declaredFlag = boolPtr(declared.declared(pair))

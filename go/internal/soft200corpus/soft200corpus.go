@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soft200"
 )
@@ -673,9 +674,12 @@ var knownFamilies = map[Family]bool{
 // Validate checks the structural invariants ScoreCases
 // relies on (wave8B, mirroring differcorpus.Validate):
 // unique non-empty IDs (compared after trimming, so IDs
-// differing only by surrounding space collide), a known
+// differing only by surrounding space collide, and free
+// of control/format characters), no duplicated
+// owner/cross/canary input under a second ID, a known
 // family, an expected verdict inside the judge
-// vocabulary, and a non-empty expected rule. It does
+// vocabulary, and an expected rule inside the judge's
+// rule vocabulary. It does
 // not check the labels themselves — a wrong but
 // well-formed label validates, and fails loudly in
 // ScoreCases instead of being rejected here. Rationale
@@ -683,13 +687,30 @@ var knownFamilies = map[Family]bool{
 // legitimately omit it.
 func Validate(cases []Case) error {
 	seen := map[string]bool{}
+	type inputKey struct {
+		owner, cross soft200.Response
+		canary       string
+	}
+	seenInputs := map[inputKey]string{}
 	for _, c := range cases {
 		id := strings.TrimSpace(c.ID)
+		key := inputKey{c.Owner, c.Cross, c.Canary}
 		switch {
 		case id == "":
 			return fmt.Errorf("soft200corpus: case with empty ID")
 		case seen[id]:
 			return fmt.Errorf("soft200corpus: duplicate case ID %q", c.ID)
+		case strings.ContainsFunc(c.ID, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+				r == '\u2028' || r == '\u2029'
+		}):
+			return fmt.Errorf("soft200corpus: case ID %q carries control or format characters", c.ID)
+		case seenInputs[key] != "":
+			// Identical owner/cross/canary input under
+			// a second ID double-weights one calibration
+			// point in every accuracy figure (and with a
+			// differing label, one copy must mismatch).
+			return fmt.Errorf("soft200corpus: case %q duplicates the input of case %q", c.ID, seenInputs[key])
 		case !knownFamilies[c.Family]:
 			return fmt.Errorf("soft200corpus: case %q has unknown family %q", c.ID, c.Family)
 		case c.ExpectedVerdict != soft200.Enforced &&
@@ -699,8 +720,38 @@ func Validate(cases []Case) error {
 				c.ID, c.ExpectedVerdict)
 		case strings.TrimSpace(c.ExpectedRule) == "":
 			return fmt.Errorf("soft200corpus: case %q has empty expected rule", c.ID)
+		case !knownRules[c.ExpectedRule]:
+			// A rule outside JudgeEnforcement's vocabulary
+			// (typo, or a JudgeBatch rule) can never match:
+			// the case would mismatch forever and read as
+			// a judge regression instead of a label error.
+			return fmt.Errorf("soft200corpus: case %q has unknown expected rule %q", c.ID, c.ExpectedRule)
 		}
 		seen[id] = true
+		seenInputs[key] = c.ID
 	}
 	return nil
+}
+
+// knownRules is the closed JudgeEnforcement rule
+// vocabulary Validate accepts (batch rules excluded:
+// batch patterns are not in this corpus).
+var knownRules = map[string]bool{
+	soft200.RuleCanaryMarker:       true,
+	soft200.RuleIdenticalBody:      true,
+	soft200.RuleRefusedStatus:      true,
+	soft200.RuleSoft200Error:       true,
+	soft200.RuleEmptyResult:        true,
+	soft200.RuleNoDataEnvelope:     true,
+	soft200.RuleInvalidBaseline:    true,
+	soft200.RuleServerError:        true,
+	soft200.RuleRedirect:           true,
+	soft200.RuleTransportError:     true,
+	soft200.RuleUnproven2xx:        true,
+	soft200.RulePartialData:        true,
+	soft200.RuleBodyTooLarge:       true,
+	soft200.RuleAmbiguous4xx:       true,
+	soft200.RuleWeakCanary:         true,
+	soft200.RuleRefusalWithData:    true,
+	soft200.RuleOwnerDataInRefusal: true,
 }

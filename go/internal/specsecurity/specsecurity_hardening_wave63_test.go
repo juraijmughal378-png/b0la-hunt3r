@@ -47,7 +47,7 @@ func TestWave63MalformedAndOptionalAlternatives(t *testing.T) {
 		{"op empty-name alt", []any{map[string]any{"": []any{}}}, false, "undeclared", []string{}},
 		{"op blank-name alt", []any{map[string]any{"  ": []any{}}}, false, "undeclared", []string{}},
 		{"op secured then optional", []any{bearer, map[string]any{}}, false, "optional", []string{"bearerAuth"}},
-		{"op optional then secured", []any{map[string]any{}, bearer}, false, "optional", []string{}},
+		{"op optional then secured", []any{map[string]any{}, bearer}, false, "optional", []string{"bearerAuth"}}, // lane L 2026-12-25: scheme list must not depend on alternative order
 		{"global empty alt", []any{map[string]any{}}, true, "optional", []string{}},
 		{"global string alt", []any{"bearerAuth"}, true, "undeclared", []string{}},
 		{"global null alt", []any{nil}, true, "undeclared", []string{}},

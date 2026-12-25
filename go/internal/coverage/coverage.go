@@ -20,7 +20,15 @@
 // when the method is equal (case-insensitive, surrounding padding
 // ignored) and the URL's path matches the template
 // segment-for-segment, a `{param}` segment accepting any single
-// non-empty segment. Segments are compared after one round of
+// non-empty segment and a partial template segment
+// (`{id}.json`, `v{version}`) accepting a segment whose literal
+// parts match around non-empty captures. The inventoried path
+// carries the effective server/basePath prefix (operation
+// `servers` over path-item `servers` over top-level `servers`,
+// else Swagger `basePath`), and a path item or operation declared
+// by a local `$ref` inventories the referenced declaration, so
+// neither trick can hide an operation or make bare-path traffic
+// read as covering a prefixed route. Segments are compared after one round of
 // percent-decoding per segment, so an encoded literal spelling
 // matches but an encoded slash (%2F) stays inside its segment and
 // never fabricates a segment boundary; dot segments, malformed or
@@ -63,6 +71,10 @@ import (
 var Methods = []string{"get", "post", "put", "patch", "delete", "head", "options"}
 
 var paramRe = regexp.MustCompile(`^\{[^/{}]+\}$`)
+
+// placeholderRe finds one `{param}` placeholder inside a
+// partial template segment (`{id}.json`, `{name}.{ext}`).
+var placeholderRe = regexp.MustCompile(`\{[^/{}]+\}`)
 
 const (
 	// maxSpecBytes bounds LoadSpec so an untrusted spec file
@@ -110,7 +122,15 @@ func LoadSpec(path string) (map[string]any, error) {
 		return nil, fmt.Errorf("%s exceeds the %d-byte spec size limit.", path, maxSpecBytes)
 	}
 	var spec map[string]any
-	if err := json.Unmarshal(text, &spec); err != nil {
+	if err := json.Unmarshal(text, &spec); err == nil && hasDuplicateJSONKeys(text) {
+		// encoding/json silently keeps the last of duplicate
+		// object keys, so a spec declaring "/users" (or
+		// "security") twice would inventory only one
+		// declaration and hide the other. The YAML path
+		// already rejects duplicates; JSON must too, or
+		// which operation was declared is ambiguous.
+		return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
+	} else if err != nil {
 		// Not JSON — try YAML (JSON is valid YAML, so the JSON
 		// attempt runs first, as in the Python module). The
 		// parser's own error is not returned: it can quote the
@@ -139,6 +159,57 @@ func LoadSpec(path string) (map[string]any, error) {
 	return spec, nil
 }
 
+// hasDuplicateJSONKeys reports whether any JSON object in text
+// repeats a key (compared after unescaping, so "/users" and
+// "\u002fusers" collide). text is already known to parse.
+func hasDuplicateJSONKeys(text []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(text))
+	var scan func(depth int) bool
+	scan = func(depth int) bool {
+		if depth > 10000 {
+			return true
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return true
+		}
+		delim, ok := token.(json.Delim)
+		if !ok {
+			return false
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for decoder.More() {
+				keyToken, err := decoder.Token()
+				if err != nil {
+					return true
+				}
+				key, _ := keyToken.(string)
+				if seen[key] {
+					return true
+				}
+				seen[key] = true
+				if scan(depth + 1) {
+					return true
+				}
+			}
+			_, err := decoder.Token() // closing '}'
+			return err != nil
+		case '[':
+			for decoder.More() {
+				if scan(depth + 1) {
+					return true
+				}
+			}
+			_, err := decoder.Token() // closing ']'
+			return err != nil
+		}
+		return false
+	}
+	return scan(0)
+}
+
 // SpecOperations returns every operation declared in a parsed
 // spec, sorted by (path, method) so inventories are stable and
 // diffable. Path keys are trimmed of surrounding padding; a path
@@ -164,6 +235,11 @@ func SpecOperations(spec map[string]any) []models.Operation {
 		if !ok {
 			continue
 		}
+		// A path item declared by local $ref inventories the
+		// referenced operations (specsecurity already did;
+		// coverage silently dropped them, so a $ref-only
+		// route was neither covered nor reported uncovered).
+		itemMap = resolveRefMap(spec, itemMap)
 		for key, rawDetails := range itemMap {
 			method := normalizeMethod(key)
 			if !specMethods[method] {
@@ -173,11 +249,18 @@ func SpecOperations(spec map[string]any) []models.Operation {
 			if !ok {
 				continue
 			}
-			operations = append(operations, models.Operation{
-				Method:      method,
-				Path:        path,
-				OperationID: sanitizeLabel(pythonStr(details["operationId"], "")),
-			})
+			details = resolveRefMap(spec, details)
+			for _, prefix := range SpecPathPrefixes(spec, itemMap, details) {
+				fullPath := joinPathPrefix(prefix, path)
+				if len(fullPath) > maxPathBytes || !validRoutePath(fullPath) {
+					continue
+				}
+				operations = append(operations, models.Operation{
+					Method:      method,
+					Path:        fullPath,
+					OperationID: sanitizeLabel(pythonStr(details["operationId"], "")),
+				})
+			}
 		}
 	}
 	sortOperations(operations)
@@ -196,6 +279,232 @@ func SpecOperations(spec map[string]any) []models.Operation {
 	}
 	sortOperations(deduped)
 	return deduped
+}
+
+// maxRefDepth bounds local $ref chasing: a reference cycle or
+// an absurd chain resolves no further and the local declaration
+// is judged as written.
+const maxRefDepth = 8
+
+// localRefTarget resolves a local JSON-pointer $ref to the map
+// it names. External references are never fetched, and a
+// pointer naming a non-map resolves to nothing.
+func localRefTarget(spec map[string]any, ref string) (map[string]any, bool) {
+	if ref == "#" {
+		return spec, true
+	}
+	fragment, ok := strings.CutPrefix(ref, "#/")
+	if !ok {
+		return nil, false
+	}
+	if decoded, err := url.PathUnescape(fragment); err == nil {
+		fragment = decoded
+	} else {
+		return nil, false
+	}
+	current := any(spec)
+	for _, token := range strings.Split(fragment, "/") {
+		token = strings.NewReplacer("~1", "/", "~0", "~").Replace(token)
+		m, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current, ok = m[token]
+		if !ok {
+			return nil, false
+		}
+	}
+	target, ok := current.(map[string]any)
+	return target, ok
+}
+
+// resolveRefMap returns a declaration map with a local $ref
+// followed (path item or operation): local sibling keys win
+// over referenced ones; cycles and external/broken references
+// fall back to the local declaration.
+func resolveRefMap(spec, item map[string]any) map[string]any {
+	layers := []map[string]any{item}
+	seen := map[string]bool{}
+	current := item
+	for depth := 0; depth < maxRefDepth; depth++ {
+		ref, ok := current["$ref"].(string)
+		if !ok || seen[ref] {
+			break
+		}
+		seen[ref] = true
+		target, ok := localRefTarget(spec, ref)
+		if !ok {
+			break
+		}
+		layers = append(layers, target)
+		current = target
+	}
+	if len(layers) == 1 {
+		return item
+	}
+	merged := make(map[string]any)
+	for i := len(layers) - 1; i >= 0; i-- {
+		for key, value := range layers[i] {
+			if key != "$ref" {
+				merged[key] = value
+			}
+		}
+	}
+	return merged
+}
+
+// SpecPathPrefixes returns the effective route prefixes for one
+// operation: the distinct path prefixes of its `servers` list
+// (operation-level over path-item over top-level), else the
+// Swagger 2.0 `basePath`, else a single empty prefix. Host,
+// scheme, userinfo, query and fragment parts of a server URL
+// are not route structure and never ride into the prefix; a
+// server variable with a declared default is substituted, one
+// without stays a `{param}` template segment. Distinct server
+// prefixes each yield a prefix: the operation is reachable
+// under every one, and traffic to the bare path covers none.
+func SpecPathPrefixes(spec, item, details map[string]any) []string {
+	for _, holder := range []map[string]any{details, item, spec} {
+		if holder == nil {
+			continue
+		}
+		servers, ok := holder["servers"].([]any)
+		if !ok || len(servers) == 0 {
+			continue
+		}
+		prefixes := []string{}
+		seen := map[string]bool{}
+		for _, entry := range servers {
+			server, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			rawURL, ok := server["url"].(string)
+			if !ok {
+				continue
+			}
+			prefix, ok := serverPathPrefix(rawURL, server)
+			if !ok || seen[prefix] {
+				continue
+			}
+			seen[prefix] = true
+			prefixes = append(prefixes, prefix)
+		}
+		if len(prefixes) > 0 {
+			return prefixes
+		}
+	}
+	if basePath, ok := spec["basePath"].(string); ok {
+		if prefix, ok := cleanPathPrefix(basePath); ok {
+			return []string{prefix}
+		}
+	}
+	return []string{""}
+}
+
+// serverPathPrefix extracts the path prefix of one server URL,
+// substituting declared variable defaults into the path part.
+func serverPathPrefix(rawURL string, server map[string]any) (string, bool) {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return "", true
+	}
+	pathPart := raw
+	if parsed, err := url.Parse(raw); err == nil {
+		pathPart = parsed.EscapedPath()
+		if parsed.Host == "" && parsed.Scheme == "" && pathPart == "" {
+			// Query/fragment-only server URL: no prefix.
+			return "", true
+		}
+	} else {
+		// Unparseable (e.g. a templated host url.Parse
+		// rejects): fall back to cutting authority, query
+		// and fragment by hand.
+		if i := strings.Index(raw, "://"); i > 0 {
+			raw = raw[i+3:]
+			if j := strings.IndexByte(raw, '/'); j >= 0 {
+				raw = raw[j:]
+			} else {
+				raw = ""
+			}
+		} else if rest, ok := strings.CutPrefix(raw, "//"); ok {
+			if j := strings.IndexByte(rest, '/'); j >= 0 {
+				raw = rest[j:]
+			} else {
+				raw = ""
+			}
+		}
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			raw = raw[:i]
+		}
+		pathPart = raw
+	}
+	if variables, ok := server["variables"].(map[string]any); ok {
+		for name, rawVar := range variables {
+			variable, ok := rawVar.(map[string]any)
+			if !ok {
+				continue
+			}
+			if def, ok := variable["default"].(string); ok {
+				// EscapedPath percent-encodes the braces
+				// of a {variable} placeholder.
+				for _, placeholder := range []string{
+					"{" + name + "}",
+					"%7B" + name + "%7D",
+					"%7b" + name + "%7d",
+				} {
+					pathPart = strings.ReplaceAll(pathPart, placeholder, def)
+				}
+			}
+		}
+	}
+	// An unsubstituted variable stays a template segment,
+	// spelled with literal braces like a path template.
+	pathPart = strings.NewReplacer(
+		"%7B", "{", "%7b", "{", "%7D", "}", "%7d", "}",
+	).Replace(pathPart)
+	return cleanPathPrefix(pathPart)
+}
+
+// cleanPathPrefix normalises a raw prefix to "" or
+// "/seg/seg" (no trailing slash), resolving "." and ".."
+// segments. A prefix carrying a query, fragment, control or
+// report-spoofing characters is rejected outright rather than
+// copied into an inventoried route.
+func cleanPathPrefix(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if strings.ContainsAny(raw, "?#") ||
+		strings.ContainsFunc(raw, unicode.IsControl) ||
+		hasSpoofingFormat(raw) {
+		return "", false
+	}
+	segments := []string{}
+	for _, segment := range strings.Split(raw, "/") {
+		switch segment {
+		case "", ".":
+		case "..":
+			if len(segments) > 0 {
+				segments = segments[:len(segments)-1]
+			}
+		default:
+			segments = append(segments, segment)
+		}
+	}
+	if len(segments) == 0 {
+		return "", true
+	}
+	return "/" + strings.Join(segments, "/"), true
+}
+
+// joinPathPrefix joins an effective prefix onto a spec path.
+func joinPathPrefix(prefix, path string) string {
+	if prefix == "" {
+		return path
+	}
+	if strings.HasPrefix(path, "/") {
+		return prefix + path
+	}
+	return prefix + "/" + path
 }
 
 // sortOperations orders an inventory by (path, method,
@@ -229,9 +538,16 @@ func validRoutePath(path string) bool {
 	// template would report a permanently uncovered route
 	// that does not exist.
 	for _, segment := range strings.Split(path, "/") {
-		if decoded, err := url.PathUnescape(segment); err == nil &&
-			(decoded == "." || decoded == "..") {
-			return false
+		if decoded, err := url.PathUnescape(segment); err == nil {
+			// The decoded form is what matching compares:
+			// an encoded dot segment, control byte (%00)
+			// or bidi override is the same non-route as
+			// its raw spelling.
+			if decoded == "." || decoded == ".." ||
+				strings.ContainsFunc(decoded, unicode.IsControl) ||
+				hasSpoofingFormat(decoded) {
+				return false
+			}
 		}
 	}
 	return true
@@ -264,10 +580,10 @@ func hasSpoofingFormat(s string) bool {
 func routeSignature(path string) string {
 	var signature strings.Builder
 	for _, segment := range templateSegments(path) {
-		if paramRe.MatchString(segment) {
-			signature.WriteString("{};")
-			continue
-		}
+		// Placeholder names are erased wherever they sit,
+		// so {id}.json and {name}.json are one route while
+		// {id}.json and {id}.xml stay distinct.
+		segment = placeholderRe.ReplaceAllString(segment, "{}")
 		signature.WriteString(strconv.Itoa(len(segment)))
 		signature.WriteByte(':')
 		signature.WriteString(segment)
@@ -419,7 +735,13 @@ func concreteSegments(rawURL string) ([]string, bool) {
 			continue
 		}
 		decoded, err := url.PathUnescape(segment)
-		if err != nil || decoded == "." || decoded == ".." {
+		if err != nil || decoded == "." || decoded == ".." ||
+			strings.ContainsFunc(decoded, unicode.IsControl) ||
+			hasSpoofingFormat(decoded) {
+			// A control byte (%00, %0a) or bidi override in
+			// a segment is not an identifier a route was
+			// exercised with; it must not satisfy a
+			// {param} and mark the operation covered.
 			return nil, false
 		}
 		out = append(out, decoded)
@@ -431,11 +753,15 @@ func concreteSegments(rawURL string) ([]string, bool) {
 // so a report over many exchanges does not re-split and re-scan
 // every template for every exchange.
 type compiledOperation struct {
-	operation  models.Operation
-	method     string // normalised
-	path       string // trimmed
-	segments   []string
-	params     []bool
+	operation models.Operation
+	method    string // normalised
+	path      string // trimmed
+	segments  []string
+	params    []bool
+	// ranks is per-segment specificity: 0 literal,
+	// 1 partial template ({id}.json), 2 pure {param}.
+	ranks      []int
+	partials   []*regexp.Regexp
 	paramCount int
 	signature  string // routeSignature(path), valid only
 	valid      bool
@@ -455,16 +781,42 @@ func compileOperations(operations []models.Operation) []compiledOperation {
 			entry.signature = routeSignature(path)
 			entry.segments = templateSegments(path)
 			entry.params = make([]bool, len(entry.segments))
+			entry.ranks = make([]int, len(entry.segments))
+			entry.partials = make([]*regexp.Regexp, len(entry.segments))
 			for j, segment := range entry.segments {
-				if paramRe.MatchString(segment) {
+				switch {
+				case paramRe.MatchString(segment):
 					entry.params[j] = true
+					entry.ranks[j] = 2
 					entry.paramCount++
+				case placeholderRe.MatchString(segment):
+					entry.ranks[j] = 1
+					entry.paramCount += len(placeholderRe.FindAllString(segment, -1))
+					entry.partials[j] = partialSegmentRe(segment)
 				}
 			}
 		}
 		compiled[i] = entry
 	}
 	return compiled
+}
+
+// partialSegmentRe compiles a partial template segment to a
+// matcher: literal parts must match exactly, each placeholder
+// captures a non-empty run. Captures are checked by the caller
+// against dot-segment spellings.
+func partialSegmentRe(segment string) *regexp.Regexp {
+	var pattern strings.Builder
+	pattern.WriteString("^")
+	last := 0
+	for _, loc := range placeholderRe.FindAllStringIndex(segment, -1) {
+		pattern.WriteString(regexp.QuoteMeta(segment[last:loc[0]]))
+		pattern.WriteString("(.+)")
+		last = loc[1]
+	}
+	pattern.WriteString(regexp.QuoteMeta(segment[last:]))
+	pattern.WriteString("$")
+	return regexp.MustCompile(pattern.String())
 }
 
 // matches reports whether the compiled template matches the
@@ -474,7 +826,19 @@ func (c *compiledOperation) matches(concrete []string) bool {
 		return false
 	}
 	for i, want := range c.segments {
-		if !c.params[i] && want != concrete[i] {
+		switch {
+		case c.params[i]:
+		case c.partials[i] != nil:
+			captures := c.partials[i].FindStringSubmatch(concrete[i])
+			if captures == nil {
+				return false
+			}
+			for _, capture := range captures[1:] {
+				if capture == "." || capture == ".." {
+					return false
+				}
+			}
+		case want != concrete[i]:
 			return false
 		}
 	}
@@ -492,9 +856,11 @@ func (c *compiledOperation) betterThan(other *compiledOperation) bool {
 	if c.paramCount != other.paramCount {
 		return c.paramCount < other.paramCount
 	}
-	for i := 0; i < len(c.params) && i < len(other.params); i++ {
-		if c.params[i] != other.params[i] {
-			return !c.params[i]
+	for i := 0; i < len(c.ranks) && i < len(other.ranks); i++ {
+		if c.ranks[i] != other.ranks[i] {
+			// Literal beats partial template beats pure
+			// parameter at the first differing segment.
+			return c.ranks[i] < other.ranks[i]
 		}
 	}
 	if len(c.path) != len(other.path) {

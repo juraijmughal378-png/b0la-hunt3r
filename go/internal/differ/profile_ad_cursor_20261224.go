@@ -90,7 +90,7 @@ var (
 	// using them ("private jet", "bank account bonus") is a
 	// deliberate false-different, the safe direction.
 	adPrivateWordRe = regexp.MustCompile(
-		`(?i)\b(?:private|personal|confidential|balance|account|owner|email|password|passwd|diary|medical|inbox|salary|bank|billing|invoice|address|phone|passport|username|ssn|dob)\b` +
+		`(?i)\b(?:private|personal|confidential|balance|account|owner|email|password|passwd|diary|medical|inbox|salary|bank|billing|invoice|address|phone|passport|username|ssn|dob|rent|diagnosis|prescription|mortgage|debt|loan|pension|iban|therapy)\b` +
 			`|(?i)\b(?:social[ -]security|credit[ -]card|date[ -]of[ -]birth)\b`)
 	adEmailRe = regexp.MustCompile(
 		`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)

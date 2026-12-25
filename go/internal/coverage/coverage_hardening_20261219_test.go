@@ -258,14 +258,17 @@ func TestHardening20261219ExoticSegmentSpellings(t *testing.T) {
 	if op := OperationForURL(unicodeOps, "GET", "http://lab.test/api/cafe\u0301"); op != nil {
 		t.Fatalf("decomposed spelling matched %+v, want nil (exact segment comparison)", *op)
 	}
-	// Partial-segment templates and empty braces are literal
-	// segments, not parameters.
+	// Partial-segment templates are parameters with literal
+	// surroundings (lane L, 2026-12-25: {name}.json never
+	// matched real traffic, so the operation read as
+	// permanently uncovered); empty braces stay literal.
 	literal := []models.Operation{
 		{Method: "GET", Path: "/files/{name}.json", OperationID: "partial"},
 		{Method: "GET", Path: "/files/{}", OperationID: "emptyBraces"},
 	}
-	if op := OperationForURL(literal, "GET", "http://lab.test/files/report.json"); op != nil {
-		t.Fatalf("partial template matched %+v, want nil (literal segment)", *op)
+	if op := OperationForURL(literal, "GET", "http://lab.test/files/report.json"); op == nil ||
+		op.OperationID != "partial" {
+		t.Fatalf("partial template matched %+v, want partial", op)
 	}
 	if op := OperationForURL(literal, "GET", "http://lab.test/files/%7Bname%7D.json"); op == nil ||
 		op.OperationID != "partial" {

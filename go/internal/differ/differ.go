@@ -187,13 +187,13 @@ var (
 	// form covers a value split by a canary marker (the segment
 	// before the marker has no closing quote) and truncated tags.
 	htmlNameValueRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
 	htmlValueNameRe = regexp.MustCompile(
-		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'])`)
+		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'])`)
 	htmlNameValueUnquotedRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
+		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
 	htmlNameValueOpenRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
 	// Wave 3B: an HTML password input is a credential field
 	// whatever its name= says (field1, q, …). Quoted and
 	// unquoted, type/value in either order, plus the
@@ -305,9 +305,92 @@ func mayContainProviderToken(s string) bool {
 	if len(s) < 15 {
 		return false
 	}
-	for _, n := range providerTokenNeedles {
-		if strings.Contains(s, n) {
-			return true
+	// Lane S perf (2026-12-25): one pass dispatching on
+	// each needle's first byte instead of 34 whole-string
+	// strings.Contains scans (on a 500KB text body that
+	// was 34 passes over the body before any regex ran).
+	// The predicate is exactly "some providerTokenNeedles
+	// entry is a substring"; equivalence is pinned by
+	// TestMayContainProviderTokenEquivalence.
+	for i := 0; i < len(s); i++ {
+		rest := s[i:]
+		switch s[i] {
+		case 'g':
+			if strings.HasPrefix(rest, "ghp_") ||
+				strings.HasPrefix(rest, "gho_") ||
+				strings.HasPrefix(rest, "ghu_") ||
+				strings.HasPrefix(rest, "ghs_") ||
+				strings.HasPrefix(rest, "ghr_") ||
+				strings.HasPrefix(rest, "github_pat_") ||
+				strings.HasPrefix(rest, "glpat-") ||
+				strings.HasPrefix(rest, "gsk_") {
+				return true
+			}
+		case 'A':
+			if strings.HasPrefix(rest, "AKIA") ||
+				strings.HasPrefix(rest, "ASIA") ||
+				strings.HasPrefix(rest, "AIza") {
+				return true
+			}
+		case 'x':
+			if strings.HasPrefix(rest, "xox") ||
+				strings.HasPrefix(rest, "xapp-") ||
+				strings.HasPrefix(rest, "xnd_") {
+				return true
+			}
+		case 's':
+			if strings.HasPrefix(rest, "sk-") ||
+				strings.HasPrefix(rest, "sk_live_") ||
+				strings.HasPrefix(rest, "sk_test_") ||
+				strings.HasPrefix(rest, "sq0") ||
+				strings.HasPrefix(rest, "shp") {
+				return true
+			}
+		case 'r':
+			if strings.HasPrefix(rest, "rk_live_") ||
+				strings.HasPrefix(rest, "rk_test_") ||
+				strings.HasPrefix(rest, "r8_") {
+				return true
+			}
+		case 'w':
+			if strings.HasPrefix(rest, "whsec_") {
+				return true
+			}
+		case 'S':
+			if strings.HasPrefix(rest, "SG.") ||
+				strings.HasPrefix(rest, "SK") {
+				return true
+			}
+		case 'n':
+			if strings.HasPrefix(rest, "npm_") {
+				return true
+			}
+		case 'y':
+			if strings.HasPrefix(rest, "ya29.") {
+				return true
+			}
+		case 'h':
+			if strings.HasPrefix(rest, "hf_") {
+				return true
+			}
+		case 'd':
+			if strings.HasPrefix(rest, "dop_v1_") ||
+				strings.HasPrefix(rest, "dapi") {
+				return true
+			}
+		case 'p':
+			if strings.HasPrefix(rest, "pplx-") ||
+				strings.HasPrefix(rest, "pypi-") {
+				return true
+			}
+		case ':':
+			if strings.HasPrefix(rest, ":AA") {
+				return true
+			}
+		case 'k':
+			if strings.HasPrefix(rest, "key-") {
+				return true
+			}
 		}
 	}
 	return false
@@ -330,13 +413,14 @@ func maskProviderTokens(s string) string {
 // outcome-identical to the whole-body scan. Derived from the
 // originals via String() so the patterns cannot drift.
 var (
-	bearerAnchoredRe      = regexp.MustCompile("^" + bearerRe.String())
-	secretKeyAnchoredRe   = regexp.MustCompile("^" + secretKeyRe.String())
-	authHeaderAnchoredRe  = regexp.MustCompile("^" + authHeaderRe.String())
-	epochParamAnchoredRe  = regexp.MustCompile("^" + epochParamRe.String())
-	isoParamAnchoredRe    = regexp.MustCompile("^" + isoParamRe.String())
-	textISOTimeAnchoredRe = regexp.MustCompile("^" + textISOTimeRe.String())
-	textRFC1123AnchoredRe = regexp.MustCompile("^" + textRFC1123Re.String())
+	bearerAnchoredRe        = regexp.MustCompile("^" + bearerRe.String())
+	secretKeyAnchoredRe     = regexp.MustCompile("^" + secretKeyRe.String())
+	authHeaderAnchoredRe    = regexp.MustCompile("^" + authHeaderRe.String())
+	epochParamAnchoredRe    = regexp.MustCompile("^" + epochParamRe.String())
+	isoParamAnchoredRe      = regexp.MustCompile("^" + isoParamRe.String())
+	textISOTimeAnchoredRe   = regexp.MustCompile("^" + textISOTimeRe.String())
+	textRFC1123AnchoredRe   = regexp.MustCompile("^" + textRFC1123Re.String())
+	longCodeQueryAnchoredRe = regexp.MustCompile("^" + longCodeQueryRe.String())
 )
 
 // snakeKey normalises a field name for classification only:
@@ -499,8 +583,18 @@ func compactEquals(snake, want string) bool {
 }
 
 func compactEqualsAny(snake string, wants ...string) bool {
+	// Lane S perf: length gate first — compactEquals can
+	// only hold when len(want) equals the compact length,
+	// which prunes most of a long want list (isSecretSnake
+	// passes ~70) for an ordinary short field name.
+	compactLen := len(snake)
+	for i := 0; i < len(snake); i++ {
+		if snake[i] == '_' {
+			compactLen--
+		}
+	}
 	for _, want := range wants {
-		if compactEquals(snake, want) {
+		if len(want) == compactLen && compactEquals(snake, want) {
 			return true
 		}
 	}
@@ -513,6 +607,12 @@ func compactEqualsAny(snake string, wants ...string) bool {
 // "discount" and "format" are content — except for a short list
 // of separator-less compounds APIs actually emit.
 func isVolatileSnake(snake string) bool {
+	// Schedule *_at and security *_count names are state,
+	// not fetch bookkeeping (held-out probing 2026-12-25):
+	// starts_at/due_at and failed_login_count stay content.
+	if volatileNameRefused(snake) {
+		return false
+	}
 	if strings.HasSuffix(snake, "_at") ||
 		strings.HasSuffix(snake, "_count") {
 		return true
@@ -590,7 +690,15 @@ func isMetadataSnake(snake string) bool {
 		"expiry", "id", "uuid", "status", "state", "owner",
 		"issuer", "domain", "path", "scheme", "mode", "method", "name",
 		"algorithm", "alg", "version", "samesite", "secure",
-		"httponly", "provider", "source":
+		"httponly", "provider", "source",
+		// Content tails (2026-12-25): notes/description
+		// prose and value words turn a secret/session
+		// compound into content — password_notes,
+		// csrf_notes, token_balance, secret_recipe,
+		// pin_location, otp_attempts_remaining.
+		"note", "notes", "description", "comment", "comments",
+		"balance", "price", "amount", "recipe", "flavor",
+		"flavour", "dish", "location", "remaining", "attempts":
 		return true
 	}
 	return false
@@ -602,6 +710,12 @@ func isMetadataSnake(snake string) bool {
 // must stay different. Embedded secrets inside such a value are
 // still masked; only whole-value shape masking is suppressed.
 func isContentShapeSnake(snake string) bool {
+	// Schedule *_at names (2026-12-25): refusing the
+	// volatile mask is not enough while whole-value ISO
+	// shape masking still merges starts_at/due_at times.
+	if strings.HasSuffix(snake, "_at") && volatileNameRefused(snake) {
+		return true
+	}
 	// checksum_value / reference_code carry the same
 	// identifier/integrity value as checksum / reference.
 	for _, trim := range []string{"_value", "_code", "_val"} {
@@ -612,13 +726,21 @@ func isContentShapeSnake(snake string) bool {
 	switch snake {
 	case "phone", "etag", "checksum", "hash", "digest",
 		"fingerprint", "reference", "serial", "account",
-		"username", "email":
+		"username", "email",
+		// Identity, money and schedule names (2026-12-25):
+		// a hex owner, an epoch-shaped balance/amount and
+		// an appointment/deadline ISO time are the private
+		// value itself, not rotation.
+		"owner", "balance", "amount", "price", "total",
+		"salary", "rent", "appointment", "deadline":
 		return true
 	}
 	for _, suffix := range []string{
 		"_number", "_hash", "_checksum", "_digest",
 		"_fingerprint", "_reference", "_serial", "_etag",
 		"_username", "_email", "_phone", "_account",
+		"_owner", "_balance", "_amount", "_price",
+		"_appointment", "_deadline",
 	} {
 		if strings.HasSuffix(snake, suffix) {
 			return true
@@ -631,15 +753,34 @@ func isContentShapeSnake(snake string) bool {
 // value. Conservative segment matching: secret_question,
 // token_type, password_hint and secretary are not secrets.
 func isSecretSnake(snake string) bool {
-	segments := strings.Split(snake, "_")
+	// Lane S perf: segments are iterated as substrings of
+	// snake instead of strings.Split (an allocation per
+	// field) plus a concat per adjacent pair. A pair
+	// segments[i]+"_"+segments[i+1] is exactly the snake
+	// substring from segment i's start to segment i+1's
+	// end, so the switch below is unchanged.
 	// Metadata suffixes describe a secret, they are not one —
 	// checked first so api_key_name / token_issuer stay content
 	// (secret_key itself ends in "key", never a metadata word).
 	if isMetadataSnake(snake) {
 		return false
 	}
-	for i := 0; i+1 < len(segments); i++ {
-		switch segments[i] + "_" + segments[i+1] {
+	// Captcha widget response tokens rotate per solve and
+	// are credential-shaped (2026-12-25).
+	if captchaResponseSnake(snake) {
+		return true
+	}
+	for start := 0; start < len(snake); {
+		sep := strings.IndexByte(snake[start:], '_')
+		if sep < 0 {
+			break
+		}
+		next := start + sep + 1
+		end := len(snake)
+		if sep2 := strings.IndexByte(snake[next:], '_'); sep2 >= 0 {
+			end = next + sep2
+		}
+		switch snake[start:end] {
 		case "api_key", "private_key", "secret_key", "access_key",
 			"signing_key", "encryption_key", "master_key",
 			"session_key", "auth_key", "ssh_key", "account_key",
@@ -667,6 +808,7 @@ func isSecretSnake(snake string) bool {
 			"session_cookie", "otp_code", "cf_clearance":
 			return true
 		}
+		start = next
 	}
 	if compactHasSuffix(snake, "onetimecode") {
 		return true
@@ -705,16 +847,24 @@ func isSecretSnake(snake string) bool {
 	if snake == "pass" {
 		return true
 	}
-	if len(segments) >= 2 && segments[len(segments)-1] == "pass" {
-		switch segments[len(segments)-2] {
+	if strings.HasSuffix(snake, "_pass") {
+		prev := snake[:len(snake)-len("_pass")]
+		if i := strings.LastIndexByte(prev, '_'); i >= 0 {
+			prev = prev[i+1:]
+		}
+		switch prev {
 		case "db", "database", "user", "login", "ftp",
 			"smtp", "admin", "root", "mysql", "postgres",
 			"redis", "mail", "account", "system":
 			return true
 		}
 	}
-	for _, seg := range segments {
-		switch seg {
+	for start := 0; ; {
+		end := len(snake)
+		if sep := strings.IndexByte(snake[start:], '_'); sep >= 0 {
+			end = start + sep
+		}
+		switch snake[start:end] {
 		case "password", "passwords", "passwd", "passphrase",
 			"pwd", "secret", "secrets", "authorization",
 			"cookie", "cookies", "credential", "credentials",
@@ -723,6 +873,10 @@ func isSecretSnake(snake string) bool {
 			"mnemonic", "assertion":
 			return true
 		}
+		if end == len(snake) {
+			break
+		}
+		start = end + 1
 	}
 	if snake == "remember_me" ||
 		strings.HasSuffix(snake, "_remember_me") ||
@@ -921,16 +1075,25 @@ func maskStringCtx(s string, ctx normCtx) string {
 	}
 	if !ctx.noShape {
 		trimmed := strings.TrimSpace(s)
+		// Lane S perf: each shape regex is gated on a
+		// necessary condition of its pattern (length and
+		// fixed-position bytes), so an ordinary short
+		// string ("post 1") pays no regex scans. The
+		// regex still decides every candidate.
 		switch {
 		case looksLikeJWT(trimmed):
 			return MaskJWT
-		case isoTimeRe.MatchString(trimmed) && validISOTime(trimmed):
+		case len(trimmed) >= 16 && trimmed[4] == '-' &&
+			isoTimeRe.MatchString(trimmed) && validISOTime(trimmed):
 			return MaskTime
-		case rfc1123Re.MatchString(trimmed) && validRFC1123(trimmed):
+		case len(trimmed) >= 28 && len(trimmed) <= 31 &&
+			trimmed[3] == ',' &&
+			rfc1123Re.MatchString(trimmed) && validRFC1123(trimmed):
 			return MaskTime
-		case epochRe.MatchString(trimmed) && plausibleEpoch(trimmed):
+		case epochShaped(trimmed) &&
+			epochRe.MatchString(trimmed) && plausibleEpoch(trimmed):
 			return MaskEpoch
-		case longHexRe.MatchString(trimmed):
+		case len(trimmed) >= 32 && longHexRe.MatchString(trimmed):
 			return MaskHex
 		}
 	}
@@ -942,6 +1105,17 @@ func maskStringCtx(s string, ctx normCtx) string {
 func validRFC1123(s string) bool {
 	_, err := time.Parse(time.RFC1123, s)
 	return err == nil
+}
+
+// epochShaped is epochRe's necessary length/dot condition:
+// 10/13/16/19 digits, or 10 digits, a dot, 1-9 digits.
+func epochShaped(s string) bool {
+	switch len(s) {
+	case 10, 13, 16, 19:
+		return s[0] >= '0' && s[0] <= '9'
+	default:
+		return len(s) >= 12 && len(s) <= 20 && s[10] == '.'
+	}
 }
 
 // plausibleEpoch keeps the epoch mask honest: the digits must
@@ -972,6 +1146,11 @@ func plausibleEpoch(s string) bool {
 // placeholder-and-Replace loop was quadratic in marker count
 // and a literal placeholder in the body could collide.
 func mapCanarySegments(s string, fn func(string) string) string {
+	// Lane S perf: literal-prefix gate before the regex
+	// scan of a whole body (every marker carries it).
+	if !strings.Contains(s, "b0la-canary-") {
+		return fn(s)
+	}
 	locs := canaryRe.FindAllStringIndex(s, -1)
 	if len(locs) == 0 {
 		return fn(s)
@@ -1009,6 +1188,10 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 	}
 	if strings.Contains(out, "<") {
 		out = maskXMLSecretElements(out)
+		if containsFold(out, "captcha", true) ||
+			containsFold(out, "turnstile", true) {
+			out = captchaTextareaRe.ReplaceAllString(out, "${1}"+MaskSecret+"${2}")
+		}
 	}
 	// HTML secret fields need a name= and a value=/content=
 	// attribute; a password input needs type=+value= instead
@@ -1020,20 +1203,32 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 				containsFold(out, "password", true))) {
 		out = htmlNameValueRe.ReplaceAllStringFunc(out, func(match string) string {
 			groups := htmlNameValueRe.FindStringSubmatch(match)
-			if groups == nil || groups[2] != groups[4] {
+			if groups == nil || groups[2] != groups[4] ||
+				htmlSecretFieldRefused(match) {
 				return match
 			}
 			return groups[1] + groups[2] + MaskSecret + groups[4]
 		})
 		out = htmlValueNameRe.ReplaceAllStringFunc(out, func(match string) string {
 			groups := htmlValueNameRe.FindStringSubmatch(match)
-			if groups == nil || groups[2] != groups[4] {
+			if groups == nil || groups[2] != groups[4] ||
+				htmlSecretFieldRefused(match) {
 				return match
 			}
 			return groups[1] + groups[2] + MaskSecret + groups[4] + groups[5]
 		})
-		out = htmlNameValueUnquotedRe.ReplaceAllString(out, "${1}"+MaskSecret)
-		out = htmlNameValueOpenRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		out = htmlNameValueUnquotedRe.ReplaceAllStringFunc(out, func(match string) string {
+			if htmlSecretFieldRefused(match) {
+				return match
+			}
+			return htmlNameValueUnquotedRe.ReplaceAllString(match, "${1}"+MaskSecret)
+		})
+		out = htmlNameValueOpenRe.ReplaceAllStringFunc(out, func(match string) string {
+			if htmlSecretFieldRefused(match) {
+				return match
+			}
+			return htmlNameValueOpenRe.ReplaceAllString(match, "${1}"+MaskSecret)
+		})
 		// Password inputs, whatever the field name (wave 3B).
 		out = htmlPasswordTypeFirstRe.ReplaceAllStringFunc(out, func(match string) string {
 			groups := htmlPasswordTypeFirstRe.FindStringSubmatch(match)
@@ -1121,7 +1316,7 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 		out = cookieBareRe.ReplaceAllString(out, "${1}"+MaskSecret+"${3}")
 	}
 	if strings.Contains(out, "=") {
-		out = longCodeQueryRe.ReplaceAllString(out, "${1}"+MaskSecret)
+		out = replaceLongCodeQuery(out)
 	}
 	out = replaceSecretKey(out)
 	return out
@@ -1131,23 +1326,154 @@ func maskEmbeddedSegmentKeep(s string, keepJWT bool) string {
 // elements (wave 3B). The closing tag must repeat the
 // opening name; an empty element is a state and stays, and
 // a canary marker inside is preserved as the marker alone.
+// xmlSecretNames is every spelling an xmlSecretElementRe
+// element-name alternative can take, derived from the
+// pattern at init like secretNames. Nil if the pattern
+// gains a construct the expansion does not understand, in
+// which case maskXMLSecretElements keeps the whole-body
+// regex scan.
+var xmlSecretNames = buildXMLSecretNameSet()
+
+func buildXMLSecretNameSet() map[string]bool {
+	pat := xmlSecretElementRe.String()
+	const marker = `(?:[a-z0-9_.-]+:)?(?:`
+	i := strings.Index(pat, marker)
+	if i < 0 {
+		return nil
+	}
+	rest := pat[i+len(marker):]
+	j := strings.Index(rest, `))(\s`)
+	if j < 0 {
+		return nil
+	}
+	return expandNameAlternatives(
+		strings.Split(rest[:j], "|"))
+}
+
+var xmlSecretElementAnchoredRe = regexp.MustCompile(
+	"^" + xmlSecretElementRe.String())
+
 func maskXMLSecretElements(s string) string {
-	return xmlSecretElementRe.ReplaceAllStringFunc(s, func(match string) string {
-		groups := xmlSecretElementRe.FindStringSubmatch(match)
-		if groups == nil || !strings.EqualFold(groups[1], groups[4]) {
-			return match
+	if xmlSecretNames == nil {
+		return xmlSecretElementRe.ReplaceAllStringFunc(s,
+			func(match string) string {
+				return xmlSecretReplacement(match,
+					xmlSecretElementRe.FindStringSubmatch(match))
+			})
+	}
+	// Lane S perf (2026-12-25): candidate-window form.
+	// Every match starts with '<' plus an element name
+	// whose local part (after an optional ns: prefix)
+	// folds to an xmlSecretNames spelling, so the anchored
+	// regex is attempted only at those '<' positions
+	// instead of scanning the whole body (that scan was
+	// ~32% of DiffText500K CPU once the secret-key pass
+	// was optimised). A name carrying non-ASCII bytes is
+	// always attempted (ſ/K fold variants). Candidates
+	// ascend and starts inside a consumed match are
+	// skipped, exactly ReplaceAllStringFunc's sequence;
+	// the builder starts only on an actual change.
+	var out strings.Builder
+	pos := 0
+	written := 0
+	changed := false
+	var buf [64]byte
+	for from := 0; ; {
+		i := strings.IndexByte(s[from:], '<')
+		if i < 0 {
+			break
 		}
-		inner := groups[3]
-		if strings.TrimSpace(inner) == "" || inner == MaskSecret {
-			return match
+		p := from + i
+		from = p + 1
+		if p < pos {
+			continue
 		}
-		replacement := MaskSecret
-		if markers := canaryRe.FindAllString(inner, -1); len(markers) > 0 {
-			replacement = strings.Join(markers, " ")
+		// Element-name run after '<'.
+		j := p + 1
+		nonASCII := false
+		for j < len(s) {
+			c := s[j]
+			if c >= 0x80 {
+				nonASCII = true
+				j++
+				continue
+			}
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '_' ||
+				c == '-' || c == '.' || c == ':') {
+				break
+			}
+			j++
 		}
-		return "<" + groups[1] + groups[2] + ">" + replacement +
-			"</" + groups[1] + ">"
-	})
+		if j == p+1 {
+			continue
+		}
+		if !nonASCII {
+			name := s[p+1 : j]
+			if k := strings.IndexByte(name, ':'); k >= 0 {
+				if k == 0 {
+					continue
+				}
+				name = name[k+1:]
+				if strings.IndexByte(name, ':') >= 0 {
+					continue
+				}
+			}
+			if len(name) > len(buf) {
+				continue
+			}
+			lower, ok := foldLowerName(name, buf[:0])
+			if !ok || !xmlSecretNames[string(lower)] {
+				continue
+			}
+		}
+		loc := xmlSecretElementAnchoredRe.FindStringSubmatchIndex(s[p:])
+		if loc == nil {
+			continue
+		}
+		match := s[p : p+loc[1]]
+		groups := make([]string, 5)
+		for g := 0; g < 5; g++ {
+			if loc[2*g] >= 0 {
+				groups[g] = match[loc[2*g]:loc[2*g+1]]
+			}
+		}
+		if replacement := xmlSecretReplacement(match, groups); replacement != match {
+			if !changed {
+				out.Grow(len(s))
+				changed = true
+			}
+			out.WriteString(s[written:p])
+			out.WriteString(replacement)
+			written = p + loc[1]
+		}
+		pos = p + loc[1]
+	}
+	if !changed {
+		return s
+	}
+	out.WriteString(s[written:])
+	return out.String()
+}
+
+// xmlSecretReplacement is the original xmlSecretElementRe
+// callback: mask the element text unless the closing name
+// differs, the text is empty/already masked, or it carries
+// a canary marker (preserved as the marker alone).
+func xmlSecretReplacement(match string, groups []string) string {
+	if groups == nil || !strings.EqualFold(groups[1], groups[4]) {
+		return match
+	}
+	inner := groups[3]
+	if strings.TrimSpace(inner) == "" || inner == MaskSecret {
+		return match
+	}
+	replacement := MaskSecret
+	if markers := canaryRe.FindAllString(inner, -1); len(markers) > 0 {
+		replacement = strings.Join(markers, " ")
+	}
+	return "<" + groups[1] + groups[2] + ">" + replacement +
+		"</" + groups[1] + ">"
 }
 
 // mayContainSecretMarkup gates the embedded pass for strings
@@ -1247,30 +1573,66 @@ func secretShapedKey(key string) bool {
 	// ("id", "title") were ~20% of NormalizeBody CPU.
 	// Each gate is a necessary condition of its pattern,
 	// so the outcome is unchanged.
+	//
+	// Lane S perf (2026-12-25): the gate bytes are
+	// collected in one pass instead of ~10 separate
+	// Contains/containsFold scans of the key. A fold
+	// needle can only match where its first letter occurs
+	// in ASCII lower/upper (foldIndex's candidate rule),
+	// so hasB/hasA/hasN are necessary conditions for the
+	// bearer/basic, authorization and name fold scans.
+	var hasDot, hasEq, hasColon, hasAt, hasLt, hasQ,
+		hasAmp, hasB, hasA, hasN, hasE, hasP bool
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '.':
+			hasDot = true
+		case '=':
+			hasEq = true
+		case ':':
+			hasColon = true
+		case '@':
+			hasAt = true
+		case '<':
+			hasLt = true
+		case '?':
+			hasQ = true
+		case '&':
+			hasAmp = true
+		case 'b', 'B':
+			hasB = true
+		case 'a', 'A':
+			hasA = true
+		case 'n', 'N':
+			hasN = true
+		case 'e':
+			hasE = true
+		case 'P':
+			hasP = true
+		}
+	}
 	trimmed := strings.TrimSpace(key)
 	return (len(trimmed) >= 32 && longHexRe.MatchString(trimmed)) ||
 		(mayContainProviderToken(key) && providerTokenRe.MatchString(key)) ||
-		(strings.Contains(trimmed, ".") && looksLikeJWT(trimmed)) ||
-		(strings.Contains(key, "eyJ") && textJWTRe.MatchString(key)) ||
-		(strings.ContainsAny(key, "=:") && secretKeyRe.MatchString(key)) ||
-		((containsFold(key, "bearer", true) ||
+		(hasDot && looksLikeJWT(trimmed)) ||
+		(hasE && strings.Contains(key, "eyJ") && textJWTRe.MatchString(key)) ||
+		((hasEq || hasColon) && secretKeyRe.MatchString(key)) ||
+		(hasB && (containsFold(key, "bearer", true) ||
 			containsFold(key, "basic", true)) &&
 			bearerRe.MatchString(key)) ||
-		(containsFold(key, "authorization", true) &&
+		(hasA && containsFold(key, "authorization", true) &&
 			(authHeaderRe.MatchString(key) ||
 				authGenericRe.MatchString(key))) ||
-		(strings.Contains(key, "PRIVATE KEY") &&
+		(hasP && strings.Contains(key, "PRIVATE KEY") &&
 			(pemPrivateKeyRe.MatchString(key) ||
 				pemPrivateKeyOpenRe.MatchString(key))) ||
-		(strings.Contains(key, "<") &&
-			xmlSecretElementRe.MatchString(key)) ||
-		(strings.ContainsAny(key, "?&") &&
-			strings.Contains(key, "=") &&
+		(hasLt && xmlSecretElementRe.MatchString(key)) ||
+		((hasQ || hasAmp) && hasEq &&
 			longCodeQueryRe.MatchString(key)) ||
-		(strings.Contains(key, "@") &&
+		(hasAt &&
 			(userinfoRe.MatchString(key) ||
 				userinfoRelRe.MatchString(key))) ||
-		(strings.Contains(key, "=") &&
+		(hasEq && hasN &&
 			containsFold(key, "name", true) &&
 			(htmlNameValueRe.MatchString(key) ||
 				htmlValueNameRe.MatchString(key)))
@@ -1356,7 +1718,10 @@ func normalize(value any, ctx normCtx, depth int) any {
 		if v == nil {
 			return nil
 		}
-		out := &jsonx.Object{Values: make(map[string]any, len(v.Keys))}
+		out := &jsonx.Object{
+			Keys:   make([]string, 0, len(v.Keys)),
+			Values: make(map[string]any, len(v.Keys)),
+		}
 		// Duplicate tracking without a map allocation for
 		// the common small object (Lane F perf: this ran
 		// per object in a large body); a linear scan of
@@ -1389,7 +1754,10 @@ func normalize(value any, ctx normCtx, depth int) any {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
-		out := &jsonx.Object{Values: make(map[string]any, len(v))}
+		out := &jsonx.Object{
+			Keys:   make([]string, 0, len(v)),
+			Values: make(map[string]any, len(v)),
+		}
 		for _, key := range keys {
 			outKey := maskedKeyNameCtx(key, ctx)
 			if _, dup := out.Values[outKey]; dup {
@@ -1574,10 +1942,68 @@ func isKnownCredentialField(key string) bool {
 func fieldClassMasks(key string, child any) bool {
 	snake := snakeKey(key)
 	return isSessionCredentialSnake(snake) ||
-		isVolatileSnake(snake) ||
-		sessionvalues.IsSessionField(key) && !isMetadataSnake(snake) ||
+		isVolatileSnake(snake) && volatileValueMasks(child) ||
+		isSessionFieldGated(key, snake) && !isMetadataSnake(snake) ||
 		isSecretSnake(snake) ||
 		isLongCodeValue(snake, child)
+}
+
+// isSessionFieldGated is sessionvalues.IsSessionField with
+// a necessary-condition gate (Lane S perf, 2026-12-25):
+// that call regex-normalises the name per field and was
+// ~12% of the JSON Diff profile. IsSessionField can only
+// hold when the normalised name (lowercase, non-alphanumerics
+// stripped, lookalike/fullwidth folded) contains csrf,
+// xsrf, nonce, token, viewstate, eventvalidation or
+// formkey — every marker and exact name it knows contains
+// one of those. For an ASCII key the compact snake name is
+// exactly that normalised form, so the gate checks the
+// substrings there without allocating; a key with any
+// non-ASCII byte (lookalike/fullwidth/zero-width spellings
+// snakeKey and normaliseName fold differently) always
+// falls through to the real call.
+func isSessionFieldGated(key, snake string) bool {
+	for i := 0; i < len(key); i++ {
+		if key[i] >= 0x80 {
+			return sessionvalues.IsSessionField(key)
+		}
+	}
+	for _, needle := range []string{
+		"csrf", "xsrf", "nonce", "token", "viewstate",
+		"eventvalidation", "formkey",
+	} {
+		if compactContains(snake, needle) {
+			return sessionvalues.IsSessionField(key)
+		}
+	}
+	return false
+}
+
+// compactContains reports whether compactKey(snake)
+// contains needle, without allocating. needle must contain
+// no underscore.
+func compactContains(snake, needle string) bool {
+	for start := 0; start < len(snake); start++ {
+		if snake[start] == '_' {
+			continue
+		}
+		i, j := start, 0
+		for i < len(snake) && j < len(needle) {
+			if snake[i] == '_' {
+				i++
+				continue
+			}
+			if snake[i] != needle[j] {
+				break
+			}
+			i++
+			j++
+		}
+		if j == len(needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeField classifies one object field and normalises its
@@ -1602,7 +2028,7 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		}
 		return normalize(child, normCtx{id: true}, depth+1)
 	case isVolatileSnake(snake):
-		if isMaskableScalar(child) {
+		if isMaskableScalar(child) && volatileValueMasks(child) {
 			placeholder := MaskVolatile
 			if ctx.mask != "" {
 				placeholder = ctx.mask
@@ -1615,7 +2041,7 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		// Container/null/bool/empty: structure and state are
 		// content; recurse with the inherited context.
 		return normalize(child, ctx, depth+1)
-	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
+	case isSessionFieldGated(key, snake) && !isMetadataSnake(snake):
 		return normalize(child, normCtx{
 			mask:           MaskSession,
 			arrayItemsMask: pluralCredentialArray(snake, child),
@@ -1668,6 +2094,12 @@ func isMaskableScalar(value any) bool {
 // used for ordinary magnitudes, scientific beyond them, so a
 // hostile exponent (1e1000000) stays a short string.
 func normalizeNumber(n json.Number) json.Number {
+	// Lane S perf: a canonical plain integer ("42", "-7",
+	// "0") is its own normal form — the general path below
+	// rebuilds it through a strings.Builder per number.
+	if isCanonicalInt(n.String()) {
+		return n
+	}
 	s := strings.TrimSpace(n.String())
 	negative := false
 	if strings.HasPrefix(s, "-") {
@@ -1741,6 +2173,37 @@ func normalizeNumber(n json.Number) json.Number {
 		out.WriteString(strconv.Itoa(e))
 	}
 	return json.Number(out.String())
+}
+
+// isCanonicalInt reports whether s is already the plain
+// notation normalizeNumber would emit for its value: an
+// optional '-', digits, no leading zero unless the value
+// is exactly "0" (so "-0" and "007" take the general path),
+// and at most 21 digits (beyond that the general path
+// switches to scientific notation).
+func isCanonicalInt(s string) bool {
+	if s == "" || len(s) > 22 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		i = 1
+	}
+	if len(s)-i > 21 {
+		return false
+	}
+	if s[i] == '0' {
+		return len(s) == i+1 && i == 0
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // NormalizeBody normalises one response body and renders it

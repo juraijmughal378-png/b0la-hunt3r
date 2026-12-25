@@ -42,10 +42,31 @@ import (
 // name -> one-line description (`http/bearer (JWT)`, `apiKey
 // header X-Api-Key`, `oauth2`, …). Empty when the spec defines
 // none.
-func SecuritySchemes(spec map[string]any) map[string]string {
+// definedSchemes returns the spec's scheme definitions from
+// OpenAPI 3 `components.securitySchemes` merged over Swagger
+// 2.0 `securityDefinitions` (components win a name clash): a
+// Swagger spec's schemes are defined, not dangling, and its
+// `basic`/`apiKey`/`oauth2` definitions describe like their
+// OpenAPI 3 counterparts.
+func definedSchemes(spec map[string]any) map[string]any {
+	merged := map[string]any{}
+	if swagger, ok := spec["securityDefinitions"].(map[string]any); ok {
+		for name, def := range swagger {
+			merged[name] = def
+		}
+	}
 	components, _ := spec["components"].(map[string]any)
-	schemes, _ := components["securitySchemes"].(map[string]any)
-	if schemes == nil {
+	if schemes, ok := components["securitySchemes"].(map[string]any); ok {
+		for name, def := range schemes {
+			merged[name] = def
+		}
+	}
+	return merged
+}
+
+func SecuritySchemes(spec map[string]any) map[string]string {
+	schemes := definedSchemes(spec)
+	if len(schemes) == 0 {
 		return map[string]string{}
 	}
 	// Sorted iteration: sanitised names can collide (two
@@ -381,9 +402,10 @@ func analyzeRequirement(requirement any) (string, []string) {
 	if !ok || len(req) == 0 {
 		return "undeclared", []string{}
 	}
+	optional := false
 	for _, alternative := range req {
 		if alt, ok := alternative.(map[string]any); ok && len(alt) == 0 {
-			return "optional", requirementSchemes(requirement)
+			optional = true
 		}
 	}
 	for _, alternative := range req {
@@ -392,8 +414,20 @@ func analyzeRequirement(requirement any) (string, []string) {
 			continue
 		}
 		if schemes := alternativeSchemes(alt); len(schemes) > 0 {
+			if optional {
+				// The schemes are the first valid
+				// alternative's wherever the empty
+				// (optional) alternative sits; reading
+				// only the first alternative reported
+				// optional-with-no-schemes when {} came
+				// first.
+				return "optional", schemes
+			}
 			return "secured", schemes
 		}
+	}
+	if optional {
+		return "optional", []string{}
 	}
 	return "undeclared", []string{}
 }
@@ -531,7 +565,7 @@ func isConcreteID(segment string) bool {
 // from the security inventory merely because its author
 // capitalised "GET". Duplicate spellings of one method
 // are distinct declarations and both are returned.
-func specOperations(itemMap map[string]any) []struct {
+func specOperations(spec, itemMap map[string]any) []struct {
 	method  string
 	details map[string]any
 } {
@@ -564,6 +598,9 @@ func specOperations(itemMap map[string]any) []struct {
 		if !ok {
 			continue
 		}
+		// An operation declared by local $ref carries the
+		// referenced operation's security declaration.
+		details = resolvePathItem(spec, details)
 		ops = append(ops, struct {
 			method  string
 			details map[string]any
@@ -693,7 +730,8 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 		if !ok {
 			continue
 		}
-		for _, op := range specOperations(resolvePathItem(spec, itemMap)) {
+		resolvedItem := resolvePathItem(spec, itemMap)
+		for _, op := range specOperations(spec, resolvedItem) {
 			method, details := op.method, op.details
 			var state string
 			var schemes []string
@@ -712,12 +750,27 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 				// slice a caller could mutate across rows.
 				state, schemes = globalState, append([]string{}, globalSchemes...)
 			}
-			inventory = append(inventory, models.OperationSecurity{
-				Method:  strings.ToUpper(method),
-				Path:    safePath(path),
-				State:   state,
-				Schemes: schemes,
-			})
+			// The rendered path carries the same effective
+			// server/basePath prefix coverage inventories,
+			// so the two inventories name the same route
+			// (and two operations differing only by server
+			// prefix do not collapse into one row).
+			for _, prefix := range coverage.SpecPathPrefixes(spec, resolvedItem, details) {
+				fullPath := safePath(path)
+				if prefix != "" {
+					if strings.HasPrefix(fullPath, "/") {
+						fullPath = safePath(prefix) + fullPath
+					} else {
+						fullPath = safePath(prefix) + "/" + fullPath
+					}
+				}
+				inventory = append(inventory, models.OperationSecurity{
+					Method:  strings.ToUpper(method),
+					Path:    fullPath,
+					State:   state,
+					Schemes: append([]string{}, schemes...),
+				})
+			}
 		}
 	}
 	// Tie-break past (path, method): distinct raw paths
@@ -739,18 +792,42 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 	return inventory
 }
 
+// validSchemeDefinition reports whether a definition actually
+// defines a scheme: a map (after local $ref resolution) whose
+// `type` is a known scheme type. An empty map, a non-map, an
+// unknown type, or a broken/external/cyclic $ref defines
+// nothing, so a requirement naming it is dangling even though
+// the name appears under securitySchemes — otherwise the
+// operation reads "secured" by a scheme that does not exist.
+func validSchemeDefinition(spec map[string]any, def any) bool {
+	defMap, ok := def.(map[string]any)
+	if !ok {
+		return false
+	}
+	resolved := resolveSchemeDef(spec, defMap)
+	kind, ok := resolved["type"].(string)
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(kind) {
+	case "apiKey", "http", "mutualTLS", "oauth2", "openIdConnect",
+		"basic": // Swagger 2.0
+		return true
+	}
+	return false
+}
+
 // DanglingSchemeReferences returns scheme names referenced by
 // some `security` requirement (operation-level or global) that
-// `components.securitySchemes` never defines — a spec bug that
-// leaves the declared protection meaningless. Sorted,
-// de-duplicated.
+// the spec never validly defines (see validSchemeDefinition)
+// — a spec bug that leaves the declared protection
+// meaningless. Sorted, de-duplicated.
 func DanglingSchemeReferences(spec map[string]any) []string {
 	// Defined names are compared raw and exact (padding
 	// and case matter); only the rendered output is
 	// sanitised, so a token-shaped name is never printed
 	// whether it is defined or dangling.
-	components, _ := spec["components"].(map[string]any)
-	definedSchemes, _ := components["securitySchemes"].(map[string]any)
+	defined := definedSchemes(spec)
 	referenced := make(map[string]bool)
 	collect := func(requirement any) {
 		req, ok := requirement.([]any)
@@ -776,14 +853,14 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 		if !ok {
 			continue
 		}
-		for _, op := range specOperations(resolvePathItem(spec, itemMap)) {
+		for _, op := range specOperations(spec, resolvePathItem(spec, itemMap)) {
 			collect(op.details["security"])
 		}
 	}
 	seen := make(map[string]bool)
 	out := []string{}
 	for name := range referenced {
-		if _, ok := definedSchemes[name]; !ok {
+		if def, ok := defined[name]; !ok || !validSchemeDefinition(spec, def) {
 			if safe := safeSchemeName(name); !seen[safe] {
 				seen[safe] = true
 				out = append(out, safe)

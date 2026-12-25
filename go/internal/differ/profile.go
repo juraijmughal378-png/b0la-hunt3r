@@ -89,7 +89,6 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/sessionvalues"
 )
 
 // Profile selects a content-type normalisation profile.
@@ -293,6 +292,8 @@ func profileMaskForKey(key string) string {
 	snake := snakeKey(key)
 	compact := compactKey(snake)
 	switch {
+	case captchaResponseSnake(snake):
+		return MaskSecret
 	case isRequestIDKey(snake, compact):
 		return MaskRequestID
 	case isAdKey(compact):
@@ -324,7 +325,21 @@ func isRequestIDKey(snake, compact string) bool {
 		// and a cf-ray-shaped value under any other key
 		// (owner) is content: classification is by field
 		// name, never by value shape.
-		"xamznrequestid", "cfray":
+		"xamznrequestid", "cfray",
+		// Vendor per-request IDs (held-out probing
+		// 2026-12-25), exact names on the same terms:
+		// S3/CloudFront x-amz-id-2 and x-amz-cf-id, Azure
+		// x-azure-ref, Sentry sentry-trace, GCP
+		// x-cloud-trace-context, API Gateway
+		// apigw-requestid, Vercel x-vercel-id. A -notes
+		// compound matches none of these and stays content.
+		"xamzid2", "xamzcfid", "xazureref", "sentrytrace",
+		"xcloudtracecontext", "apigwrequestid", "xvercelid",
+		// Fastly x-timer is a per-request timing header
+		// whose S…,VS…,VE… value is not a plain number, so
+		// it masks here rather than under the numeric-only
+		// timing guard.
+		"xtimer":
 		return true
 	}
 	for _, suffix := range []string{
@@ -361,6 +376,12 @@ func isAdKey(compact string) bool {
 // isTrackingKey: campaign/click identifiers that rotate per
 // visit and say nothing about the object.
 func isTrackingKey(snake, compact string) bool {
+	// utm_source_notes is prose about a campaign, not the
+	// rotating parameter (2026-12-25).
+	if hasAnyToken(keyTokens(snake),
+		"note", "notes", "description", "comment", "comments") {
+		return false
+	}
 	if strings.HasPrefix(snake, "utm_") {
 		return true
 	}
@@ -376,18 +397,43 @@ func isTrackingKey(snake, compact string) bool {
 // isTimingKey: server timing measurements. Names that merely
 // contain "time" (timeout, timezone, lifetime) are content.
 func isTimingKey(snake, compact string) bool {
+	tokens := keyTokens(snake)
+	// Schedule and media durations are content, not server
+	// timing (2026-12-25): start_time_ms, appointment
+	// duration and video_duration_seconds stay. The value
+	// must also be numeric (timingValueMasks) — prose under
+	// a timing label is content.
+	if hasAnyToken(tokens,
+		"start", "starts", "end", "ends", "scheduled",
+		"appointment", "meeting", "deadline", "due",
+		"video", "audio", "call", "media", "movie", "song") {
+		return false
+	}
 	switch compact {
 	case "servertime", "responsetime", "requesttime",
 		"processingtime", "elapsed", "elapsedms", "durationms",
-		"latencyms", "tookms", "timetaken", "servedatms":
+		"latencyms", "tookms", "timetaken", "servedatms",
+		// Seconds spellings and Fastly's x-timer
+		// (2026-12-25), on the same numeric-only terms.
+		"durationseconds", "elapsedseconds", "latencyseconds":
 		return true
 	}
 	for _, suffix := range []string{
 		"_duration_ms", "_elapsed_ms", "_latency_ms", "_took_ms",
+		"_duration_seconds", "_elapsed_seconds",
+		"_latency_seconds", "_time_ms",
 	} {
 		if strings.HasSuffix(snake, suffix) {
 			return true
 		}
+	}
+	// Context-bound bare duration: query_duration and
+	// request_duration measure the fetch; a bare duration
+	// (a video, a call, a session) is content.
+	if hasToken(tokens, "duration") && hasAnyToken(tokens,
+		"request", "query", "processing", "render",
+		"server", "response", "db", "database") {
+		return true
 	}
 	return false
 }
@@ -585,7 +631,8 @@ func profileMaskValue(value any, depth int, parentKey string) any {
 		// masks its markup rotation under the narrow
 		// gate in profile_htmljson_20261224.go; every
 		// other string is content, unchanged.
-		return maskHTMLInJSONString(parentKey, v)
+		return maskJSONStringURLParams(
+			maskHTMLInJSONString(parentKey, v))
 	default:
 		return value
 	}
@@ -654,6 +701,20 @@ func profileMaskField(key string, child any, depth int, parentKey string) any {
 		}
 		return profileMaskValue(child, depth+1, key)
 	}
+	if placeholder == MaskElapsed {
+		// A timing label masks only a numeric measurement;
+		// prose under duration_ms stays content
+		// (2026-12-25). Containers take the rotation guard
+		// below.
+		switch child.(type) {
+		case *jsonx.Object, map[string]any, []any:
+		default:
+			if timingValueMasks(child) {
+				return MaskElapsed
+			}
+			return profileMaskValue(child, depth+1, key)
+		}
+	}
 	if placeholder == MaskRequestID || placeholder == MaskTracking ||
 		placeholder == MaskElapsed {
 		switch child.(type) {
@@ -680,7 +741,8 @@ func profileMaskField(key string, child any, depth int, parentKey string) any {
 		if containsCanaryValue(child, depth+1) {
 			return profileMaskValue(child, depth+1, key)
 		}
-		if placeholder == MaskExperiment || placeholder == MaskHost {
+		if placeholder == MaskExperiment || placeholder == MaskHost ||
+			placeholder == MaskSecret {
 			switch child.(type) {
 			case *jsonx.Object, map[string]any, []any:
 				// Residual classes mask scalar assignment/
@@ -703,8 +765,13 @@ func profileMaskField(key string, child any, depth int, parentKey string) any {
 var (
 	// "2 minutes ago", "just now" — both render as MaskElapsed,
 	// so a fetch straddling the boundary still compares equal.
+	// Seconds/minutes/hours only, magnitude-capped in
+	// maskDynamicText (2026-12-25): "diagnosed 5 days ago"
+	// vs "500 days ago" is record recency, not fetch noise,
+	// and two fetches of one object do not straddle a day
+	// boundary the way they straddle a minute one.
 	relativeTimeRe = regexp.MustCompile(
-		`(?i)\b(?:\d+\s*(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago|just\s+now)\b`)
+		`(?i)\b(?:(\d+)\s*(seconds?|minutes?|hours?)\s+ago|just\s+now)\b`)
 	// Keyword-bound durations only: a bare "500ms" can be a
 	// timeout configuration, which is content.
 	durationRe = regexp.MustCompile(
@@ -881,9 +948,30 @@ func maskDynamicText(s string) string {
 			}
 			return groups[1] + mask
 		})
-		out = relativeTimeRe.ReplaceAllString(out, MaskElapsed)
+		out = relativeTimeRe.ReplaceAllStringFunc(out, func(match string) string {
+			groups := relativeTimeRe.FindStringSubmatch(match)
+			if groups == nil || groups[1] == "" {
+				return MaskElapsed // just now
+			}
+			n, err := strconv.Atoi(groups[1])
+			if err != nil {
+				return match
+			}
+			limit := 48 // hours
+			switch strings.ToLower(groups[2]) {
+			case "second", "seconds":
+				limit = 7200
+			case "minute", "minutes":
+				limit = 120
+			}
+			if n > limit {
+				return match
+			}
+			return MaskElapsed
+		})
 		out = durationRe.ReplaceAllString(out, "${1}${2}"+MaskElapsed)
-		out = cacheBustRe.ReplaceAllString(out, "${1}"+MaskVolatile)
+		out = replaceCacheBusters(out)
+		out = maskHeldoutText(out)
 		out = utmParamRe.ReplaceAllStringFunc(out, func(match string) string {
 			// Keep the separator spelling, lowercase the
 			// parameter name (UTM_SOURCE vs utm_source is
@@ -1017,6 +1105,7 @@ func normalizeHTMLProfileMode(body string, shapeMasks bool) string {
 			return groups[1] + mask + groups[3]
 		})
 		s = assetVersionRe.ReplaceAllString(s, "${1}"+MaskVolatile)
+		s = dataClockAttrRe.ReplaceAllString(s, "${1}"+MaskTime+"${2}")
 		return s
 	})
 	if shapeMasks {
@@ -1224,10 +1313,10 @@ var (
 	// Closing name captured and checked in code (no RE2
 	// backreferences), as with adElementRe.
 	xmlLeafRe = regexp.MustCompile(
-		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?))(\s[^>]*)?>([^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
+		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid|sentry[_-]?trace|x[_-]?azure[_-]?ref|apigw[_-]?requestid|x[_-]?vercel[_-]?id|g[_-]?recaptcha[_-]?response|h[_-]?captcha[_-]?response|cf[_-]?turnstile[_-]?response|duration[_-]?seconds|elapsed[_-]?seconds|latency[_-]?seconds|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?))(\s[^>]*)?>([^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
 	// Attributes named for a rotating class.
 	xmlAttrRe = regexp.MustCompile(
-		`(?i)(\b(request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|data-ad-[a-z0-9-]+|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?)\s*=\s*["'])([^"']*)(["'])`)
+		`(?i)(\b(request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|sentry[_-]?trace|x[_-]?azure[_-]?ref|data-ad-[a-z0-9-]+|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?)\s*=\s*["'])([^"']*)(["'])`)
 )
 
 func normalizeXMLProfile(body string) string {
@@ -1255,6 +1344,14 @@ func normalizeXMLProfile(body string) string {
 			}
 			if placeholder == MaskCursor &&
 				!isCursorShapedValue(htmlUnescape(groups[3])) {
+				return match
+			}
+			if placeholder == MaskElapsed &&
+				!timingValueMasks(htmlUnescape(groups[3])) {
+				return match
+			}
+			if placeholder == MaskVolatile &&
+				!volatileValueMasks(htmlUnescape(groups[3])) {
 				return match
 			}
 			if placeholder == MaskETag {
@@ -1298,12 +1395,7 @@ func normalizeXMLProfile(body string) string {
 		// Embedded secrets and ISO timestamps in element text;
 		// UUID/hex shapes are object-ID signal in XML and stay.
 		s = maskEmbeddedSegment(s)
-		s = textISOTimeRe.ReplaceAllStringFunc(s, func(match string) string {
-			if validISOTime(match) {
-				return MaskTime
-			}
-			return match
-		})
+		s = maskXMLISOTimes(s)
 		return s
 	})
 	out = interTagSpaceRe.ReplaceAllString(out, "><")
@@ -1321,7 +1413,8 @@ func xmlLeafPlaceholder(name string) string {
 		return placeholder
 	}
 	// csrf/nonce/timestamp names the base classes cover in JSON.
-	if sessionvalues.IsSessionField(local) || isSecretSnake(snakeKey(local)) {
+	snake := snakeKey(local)
+	if isSessionFieldGated(local, snake) || isSecretSnake(snake) {
 		return MaskSecret
 	}
 	return MaskVolatile
@@ -1361,7 +1454,9 @@ func normalizeFormProfile(body string) string {
 			if placeholder := formMaskForKey(key, value); placeholder != "" &&
 				!(placeholder == MaskAd && adTextPrivate(value)) &&
 				!(placeholder == MaskCursor && !isCursorShapedValue(value)) &&
-				!(placeholder == MaskETag && !etagShaped(value)) {
+				!(placeholder == MaskETag && !etagShaped(value)) &&
+				!(placeholder == MaskElapsed && !timingValueMasks(value)) &&
+				!(placeholder == MaskVolatile && !volatileValueMasks(value)) {
 				// Ad, cursor and etag fields carry their
 				// content guards here too: private text
 				// under an ad field, an email under a
@@ -1436,7 +1531,7 @@ func formMaskForKey(key, value string) string {
 	case isSessionCredentialSnake(snake), isSecretSnake(snake),
 		isLongCodeValue(snake, value):
 		return MaskSecret
-	case sessionvalues.IsSessionField(key) && !isMetadataSnake(snake):
+	case isSessionFieldGated(key, snake) && !isMetadataSnake(snake):
 		return MaskSession
 	case isVolatileSnake(snake):
 		return MaskVolatile
