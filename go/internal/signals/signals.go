@@ -1653,7 +1653,7 @@ func cleanSignalField(s string) string {
 		i += size
 	}
 	if !needs {
-		return redactTokenWords(s)
+		return neutraliseSignalClaims(redactTokenWords(s))
 	}
 	var b strings.Builder
 	b.Grow(len(s))
@@ -1672,7 +1672,7 @@ func cleanSignalField(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	return redactTokenWords(b.String())
+	return neutraliseSignalClaims(redactTokenWords(b.String()))
 }
 
 // redactTokenWords replaces every token-shaped
@@ -1698,9 +1698,16 @@ func cleanSignalField(s string) string {
 // verdicts, slugs, templates, hostnames, filenames and
 // UUID/ObjectId ID shapes stay byte-identical.
 func redactTokenWords(s string) string {
+	if strings.ContainsAny(s, "\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000") {
+		// Lane W: unicode spaces are printable and
+		// preserved (wave 25 BN), but they must still
+		// separate words for judging — a NBSP-glued
+		// "Bearer<NBSP>token" leaked as one word.
+		return redactUnicodeSpaceWords(s)
+	}
 	var b strings.Builder
 	changed := false
-	prev := ""
+	prev, prev2 := "", ""
 	for i := 0; i < len(s); {
 		j := strings.IndexByte(s[i:], ' ')
 		var word string
@@ -1712,8 +1719,10 @@ func redactTokenWords(s string) string {
 			j = i + j
 		}
 		replacement := word
-		if signalTokenWord(word) || contextTokenWord(prev, word) {
-			if strings.Contains(word, "/") {
+		if signalTokenWord(word) || contextTokenWord(prev, word) ||
+			labelledPrevWord(prev2, prev, word) {
+			if strings.Contains(word, "/") &&
+				!strings.ContainsAny(word, "<>") {
 				replacement = models.RedactPath(word)
 				if replacement == word {
 					replacement = "{redacted}"
@@ -1722,7 +1731,7 @@ func redactTokenWords(s string) string {
 				replacement = "{redacted}"
 			}
 		}
-		prev = word
+		prev2, prev = prev, word
 		if replacement != word && !changed {
 			changed = true
 			b.Grow(len(s))
@@ -1820,6 +1829,9 @@ var signalWordHashCacheSize atomic.Int64
 const signalWordCacheCap = 50000
 
 func signalTokenWord(word string) bool {
+	if prefixedSecretWord(word) || gluedLabelWord(word) {
+		return true
+	}
 	if !tokenWordCandidate(word) {
 		return false
 	}
@@ -1855,16 +1867,32 @@ func signalTokenWord(word string) bool {
 // returned, so ordinary words allocate nothing here.
 func decodedSignalWords(word string) []string {
 	var out []string
-	if strings.Contains(word, "%") {
-		if decoded, err := url.PathUnescape(word); err == nil &&
-			decoded != word {
-			out = append(out, decoded)
+	// Lane W: decode iteratively (bounded) so a double
+	// percent/entity spelling is judged by its plain
+	// form, as the report normaliser already does.
+	seen := map[string]bool{word: true}
+	frontier := []string{word}
+	for layer := 0; layer < 4 && len(frontier) > 0; layer++ {
+		var next []string
+		for _, cur := range frontier {
+			var decoded []string
+			if strings.Contains(cur, "%") {
+				if d, err := url.PathUnescape(cur); err == nil {
+					decoded = append(decoded, d)
+				}
+			}
+			if strings.Contains(cur, "&") {
+				decoded = append(decoded, html.UnescapeString(cur))
+			}
+			for _, d := range decoded {
+				if d != cur && !seen[d] {
+					seen[d] = true
+					out = append(out, d)
+					next = append(next, d)
+				}
+			}
 		}
-	}
-	if strings.Contains(word, "&") {
-		if decoded := html.UnescapeString(word); decoded != word {
-			out = append(out, decoded)
-		}
+		frontier = next
 	}
 	fullwidth := false
 	for _, r := range word {
@@ -1974,7 +2002,7 @@ func opaqueSignalJoined(segments []string) bool {
 	total, digits, mixed, distinct := 0, 0, 0, 0
 	var seen [256]bool
 	for _, segment := range segments {
-		if len(segment) < 4 {
+		if len(segment) < 3 {
 			return false
 		}
 		var upper, lower, segDigits bool
@@ -1999,8 +2027,15 @@ func opaqueSignalJoined(segments []string) bool {
 			mixed++
 		}
 	}
-	return total >= 24 && mixed >= 2 && digits >= 4 &&
-		distinct >= 12
+	if total >= 24 && mixed >= 2 && digits >= 4 &&
+		distinct >= 12 {
+		return true
+	}
+	// Lane W: 3-char parts (Ab3-xY9-pQ7-…) dodge the
+	// 4-char floor; five or more jointly mixed parts
+	// with digit weight are a split token, not a slug.
+	return len(segments) >= 5 && total >= 18 && mixed >= 3 &&
+		digits >= 4 && distinct >= 12
 }
 
 func uuidSignalSegments(segments []string) bool {
@@ -2042,14 +2077,11 @@ func contextTokenWord(prev, word string) bool {
 		return false
 	}
 	key = strings.ToLower(strings.Trim(key, "\"'([{<?&;,"))
-	for _, marker := range []string{
-		"token", "secret", "password", "passwd", "api-key",
-		"apikey", "api_key", "session", "cookie", "auth",
-		"credential", "private",
-	} {
-		if strings.Contains(key, marker) {
-			return signalValueShape(value)
-		}
+	// Lane W: a sensitive key names its value, so a
+	// short value (session=abc12345xyz) folds too;
+	// signalLabelledValue keeps stoplist prose.
+	if signalSensitiveLabel(key) {
+		return signalLabelledValue(key, value, true)
 	}
 	return false
 }

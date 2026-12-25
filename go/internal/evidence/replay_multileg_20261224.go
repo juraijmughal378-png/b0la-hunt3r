@@ -56,6 +56,7 @@ package evidence
 // headers. See replay_posix_review_20261224_test.go.
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -99,6 +100,17 @@ func legMethodStateChanging(method string) bool {
 // body proves nothing, so it stays state-changing.
 func legExchangeStateChanging(ex models.Exchange) bool {
 	if tunnel := methodTunnelWriteVerb(ex.URL, ex.RequestBody); tunnel {
+		return true
+	}
+	if jsonBodyDuplicateKeys(ex.RequestBody) {
+		// Duplicate JSON keys mean different parsers
+		// see different requests: Go's decoder keeps
+		// the last "query", a first-wins server keeps
+		// the first — so {"query":"mutation{...}",
+		// "query":"{me}"} judged as a read here can
+		// execute as a mutation there (lane M
+		// 2026-12-25). The leg is state-changing
+		// until proven otherwise, whatever its method.
 		return true
 	}
 	docs, demonstrable := graphqlDocuments(ex)
@@ -153,6 +165,11 @@ func methodTunnelWriteVerb(rawURL, body string) bool {
 	for _, m := range jsonMethodOverrideRe.FindAllStringSubmatch(body, -1) {
 		values = append(values, m[1])
 	}
+	// Decoded JSON keys too (lane M 2026-12-25): the
+	// regex sees the raw spelling, so a key written
+	// "\u005fmethod" — which every JSON parser decodes
+	// to _method — slipped the tunnel check.
+	values = append(values, jsonMethodOverrideValues(body)...)
 	for _, v := range values {
 		if legMethodStateChanging(v) {
 			return true
@@ -166,6 +183,15 @@ func tunnelValuesIn(pairs string) []string {
 	for _, pair := range strings.FieldsFunc(pairs, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
+		if !strings.Contains(pair, "=") {
+			// "_method%3DDELETE": a framework that
+			// percent-decodes the pair before splitting
+			// it sees the tunnel the raw spelling hides
+			// (lane M 2026-12-25).
+			if un, err := url.QueryUnescape(pair); err == nil {
+				pair = un
+			}
+		}
 		name, value, _ := strings.Cut(pair, "=")
 		if un, err := url.QueryUnescape(name); err == nil {
 			name = un
@@ -184,6 +210,104 @@ func tunnelValuesIn(pairs string) []string {
 			out = append(out, v)
 		}
 	}
+	return out
+}
+
+// jsonBodyDuplicateKeys reports whether body is a JSON
+// object/array carrying a duplicate object key at any
+// depth. A body that is not JSON, or does not parse,
+// reports false — other checks judge those shapes.
+func jsonBodyDuplicateKeys(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader([]byte(trimmed)))
+	dup, ok := scanJSONValue(dec)
+	return ok && dup
+}
+
+// scanJSONValue token-scans one JSON value, reporting
+// (duplicateKeySeen, wellFormed).
+func scanJSONValue(dec *json.Decoder) (bool, bool) {
+	tok, err := dec.Token()
+	if err != nil {
+		return false, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false, true
+	}
+	dup := false
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				dup = true
+			}
+			seen[key] = true
+			innerDup, ok := scanJSONValue(dec)
+			if !ok {
+				return false, false
+			}
+			dup = dup || innerDup
+		}
+	case '[':
+		for dec.More() {
+			innerDup, ok := scanJSONValue(dec)
+			if !ok {
+				return false, false
+			}
+			dup = dup || innerDup
+		}
+	default:
+		return false, false
+	}
+	if _, err := dec.Token(); err != nil { // closing delim
+		return false, false
+	}
+	return dup, true
+}
+
+// jsonMethodOverrideValues returns every string value
+// of a decoded "_method" key at any depth of a JSON
+// body (escape spellings included, since the decoder
+// has already folded them).
+func jsonMethodOverrideValues(body string) []string {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return nil
+	}
+	var out []string
+	var walk func(any)
+	walk = func(node any) {
+		switch t := node.(type) {
+		case map[string]any:
+			for key, val := range t {
+				if strings.EqualFold(strings.TrimSpace(key), "_method") {
+					if s, ok := val.(string); ok {
+						out = append(out, s)
+					}
+				}
+				walk(val)
+			}
+		case []any:
+			for _, item := range t {
+				walk(item)
+			}
+		}
+	}
+	walk(v)
 	return out
 }
 

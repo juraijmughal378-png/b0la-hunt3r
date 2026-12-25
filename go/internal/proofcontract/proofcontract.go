@@ -590,13 +590,31 @@ func Validate(pack Pack) Result {
 	}
 	// The title's class prefix and the OWASP mapping must
 	// name the same class: a BFLA title mapped to API1 (or
-	// vice versa) mislabels the proven finding.
-	title := strings.ToLower(strings.TrimSpace(pack.Finding.Title))
+	// vice versa) mislabels the proven finding. The class
+	// word binds however it is punctuated or padded with
+	// invisible format characters ("BFLA - ...",
+	// "BFLA\u200b: ..." — lane M 2026-12-25: only the
+	// exact "bfla:" spelling was checked, so a dash or a
+	// zero-width space disguised the class claim), and a
+	// free-text OWASP suffix naming the other class
+	// ("API1:2023 Broken Function Level Authorization")
+	// contradicts its own code.
+	title := strings.ToLower(strings.TrimSpace(stripFormatChars(pack.Finding.Title)))
+	titleClass := ""
+	for _, class := range []string{"bfla", "bola"} {
+		if strings.HasPrefix(title, class) &&
+			(len(title) == len(class) || title[len(class)] < 'a' || title[len(class)] > 'z') {
+			titleClass = class
+		}
+	}
+	owaspLower := strings.ToLower(owasp)
 	switch {
-	case strings.HasPrefix(title, "bfla:") && !strings.HasPrefix(owasp, "API5:2023"):
-		add("finding.title claims BFLA but finding.owasp is %q, want API5:2023", pack.Finding.OWASP)
-	case strings.HasPrefix(title, "bola:") && !strings.HasPrefix(owasp, "API1:2023"):
-		add("finding.title claims BOLA but finding.owasp is %q, want API1:2023", pack.Finding.OWASP)
+	case (titleClass == "bfla" || strings.Contains(owaspLower, "function")) &&
+		!strings.HasPrefix(owasp, "API5:2023"):
+		add("finding claims BFLA/function-level but finding.owasp is %q, want API5:2023", pack.Finding.OWASP)
+	case (titleClass == "bola" || strings.Contains(owaspLower, "object")) &&
+		!strings.HasPrefix(owasp, "API1:2023"):
+		add("finding claims BOLA/object-level but finding.owasp is %q, want API1:2023", pack.Finding.OWASP)
 	}
 	owner := strings.TrimSpace(pack.Identities.Owner)
 	accessed := strings.TrimSpace(pack.Identities.AccessedAs)
@@ -606,7 +624,12 @@ func Validate(pack Pack) Result {
 	if accessed == "" {
 		add("identities.accessed_as is required")
 	}
-	if owner != "" && strings.EqualFold(owner, accessed) {
+	// Labels differing only by invisible format
+	// characters are one identity to every reader: a
+	// self-replay must not confirm by spelling the
+	// accessed-as label "alice\u200b" (lane M).
+	if owner != "" && strings.EqualFold(
+		stripFormatChars(owner), stripFormatChars(accessed)) {
 		add("identities.owner and identities.accessed_as must differ")
 	}
 	if !hashRe.MatchString(pack.Canary.MarkerSHA256) {

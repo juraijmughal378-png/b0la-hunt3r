@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"html"
 	"strings"
-
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 )
 
 // HTML renders the same report as Markdown as one
@@ -15,6 +13,7 @@ import (
 // HTML-escaped, so untrusted pack/matrix text can never
 // inject markup (or a raw secret) into the deliverable.
 func HTML(r Report) string {
+	r = r.renderable()
 	var b strings.Builder
 	title := esc(r.Title)
 	b.WriteString("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")
@@ -220,7 +219,7 @@ func HTML(r Report) string {
 			fmt.Fprintf(&b, "<tr><th scope=\"row\">%s</th><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"+
 				"<td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 				esc(row.Name), esc(dash(row.Kind)), esc(row.Method), esc(row.Verdict),
-				esc(matrixClassDisplay(row.Class)), yesNo(matrixreport.EffectiveReportable(row)), yesNo(matrixreport.EffectiveCandidate(row)), yesNo(row.CleanupVerified),
+				esc(matrixClassDisplay(row.Class)), yesNo(matrixEffectiveReportable(row)), yesNo(matrixEffectiveCandidate(row)), yesNo(row.CleanupVerified),
 				esc(row.Detail))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")
@@ -251,9 +250,10 @@ func HTML(r Report) string {
 			if i < len(r.ExcludedIntegrity) {
 				integrity = r.ExcludedIntegrity[i]
 			}
-			fmt.Fprintf(&b, "<li>%s — verdict %s; not counted. A clean confirming run is "+
+			fmt.Fprintf(&b, "<li>%s — verdict %s; not counted.%s A clean confirming run is "+
 				"required before this can be reported as an issue. %s</li>\n",
 				esc(p.Finding.Title), esc(p.Oracle.Verdict),
+				esc(demotedConfirmedNote(p)),
 				esc(integrityLabel(integrity)))
 		}
 		b.WriteString("</ul>\n</section>\n")

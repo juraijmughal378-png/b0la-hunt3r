@@ -26,6 +26,11 @@ func TestRaceSweepEvidenceConcurrent(t *testing.T) {
 	in, _ := confirmedInput(t)
 	in.GeneratedAt = time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	baseline := in.Baseline
+	// B -> B leg: recorded as the accessed-as identity
+	// (lane M 2026-12-25: Build now refuses an
+	// owner-labelled leg filed as the accessed-as
+	// baseline).
+	baseline.IdentityLabel = in.Decision.AccessedAs
 	in.AccessedBaseline = &baseline
 	count := 2
 	in.BaselineBodyCount = &count

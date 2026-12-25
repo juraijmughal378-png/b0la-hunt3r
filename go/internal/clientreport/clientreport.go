@@ -275,6 +275,12 @@ type Report struct {
 	Hosts      []string
 	Methods    []string
 	WritesUsed bool
+
+	// demoted carries hand-built Findings renderable()
+	// moved to Triage, so the taxonomy section still
+	// lists them as excluded rather than silently
+	// dropping them (lane H 2026-12-25).
+	demoted []Finding
 }
 
 var severityRank = map[string]int{
@@ -360,6 +366,26 @@ func Build(in Input) (Report, error) {
 		if res := proofcontract.Validate(pack); !res.Valid {
 			return Report{}, fmt.Errorf("evidence pack %d (%q) fails proof contract: %s",
 				i+1, scrub(pack.Finding.Title), strings.Join(res.Problems, "; "))
+		}
+		// Lane H 2026-12-25: the contract binds known
+		// rules under ASCII separator folding only, so a
+		// disguised spelling (NBSP/fullwidth/slash/...)
+		// of a non-confirming rule beside a confirmed
+		// verdict — or of a confirming rule beside a
+		// refusal — validated and counted. It reads as
+		// that rule, so it binds like that rule.
+		if pack.Oracle.Verdict == proofcontract.VerdictConfirmed &&
+			disguisedNonConfirmingRule(pack.Oracle.Rule) {
+			return Report{}, fmt.Errorf("evidence pack %d (%q) fails proof contract: "+
+				"oracle.rule %s does not confirm a finding but oracle.verdict is confirmed",
+				i+1, scrub(pack.Finding.Title), foldIdent(pack.Oracle.Rule))
+		}
+		if pack.Oracle.Verdict != proofcontract.VerdictConfirmed &&
+			disguisedConfirmingRule(pack.Oracle.Rule) {
+			return Report{}, fmt.Errorf("evidence pack %d (%q) fails proof contract: "+
+				"oracle.rule %s confirms a finding but oracle.verdict is %q",
+				i+1, scrub(pack.Finding.Title), foldIdent(pack.Oracle.Rule),
+				pack.Oracle.Verdict)
 		}
 		key := duplicateKey(pack)
 		if idx, dup := seen[key]; dup {
@@ -582,9 +608,9 @@ func deriveClass(pack proofcontract.Pack) string {
 func (r Report) matrixCounts() (reportable, candidates, inconclusive, notConfirmed, other int) {
 	for _, row := range r.Matrix {
 		switch {
-		case matrixreport.EffectiveReportable(row):
+		case matrixEffectiveReportable(row):
 			reportable++
-		case matrixreport.EffectiveCandidate(row):
+		case matrixEffectiveCandidate(row):
 			candidates++
 		case verdictIs(row.Verdict, "INCONCLUSIVE"):
 			inconclusive++
@@ -1243,6 +1269,7 @@ func retestInstructions(f Finding) []string {
 
 // Markdown renders the full client report.
 func Markdown(r Report) string {
+	r = r.renderable()
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n\n", inline(r.Title))
 	if r.Client != "" {
@@ -1399,7 +1426,7 @@ func Markdown(r Report) string {
 		for _, row := range r.Matrix {
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 				cell(row.Name), cell(dash(row.Kind)), cell(row.Method), cell(row.Verdict),
-				cell(matrixClassDisplay(row.Class)), yesNo(matrixreport.EffectiveReportable(row)), yesNo(matrixreport.EffectiveCandidate(row)), yesNo(row.CleanupVerified),
+				cell(matrixClassDisplay(row.Class)), yesNo(matrixEffectiveReportable(row)), yesNo(matrixEffectiveCandidate(row)), yesNo(row.CleanupVerified),
 				cell(row.Detail))
 		}
 		b.WriteString("\n")
@@ -1420,9 +1447,10 @@ func Markdown(r Report) string {
 			if i < len(r.ExcludedIntegrity) {
 				integrity = r.ExcludedIntegrity[i]
 			}
-			fmt.Fprintf(&b, "- %s — verdict %s; not counted. A clean confirming run is "+
+			fmt.Fprintf(&b, "- %s — verdict %s; not counted.%s A clean confirming run is "+
 				"required before this can be reported as an issue. %s\n",
 				inline(p.Finding.Title), inline(p.Oracle.Verdict),
+				demotedConfirmedNote(p),
 				inline(integrityLabel(integrity)))
 		}
 		b.WriteString("\n")

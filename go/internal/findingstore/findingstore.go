@@ -431,6 +431,18 @@ func templateSegment(seg string) string {
 	if isIDLike(stem) {
 		return "{id}" + ext
 	}
+	// Wave3 lane P 2026-12-25: composite numeric ids
+	// ("1-2", "123_456" — tenant-object pairs) templated
+	// only their tail ("1-{id}"), so the same hole split
+	// per leading component; and a colon-joined id
+	// ("order:123") never templated at all. Both are
+	// instance ids, not route vocabulary.
+	if isCompositeNumericID(stem) {
+		return "{id}" + ext
+	}
+	if i := strings.LastIndex(stem, ":"); i > 0 && isIDLike(stem[i+1:]) {
+		return stem[:i+1] + "{id}" + ext
+	}
 	if i := strings.LastIndexAny(stem, "-_"); i > 0 && isIDLike(stem[i+1:]) {
 		return stem[:i+1] + "{id}" + ext
 	}
@@ -470,6 +482,34 @@ func isIDLike(s string) bool {
 		return true
 	}
 	return false
+}
+
+// isCompositeNumericID reports whether seg is two or
+// more all-numeric components joined by - or _
+// ("1-2", "123_456"): a composite instance id. A word
+// component ("oauth2-1", "v1-2") is route vocabulary
+// and does not match.
+func isCompositeNumericID(s string) bool {
+	parts := strings.FieldsFunc(s, func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	if len(parts) < 2 {
+		return false
+	}
+	// FieldsFunc drops empty components; a leading,
+	// trailing or doubled separator is not this shape.
+	if strings.HasPrefix(s, "-") || strings.HasPrefix(s, "_") ||
+		strings.HasSuffix(s, "-") || strings.HasSuffix(s, "_") ||
+		strings.Contains(s, "--") || strings.Contains(s, "__") ||
+		strings.Contains(s, "-_") || strings.Contains(s, "_-") {
+		return false
+	}
+	for _, part := range parts {
+		if !isAllDigits(part) {
+			return false
+		}
+	}
+	return true
 }
 
 func isAllDigits(s string) bool {
@@ -670,7 +710,13 @@ func New() *Store {
 
 // Add inserts f and reports whether it was new.
 // A duplicate fingerprint keeps the first finding
-// stored (first evidence wins) and returns false.
+// stored (first evidence wins) and returns false —
+// except that a later duplicate carrying
+// Reportable=true upgrades a stored non-reportable
+// entry (wave3 lane P 2026-12-25: a candidate seen
+// first otherwise buried the confirmed reportable
+// finding forever, since reportability is excluded
+// from the fingerprint). The upgrade never downgrades.
 // At the maxStoreFindings cap a new finding also
 // returns false (fail closed): growing past the cap
 // would produce a Save document Load must reject.
@@ -687,7 +733,11 @@ func (s *Store) Add(f Finding) bool {
 	if s.byFinger == nil {
 		s.byFinger = make(map[string]Finding)
 	}
-	if _, seen := s.byFinger[fp]; seen {
+	if stored, seen := s.byFinger[fp]; seen {
+		if f.Reportable && !stored.Reportable {
+			stored.Reportable = true
+			s.byFinger[fp] = stored
+		}
 		return false
 	}
 	if len(s.byFinger) >= maxStoreFindings {
@@ -833,8 +883,14 @@ func (s *Store) UnmarshalJSON(data []byte) error {
 		}
 		f := *fp
 		key := Fingerprint(f)
-		if _, seen := fresh[key]; !seen {
+		if stored, seen := fresh[key]; !seen {
 			fresh[key] = sanitiseFinding(f)
+		} else if f.Reportable && !stored.Reportable {
+			// Same upgrade as Add: a reportable duplicate
+			// in a loaded document must not be buried by
+			// an earlier candidate entry.
+			stored.Reportable = true
+			fresh[key] = stored
 		}
 	}
 	s.mu.Lock()
@@ -1351,7 +1407,7 @@ func hashSecretSegment(seg string) (string, bool) {
 	if isSecretToken(stem) {
 		return hash(stem) + ext, true
 	}
-	if i := strings.LastIndexAny(stem, "-_"); i > 0 && isSecretToken(stem[i+1:]) {
+	if i := strings.LastIndexAny(stem, "-_:"); i > 0 && isSecretToken(stem[i+1:]) {
 		return stem[:i+1] + hash(stem[i+1:]) + ext, true
 	}
 	return "", false

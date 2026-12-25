@@ -63,6 +63,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
@@ -352,6 +353,35 @@ func Generate(findings []Finding, opts Options) (Suite, error) {
 	return suite, nil
 }
 
+// foldRuleDisguise canonicalises lookalike spellings of
+// an oracle rule name before the non-confirming check:
+// every rune that is not a letter or digit becomes a
+// plain separator, so punctuation, Unicode spaces/dashes
+// and zero-width / bidi format characters between the
+// words of a known rule name cannot disguise it. Without
+// it "shared/baseline" or "shared\u200bbaseline"
+// generated a suite for a downgraded finding (wave3 lane
+// P 2026-12-25; NormalizeRuleName folds only - . space
+// tab), and the first fold still let "shared+baseline",
+// "shared—baseline" and "(shared_baseline)" through
+// (wave4 lane U). Letters and digits pass through
+// untouched — fullwidth and Cyrillic/Greek lookalikes
+// included — so NormalizeRuleName's own folding still
+// applies, and free-text prose keeps its extra words and
+// binds nothing: only a spelling whose whole word
+// sequence is a known rule name matches.
+func foldRuleDisguise(rule string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		// A separator, not a deletion: dropping it
+		// would join "cache\u200bleak" into the
+		// unknown "cacheleak" instead of cache_leak.
+		return ' '
+	}, rule)
+}
+
 func normalize(f Finding, unauthDefault []int) (Case, error) {
 	c := Case{
 		ID:          strings.TrimSpace(f.ID),
@@ -368,7 +398,7 @@ func normalize(f Finding, unauthDefault []int) (Case, error) {
 		verdict != proofcontract.VerdictConfirmed {
 		return Case{}, fmt.Errorf("verdict is not confirmed: only confirmed findings belong in a negative authorization suite")
 	}
-	if rule := proofcontract.NormalizeRuleName(f.Rule); rule != "" &&
+	if rule := proofcontract.NormalizeRuleName(foldRuleDisguise(f.Rule)); rule != "" &&
 		proofcontract.IsNonConfirmingRule(rule) {
 		return Case{}, fmt.Errorf("oracle rule %s does not confirm a finding: only confirmed findings belong in a negative authorization suite", rule)
 	}

@@ -137,21 +137,21 @@ func prepare(found []signals.Signal) cleanReport {
 		}
 		module, ok := moduleCache[moduleKey]
 		if !ok {
-			module = scrubField(moduleKey, "(no module)")
+			module = neutraliseClaimLabel(scrubField(moduleKey, "(no module)"))
 			moduleCache[moduleKey] = module
 		}
 		byModule[module]++
 		if i < maxSignalsRendered {
 			subject, ok := subjectCache[s.Subject]
 			if !ok {
-				subject = scrubSubject(s.Subject)
+				subject = neutraliseClaims(scrubSubject(s.Subject))
 				subjectCache[s.Subject] = subject
 			}
 			r.signals = append(r.signals, cleanSignal{
 				module:      module,
-				verdict:     cachedField(s.Verdict, "(no verdict)"),
+				verdict:     neutraliseClaimLabel(cachedField(s.Verdict, "(no verdict)")),
 				subject:     subject,
-				detail:      cachedField(s.Detail, "(no detail)"),
+				detail:      neutraliseClaims(cachedField(s.Detail, "(no detail)")),
 				loud:        s.Loud,
 				remediation: signals.Remediation(s.Module, s.Verdict),
 			})
@@ -807,6 +807,11 @@ func scrubGenericToken(candidate string) string {
 	}
 	separators := strings.Count(core, "-") + strings.Count(core, "_")
 	if separators > 2 {
+		// Lane W: a split token (Ab3-xY9-pQ7-…) hides
+		// behind its separators; a slug does not.
+		if splitTokenShape(core) {
+			return "[redacted]"
+		}
 		return candidate
 	}
 	var digit, upper, lower, hexLetter, nonHex bool

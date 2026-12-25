@@ -215,18 +215,26 @@ func TestWave53CorruptBoundaryAndPaddingFailClosed(t *testing.T) {
 	}
 }
 
+// Lane X (2026-12-25): fixture sizes trimmed to just
+// past the bounds they exercise — title/manual title
+// still exceed the 256 KiB redact bound (marker at the
+// tail, past the cut), rule/owner still exceed the
+// 1024-byte field cap ~5x, and 300 bogus exchanges
+// still produce far more than the 64-problem cap.
+// Assertions unchanged; the 1 MiB/100000/3000 forms
+// cost ~25s under parallel test load (217s -race).
 func TestWave53HugeInputsBoundedAndDeterministic(t *testing.T) {
 	root := t.TempDir()
 	pack := validPack()
-	pack.Finding.Title = strings.Repeat("A", 1<<20) + " " + wave27Marker
-	pack.Oracle.Rule = strings.Repeat("B", 100000)
-	pack.Identities.Owner = strings.Repeat("o", 100000)
+	pack.Finding.Title = strings.Repeat("A", 300000) + " " + wave27Marker
+	pack.Oracle.Rule = strings.Repeat("B", 5000)
+	pack.Identities.Owner = strings.Repeat("o", 5000)
 	writePack(t, filepath.Join(root, "huge-fields"), pack)
 
 	many := validPack()
 	many.Exchanges = nil
 	base := validPack().Exchanges[0]
-	for i := 0; i < 3000; i++ {
+	for i := 0; i < 300; i++ {
 		ex := base
 		ex.Role = "bogus"
 		ex.Identity = "mallory"
@@ -278,7 +286,7 @@ func TestWave53HugeInputsBoundedAndDeterministic(t *testing.T) {
 	}
 
 	// A manually built huge entry renders bounded too.
-	md := Markdown([]Entry{{Dir: "/p", Title: strings.Repeat("C", 1<<20)}})
+	md := Markdown([]Entry{{Dir: "/p", Title: strings.Repeat("C", 300000)}})
 	if len(md) > 5000 || !strings.Contains(md, "truncated") {
 		t.Errorf("huge manual markdown unbounded: %d bytes", len(md))
 	}

@@ -76,13 +76,13 @@
     {
       "module": "redirect",
       "verdict": "redirect_external_sent",
-      "subject": "/harbor/api/integrations/webhooks callback_url",
+      "subject": "http://127.0.0.1:4100/harbor/api/integrations/webhooks callback_url",
       "loud": false
     },
     {
       "module": "redirect",
       "verdict": "redirect_external_sent",
-      "subject": "/harbor/api/partner-hooks/register callback_url",
+      "subject": "http://127.0.0.1:4100/harbor/api/partner-hooks/register callback_url",
       "loud": false
     },
     {

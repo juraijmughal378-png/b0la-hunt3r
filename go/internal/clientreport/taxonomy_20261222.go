@@ -44,8 +44,12 @@ type TaxonomyFindingInput struct {
 // hand-built Report cannot promote a refused pack into
 // the taxonomy counts through this path.
 func (r Report) taxonomyInputs() []TaxonomyFindingInput {
-	inputs := make([]TaxonomyFindingInput, len(r.Findings))
-	for i, f := range r.Findings {
+	// Demoted hand-built findings ride along so the
+	// section lists them as excluded (lane H); the
+	// taxonomy model re-checks and never counts them.
+	all := append(append([]Finding(nil), r.Findings...), r.demoted...)
+	inputs := make([]TaxonomyFindingInput, len(all))
+	for i, f := range all {
 		inputs[i] = TaxonomyFindingInput{Finding: f}
 	}
 	return inputs
@@ -234,8 +238,7 @@ func buildTaxonomyModel(inputs []TaxonomyFindingInput) taxonomyModel {
 		}
 		seen[key] = true
 		if in.Finding.Pack.Oracle.Verdict != proofcontract.VerdictConfirmed ||
-			proofcontract.IsNonConfirmingRule(
-				proofcontract.NormalizeRuleName(in.Finding.Pack.Oracle.Rule)) {
+			disguisedNonConfirmingRule(in.Finding.Pack.Oracle.Rule) {
 			// Confirmed beside a known non-confirming
 			// rule is a relabelled pack (lane AY
 			// 2026-12-24): excluded like a refused one,

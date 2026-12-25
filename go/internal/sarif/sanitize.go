@@ -195,7 +195,8 @@ func scrubText(s string) string {
 		strings.Contains(lower, "token") || strings.Contains(lower, "api") {
 		s = bearerRe.ReplaceAllStringFunc(s, scrubBearerMatch)
 	}
-	if strings.ContainsAny(s, "=:") || strings.Contains(lower, " is ") {
+	if (strings.ContainsAny(s, "=:") || strings.Contains(lower, " is ")) &&
+		hasSensitiveLabelStem(s, lower) {
 		s = sensitiveKVRe.ReplaceAllStringFunc(s, scrubSensitiveKV)
 	}
 	// A base64 secret whose encoding contains '/' (the AWS
@@ -222,6 +223,125 @@ func scrubText(s string) string {
 		return m
 	})
 	return candidateRe.ReplaceAllStringFunc(s, scrubCandidate)
+}
+
+// sensitiveLabelStems are substrings every sensitiveKVRe
+// label alternative contains (lane X, 2026-12-25):
+// password/passphrase/passport via "pass", api key via
+// "key", verification/backup/recovery/auth code via
+// "code", jsessionid via "session", phpsessid/sessid
+// via "sid", totp/hotp via "otp",
+// telephone via "phone", and so on. The monster pattern
+// otherwise runs over any prose carrying a colon —
+// including this package's own rule descriptions on
+// every Marshal, which was most of scrubText's cost and
+// made the fuzz seed baseline too slow for 15s.
+var sensitiveLabelStems = []string{
+	"auth", "cookie", "code", "pass", "pwd", "secret",
+	"token", "key", "session", "sid", "csrf", "remember",
+	"credential", "otp", "pin", "cvv", "cvc", "signature",
+	"nonce", "phone", "mobile", "cnic", "ssn", "iban",
+}
+
+// hasSensitiveLabelStem reports whether lower (already
+// lowercased, lookalike-folded text) can contain a
+// sensitiveKVRe label. The two SimpleFold extras RE2's
+// (?i) honours beyond ASCII case — long s for s and
+// Kelvin sign for k — are normalised first so a
+// "pa\u017f\u017fword=" label still reaches the pattern.
+func hasSensitiveLabelStem(s, lower string) bool {
+	if strings.ContainsAny(lower, "\u017f\u212a") {
+		lower = strings.NewReplacer(
+			"\u017f", "s", "\u212a", "k").Replace(lower)
+	}
+	for _, stem := range sensitiveLabelStems {
+		if strings.Contains(lower, stem) {
+			return true
+		}
+	}
+	// Bare "sig" and "response" are labels too, but as
+	// plain stems they fire on ordinary prose ("BOLA
+	// signal:", "the response carries…") — this
+	// package's own rule descriptions. Judge their
+	// occurrences: a label occurrence is followed by a
+	// separator, a suffix form, or a camelCase suffix,
+	// never by a lowercase continuation ("signal",
+	// "response carries").
+	return labelOccurrence(s, lower, "sig") ||
+		labelOccurrence(s, lower, "response")
+}
+
+// labelOccurrence reports whether stem occurs in lower
+// in a position sensitiveKVRe could match as a label:
+// followed by \s*[:=], \s+is\s+, an optional closing
+// quote before those, a [-_.]word suffix, a glued
+// hash/value/cookie/header/field/key suffix, or a
+// camelCase suffix (uppercase in the original s).
+// Non-ASCII s falls back to true: lowercasing may have
+// shifted byte offsets, and the guard must never skip
+// a possible label.
+func labelOccurrence(s, lower, stem string) bool {
+	for i := 0; i+len(stem) <= len(lower); {
+		j := strings.Index(lower[i:], stem)
+		if j < 0 {
+			return false
+		}
+		at := i + j
+		rest := lower[at+len(stem):]
+		if rest == "" {
+			return false
+		}
+		switch {
+		case rest[0] == '=' || rest[0] == ':':
+			return true
+		case rest[0] == '-' || rest[0] == '_' || rest[0] == '.':
+			if len(rest) > 1 && isLowerAlnum(rest[1]) {
+				return true
+			}
+		case strings.HasPrefix(rest, "hash") ||
+			strings.HasPrefix(rest, "value") ||
+			strings.HasPrefix(rest, "cookie") ||
+			strings.HasPrefix(rest, "header") ||
+			strings.HasPrefix(rest, "field") ||
+			strings.HasPrefix(rest, "key"):
+			return true
+		case rest[0] == ' ' || rest[0] == '\t' ||
+			rest[0] == '"' || rest[0] == '\'' || rest[0] == '\\':
+			trimmed := strings.TrimLeft(rest, " \t\"'\\")
+			if strings.HasPrefix(trimmed, "=") ||
+				strings.HasPrefix(trimmed, ":") ||
+				strings.HasPrefix(trimmed, "is ") ||
+				strings.HasPrefix(trimmed, "is\t") {
+				return true
+			}
+		case 'a' <= rest[0] && rest[0] <= 'z':
+			// Lowercase continuation: prose ("signal"),
+			// unless the original carries a camelCase
+			// suffix at this offset.
+			if at+len(stem) < len(s) &&
+				'A' <= s[at+len(stem)] && s[at+len(stem)] <= 'Z' {
+				return true
+			}
+			if !isASCII(s) {
+				return true
+			}
+		}
+		i = at + 1
+	}
+	return false
+}
+
+func isLowerAlnum(c byte) bool {
+	return ('a' <= c && c <= 'z') || ('0' <= c && c <= '9')
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 // scrubSensitiveKV redacts a labelled value, keeping
@@ -369,6 +489,15 @@ func decodeEncodedASCII(s string) string {
 // only the secret-shaped dot/hyphen/underscore part when the
 // whole is ordinary structure (a field path, a slug).
 func scrubCandidate(candidate string) string {
+	// Lane X fast path: a candidate under 8 bytes with
+	// no % cannot be secretish — canary and known-prefix
+	// shapes need >= 8, JWT/hex/base64/token-segment
+	// shapes more, the candidate charset carries no @
+	// for the email shape, and its separator parts are
+	// shorter still (already skipped below at < 8).
+	if len(candidate) < 8 && !strings.Contains(candidate, "%") {
+		return candidate
+	}
 	if secretish(candidate, 0) {
 		return redacted
 	}
@@ -1071,6 +1200,12 @@ func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 		if cleanedKey == "" {
 			continue
 		}
+		// Lane H 2026-12-25: variant/nested honesty
+		// claims are dropped; normalizeResult forces
+		// the one top-level pair.
+		if honestyPropertyKey(cleanedKey) {
+			continue
+		}
 		if sensitiveKeyName(cleanedKey) {
 			out[cleanedKey] = redacted
 			continue
@@ -1083,7 +1218,7 @@ func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 }
 
 func normalizeResult(result Result) Result {
-	result.RuleID = cleanRuleID(result.RuleID)
+	result.RuleID = canonicalHonestyRuleID(cleanRuleID(result.RuleID))
 	// Lane E 2026-12-23: a supplied ruleIndex is stale
 	// the moment rules are sorted/deduped, so it is
 	// dropped here and recomputed in normalizeLog once
@@ -1177,6 +1312,12 @@ func normalizeResult(result Result) Result {
 		if cleanedKey == "" {
 			continue
 		}
+		// Lane H 2026-12-25: variant/nested honesty
+		// claims are dropped; normalizeResult forces
+		// the one top-level pair.
+		if honestyPropertyKey(cleanedKey) {
+			continue
+		}
 		if !hex64Re.MatchString(value) {
 			// Derive from cleaned fields only: hashing
 			// the supplied value would publish a
@@ -1193,22 +1334,16 @@ func normalizeResult(result Result) Result {
 	}
 	result.Fingerprints = fingerprints
 	result.Properties = sanitizeProperties(result.Properties, 0)
-	// Lane AJ 2026-12-24: analyze and signal results are
-	// never findings, so a hand-built Log cannot marshal a
-	// false authenticity claim under these rule IDs — the
-	// honesty properties are forced, not merely defaulted
-	// by the builders.
-	switch result.RuleID {
-	case RulePolicyViolation, RuleInconclusive,
-		RuleExposureUndeclared, RuleExposureSensitive:
-		result.Properties["isFinding"] = false
-		result.Properties["authenticatedFinding"] = false
-	default:
-		if strings.HasPrefix(result.RuleID, "BOLA_SIGNAL_") {
-			result.Properties["isFinding"] = false
-			result.Properties["authenticatedFinding"] = false
-		}
-	}
+	// Lane AJ 2026-12-24 + lane H 2026-12-25: nothing
+	// this package marshals is an oracle-confirmed or
+	// authenticated finding — it has no such input type
+	// and stamps every run B0LA-HUNT3R — so the honesty
+	// properties are forced false for every result,
+	// whatever rule ID or key spelling a hand-built Log
+	// claimed them under.
+	result.Properties["isFinding"] = false
+	result.Properties["authenticatedFinding"] = false
+	capHonestyLevelKind(&result)
 	return result
 }
 
@@ -1225,7 +1360,7 @@ func isAuthorityLike(uri string) bool {
 var pascalNameRe = regexp.MustCompile(`^[A-Z][a-z]+(?:[A-Z][a-z]+|[0-9]+)*$`)
 
 func normalizeRule(rule Rule) Rule {
-	rule.ID = cleanRuleID(rule.ID)
+	rule.ID = canonicalHonestyRuleID(cleanRuleID(rule.ID))
 	// A PascalCase rule name is an identifier, not a
 	// secret: the long camelCase names this package emits
 	// (ExcessiveDataExposureSensitiveField) are base64-
@@ -1245,6 +1380,11 @@ func normalizeRule(rule Rule) Rule {
 		rule.FullDescription = rule.ShortDescription
 	}
 	rule.DefaultConfiguration.Level = cleanLevel(rule.DefaultConfiguration.Level)
+	// Lane H: a declared known/signal rule defaults at
+	// most at its builder level, like its results.
+	probe := Result{RuleID: rule.ID, Level: rule.DefaultConfiguration.Level}
+	capHonestyLevelKind(&probe)
+	rule.DefaultConfiguration.Level = probe.Level
 	return rule
 }
 
@@ -1498,6 +1638,16 @@ func isWordRuneForFold(r rune) bool {
 // session.id) and leetspeak (passw0rd, p@ssword, $ecret).
 // Ordinary compound labels keep their spelling, and a
 // canary marker is never mangled past the canary pass.
+// Hoisted replacers (lane X, 2026-12-25): building a
+// strings.Replacer per word was a quarter of
+// normalizeLog's cost on a 10k-result hand-built log.
+var (
+	separatorStripper = strings.NewReplacer("-", "", "_", "", ".", "")
+	leetReplacer      = strings.NewReplacer(
+		"0", "o", "1", "i", "3", "e", "4", "a",
+		"5", "s", "7", "t", "@", "a", "$", "s")
+)
+
 func sensitiveFold(word string) (string, bool) {
 	folded, changed := foldLookalikes(word)
 	if changed && sensitiveFoldedWord(folded) {
@@ -1506,10 +1656,8 @@ func sensitiveFold(word string) (string, bool) {
 	if strings.Contains(strings.ToLower(folded), "canary") {
 		return word, false
 	}
-	stripped := strings.NewReplacer("-", "", "_", "", ".", "").Replace(folded)
-	leet := strings.NewReplacer(
-		"0", "o", "1", "i", "3", "e", "4", "a",
-		"5", "s", "7", "t", "@", "a", "$", "s").Replace(stripped)
+	stripped := separatorStripper.Replace(folded)
+	leet := leetReplacer.Replace(stripped)
 	if leet != stripped && sensitiveFoldedWord(leet) {
 		return leet, true
 	}
@@ -1606,6 +1754,18 @@ var confusableLatin = map[rune]rune{
 }
 
 func foldLookalikes(s string) (string, bool) {
+	// Lane X fast path: every lookalike mapping is
+	// non-ASCII, so an all-ASCII word folds to itself.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		return s, false
+	}
 	changed := false
 	var b strings.Builder
 	b.Grow(len(s))

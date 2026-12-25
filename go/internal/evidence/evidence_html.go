@@ -3,6 +3,7 @@ package evidence
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
@@ -240,9 +241,21 @@ func htmlReport(in Input, pack proofcontract.Pack) string {
 // HTML-significant characters are escaped. Dynamic values
 // are only ever emitted as text, never inside attributes,
 // so escaping &, <, > and " is sufficient (and keeps
-// apostrophes in titles readable verbatim).
+// apostrophes in titles readable verbatim). Format/bidi
+// characters and Unicode line separators fold to spaces
+// (lane M 2026-12-25, parity with mdText): an identity
+// carrying U+202E visually reorders the rendered report
+// text around it, and U+2028 breaks the line — neither
+// is escaped by HTML entity escaping.
 func esc(s string) string {
 	s = scrubCredentialText(replay.MaskCanaries(s))
+	s = strings.Map(func(r rune) rune {
+		if r == 0x85 || r == '\u2028' || r == '\u2029' ||
+			unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, s)
 	return htmlEscaper.Replace(s)
 }
 

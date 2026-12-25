@@ -291,7 +291,12 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 	// The accessed exchange is the request the suite will
 	// pin. Identical duplicates are one exchange recorded
 	// twice; different ones are ambiguous provenance.
-	distinctAccessed := distinctExchanges(accessed, false)
+	// Status counts (lane M 2026-12-25): two accessed
+	// records of one request answering 200 and 403 do
+	// not agree on what the cross-identity leg proved,
+	// and collapsing them pinned the hole on whichever
+	// record the reader happened to believe.
+	distinctAccessed := distinctExchanges(accessed, true)
 	if len(distinctAccessed) > 1 {
 		f.invalid = "ambiguous pack: multiple different accessed exchanges, so which request proved the finding is never guessed"
 		return f
@@ -302,6 +307,21 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 		f.URL = ex.URL
 		if strings.TrimSpace(ex.Identity) != strings.TrimSpace(pack.Identities.AccessedAs) {
 			f.invalid = "inconsistent pack: the accessed exchange was not made as the attacker (accessed-as) identity, so it proves no cross-identity hole"
+			return f
+		}
+		if len(reproductions) == 0 {
+			// The counters alone are not a reproduction
+			// (lane M 2026-12-25): a pack claiming
+			// runs>=2/second-confirmed with no
+			// reproduction exchange converted on the
+			// strength of two integers. The contract
+			// requires the exchange; conversion must
+			// not be weaker than the pack bar.
+			f.invalid = "inconsistent pack: no reproduction exchange is recorded, so the second confirmed run the counters claim is not in evidence"
+			return f
+		}
+		if len(distinctExchanges(reproductions, true)) > 1 {
+			f.invalid = "ambiguous pack: multiple different reproduction exchanges, so which run reproduced the finding is never guessed"
 			return f
 		}
 		// A reproduction of a different request does not
@@ -330,7 +350,14 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 		baselinePath, baselineReason := pathFromURL(baseline.URL)
 		if strings.TrimSpace(baseline.Identity) == strings.TrimSpace(pack.Identities.Owner) &&
 			strings.EqualFold(strings.TrimSpace(baseline.Method), strings.TrimSpace(f.Method)) &&
-			accessedReason == "" && baselineReason == "" && accessedPath == baselinePath {
+			accessedReason == "" && baselineReason == "" && accessedPath == baselinePath &&
+			sameOriginURLs(baseline.URL, f.URL) {
+			// Origin binds too (lane M 2026-12-25): the
+			// same path on a different host is a
+			// different service, and its status (say a
+			// 201 from a create endpoint elsewhere)
+			// must not become this finding's owner
+			// positive-control expectation.
 			f.OwnerStatus = baseline.Status
 		}
 	}
@@ -360,6 +387,33 @@ func distinctExchanges(exchanges []proofcontract.Exchange, statusMatters bool) [
 		}
 	}
 	return out
+}
+
+// sameOriginURLs reports whether two exchange URLs
+// name the same origin. Two bare paths share the
+// (unknown) origin; a bare path beside an absolute URL
+// does not — the host is unrecorded on one side, so
+// sameness is never guessed. Default ports normalise.
+func sameOriginURLs(a, b string) bool {
+	origin := func(raw string) (string, bool) {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			return "", false
+		}
+		if u.Scheme == "" && u.Host == "" {
+			return "", true // bare path
+		}
+		scheme := strings.ToLower(u.Scheme)
+		port := u.Port()
+		if (scheme == "https" && port == "443") ||
+			(scheme == "http" && port == "80") {
+			port = ""
+		}
+		return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port, true
+	}
+	oa, okA := origin(a)
+	ob, okB := origin(b)
+	return okA && okB && oa == ob
 }
 
 // FromPack maps one evidence.Pack (its contract core) to
@@ -646,6 +700,27 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 			"url template carries credential matrix parameter %q: credentials are never embedded in the generated suite (supply a clean URLTemplate)",
 			name)
 	}
+	// A supplied template generalises the proven request;
+	// it must not replace it (lane M 2026-12-25: with
+	// the accessed URL present, URLTemplate pointing at
+	// an unrelated, properly-authorized endpoint
+	// converted cleanly — the generated suite then
+	// passed in CI while the proven hole stayed open,
+	// the exact vacuous pass negtest exists to prevent).
+	// When both are present the substituted template
+	// must be the accessed path; an operator pinning a
+	// genuinely different request clears URL and stands
+	// behind the template as a direct finding.
+	if strings.TrimSpace(in.URL) != "" && strings.TrimSpace(in.URLTemplate) != "" {
+		accessedPath, reason := accessedPathForBinding(in.URL)
+		if reason != "" {
+			return negtest.Finding{}, reason
+		}
+		if strings.Replace(template, "{id}", objectID, 1) != accessedPath {
+			return negtest.Finding{},
+				"url template does not generalise the accessed path: the substituted template must equal the proven request path, or the suite would pin a different request than the finding proved"
+		}
+	}
 
 	f := negtest.Finding{
 		ID:                      id,
@@ -704,31 +779,14 @@ func normalizeVerdict(v string) string {
 // spellings are folded (case, surrounding space, hyphen
 // or space separators), so "Shared-Baseline" cannot slip
 // a shared downgrade past the exact oracle spelling.
+// It delegates to proofcontract.NormalizeRuleName — the
+// single shared copy (lane M 2026-12-25: this package's
+// hand copy had drifted again, missing the format-char/
+// fullwidth/lookalike folding, so a disguised
+// shared_baseline converted here while the contract
+// rejected it).
 func normalizeRule(rule string) string {
-	if len(strings.TrimSpace(rule)) > 128 {
-		return "\x00too-long"
-	}
-	rule = strings.ToLower(strings.TrimSpace(rule))
-	var b strings.Builder
-	lastUnderscore := true // also trims leading separators
-	for _, r := range rule {
-		switch {
-		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
-			b.WriteRune(r)
-			lastUnderscore = false
-		case r == '_' || r == '-' || r == '.' || r == ' ' || r == '\t' || r == '\n' || r == '\r':
-			if !lastUnderscore {
-				b.WriteByte('_')
-				lastUnderscore = true
-			}
-		default:
-			// Any other byte stays, so a free-text rule
-			// can never normalise into a known rule name.
-			b.WriteRune(r)
-			lastUnderscore = false
-		}
-	}
-	return strings.TrimRight(b.String(), "_")
+	return proofcontract.NormalizeRuleName(rule)
 }
 
 // skipReason names the rule only when it is a known rule
@@ -923,6 +981,30 @@ func pathFromURL(raw string) (string, string) {
 	}
 	if !strings.HasPrefix(path, "/") {
 		return "", "accessed URL is not an absolute path: the path is never guessed"
+	}
+	return path, ""
+}
+
+// accessedPathForBinding extracts just the escaped path
+// of the accessed URL for the template binding check.
+// Unlike pathFromURL it tolerates a query/fragment:
+// supplying a template is the documented way to state
+// the query is not load-bearing, but the path must
+// still be the proven one. Reasons never quote the URL.
+func accessedPathForBinding(raw string) (string, string) {
+	raw = strings.TrimSpace(raw)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= ' ' || raw[i] == 0x7f || raw[i] == '\\' {
+			return "", "accessed URL contains whitespace, a control character or a backslash: the template cannot be bound to it"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" {
+		return "", "unparseable accessed URL: the template cannot be bound to it"
+	}
+	path := u.EscapedPath()
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return "", "accessed URL has no absolute path: the template cannot be bound to it"
 	}
 	return path, ""
 }

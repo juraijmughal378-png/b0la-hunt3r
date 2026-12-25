@@ -310,7 +310,7 @@ func Lint(doc Document) Result {
 		}
 		ep := normaliseEndpoint(f.Endpoint)
 		if ep != "" {
-			key := ep + "\x00" + strings.ToLower(strings.TrimSpace(f.Class))
+			key := ep + "\x00" + foldIdentRule(f.Class)
 			if first, dup := seenEndpoint[key]; dup {
 				add(SeverityWarning, CodeDuplicateEndpoint, displayID,
 					"endpoint+class duplicates finding %q; merge or justify separately", first)
@@ -407,14 +407,14 @@ func lintFinding(f Finding, add addFunc) {
 	if strings.TrimSpace(f.ID) == "" {
 		add(SeverityError, CodeMissingFindingID, "", "finding has no id")
 	}
-	if strings.TrimSpace(f.Title) == "" {
+	if visibleText(f.Title) == "" {
 		sevFor := SeverityWarning
 		if isConfirmed {
 			sevFor = SeverityError
 		}
 		add(sevFor, CodeMissingFindingTitle, id, "finding has no title")
 	}
-	if strings.TrimSpace(f.Class) == "" && isConfirmed {
+	if visibleText(f.Class) == "" && isConfirmed {
 		add(SeverityWarning, CodeMissingFindingClass, id,
 			"CONFIRMED finding has no class; severity consistency cannot be checked")
 	}
@@ -425,7 +425,15 @@ func lintFinding(f Finding, add addFunc) {
 	// Lane BD 2026-12-24: known oracle rule beside the
 	// opposite verdict is a relabelled record. Unknown
 	// free-text rules bind nothing (legacy reports).
-	if rule := proofcontract.NormalizeRuleName(f.Rule); rule != "" {
+	rule := ""
+	for _, variant := range foldIdentRuleVariants(f.Rule) {
+		if proofcontract.IsNonConfirmingRule(variant) ||
+			proofcontract.IsConfirmingRule(variant) {
+			rule = variant
+			break
+		}
+	}
+	if rule != "" {
 		switch {
 		case isConfirmed && proofcontract.IsNonConfirmingRule(rule):
 			add(SeverityError, CodeNonConfirmingRuleConfirmed, id,
@@ -452,7 +460,7 @@ func lintFinding(f Finding, add addFunc) {
 		add(sevFor, CodeUnknownSeverity, id, "severity is empty")
 	}
 
-	if strings.TrimSpace(f.Endpoint) == "" {
+	if visibleText(f.Endpoint) == "" {
 		sevFor := SeverityWarning
 		if isConfirmed {
 			sevFor = SeverityError
@@ -470,14 +478,13 @@ func lintFinding(f Finding, add addFunc) {
 			"endpoint is neither a path nor an http(s) URL [value redacted]")
 	}
 
-	owner := strings.TrimSpace(f.OwnerIdentity)
-	attacker := strings.TrimSpace(f.AttackerIdentity)
+	owner := visibleText(f.OwnerIdentity)
+	attacker := visibleText(f.AttackerIdentity)
 	if isConfirmed {
 		if owner == "" || attacker == "" {
 			add(SeverityError, CodeMissingIdentities, id,
 				"CONFIRMED finding must name owner and attacker identities")
-		} else if strings.EqualFold(stripFormatChars(owner),
-			stripFormatChars(attacker)) {
+		} else if foldIdentity(owner) == foldIdentity(attacker) {
 			// Wave12B: "user-a" vs "user-a<ZWSP>" is the
 			// same identity on the printed page.
 			add(SeverityError, CodeSameIdentity, id,
@@ -501,18 +508,18 @@ func lintFinding(f Finding, add addFunc) {
 			add(SeverityError, CodeMissingEvidenceRefs, id,
 				"CONFIRMED finding has no replayable evidence reference")
 		}
-		if strings.TrimSpace(f.FixRecommendation) == "" {
+		if visibleText(f.FixRecommendation) == "" {
 			add(SeverityError, CodeMissingFix, id,
 				"CONFIRMED finding has no fix recommendation")
-		} else if weakFixText(f.FixRecommendation) {
+		} else if weakFixText(f.FixRecommendation) || classAwareWeakFix(f) {
 			add(SeverityWarning, CodeWeakFix, id,
-				"fix recommendation is too short to be actionable")
+				"fix recommendation is too short or does not address the authorisation check for this finding class")
 		}
 		if f.SharedByDesign && strings.TrimSpace(f.AnalystDowngradeNote) == "" {
 			add(SeverityError, CodeSharedByDesign, id,
 				"shared-by-design resource is CONFIRMED without an analyst downgrade note")
 		}
-		if strings.TrimSpace(f.TaxonomyFamily) == "" {
+		if visibleText(f.TaxonomyFamily) == "" {
 			add(SeverityWarning, CodeMissingTaxonomyFamily, id,
 				"CONFIRMED finding has no taxonomy family")
 		}
@@ -569,7 +576,7 @@ func canonicalSeverity(s string) (string, bool) {
 // actionOf derives read/write/delete/function from Action,
 // falling back to the class label.
 func actionOf(f Finding) string {
-	a := strings.ToLower(strings.TrimSpace(f.Action))
+	a := strings.ToLower(normalizeForScan(f.Action))
 	switch {
 	case strings.Contains(a, "delete") || strings.Contains(a, "destroy"):
 		return "delete"
@@ -581,7 +588,7 @@ func actionOf(f Finding) string {
 	case strings.Contains(a, "read") || strings.Contains(a, "view"):
 		return "read"
 	}
-	c := strings.ToLower(strings.TrimSpace(f.Class))
+	c := strings.ToLower(normalizeForScan(f.Class))
 	switch {
 	case strings.Contains(c, "delete"):
 		return "delete"
@@ -601,7 +608,7 @@ func actionOf(f Finding) string {
 // 2026-12-23: twenty repeated characters passed the old
 // length-only check with no warning).
 func weakFixText(s string) bool {
-	s = strings.TrimSpace(s)
+	s = visibleText(s)
 	if utf8.RuneCountInString(s) < 20 {
 		return true
 	}

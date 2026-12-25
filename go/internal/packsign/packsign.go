@@ -117,8 +117,9 @@ var (
 	ErrInvalidChainHash = errors.New("packsign: chain_sha256 must be a lowercase SHA-256 hex hash")
 	// ErrInvalidKey: key has the wrong length, a private
 	// key whose public half does not match its seed, or a
-	// degenerate (small-order / off-subgroup) public key
-	// anyone could forge signatures under.
+	// degenerate (small-order / off-subgroup /
+	// small-scalar) public key anyone could forge
+	// signatures under.
 	ErrInvalidKey = errors.New("packsign: invalid Ed25519 key")
 	// ErrFingerprintMismatch: the supplied public key is not
 	// the key the signature names.
@@ -487,6 +488,20 @@ func checkPrivateKey(privateKey ed25519.PrivateKey) error {
 // it lies in the subgroup and is never the identity.
 // The arithmetic is on public values only; math/big
 // timing here leaks nothing secret.
+//
+// Subgroup membership alone is not enough (lane B
+// 2026-12-25): A = [a]B for a small known a (the base
+// point itself, a = 1; -B, a = L-1; 2B, ...) is a
+// prime-order point anyone can forge under — pick r,
+// set R = [r]B and S = r + k*a mod L, and verification
+// holds for every message, no private key involved.
+// Reproduced: a forged signature under A = B verified
+// through VerifyChainHashForChain. Keys with
+// |a| <= maxSmallScalar are therefore refused too. An
+// honest clamped scalar is ~2^254, never small; a key
+// built from a larger but still guessable scalar is
+// the creator's known private key by construction and
+// cannot be told apart here.
 func checkPublicKey(publicKey ed25519.PublicKey) error {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: public key must be %d bytes", ErrInvalidKey, ed25519.PublicKeySize)
@@ -572,7 +587,57 @@ func checkPublicKey(publicKey ed25519.PublicKey) error {
 	if rx.Sign() != 0 || ry.Cmp(big.NewInt(1)) != 0 {
 		return invalid
 	}
+	if hasSmallDiscreteLog(x, y, p, d) {
+		return fmt.Errorf("%w: public key is a small multiple of the base point; anyone can forge signatures under it", ErrInvalidKey)
+	}
 	return nil
+}
+
+// maxSmallScalar bounds the small-discrete-log refusal
+// in checkPublicKey: A = [a]B or [-a]B for a up to this
+// bound is forgeable by anyone who tries small scalars.
+const maxSmallScalar = 1024
+
+// hasSmallDiscreteLog reports whether (x, y) is [a]B or
+// [-a]B for 1 <= a <= maxSmallScalar, B the Ed25519
+// base point. Multiples are walked in extended
+// coordinates (X, Y, Z, T) with x = X/Z, y = Y/Z, so
+// the walk needs no modular inverse per step; equality
+// with the target is checked cross-multiplied.
+func hasSmallDiscreteLog(x, y, p, d *big.Int) bool {
+	mod := func(v *big.Int) *big.Int { return new(big.Int).Mod(v, p) }
+	mul := func(a, b *big.Int) *big.Int { return mod(new(big.Int).Mul(a, b)) }
+	// Base point coordinates (RFC 8032): By = 4/5, Bx the
+	// even root. Its encoding is 586666...6666.
+	bx, _ := new(big.Int).SetString(
+		"15112221349535400772501151409588531511454012693041857206046113283949847762202", 10)
+	by, _ := new(big.Int).SetString(
+		"46316835694926478169428394003475163141307993866256225615783033603165251855960", 10)
+	// Extended form of B, and the running multiple.
+	bX, bY, bZ, bT := bx, by, big.NewInt(1), mul(bx, by)
+	cX, cY, cZ, cT := bx, by, big.NewInt(1), mul(bx, by)
+	negX := mod(new(big.Int).Neg(x))
+	for a := 1; a <= maxSmallScalar; a++ {
+		// c == (x, y) or c == (-x, y), cross-multiplied
+		// by Z so no inverse is needed.
+		if mul(y, cZ).Cmp(cY) == 0 &&
+			(mul(x, cZ).Cmp(cX) == 0 || mul(negX, cZ).Cmp(cX) == 0) {
+			return true
+		}
+		// c += B (Hisil et al. extended addition, a = -1).
+		// Intermediate sums/differences stay unreduced;
+		// mul reduces each product, so values stay bounded.
+		A := mul(new(big.Int).Sub(cY, cX), new(big.Int).Sub(bY, bX))
+		B := mul(new(big.Int).Add(cY, cX), new(big.Int).Add(bY, bX))
+		C := mul(big.NewInt(2), mul(d, mul(cT, bT)))
+		D := mul(big.NewInt(2), mul(cZ, bZ))
+		E := new(big.Int).Sub(B, A)
+		F := new(big.Int).Sub(D, C)
+		G := new(big.Int).Add(D, C)
+		H := new(big.Int).Add(B, A)
+		cX, cY, cT, cZ = mul(E, F), mul(G, H), mul(E, H), mul(F, G)
+	}
+	return false
 }
 
 // preimage is the exact byte string that is signed.

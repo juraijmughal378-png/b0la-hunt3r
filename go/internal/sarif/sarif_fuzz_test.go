@@ -84,14 +84,20 @@ func FuzzBuildLogNeverLeaksTokenSegment(f *testing.F) {
 				t.Fatalf("result %s has no fingerprint", result.RuleID)
 			}
 		}
-		// Empty inputs still render an empty (non-null)
-		// results array, whatever the fuzz input was.
-		empty, err := BuildLog(nil, nil).Marshal()
-		if err != nil {
-			t.Fatalf("marshal empty: %v", err)
-		}
-		if !strings.Contains(string(empty), `"results": []`) {
-			t.Fatalf("empty log results not []:\n%s", empty)
-		}
 	})
+}
+
+// Empty inputs render an empty (non-null) results
+// array. Hoisted out of the fuzz body (lane X,
+// 2026-12-25): it does not depend on the fuzz input,
+// and re-marshalling it per exec was a third of the
+// seed-baseline cost.
+func TestBuildLogEmptyResultsArray(t *testing.T) {
+	empty, err := BuildLog(nil, nil).Marshal()
+	if err != nil {
+		t.Fatalf("marshal empty: %v", err)
+	}
+	if !strings.Contains(string(empty), `"results": []`) {
+		t.Fatalf("empty log results not []:\n%s", empty)
+	}
 }

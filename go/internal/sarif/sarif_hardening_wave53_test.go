@@ -377,8 +377,10 @@ func TestWave53EmptyNilMalformedHugeBounded(t *testing.T) {
 		t.Errorf("huge inputs produced %d bytes, want bounded", len(data))
 	}
 	hardeningCheckStructure(t, big)
-	// Thousands of exact duplicates collapse.
-	dups := make([]FlaggedVerdict, 5000)
+	// Hundreds of exact duplicates collapse (lane X:
+	// 500 still proves collapse to 1; 5000 only added
+	// sort/scrub time, no new boundary).
+	dups := make([]FlaggedVerdict, 500)
 	for i := range dups {
 		dups[i] = FlaggedVerdict{
 			Verdict: models.AccessVerdict{IdentityLabel: "bob", ObjectID: "42",
@@ -387,7 +389,7 @@ func TestWave53EmptyNilMalformedHugeBounded(t *testing.T) {
 		}
 	}
 	if got := len(BuildLog(dups, nil).Runs[0].Results); got != 1 {
-		t.Errorf("5000 duplicates produced %d results, want 1", got)
+		t.Errorf("500 duplicates produced %d results, want 1", got)
 	}
 	// Invalid UTF-8, BOM and zero-width padding never break
 	// JSON validity.

@@ -3,6 +3,7 @@ package proofcontract
 import (
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // Known deterministic oracle rules and the verdict side
@@ -83,7 +84,15 @@ var (
 // Mismatch" binds exactly like graphql_binding_mismatch
 // (lane AY 2026-12-24: proofcontract folded case only,
 // so separator spellings slipped the verdict/rule check
-// every other surface applied). Any other character
+// every other surface applied). Invisible/format
+// characters (zero-width space/joiner, soft hyphen,
+// bidi controls, BOM), fullwidth spellings and the
+// common Cyrillic/Greek lookalikes of Latin letters
+// fold too (lane M 2026-12-25: "access\u200b_refused"
+// and the fullwidth/Cyrillic spellings read as the
+// known refusal rule to a human reviewer but slipped
+// the binding, so a confirmed pack could carry a
+// refusal rule in disguise). Any other character
 // stays, so a free-text rule can never normalise into a
 // known rule name. Overlong input normalises to a
 // sentinel that matches nothing.
@@ -95,6 +104,7 @@ func NormalizeRuleName(rule string) string {
 	var b strings.Builder
 	lastUnderscore := true // also trims leading separators
 	for _, r := range rule {
+		r = foldRuleRune(r)
 		switch {
 		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
 			b.WriteRune(r)
@@ -111,6 +121,59 @@ func NormalizeRuleName(rule string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "_")
+}
+
+// foldRuleRune maps one rune of a rule spelling to the
+// Latin rune a reader sees: a separator for format
+// characters (unicode.Cf — zero-width, soft hyphen,
+// bidi, BOM: invisible in every rendering, so one can
+// only be disguising a separator or padding a word,
+// and separator folding binds both spellings —
+// "access\u200b_refused" and "shared\u00adbaseline"
+// alike), fullwidth ASCII to ASCII, and Cyrillic/Greek
+// lookalikes of the letters rule names use to those
+// letters. Everything else passes through unchanged.
+func foldRuleRune(r rune) rune {
+	if unicode.Is(unicode.Cf, r) {
+		return '_'
+	}
+	switch {
+	case r >= 'ａ' && r <= 'ｚ': // fullwidth a-z (input already lower-cased)
+		return 'a' + (r - 'ａ')
+	case r >= '０' && r <= '９': // fullwidth 0-9
+		return '0' + (r - '０')
+	case r == '＿' || r == '－' || r == '．' || r == '　':
+		// Fullwidth underscore/hyphen/dot/space are
+		// separator spellings.
+		return '_'
+	}
+	if latin, ok := ruleLookalikes[r]; ok {
+		return latin
+	}
+	return r
+}
+
+// ruleLookalikes are the Cyrillic and Greek letters
+// visually identical to Latin letters in common fonts.
+var ruleLookalikes = map[rune]rune{
+	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+}
+
+// stripFormatChars removes unicode.Cf runes (zero-width,
+// soft hyphen, bidi controls, BOM): characters invisible
+// in rendered reports, so two labels differing only by
+// them are the same label to every reader.
+func stripFormatChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // IsConfirmingRule reports whether the normalised rule

@@ -73,6 +73,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
@@ -181,8 +182,11 @@ func Families() []string {
 //
 // ActionKind may be left empty when Method is set: it is then
 // derived from the verb (GET/HEAD/OPTIONS read, DELETE delete,
-// POST/PUT/PATCH write). An explicit ActionKind always wins
-// over the verb; a clash is noted, never silently resolved the
+// POST/PUT/PATCH write) — except that a GraphQL operation
+// type named in Path ("Query.document", "Mutation.x") outranks
+// the transport verb, since GraphQL queries and mutations
+// both ride POST. An explicit ActionKind always wins
+// over the derivation; a clash is noted, never silently resolved the
 // other way. IdentifierLocation may be empty only for a
 // vertical finding, where the failure is the function itself
 // and no object need be named.
@@ -281,6 +285,42 @@ func normalise(s string) string {
 	return strings.Trim(s, "-")
 }
 
+// foldRuleDisguise canonicalises separator spellings of
+// an oracle rule name (or a reason code) before a guard
+// check: every rune that is not a letter or digit becomes
+// a plain separator, so punctuation, Unicode
+// spaces/dashes and zero-width / bidi format characters
+// between the words cannot disguise a known name.
+// Letters and digits pass through untouched — fullwidth
+// and Cyrillic/Greek lookalikes included — so
+// proofcontract.NormalizeRuleName's own folding still
+// applies, and free-text prose keeps its extra words and
+// binds nothing. Without it a downgraded finding whose
+// rule was spelled "shared/baseline" or
+// "shared—baseline" minted a family at medium severity,
+// and a disguised shared reason code inflated a summary
+// (wave4 lane U 2026-12-25; negtest has carried the same
+// fold since wave3 lane P).
+func foldRuleDisguise(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		// A separator, not a deletion: dropping it
+		// would join "cache\u200bleak" into the
+		// unknown "cacheleak" instead of cache_leak.
+		return ' '
+	}, s)
+}
+
+// normalisedRule is the canonical form guard checks
+// compare against: disguise-folded, then normalised by
+// proofcontract (case, fullwidth, lookalikes, separator
+// runs to single underscores).
+func normalisedRule(s string) string {
+	return proofcontract.NormalizeRuleName(foldRuleDisguise(s))
+}
+
 var knownLocations = map[string]bool{
 	LocationPath: true, LocationQuery: true, LocationBody: true,
 	LocationHeader: true, LocationGraphQLArg: true,
@@ -338,6 +378,54 @@ func deriveAction(method string) (string, bool) {
 		return ActionDelete, true
 	}
 	return "", false
+}
+
+// deriveGraphQLAction reads the operation type from the
+// documented Path convention ("Query.document",
+// "Mutation.deleteDocument") for a GraphQL-located
+// identifier. A query/subscription is a read and a
+// mutation is state-changing by definition, whatever
+// transport verb carried it: GraphQL runs over POST for
+// both, so deriving from the verb alone labelled every
+// POST-transported query a write — a read BOLA inflated
+// into action-level at high severity (wave4 lane U
+// 2026-12-25). The second result is false when the path
+// names no operation type ("node"), leaving the verb to
+// decide as before.
+func deriveGraphQLAction(location, path string) (string, bool) {
+	if location != LocationGraphQLArg &&
+		location != LocationGraphQLGlobalID {
+		return "", false
+	}
+	op, _, found := strings.Cut(strings.TrimSpace(path), ".")
+	if !found {
+		return "", false
+	}
+	switch strings.ToLower(op) {
+	case "query", "subscription":
+		return ActionRead, true
+	case "mutation":
+		return ActionWrite, true
+	}
+	return "", false
+}
+
+// deriveEffectiveAction is the action a descriptor with
+// no explicit ActionKind derives: the GraphQL operation
+// type when the path names one, else the HTTP verb. The
+// source names which signal decided, for the reason
+// string, so a report never claims a verb derivation
+// that did not happen.
+func deriveEffectiveAction(d Descriptor, location string) (action, source string, ok bool) {
+	if action, ok := deriveGraphQLAction(location, d.Path); ok {
+		return action, "GraphQL operation type in path " +
+			quote(d.Path), true
+	}
+	if action, ok := deriveAction(d.Method); ok {
+		return action, "method " +
+			strings.ToUpper(strings.TrimSpace(d.Method)), true
+	}
+	return "", "", false
 }
 
 func isStateChanging(action string) bool {
@@ -421,10 +509,12 @@ func Classify(d Descriptor) Classification {
 			"unknown identifier location "+quote(d.IdentifierLocation))
 	}
 	derived := false
+	derivedSource := ""
 	if action == "" {
-		if derivedAction, ok := deriveAction(d.Method); ok {
+		if derivedAction, source, ok := deriveEffectiveAction(d, location); ok {
 			action = derivedAction
 			derived = true
+			derivedSource = source
 		} else if strings.TrimSpace(d.Method) == "" {
 			problems = append(problems,
 				"action kind is empty and no method was given to derive it from")
@@ -461,16 +551,14 @@ func Classify(d Descriptor) Classification {
 	if derived {
 		out.ReasonCodes = append(out.ReasonCodes, ReasonActionDerived)
 		out.Reasons = append(out.Reasons,
-			"action kind "+action+" derived from method "+
-				strings.ToUpper(strings.TrimSpace(d.Method)))
-	} else if verbAction, ok := deriveAction(d.Method); ok &&
-		verbAction != action {
+			"action kind "+action+" derived from "+derivedSource)
+	} else if derivedAction, source, ok := deriveEffectiveAction(d, location); ok &&
+		derivedAction != action {
 		// Explicit action wins; the clash is on the record.
 		out.ReasonCodes = append(out.ReasonCodes, ReasonMethodActionClash)
 		out.Reasons = append(out.Reasons,
-			"explicit action kind "+action+" disagrees with method "+
-				strings.ToUpper(strings.TrimSpace(d.Method))+
-				" ("+verbAction+"); explicit action kind used")
+			"explicit action kind "+action+" disagrees with "+source+
+				" ("+derivedAction+"); explicit action kind used")
 	}
 
 	// Rule 1b: a supplied verdict/rule that does not
@@ -487,7 +575,7 @@ func Classify(d Descriptor) Classification {
 				"not a confirmed finding and belongs in no family")
 		return out
 	}
-	if rule := proofcontract.NormalizeRuleName(d.Rule); rule != "" &&
+	if rule := normalisedRule(d.Rule); rule != "" &&
 		proofcontract.IsNonConfirmingRule(rule) {
 		out.Downgraded = true
 		out.SeverityHint = SeverityInfo
@@ -633,11 +721,15 @@ func Summarize(descriptors []Descriptor) Summary {
 // whatever Family it carries: Classify only downgrades into
 // unclassified, so a downgraded row naming a real family is
 // inconsistent input and must not inflate that family's
-// count. The same holds for any other shared-by-design signal
-// paired with a real family — the descriptor's SharedByDesign
-// flag, or a shared/invalid reason code (any spelling
-// variant), without the Downgraded flag
-// (wave 13B): Classify never emits that pairing, so the row
+// count. The same holds for any other guard signal paired
+// with a real family — the descriptor's SharedByDesign
+// flag, a shared/invalid/non-confirming reason code (any
+// spelling variant), a non-confirmed descriptor verdict, or
+// a known non-confirming descriptor rule — without the
+// Downgraded flag (wave 13B; non-confirming signals added
+// wave4 lane U 2026-12-25, when a row carrying
+// ReasonNonConfirmingRule beside a family still counted in
+// it): Classify never emits that pairing, so the row
 // is inconsistent and lands in unclassified rather than
 // inflating the family. Summary.SharedByDesign still counts
 // Downgraded rows only: an invalid shared descriptor is
@@ -655,8 +747,7 @@ func SummarizeClassifications(classifications []Classification) Summary {
 		if c.Downgraded {
 			family = FamilyUnclassified
 			shared++
-		} else if family != FamilyUnclassified &&
-			(c.Descriptor.SharedByDesign || hasSharedReasonCode(c)) {
+		} else if family != FamilyUnclassified && hasGuardSignal(c) {
 			family = FamilyUnclassified
 		}
 		counts[family]++
@@ -681,22 +772,40 @@ func SummarizeClassifications(classifications []Classification) Summary {
 	return summary
 }
 
-// hasSharedReasonCode reports whether a classification
-// carries a reason code that only ever belongs on an
-// unclassified row: either shared-by-design code, or the
-// invalid-descriptor code. Classify attaches
-// ReasonSharedByDesign only to a downgraded row and
-// ReasonSharedNotDowngraded / ReasonInvalidDescriptor only
-// to an invalid one, all unclassified, so any of them beside
-// a real family marks inconsistent input (wave 13B; invalid
-// code added review 2026-12-23). Codes are normalised like
-// the family name above them: a case/underscore variant of a
-// code is the same signal, not a way past the guard.
-func hasSharedReasonCode(c Classification) bool {
+// hasGuardSignal reports whether a classification carries
+// a signal that only ever belongs on an unclassified row:
+// the descriptor's SharedByDesign flag, a guard reason
+// code, a non-confirmed descriptor verdict, or a known
+// non-confirming descriptor rule. Classify attaches
+// ReasonSharedByDesign and ReasonNonConfirmingRule only to
+// downgraded rows and ReasonSharedNotDowngraded /
+// ReasonInvalidDescriptor only to invalid ones, all
+// unclassified, so any of them beside a real family marks
+// inconsistent input (wave 13B; invalid code added review
+// 2026-12-23; non-confirming code/verdict/rule added wave4
+// lane U 2026-12-25). Codes and rules are compared after
+// disguise folding: a case, separator, punctuation or
+// zero-width variant of the same signal is the same
+// signal, not a way past the guard. The family name above
+// is deliberately not folded as strongly — a disguised
+// family stays unknown and lands in unclassified, which
+// is the fail-safe direction.
+func hasGuardSignal(c Classification) bool {
+	if c.Descriptor.SharedByDesign {
+		return true
+	}
+	if verdict := strings.ToLower(strings.TrimSpace(c.Descriptor.Verdict)); verdict != "" &&
+		verdict != proofcontract.VerdictConfirmed {
+		return true
+	}
+	if rule := normalisedRule(c.Descriptor.Rule); rule != "" &&
+		proofcontract.IsNonConfirmingRule(rule) {
+		return true
+	}
 	for _, code := range c.ReasonCodes {
-		switch normalise(code) {
-		case ReasonSharedByDesign, ReasonSharedNotDowngraded,
-			ReasonInvalidDescriptor:
+		switch normalisedRule(code) {
+		case "shared_by_design", "shared_by_design_not_downgraded",
+			"invalid_descriptor", "non_confirming_rule":
 			return true
 		}
 	}

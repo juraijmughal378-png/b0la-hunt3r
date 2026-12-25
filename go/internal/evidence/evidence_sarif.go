@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
@@ -51,6 +53,9 @@ func (p Pack) SARIF() ([]byte, error) {
 	}
 	if accessed == nil || strings.TrimSpace(accessed.URL) == "" {
 		return nil, fmt.Errorf("sarif export requires an accessed exchange with a URL")
+	}
+	if err := sarifPackBar(c, accessed); err != nil {
+		return nil, err
 	}
 
 	toolName := c.Tool.Name
@@ -182,12 +187,85 @@ func sarifProperties(c proofcontract.Pack, accessed *proofcontract.Exchange) map
 	return props
 }
 
+var sarifHashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// sarifPackBar is the finding bar a hand-assembled or
+// mutated pack must still clear before it becomes a
+// dashboard result (lane M 2026-12-25: SARIF checked
+// only verdict/rule/title/accessed-URL, so a pack
+// mutated to one run, second run unconfirmed, owner ==
+// accessed-as, bogus severity and a non-hash proof
+// still exported as a level=error confirmed finding).
+// It is deliberately the overclaim core, not the whole
+// proof contract: scope/redaction/remediation shape
+// stays Validate's job, and a pack Build produced
+// clears this by construction. Reasons never quote
+// pack values.
+func sarifPackBar(c proofcontract.Pack, accessed *proofcontract.Exchange) error {
+	if c.SchemaVersion != proofcontract.LegacySchemaVersion &&
+		c.SchemaVersion != proofcontract.SchemaVersion {
+		return fmt.Errorf("sarif export requires a schema v1 or v2 pack")
+	}
+	if c.Reproduction.Runs < 2 || !c.Reproduction.SecondRunConfirmed {
+		return fmt.Errorf("sarif export requires a second confirmed reproduction")
+	}
+	owner := strings.TrimSpace(c.Identities.Owner)
+	accessedAs := strings.TrimSpace(c.Identities.AccessedAs)
+	stripCf := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	if owner == "" || accessedAs == "" ||
+		strings.EqualFold(stripCf(owner), stripCf(accessedAs)) {
+		return fmt.Errorf("sarif export requires two distinct identities")
+	}
+	if !strings.EqualFold(strings.TrimSpace(accessed.Identity), accessedAs) {
+		return fmt.Errorf("sarif export requires the accessed exchange to be made as the accessed-as identity")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Finding.Severity)) {
+	case "critical", "high", "medium", "low", "info":
+	default:
+		return fmt.Errorf("sarif export requires a known severity")
+	}
+	if !sarifHashRe.MatchString(c.Canary.MarkerSHA256) {
+		return fmt.Errorf("sarif export requires the proof value bound by SHA-256 hash")
+	}
+	if c.Proof != nil {
+		switch c.Proof.Kind {
+		case proofcontract.ProofKindCanaryMarker,
+			proofcontract.ProofKindPrivateValue,
+			proofcontract.ProofKindStateChange:
+		default:
+			return fmt.Errorf("sarif export requires a known proof kind")
+		}
+		if c.Proof.ValueSHA256 != c.Canary.MarkerSHA256 {
+			return fmt.Errorf("sarif export requires one proof binding (proof hash must equal the canary slot)")
+		}
+	}
+	return nil
+}
+
 // sarifText masks canary markers and credential-shaped
 // text in any contract value before export, so even a
 // hand-assembled or mutated Pack cannot leak through
-// SARIF properties, help or message text.
+// SARIF properties, help or message text. Format/bidi
+// characters and Unicode line separators fold to
+// spaces (lane M, parity with the HTML report): a
+// dashboard rendering the message must not be visually
+// reordered by a label.
 func sarifText(s string) string {
-	return scrubCredentialText(replay.MaskCanaries(s))
+	s = scrubCredentialText(replay.MaskCanaries(s))
+	return strings.Map(func(r rune) rune {
+		if r == 0x85 || r == '\u2028' || r == '\u2029' ||
+			unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // sarifRuleID names the rule after the deterministic

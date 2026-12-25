@@ -31,7 +31,12 @@
 // exactly as before — stripping a manifest therefore
 // evades the index's integrity bar, and verify-pack
 // (which refuses manifest-less packs outright) remains
-// the hard check before a pack is trusted. A pack that fails
+// the hard check before a pack is trusted. The index
+// does say so, though (lane B 2026-12-25): every entry
+// records manifest presence and whether integrity
+// actually verified, rendered in its own column, so a
+// legacy pack no longer presents identically to a
+// sealed one beside the same Valid=yes. A pack that fails
 // to parse yields an invalid entry with the parse error
 // as its sole problem and no summary fields filled in,
 // since nothing in it can be trusted. A pack that parses
@@ -148,6 +153,18 @@ type Entry struct {
 	// It is never read or verified by the index (no
 	// key here) and does not make an entry valid.
 	SignedFilePresent bool
+	// ManifestPresent reports that a manifest.json was
+	// found in the pack directory (or could not be
+	// inspected, which fails closed as present but
+	// unverified). IntegrityVerified reports that
+	// packverify.VerifyDir passed for the pack as
+	// scanned. A legacy pack with no manifest is
+	// indexed on the contract bar alone and must not
+	// present like a sealed, integrity-verified pack
+	// (lane B 2026-12-25): both used to render simply
+	// Valid=yes with no integrity column at all.
+	ManifestPresent   bool
+	IntegrityVerified bool
 	Valid             bool
 	Problems          []string
 }
@@ -292,6 +309,12 @@ func lessEntry(a, b Entry) bool {
 	if a.SignedFilePresent != b.SignedFilePresent {
 		return !a.SignedFilePresent && b.SignedFilePresent
 	}
+	if a.ManifestPresent != b.ManifestPresent {
+		return !a.ManifestPresent && b.ManifestPresent
+	}
+	if a.IntegrityVerified != b.IntegrityVerified {
+		return !a.IntegrityVerified && b.IntegrityVerified
+	}
 	return !a.Valid && b.Valid
 }
 
@@ -340,6 +363,10 @@ func scanDir(dir string, isRoot bool) Entry {
 	entry.SignedFilePresent = signatureFilePresent(dir, true)
 	if _, err := os.Lstat(filepath.Join(dir, packverify.ManifestFile)); err != nil {
 		if !os.IsNotExist(err) {
+			// Fail closed as present-but-unverified:
+			// claiming "no manifest" would be as
+			// unfounded as claiming verified.
+			entry.ManifestPresent = true
 			entry.Problems = append(entry.Problems,
 				fmt.Sprintf("cannot inspect %s; integrity not verified", packverify.ManifestFile))
 			entry.Valid = false
@@ -347,7 +374,9 @@ func scanDir(dir string, isRoot bool) Entry {
 		}
 		return entry
 	}
+	entry.ManifestPresent = true
 	res := packverify.VerifyDir(dir)
+	entry.IntegrityVerified = res.Valid
 	merged := false
 	for _, problem := range res.Problems {
 		if isContractDuplicate(problem, entry.Problems) {
@@ -558,6 +587,36 @@ func jsonDepthExceeded(data []byte, max int) bool {
 	return false
 }
 
+// verdictRuleProblem returns the contradiction problem
+// for a verdict/rule pair, or "" when they agree. The
+// pair is judged on the CLEANED spellings the index
+// actually renders (lane B 2026-12-25): cleanField
+// strips zero-width/format characters and combining
+// marks and folds fullwidth letters, so a pack with
+// verdict "confirmed" and rule "access\u200b_refused"
+// (or a fullwidth/combining-mark spelling, or a
+// disguised verdict) rendered as confirmed /
+// access_refused, Valid=yes — the exact relabelling
+// the known-rule binding exists to catch, slipped past
+// both proofcontract's normaliser and this package's
+// manual-entry check by characters the renderer then
+// removed. Judging the cleaned text closes the gap
+// between what is checked and what is shown.
+func verdictRuleProblem(verdict, rule string) string {
+	cleanedVerdict, _ := cleanField(verdict, maxFieldBytes, true, true)
+	cleanedRule, _ := cleanField(rule, maxFieldBytes, true, false)
+	normalized := proofcontract.NormalizeRuleName(cleanedRule)
+	switch {
+	case strings.EqualFold(cleanedVerdict, proofcontract.VerdictConfirmed) &&
+		proofcontract.IsNonConfirmingRule(normalized):
+		return "oracle.rule does not confirm a finding but oracle.verdict is confirmed"
+	case !strings.EqualFold(cleanedVerdict, proofcontract.VerdictConfirmed) &&
+		proofcontract.IsConfirmingRule(normalized):
+		return "oracle.rule confirms a finding but oracle.verdict is not confirmed"
+	}
+	return ""
+}
+
 // redactEntry makes an entry safe to store and render:
 // every text field is cleaned (invalid UTF-8, controls
 // and format characters removed, padding normalised),
@@ -618,6 +677,24 @@ func redactEntry(entry Entry) Entry {
 			"%s contained a raw canary marker or secret; redacted in index",
 			strings.Join(secretFields, ", ")))
 		entry.Valid = false
+	}
+	// Verdict/rule contradiction on the cleaned
+	// spellings (see verdictRuleProblem), unless the
+	// contract bar already named the same contradiction
+	// in its own wording for the exact spelling.
+	if problem := verdictRuleProblem(entry.Verdict, entry.Rule); problem != "" {
+		already := false
+		for _, p := range entry.Problems {
+			if strings.Contains(p, "does not confirm a finding") ||
+				strings.Contains(p, "confirms a finding but") {
+				already = true
+				break
+			}
+		}
+		if !already {
+			entry.Problems = append(entry.Problems, problem)
+			entry.Valid = false
+		}
 	}
 	entry.Problems = normaliseProblems(entry.Problems)
 	if len(entry.Problems) > 0 {
@@ -837,11 +914,17 @@ var (
 			`connect\.sid|sessionid|session|cookie|signature|sig|key|hmac|` +
 			`(?:[a-z0-9]+[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|auth|signature))` +
 			`(?:=|%3d))[^&\s#;]*`)
+	// Standalone signature/sig/auth/key assignments are
+	// the same secret as their prefixed forms (lane B
+	// 2026-12-25: packverify's copy learned this in
+	// lane H, this copy did not, so signature=<value>
+	// in a title indexed raw and valid). \b keeps
+	// monkey=/keyboard=/token_count= readable.
 	assignRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
-			`session[_-]?id|token|secret|session|cookie|hmac|` +
+			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
 			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	passwordIsRe = regexp.MustCompile(
@@ -852,7 +935,9 @@ var (
 		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
 			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
 			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
-			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,})\b`)
+			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
+			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
+			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b`)
 	// A PEM private-key block: header, any header lines
 	// and base64 body lines, and the END line. Redacting
 	// only the header would leave the key body readable.
@@ -891,7 +976,7 @@ var (
 	// assignment patterns never saw them. Prose
 	// compounds are excluded in redactSecrets.
 	dashSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
@@ -973,95 +1058,165 @@ func markerHexTail(m string) string {
 // spelling above, plus base64/hex encodings of the whole
 // marker) and ordinary secrets/tokens with redacted
 // placeholders. It reports whether anything changed.
+// knownTokenPrefixes are the literal starts of every
+// knownTokenRe alternative (lane X guard).
+var knownTokenPrefixes = []string{
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+	"glpat-", "xox", "AKIA", "AIza", "sk-", "rk_",
+	"whsec_", "npm_", "SG.",
+}
+
+func containsAnySubstring(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	orig := s
 
-	s = cookieRe.ReplaceAllString(s, "$1$2[redacted]")
-	s = authHeaderRe.ReplaceAllString(s, "$1$2$3 [redacted]")
-	s = bearerRe.ReplaceAllStringFunc(s, func(m string) string {
-		parts := bearerRe.FindStringSubmatch(m)
-		// Prose like "bearer token" or "basic
-		// authentication" names the scheme, not a
-		// credential; leave it readable.
-		switch strings.ToLower(parts[3]) {
-		case "token", "tokens", "auth", "authentication",
-			"authorization", "scheme", "header", "headers",
-			"credential", "credentials":
-			return m
-		}
-		return parts[1] + parts[2] + "[redacted]"
-	})
-	s = userinfoRe.ReplaceAllString(s, "$1[redacted]@")
-	s = encodedUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
-	s = schemeRelativeUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
-	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
-	s = assignRe.ReplaceAllString(s, "$1$2[redacted]")
-	s = dashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
-		parts := dashSecretRe.FindStringSubmatch(m)
-		value := strings.ToLower(parts[3])
-		for _, word := range []string{
-			"reset", "policy", "manager", "field", "input",
-			"hash", "strength", "expired", "change",
-			"recovery", "less", "based", "protected",
-			"count", "key", "token", "secret", "auth",
-			"header", "file", "name", "value", "bearing",
-		} {
-			if value == word || strings.HasPrefix(value, word+"-") ||
-				strings.HasPrefix(value, word+"_") ||
-				strings.HasPrefix(value, word+".") ||
-				strings.HasPrefix(value, word+"=") {
+	// Lane X (2026-12-25, test speed): necessary-
+	// character guards. Each pattern below needs the
+	// punctuation or literal tested for, so skipping it
+	// when the guard fails cannot change the result; it
+	// only avoids running ~20 case-insensitive NFAs
+	// over a 256 KiB field of one repeated letter.
+	if strings.Contains(s, ":") {
+		s = cookieRe.ReplaceAllString(s, "$1$2[redacted]")
+	}
+	if strings.ContainsAny(s, ":=") {
+		s = authHeaderRe.ReplaceAllString(s, "$1$2$3 [redacted]")
+	}
+	if strings.ContainsAny(s, " \t\n\f\r") {
+		s = bearerRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := bearerRe.FindStringSubmatch(m)
+			// Prose like "bearer token" or "basic
+			// authentication" names the scheme, not a
+			// credential; leave it readable.
+			switch strings.ToLower(parts[3]) {
+			case "token", "tokens", "auth", "authentication",
+				"authorization", "scheme", "header", "headers",
+				"credential", "credentials":
 				return m
 			}
-		}
-		return parts[1] + parts[2] + "[redacted]"
-	})
-	s = passwordIsRe.ReplaceAllString(s, "$1$2[redacted]")
-	s = jwtRe.ReplaceAllString(s, "[redacted]")
-	s = knownTokenRe.ReplaceAllString(s, "[redacted]")
-	s = pemRe.ReplaceAllString(s, "[redacted]")
-
-	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
-		return markerHashForm(canary.MarkerPrefix + markerHexTail(m))
-	})
-	s = encodedMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
-		// Peel mixed percent/entity layers; a match that
-		// does not decode to a valid marker still fails
-		// closed rather than travelling as-is.
-		decoded := m
-		for i := 0; i < 4; i++ {
-			next := html.UnescapeString(decoded)
-			if strings.Contains(next, "%") {
-				unescaped, err := url.PathUnescape(next)
-				if err != nil {
-					return "[redacted]"
+			return parts[1] + parts[2] + "[redacted]"
+		})
+	}
+	if strings.Contains(s, "://") {
+		s = userinfoRe.ReplaceAllString(s, "$1[redacted]@")
+		s = encodedUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	}
+	if strings.Contains(s, "//") {
+		s = schemeRelativeUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
+	}
+	if strings.ContainsAny(s, "?&#;%") {
+		s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
+	}
+	if strings.ContainsAny(s, ":=%") {
+		s = assignRe.ReplaceAllString(s, "$1$2[redacted]")
+	}
+	if strings.ContainsAny(s, "-_") {
+		s = dashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := dashSecretRe.FindStringSubmatch(m)
+			value := strings.ToLower(parts[3])
+			for _, word := range []string{
+				"reset", "policy", "manager", "field", "input",
+				"hash", "strength", "expired", "change",
+				"recovery", "less", "based", "protected",
+				"count", "key", "token", "secret", "auth",
+				"header", "file", "name", "value", "bearing",
+				"rotation", "verification", "verify", "check",
+				"signature", "sig",
+			} {
+				if value == word || strings.HasPrefix(value, word+"-") ||
+					strings.HasPrefix(value, word+"_") ||
+					strings.HasPrefix(value, word+".") ||
+					strings.HasPrefix(value, word+"=") {
+					return m
 				}
-				next = unescaped
 			}
-			if next == decoded {
-				break
+			return parts[1] + parts[2] + "[redacted]"
+		})
+	}
+	if strings.ContainsAny(s, " \t\n\f\r") {
+		s = passwordIsRe.ReplaceAllString(s, "$1$2[redacted]")
+	}
+	if strings.Contains(s, "eyJ") {
+		s = jwtRe.ReplaceAllString(s, "[redacted]")
+	}
+	// Every known-token alternative starts with one of
+	// these literal prefixes.
+	if containsAnySubstring(s, knownTokenPrefixes) {
+		s = knownTokenRe.ReplaceAllString(s, "[redacted]")
+	}
+	if strings.Contains(s, "-----BEGIN") {
+		s = pemRe.ReplaceAllString(s, "[redacted]")
+	}
+
+	// markerRe needs a separator run; encodedMarkerRe
+	// needs %/& encoding or the literal b0la prefix.
+	if strings.ContainsAny(s, "-_ .:/\\|+#@%=;~") {
+		s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
+			return markerHashForm(canary.MarkerPrefix + markerHexTail(m))
+		})
+	}
+	if strings.ContainsAny(s, "%&") ||
+		strings.Contains(strings.ToLower(s), "b0la") {
+		s = encodedMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
+			// Peel mixed percent/entity layers; a match that
+			// does not decode to a valid marker still fails
+			// closed rather than travelling as-is.
+			decoded := m
+			for i := 0; i < 4; i++ {
+				next := html.UnescapeString(decoded)
+				if strings.Contains(next, "%") {
+					unescaped, err := url.PathUnescape(next)
+					if err != nil {
+						return "[redacted]"
+					}
+					next = unescaped
+				}
+				if next == decoded {
+					break
+				}
+				decoded = next
 			}
-			decoded = next
-		}
-		if canary.Valid(strings.ToLower(decoded)) {
-			return markerHashForm(decoded)
-		}
-		return "[redacted]"
-	})
-	s = hexBytesRe.ReplaceAllStringFunc(s, func(m string) string {
-		joined := hexBytesStripRe.ReplaceAllString(m, "")
-		if redacted := redactEncodedToken(joined); redacted != joined {
-			return redacted
-		}
-		return m
-	})
-	s = redactChunkedEncoded(s)
-	s = redactDotChunkedEncoded(s)
+			if canary.Valid(strings.ToLower(decoded)) {
+				return markerHashForm(decoded)
+			}
+			return "[redacted]"
+		})
+	}
+	if strings.ContainsAny(s, "-: ._/,") {
+		s = hexBytesRe.ReplaceAllStringFunc(s, func(m string) string {
+			joined := hexBytesStripRe.ReplaceAllString(m, "")
+			if redacted := redactEncodedToken(joined); redacted != joined {
+				return redacted
+			}
+			return m
+		})
+	}
+	if strings.Contains(s, " ") {
+		s = redactChunkedEncoded(s)
+	}
+	if strings.Contains(s, ".") {
+		s = redactDotChunkedEncoded(s)
+	}
 	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
 
 	if truncatedInput {
-		s = partialMarkerEndRe.ReplaceAllString(s, "[redacted]")
-		s = partialUserinfoEndRe.ReplaceAllString(s, "$1[redacted]")
-		s = partialEncodedEndRe.ReplaceAllString(s, "[redacted]")
+		if strings.Contains(strings.ToLower(s), "b0la") {
+			s = partialMarkerEndRe.ReplaceAllString(s, "[redacted]")
+		}
+		if strings.Contains(s, "://") {
+			s = partialUserinfoEndRe.ReplaceAllString(s, "$1[redacted]")
+		}
+		if strings.ContainsAny(s, "%&") {
+			s = partialEncodedEndRe.ReplaceAllString(s, "[redacted]")
+		}
 	}
 	return s, s != orig
 }
@@ -1154,29 +1309,66 @@ func redactChunkedRun(s string, runRe *regexp.Regexp, sep string) string {
 // or credential, so base64url tokens that legitimately
 // carry - and _ are untouched unless they decode to one.
 func redactEncodedToken(token string) string {
-	variants := []string{token,
+	// Dedupe variants: a token with no - or _ produced
+	// four identical copies and four identical decode
+	// attempts (lane X) — on a 256 KiB token that was
+	// most of redactEncodedToken's cost.
+	variants := []string{token}
+	for _, variant := range []string{
 		strings.ReplaceAll(token, "-", ""),
 		strings.ReplaceAll(token, "_", ""),
-		strings.NewReplacer("-", "", "_", "").Replace(token)}
+		strings.NewReplacer("-", "", "_", "").Replace(token),
+	} {
+		seen := false
+		for _, existing := range variants {
+			if variant == existing {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			variants = append(variants, variant)
+		}
+	}
+	// Necessary-character guards on the decoded text
+	// (lane X): markerRe starts with b/B, bearerRe
+	// needs whitespace, assignRe needs : = or %. A huge
+	// token decoding to NUL/0xAA bytes — the repeated-
+	// letter field shape — skips three NFA scans over
+	// ~192 KiB with an identical result.
+	markerIn := func(decoded string) string {
+		if !strings.ContainsAny(decoded, "bB") {
+			return ""
+		}
+		return markerRe.FindString(decoded)
+	}
+	credentialIn := func(decoded string) bool {
+		if strings.ContainsAny(decoded, " \t\n\f\r") &&
+			bearerRe.MatchString(decoded) {
+			return true
+		}
+		return strings.ContainsAny(decoded, ":=%") &&
+			assignRe.MatchString(decoded)
+	}
 	for _, variant := range variants {
 		if decoded, ok := decodeHexToken(variant); ok {
-			if m := markerRe.FindString(decoded); m != "" {
+			if m := markerIn(decoded); m != "" {
 				return markerHashForm(m)
 			}
 		}
 		if decoded, ok := decodeBase64Token(variant); ok {
-			if m := markerRe.FindString(decoded); m != "" {
+			if m := markerIn(decoded); m != "" {
 				return markerHashForm(m)
 			}
-			if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+			if credentialIn(decoded) {
 				return "[redacted]"
 			}
 		}
 		if decoded, ok := decodeBase32Token(variant); ok {
-			if m := markerRe.FindString(decoded); m != "" {
+			if m := markerIn(decoded); m != "" {
 				return markerHashForm(m)
 			}
-			if bearerRe.MatchString(decoded) || assignRe.MatchString(decoded) {
+			if credentialIn(decoded) {
 				return "[redacted]"
 			}
 		}
@@ -1280,17 +1472,31 @@ func Markdown(entries []Entry) string {
 			rows[i].Problems = append(rows[i].Problems,
 				"marker_sha256 is not a SHA-256 hash")
 		}
-		// A manually built entry claiming confirmed
-		// beside a known non-confirming rule is a
-		// relabelled pack (lane AY 2026-12-24): Scan
-		// entries already carry the proofcontract
-		// problem, manual ones fail closed here too.
-		if strings.EqualFold(strings.TrimSpace(rows[i].Verdict),
-			proofcontract.VerdictConfirmed) &&
-			proofcontract.IsNonConfirmingRule(
-				proofcontract.NormalizeRuleName(rows[i].Rule)) {
+		// A manually built entry whose verdict and known
+		// rule contradict each other is a relabelled
+		// pack (lane AY 2026-12-24), judged on the
+		// cleaned spellings that will render (lane B
+		// 2026-12-25, see verdictRuleProblem): Scan
+		// entries already carry the problem, manual
+		// ones fail closed here too. Duplicate wording
+		// from Scan is deduplicated below.
+		if problem := verdictRuleProblem(rows[i].Verdict, rows[i].Rule); problem != "" {
+			rows[i].Problems = append(rows[i].Problems, problem)
+		}
+		// Negative reproduction counts are not a record
+		// of anything (lane B 2026-12-25): a manual
+		// entry rendered -3 runs beside Valid=yes.
+		if rows[i].ReproductionRuns < 0 || rows[i].RunTimestamps < 0 {
 			rows[i].Problems = append(rows[i].Problems,
-				"oracle.rule does not confirm a finding but oracle.verdict is confirmed")
+				"reproduction counts must not be negative")
+		}
+		// IntegrityVerified without a manifest is a
+		// claim with nothing behind it; never render
+		// it as verified.
+		if rows[i].IntegrityVerified && !rows[i].ManifestPresent {
+			rows[i].Problems = append(rows[i].Problems,
+				"integrity claimed verified but no manifest present")
+			rows[i].IntegrityVerified = false
 		}
 		rows[i].Problems = normaliseProblems(rows[i].Problems)
 		if len(rows[i].Problems) > 0 {
@@ -1319,8 +1525,8 @@ func Markdown(entries []Entry) string {
 		return b.String()
 	}
 
-	b.WriteString("\n| Dir | Title | Severity | OWASP | CWE | Owner | Accessed as | Verdict | Rule | Marker SHA-256 | Generated at | Reproduction runs | Run timestamps | Signature | Valid | Problems |\n")
-	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+	b.WriteString("\n| Dir | Title | Severity | OWASP | CWE | Owner | Accessed as | Verdict | Rule | Marker SHA-256 | Generated at | Reproduction runs | Run timestamps | Integrity | Signature | Valid | Problems |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, e := range rows {
 		validCell := "no"
 		if e.Valid {
@@ -1337,6 +1543,17 @@ func Markdown(entries []Entry) string {
 		if e.SignedFilePresent {
 			signatureCell = "signature file present (not verified — verify-pack --signature with out-of-band key)"
 		}
+		// Sealed and legacy packs never render the
+		// same either: no manifest means the integrity
+		// bar never ran, however valid the contract
+		// bar found the pack.
+		integrityCell := "no manifest present (integrity not verified)"
+		switch {
+		case e.IntegrityVerified && e.ManifestPresent:
+			integrityCell = "manifest integrity verified"
+		case e.ManifestPresent:
+			integrityCell = "manifest present (integrity NOT verified)"
+		}
 		cells := []string{
 			escapeCell(e.Dir), escapeCell(e.Title),
 			escapeCell(e.Severity), escapeCell(e.OWASP),
@@ -1346,7 +1563,7 @@ func Markdown(entries []Entry) string {
 			escapeCell(e.GeneratedAt),
 			fmt.Sprintf("%d", e.ReproductionRuns),
 			fmt.Sprintf("%d", e.RunTimestamps),
-			signatureCell, validCell,
+			integrityCell, signatureCell, validCell,
 			escapeCellCap(strings.Join(e.Problems, "; "), 4*maxFieldBytes),
 		}
 		fmt.Fprintf(&b, "| %s |\n", strings.Join(cells, " | "))

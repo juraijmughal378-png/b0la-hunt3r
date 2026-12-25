@@ -78,6 +78,22 @@ import (
 // directory. It is never listed inside itself.
 const ManifestFile = "manifest.json"
 
+// signatureFile is packsign.SignatureFile, spelled out
+// here because packsign's tests import this package (an
+// import back would cycle). A detached signature can
+// never be a manifest-covered file (lane B 2026-12-25):
+// the signature signs the chain hash, so a chain folded
+// over the signature file's own bytes could only be
+// signed by a fixed point that does not exist — yet
+// BuildManifest happily sealed manifest.sig.json and
+// VerifyFiles verified it, so a pack could present a
+// covered "signature" that no key could ever have
+// produced for that chain, and evidenceindex's
+// assumption that packverify flags an inside signature
+// as uncovered was false. The name (any case spelling)
+// is reserved like the manifest's own.
+const signatureFile = "manifest.sig.json"
+
 // PackFile and ReplayFile are the Week 4 artefacts every
 // pack directory must carry (see docs/write-verification.md:
 // evidence-pack.json + replay.sh + report.md; HTML/SARIF
@@ -695,6 +711,19 @@ func VerifyDir(dir string) Result {
 		problems = append(problems, PackFile+" is missing from the pack")
 	}
 
+	// Required artefacts must carry content, not just
+	// exist (lane B 2026-12-25): a sealed pack whose
+	// replay.sh and report.md were empty/whitespace
+	// verified clean, presenting a "verified" pack with
+	// no replay and no report. evidence-pack.json needs
+	// no such check — an empty one fails the contract
+	// parse above.
+	for _, req := range []string{ReplayFile, ReportFile} {
+		if raw, ok := files[req]; ok && len(bytes.TrimSpace(raw)) == 0 {
+			problems = append(problems, req+" is empty; a pack must carry a real replay/report, not a placeholder")
+		}
+	}
+
 	for i := range problems {
 		problems[i] = sanitizeEcho(problems[i])
 	}
@@ -864,6 +893,8 @@ func validName(name string) error {
 		return fmt.Errorf("empty file name")
 	case foldKey(name) == foldKey(ManifestFile):
 		return fmt.Errorf("%s is reserved for the manifest itself", ManifestFile)
+	case foldKey(name) == foldKey(signatureFile):
+		return fmt.Errorf("%s is reserved for the detached signature; it cannot be covered by the manifest it signs", signatureFile)
 	case strings.ContainsAny(name, `<>:"|?*`):
 		return fmt.Errorf("file name %q contains characters Windows refuses or treats as a stream separator", truncateEcho(name))
 	case strings.ContainsAny(name, "/\\"):
@@ -1029,7 +1060,7 @@ var (
 	echoUserinfoRe = regexp.MustCompile(
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	echoDashSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
 	echoBearerRe = regexp.MustCompile(
 		`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=:-]{4,}`)
 	echoKnownTokenRe = regexp.MustCompile(
@@ -1128,6 +1159,8 @@ func sanitizeEcho(s string) string {
 			"recovery", "less", "based", "protected",
 			"count", "key", "token", "secret", "auth",
 			"header", "based", "file", "name", "value",
+			"rotation", "verification", "verify", "check",
+			"signature", "sig", "policy",
 		} {
 			if value == word || strings.HasPrefix(value, word+"-") ||
 				strings.HasPrefix(value, word+"_") ||

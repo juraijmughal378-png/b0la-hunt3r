@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
 
 // Secret-shaped descriptor guard (wave3A 2026-12-22).
@@ -65,6 +67,16 @@ var descriptorSecretPatterns = []struct {
 // vetted like reportlint's: prose ("Bearer authentication")
 // is not a leak, a long token-charset value is.
 func descriptorSecretKind(value string) string {
+	// Wave3 lane P 2026-12-25: a raw canary marker in
+	// any descriptor field (body, object id, identity,
+	// template, case id — all charsets admit it) was
+	// embedded verbatim in the committed artefacts; the
+	// marker value must travel only via its env var.
+	// MaskMarkers recognises every spelling, so any
+	// change it makes means a marker was present.
+	if canary.MaskMarkers(value) != value {
+		return "canary_marker"
+	}
 	return descriptorSecretKindDepth(value, 0)
 }
 

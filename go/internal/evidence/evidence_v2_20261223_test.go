@@ -384,11 +384,14 @@ func TestBuildFunctionPrivateValueBinding(t *testing.T) {
 	in := privateValueInput()
 	in.Decision.Class = oracle.ClassFunctionLevel
 	in.Decision.Rule = "function_privileged_proof"
+	// AdminLabel is the decision owner identity (lane M
+	// 2026-12-25: Build refuses function labels that
+	// disagree with the decision identities).
 	in.Function = &FunctionEvidence{
-		AdminLabel: "admin", LowLabel: "bob",
+		AdminLabel: "alice", LowLabel: "bob",
 		ProofKind: "private_value",
 		Legs: []FunctionLeg{
-			{Name: "Admin", Identity: "admin", Method: "GET",
+			{Name: "Admin", Identity: "alice", Method: "GET",
 				URL: "https://api.example.test/admin", Status: 200, ProofPresent: "yes"},
 			{Name: "Low", Identity: "bob", Method: "GET",
 				URL: "https://api.example.test/admin", Status: 200, ProofPresent: "yes"},

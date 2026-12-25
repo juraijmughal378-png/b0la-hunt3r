@@ -113,8 +113,48 @@ func effectiveReportable(row Row) bool {
 // The shared set lives in proofcontract (2026-12-24) so
 // this surface cannot drift from pack validation.
 func nonConfirmingRule(rule string) bool {
+	// Wave3 lane P 2026-12-25: NormalizeRuleName folds
+	// only - . space tab, so "shared/baseline",
+	// "shared\u200bbaseline", a NBSP separator or a
+	// fullwidth spelling slipped a known downgrade rule
+	// past the demotion and counted as a finding. Fold
+	// those disguises to plain separators first.
+	rule = strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', ':', ';', ',', '|':
+			return ' '
+		}
+		return r
+	}, foldDisguise(rule))
 	return proofcontract.IsNonConfirmingRule(
 		proofcontract.NormalizeRuleName(rule))
+}
+
+// foldDisguise canonicalises lookalike spellings of a
+// vocabulary label: fullwidth ASCII folds to ASCII,
+// Unicode spaces become plain spaces, and zero-width /
+// bidi format characters drop out, so a disguised
+// "cache\u200bleak" or fullwidth rule binds exactly
+// like its plain spelling (wave3 lane P 2026-12-25).
+func foldDisguise(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uFF01' && r <= '\uFF5E':
+			return r - 0xFEE0
+		case r == '\u3000' || r == '\u00A0' ||
+			(r >= '\u2000' && r <= '\u200A') ||
+			r == '\u202F' || r == '\u205F':
+			return ' '
+		case (r >= '\u200B' && r <= '\u200F') ||
+			(r >= '\u202A' && r <= '\u202E') ||
+			(r >= '\u2066' && r <= '\u2069') || r == '\uFEFF':
+			// A separator, not a deletion: dropping it
+			// would join "cache\u200bleak" into the
+			// unknown "cacheleak" instead of cache_leak.
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // EffectiveReportable is effectiveReportable for other
@@ -159,19 +199,46 @@ func nonReportableClass(class string) bool {
 }
 
 // canonicalClass normalises a recorded class label
-// (case, surrounding space, hyphen/space separators) to
+// (case, surrounding space, separator spelling) to
 // the oracle's class vocabulary. known is false for a
-// blank or unrecognised label.
+// blank or unrecognised label. Any run of
+// non-alphanumeric characters is one separator, so a
+// downgrade class disguised as "cache.leak",
+// "cache__leak", "cache/leak" or with zero-width /
+// NBSP / fullwidth characters still binds as
+// cache_leak and can never count as a finding
+// (wave3 lane P 2026-12-25: only -/space/tab folded
+// before, and every other spelling was promoted).
 func canonicalClass(class string) (canonical string, known bool) {
-	normalised := strings.ToLower(strings.TrimSpace(class))
-	normalised = strings.NewReplacer("-", "_", " ", "_", "\t", "_").Replace(normalised)
-	switch normalised {
+	normalised := strings.ToLower(strings.TrimSpace(foldDisguise(class)))
+	var b strings.Builder
+	sep := false
+	for _, r := range normalised {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if sep && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			sep = false
+			b.WriteRune(r)
+		} else {
+			sep = true
+		}
+	}
+	collapsed := b.String()
+	switch collapsed {
 	case "object_read", "field_stripped_read", "object_write",
 		"object_delete", "state_transition", "cache_leak",
 		"function_level":
-		return normalised, true
+		return collapsed, true
 	}
-	return normalised, false
+	if collapsed == "" {
+		return "", false
+	}
+	// Unknown label: keep the recorded spelling for
+	// triage display (classLabel marks it unclassified);
+	// only the known-class binding uses the collapsed
+	// form above.
+	return strings.ToLower(strings.TrimSpace(class)), false
 }
 
 // classLabel is the class as presented to the client:
@@ -191,7 +258,8 @@ func classLabel(row Row) string {
 		return "-"
 	}
 	canonical, known := canonicalClass(row.Class)
-	kind := strings.ToLower(strings.TrimSpace(row.Kind))
+	kind := strings.ReplaceAll(
+		strings.ToLower(strings.TrimSpace(foldDisguise(row.Kind))), "_", "-")
 	kindKnown := kind == "read" || kind == "write" || kind == "function" || kind == "markerless-delete"
 	kindSuffix := ""
 	if kind != "" && !kindKnown {
@@ -429,12 +497,6 @@ func escapeMarkdown(s string) string {
 }
 
 var (
-	// Case-variant and separator-encoded canary markers
-	// that canary.FindMarkers (exact lowercase form)
-	// leaves behind: B0LA-CANARY-<hex>, b0la-canary&#45;
-	// <hex>, b0la-canary%2d<hex>.
-	markerVariantRe = regexp.MustCompile(
-		`(?i)b0la(?:-|&#45;|&#x2d;|%2d)canary(?:-|&#45;|&#x2d;|%2d)[0-9a-f]{32}`)
 	// Authorization/Cookie header values run to end of
 	// line so "Basic <b64>" and "session=a; theme=b"
 	// cannot leak past the first token.
@@ -447,7 +509,7 @@ var (
 	// client_secret: ... Ordinary prose ("password
 	// reset required") has neither and is left alone.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(["']?\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|private[-_ ]?key)(["']?\s*[:=]\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -479,10 +541,14 @@ func scrubText(s string) string {
 		}
 		return r
 	}, s)
-	for _, m := range canary.FindMarkers(s) {
-		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
-	}
-	s = markerVariantRe.ReplaceAllString(s, "[redacted-marker]")
+	// Wave3 lane P 2026-12-25: FindMarkers + a narrow
+	// variant regex left disguised markers recoverable
+	// in the client report (b0la_canary_<hex>, space /
+	// dot separators, percent-encoded or \u002d-escaped
+	// or fullwidth prefix). canary.MaskMarkers is the
+	// shared masking contract for every spelling and
+	// keeps the hash form.
+	s = canary.MaskMarkers(s)
 	s = privateKeyRe.ReplaceAllString(s, "[redacted-private-key]")
 	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
@@ -506,7 +572,11 @@ func scrubText(s string) string {
 			return m
 		}
 		sep, val := sub[3], sub[4]
+		// "password is <value>" is a labelled secret too
+		// (wave3 lane P 2026-12-25); plain prose after a
+		// label word still stays.
 		if !strings.ContainsAny(sep, ":=") &&
+			!strings.Contains(strings.ToLower(sep), "is") &&
 			!strings.HasPrefix(val, "\"") && !strings.HasPrefix(val, "'") {
 			return m
 		}

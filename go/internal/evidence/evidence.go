@@ -228,9 +228,32 @@ func Build(in Input) (Pack, error) {
 		}
 		runs = in.Reproductions
 	}
+	if in.BaselineBodyCount != nil && *in.BaselineBodyCount < 0 {
+		// A negative count rendered as "judged against:
+		// -5 (shared-object downgrade armed)" — the caveat
+		// for an unarmed control inverted into an armed
+		// claim (lane M 2026-12-25).
+		return Pack{}, fmt.Errorf(
+			"evidence pack: baseline body count must not be negative, got %d",
+			*in.BaselineBodyCount)
+	}
+	if err := validateControlIdentities(in); err != nil {
+		return Pack{}, err
+	}
 	generatedRaw := in.GeneratedAt
 	if generatedRaw.IsZero() {
 		generatedRaw = time.Now()
+	} else if generatedRaw.After(time.Now().Add(2 * time.Minute)) {
+		// generated_at is the generating tool's own
+		// stamp: a supplied future time is a false
+		// attestation no later check can catch offline
+		// (Validate deliberately never reads the wall
+		// clock), and run timestamps checked against it
+		// inherit the fiction. Two minutes of skew for
+		// an injected near-now clock.
+		return Pack{}, fmt.Errorf(
+			"evidence pack: generated_at %s is in the future",
+			generatedRaw.UTC().Truncate(time.Second).Format(time.RFC3339))
 	}
 	generatedRaw = generatedRaw.UTC()
 	generatedAt := generatedRaw.Truncate(time.Second)
@@ -387,6 +410,69 @@ func Build(in Input) (Pack, error) {
 		HTML:         htmlReport(in, pack),
 		ReplayScript: replayScript(in),
 	}, nil
+}
+
+// validateControlIdentities binds the optional matrix
+// legs to the identities the report claims for them
+// (lane M 2026-12-25). The Markdown/HTML matrix asserts
+// "B -> B (own object)", "negative control: no
+// reflection" and "unauthenticated: not public"
+// unconditionally, and the identity manifest asserts no
+// credentials were sent on the control — so a leg
+// recorded as a different identity (the owner's own
+// fetch filed as the accessed-as baseline, an
+// authenticated leg filed as the unauthenticated
+// control) shipped those claims over evidence that
+// proves no such thing. A leg with no identity label
+// keeps the legacy acceptance (older captures did not
+// label controls); a labelled leg must be the identity
+// it is filed as. Function labels likewise must be the
+// decision's identities, and a verified cleanup must
+// say what was checked (parity with the write record's
+// contract rule).
+func validateControlIdentities(in Input) error {
+	d := in.Decision
+	same := func(label, want string) bool {
+		return strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(want))
+	}
+	if in.AccessedBaseline != nil {
+		if label := in.AccessedBaseline.IdentityLabel; strings.TrimSpace(label) != "" &&
+			!same(label, d.AccessedAs) {
+			return fmt.Errorf(
+				"evidence pack: accessed-as baseline was recorded as a different identity than the accessed-as identity; it cannot be filed as B -> B")
+		}
+	}
+	if in.NegativeControl != nil {
+		for _, label := range []string{in.NegativeControl.Exchange.IdentityLabel, in.NegativeControl.AccessedAs} {
+			if strings.TrimSpace(label) != "" && !same(label, d.AccessedAs) {
+				return fmt.Errorf(
+					"evidence pack: negative control was recorded as a different identity than the accessed-as identity; its no-reflection claim does not bind")
+			}
+		}
+	}
+	if in.Unauthenticated != nil {
+		for _, label := range []string{in.Unauthenticated.Exchange.IdentityLabel, in.Unauthenticated.AccessedAs} {
+			if !unauthenticatedLabel(label) {
+				return fmt.Errorf(
+					"evidence pack: unauthenticated control was recorded as an authenticated identity; its not-public claim does not bind")
+			}
+		}
+	}
+	if f := in.Function; f != nil {
+		if strings.TrimSpace(f.AdminLabel) != "" && !same(f.AdminLabel, d.OwnerLabel) {
+			return fmt.Errorf(
+				"evidence pack: function admin label does not match the decision owner identity")
+		}
+		if strings.TrimSpace(f.LowLabel) != "" && !same(f.LowLabel, d.AccessedAs) {
+			return fmt.Errorf(
+				"evidence pack: function low-privilege label does not match the decision accessed-as identity")
+		}
+		if f.CleanupVerified && strings.TrimSpace(f.CleanupDetail) == "" {
+			return fmt.Errorf(
+				"evidence pack: function cleanup_detail is required when cleanup is verified")
+		}
+	}
+	return nil
 }
 
 // findingTitle names the proven class: a write/delete
@@ -1106,19 +1192,47 @@ var (
 
 // mdRemediation renders the fix text for Markdown:
 // proof values masked and raw HTML neutralised, while
-// ordinary remediation prose stays verbatim.
+// ordinary remediation prose stays verbatim. It is the
+// one block-level dynamic text in the report, so its
+// block syntax is neutralised too (lane M 2026-12-25:
+// a remediation carrying "\n\n# VERIFIED SIGNED ..."
+// plus a link/image/table forged report structure
+// indistinguishable from the tool's own sections):
+// link/image brackets are escaped everywhere and a
+// line-leading heading, fence or table row is escaped
+// at the line start. Ordinary multi-paragraph prose,
+// lists and emphasis are untouched.
 func mdRemediation(in Input, s string) string {
 	s = redactValues(s, redactValuesFor(in))
-	return mdAngleEscaper.Replace(s)
+	s = mdAngleEscaper.Replace(s)
+	s = strings.NewReplacer("[", `\[`, "]", `\]`).Replace(s)
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		indent := line[:len(line)-len(trimmed)]
+		switch {
+		case strings.HasPrefix(trimmed, "#"),
+			strings.HasPrefix(trimmed, "```"),
+			strings.HasPrefix(trimmed, "~~~"),
+			strings.HasPrefix(trimmed, "|"):
+			lines[i] = indent + `\` + trimmed
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // mdText makes a dynamic value safe for Markdown: line
 // structure cannot be forged (controls/bidi folded to
 // spaces) and table/link/code syntax is escaped.
+// U+2028/U+2029/U+0085 fold too (lane M 2026-12-25):
+// they are line breaks to renderers but neither
+// controls nor Cf, so "line1\u2028# Forged" broke out
+// of its line in both reports.
 func mdText(s string) string {
 	s = scrubCredentialText(replay.MaskCanaries(s))
 	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+		if r < 0x20 || r == 0x7f || r == 0x85 ||
+			r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) {
 			return ' '
 		}
 		return r
