@@ -53,6 +53,7 @@ package mutation
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -249,6 +250,13 @@ func shapeSafetyForVerb(method string) ShapeSafety {
 // and AutoSafe. Returns "" when the path is inert.
 func shapePathTier(path string) ShapeSafety {
 	parts := splitURL(path)
+	// Review 2026-12-26: a credential query/matrix
+	// parameter rides every planned leg verbatim; such
+	// an entry must never plan read-only AutoSafe.
+	if credentialPairParams(parts.query) ||
+		credentialMatrixParams(parts.path) {
+		return ShapeStateChanging
+	}
 	for _, verb := range pairOverrideValues(parts.query) {
 		if !isSafeVerb(strings.ToUpper(strings.TrimSpace(verb))) {
 			if strings.EqualFold(strings.TrimSpace(verb), "DELETE") {
@@ -271,6 +279,37 @@ func shapePathTier(path string) ShapeSafety {
 		return ShapeStateChanging
 	}
 	return ""
+}
+
+func credentialPairParams(params string) bool {
+	for _, pair := range strings.FieldsFunc(params,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, found := strings.Cut(pair, "=")
+		if !found || value == "" {
+			continue
+		}
+		for i := 0; i < 3; i++ {
+			decoded, err := url.QueryUnescape(name)
+			if err != nil || decoded == name {
+				break
+			}
+			name = decoded
+		}
+		if credentialFieldName(strings.TrimSuffix(name, "[]")) {
+			return true
+		}
+	}
+	return false
+}
+
+func credentialMatrixParams(path string) bool {
+	for _, seg := range strings.Split(path, "/") {
+		if _, matrix, ok := strings.Cut(seg, ";"); ok &&
+			credentialPairParams(matrix) {
+			return true
+		}
+	}
+	return false
 }
 
 // shapeEffectiveTier is the worse of the verb tier and

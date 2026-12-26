@@ -192,8 +192,9 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 			return inconclusive("token names a volatile field; its disappearance proves nothing")
 		}
 	}
-	if in.PreStatus < 200 || in.PreStatus >= 300 ||
+	if in.PreStatus < 200 || in.PreStatus >= 300 || in.PreStatus == 206 ||
 		!json.Valid([]byte(strings.TrimSpace(in.PreBody))) ||
+		softErrorEnvelope(in.PreBody) || systematicWriteRefusalBody(in.PreBody) ||
 		tokenCount(in.PreBody, in.ObjectToken) != 1 ||
 		tokenCount(in.PreBody, in.ControlToken) != 1 {
 		d.Verdict, d.Rule, d.Class = Inconclusive, RuleNoPreState, ""
@@ -215,9 +216,19 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		d.Reason = "owner pre-state declares the object " + what + "; a cross-identity delete of a shared/public object proves no BOLA"
 		return d
 	}
-	if in.PostStatus < 200 || in.PostStatus >= 300 ||
-		!json.Valid([]byte(strings.TrimSpace(in.PostBody))) {
-		return inconclusive(fmt.Sprintf("owner post-state status %d or non-JSON body; list/session failure cannot be excluded", in.PostStatus))
+	// A 206 partial owner view can omit the object
+	// token by range alone while keeping the control,
+	// and a soft-error/systematic envelope around the
+	// surviving control is a session shell, not a
+	// delete proof (review 2026-12-26; JudgeWrite
+	// already rejects both shapes).
+	if in.PostStatus < 200 || in.PostStatus >= 300 || in.PostStatus == 206 ||
+		!json.Valid([]byte(strings.TrimSpace(in.PostBody))) ||
+		softErrorEnvelope(in.PostBody) || systematicWriteRefusalBody(in.PostBody) {
+		return inconclusive(fmt.Sprintf("owner post-state status %d, partial (206), non-JSON or soft-error/systematic shell; list/session failure cannot be excluded", in.PostStatus))
+	}
+	if tokenCount(in.PostBody, in.ObjectToken) > 1 {
+		return inconclusive("object token duplicated in owner post-state; the owner view itself changed, delete is unattributed")
 	}
 	if tokenCount(in.PostBody, in.ControlToken) != 1 {
 		return inconclusive("control object missing from owner post-state; the owner view itself changed, delete is unattributed")

@@ -58,8 +58,33 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	shapeSet := map[string]bool{}
+	shapesList := []string{}
+	for _, shape := range e.Shapes {
+		switch shape {
+		case "pushManager.subscribe", "pushManager.getSubscription", "pushManager.permissionState":
+			if !shapeSet[shape] {
+				shapeSet[shape] = true
+				shapesList = append(shapesList, shape)
+			}
+		default:
+			if !shapeSet["{redacted}"] {
+				shapeSet["{redacted}"] = true
+				shapesList = append(shapesList, "{redacted}")
+			}
+		}
+	}
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(shapesList, ", ")
+	if e.Verdict != VerdictInsecureContext && e.Verdict != VerdictSubscribe &&
+		e.Verdict != VerdictGetSubscription && e.Verdict != VerdictPermissionState {
+		return fmt.Sprintf("%s %s pushguard shape could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Push Manager (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -93,7 +118,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -263,27 +288,11 @@ func parsePage(raw string) (*url.URL, error) {
 // control characters, so padded spellings of one
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // isLoopbackHost reports whether the host is one
 // browsers treat as a secure context even over http:
@@ -370,7 +379,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

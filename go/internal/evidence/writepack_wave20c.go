@@ -1,12 +1,14 @@
 package evidence
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safefile"
 )
 
@@ -55,6 +57,26 @@ import (
 // processes alike, and every loser is refused with the
 // same non-empty error instead of overwriting.
 func WritePack(dir string, pack Pack) error {
+	// Review 2026-12-26: WritePack sealed whatever it
+	// was handed, so a hand-assembled pack whose
+	// contract is refused/invalid — or whose contract
+	// JSON forks from the contract struct (runs: 99 in
+	// the file, 2 in memory) — was written and
+	// manifest-sealed as evidence. The sealed pack must
+	// be one pack: a contract that clears the proof
+	// contract, and JSON that parses back to exactly
+	// that contract. Problems/values are withheld from
+	// the error.
+	if res := proofcontract.Validate(pack.Contract); !res.Valid {
+		return fmt.Errorf("evidence: refusing to write a pack that fails the proof contract (problems withheld)")
+	}
+	parsed, err := proofcontract.Parse(pack.ContractJSON)
+	canonical, marshalErr := json.Marshal(pack.Contract)
+	roundTrip, roundTripErr := json.Marshal(parsed)
+	if err != nil || marshalErr != nil || roundTripErr != nil ||
+		string(canonical) != string(roundTrip) {
+		return fmt.Errorf("evidence: refusing to write a pack whose contract JSON does not match its contract")
+	}
 	d, err := safefile.CreateDir(dir, 0o755)
 	if err != nil {
 		// No raw OS error (lane D): it carries the

@@ -461,6 +461,15 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	}
 
 	if !altered {
+		if writeRes.Exchange.Status == 202 {
+			// Async acceptance with an unchanged post-state:
+			// the pending effect may still land on the
+			// canary after the run, so cleanup is not
+			// verified however clean the post-state read
+			// was (2026-12-26).
+			res.CleanupDetail = "CLEANUP UNKNOWN: write was accepted asynchronously (202) and the post-state is unchanged so far; the pending effect may still land on the canary, manual check required"
+			return res, nil
+		}
 		res.CleanupVerified = true
 		res.CleanupDetail = "object unchanged; no cleanup needed"
 		return res, nil
@@ -782,7 +791,17 @@ func sameObjectTarget(a, b string) bool {
 		return false
 	}
 	parts := strings.Split(strings.Trim(pa, "/"), "/")
-	return idLikeSegment(parts[len(parts)-1])
+	if !idLikeSegment(parts[len(parts)-1]) {
+		return false
+	}
+	// Only a single non-id action suffix binds (/trash,
+	// /archive, /comments): a deeper path or an id-like
+	// child segment addresses a sub-object
+	// (/notes/note-1/comments/comment-9), whose deletion
+	// is not a write/delete of the canary object itself
+	// and must not confirm as one (2026-12-26).
+	suffix := pb[len(pa)+1:]
+	return !strings.Contains(suffix, "/") && !idLikeSegment(suffix)
 }
 
 // bodyAddressesObject covers the GraphQL shape: REST

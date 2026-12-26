@@ -87,7 +87,9 @@ func TestDetailInsecureAndQuiet(t *testing.T) {
 		t.Errorf("loud detail: %s", loud.Detail())
 	}
 	quiet := Entry{Template: "/x", Method: "GET", Verdict: "other", Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
-	if !strings.Contains(quiet.Detail(), "signal only") {
+	// 2026-12-26: unknown verdict no longer claims Push
+	// Manager use; neutral unjudged wording instead.
+	if !strings.Contains(quiet.Detail(), "could not be judged") {
 		t.Errorf("quiet detail: %s", quiet.Detail())
 	}
 }

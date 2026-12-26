@@ -59,6 +59,25 @@ func Write(path, marker string, force bool) error {
 	}
 
 	dir := filepath.Dir(path)
+	// Refuse before creating anything when the nearest
+	// existing ancestor is a symlink (review 2026-12-26):
+	// MkdirAll through "link/newsub" created directories in
+	// the link target and bypassed the direct-parent symlink
+	// refusal below. An already-existing directory reached
+	// through a symlinked ancestor keeps the prior behaviour.
+	for probe := dir; ; {
+		if info, err := os.Lstat(probe); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 && probe != dir {
+				return fmt.Errorf("canary marker directory %s would be created through a symlink; refusing", redactMarkers(dir))
+			}
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break
+		}
+		probe = parent
+	}
 	if err := os.MkdirAll(dir, DirMode); err != nil {
 		return wrapErr("create canary marker directory", err)
 	}
@@ -234,6 +253,18 @@ func CheckPermissions(path string) (bool, string) {
 		return false, fmt.Sprintf("mode %04o is too open: group/other or execute access exposes the marker; want 0600 or stricter",
 			mode)
 	}
+	// Directory safety must agree with Read (review
+	// 2026-12-26): a 0600 file anyone can replace (symlinked
+	// parent, other-writable ancestor) is not locked down.
+	dir := filepath.Dir(path)
+	if dinfo, err := os.Lstat(dir); err != nil {
+		return false, redactMarkers(fmt.Sprintf("cannot stat %s: %v", dir, err))
+	} else if dinfo.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Sprintf("canary marker directory %s is a symlink; the file can be repointed", redactMarkers(dir))
+	}
+	if err := checkAncestors(dir); err != nil {
+		return false, err.Error()
+	}
 	if mode == FileMode {
 		return true, "mode 0600: owner read/write only"
 	}
@@ -257,10 +288,10 @@ func syncDir(dir string) {
 // error) with its hash form, so diagnostics never leak the
 // secret they are about.
 func redactMarkers(s string) string {
-	for _, m := range canary.FindMarkers(s) {
-		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
-	}
-	return s
+	// Every spelling MaskMarkers collapses — upper-case,
+	// percent-encoded, base64, ROT13 — not just the exact
+	// canonical form (review 2026-12-26).
+	return canary.MaskMarkers(s)
 }
 
 // redactedError carries a marker-redacted message while

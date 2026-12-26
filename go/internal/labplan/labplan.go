@@ -21,7 +21,9 @@ package labplan
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -186,17 +188,31 @@ func Validate(r Recipe) []string {
 	if strings.TrimSpace(r.Lab) == "" {
 		problems = append(problems, "lab is empty")
 	} else if hasControl(r.Lab) {
-		problems = append(problems, "lab contains a control character")
+		problems = append(problems, "lab contains a control or format character")
 	}
 	if strings.TrimSpace(r.Name) == "" {
 		problems = append(problems, "name is empty")
 	} else if hasControl(r.Name) {
-		problems = append(problems, "name contains a control character")
+		problems = append(problems, "name contains a control or format character")
+	}
+	// Review 2026-12-26: placeholders belong only in the
+	// templates that substitute them; a {{marker}} in a
+	// label or the notes would leak the canary into
+	// rendered names/reports, and format characters in
+	// notes forge rendered text.
+	problems = append(problems, checkPlaceholders("lab", r.Lab, nil)...)
+	problems = append(problems, checkPlaceholders("name", r.Name, nil)...)
+	// Notes are documentation and may mention {{id}} /
+	// {{marker}} by name (the shipped recipes do).
+	if strings.ContainsFunc(r.Notes, func(r rune) bool {
+		return unicode.Is(unicode.Cf, r)
+	}) {
+		problems = append(problems, "notes contain a format character")
 	}
 	if r.CreateMethod != "POST" {
 		problems = append(problems, fmt.Sprintf("create method %q is not POST", r.CreateMethod))
 	}
-	var createOrigin string
+	var createOrigin, createPath string
 	if strings.TrimSpace(r.CreateURLTemplate) == "" {
 		problems = append(problems, "create URL template is empty")
 	} else {
@@ -206,6 +222,7 @@ func Validate(r Recipe) []string {
 			problems = append(problems, probs...)
 		} else {
 			createOrigin = originOf(u)
+			createPath = strings.TrimRight(u.Path, "/")
 		}
 	}
 	if !strings.Contains(r.CreateBodyTemplate, "{{marker}}") {
@@ -214,6 +231,7 @@ func Validate(r Recipe) []string {
 	problems = append(problems,
 		checkPlaceholders("create body template", r.CreateBodyTemplate, map[string]bool{"marker": true})...)
 	problems = append(problems, checkJSONBody("create body template", r.CreateBodyTemplate)...)
+	problems = append(problems, checkBodyFields("create body template", r.CreateBodyTemplate)...)
 
 	// The read template must either address the created object via {{id}}
 	// or address the collection it was created in (same URL as create).
@@ -232,12 +250,28 @@ func Validate(r Recipe) []string {
 			problems = append(problems,
 				"read URL template contains neither {{id}} nor the create collection URL")
 		}
+		// Review 2026-12-26: an {{id}} read/write leg must
+		// address the created object itself (create
+		// collection + /{{id}}, optional action suffix),
+		// not any same-origin collection — a DELETE aimed
+		// at /users/{{id}} from a /posts recipe validated
+		// clean and would delete a user account.
+		if strings.Contains(r.ReadURLTemplate, "{{id}}") && createPath != "" &&
+			!boundToCreate(r.ReadURLTemplate, createPath) {
+			problems = append(problems,
+				"read URL template does not address the created object (create collection + /{{id}})")
+		}
 	}
 
 	if len(r.WriteChecks) == 0 {
 		problems = append(problems, "no write checks defined")
 	}
+	if len(r.WriteChecks) > 16 {
+		problems = append(problems,
+			fmt.Sprintf("too many write checks (%d, cap 16)", len(r.WriteChecks)))
+	}
 	seenNames := map[string]bool{}
+	seenLegs := map[string]bool{}
 	for i, wc := range r.WriteChecks {
 		label := wc.Name
 		if strings.TrimSpace(label) == "" {
@@ -253,6 +287,11 @@ func Validate(r Recipe) []string {
 			}
 			seenNames[key] = true
 		}
+		legKey := wc.Method + " " + wc.URLTemplate
+		if seenLegs[legKey] {
+			problems = append(problems, label+": duplicate write check leg (same method and URL as an earlier check)")
+		}
+		seenLegs[legKey] = true
 		if !validWriteMethods[wc.Method] {
 			problems = append(problems,
 				fmt.Sprintf("%s: write method %q is not one of PUT, PATCH, DELETE", label, wc.Method))
@@ -267,6 +306,10 @@ func Validate(r Recipe) []string {
 		} else if createOrigin != "" && originOf(u) != createOrigin {
 			problems = append(problems, label+": URL template is not on the create origin")
 		}
+		if createPath != "" && !boundToCreate(wc.URLTemplate, createPath) {
+			problems = append(problems,
+				label+": URL template does not address the created object (create collection + /{{id}})")
+		}
 		// A tamper body must not carry the marker (it would
 		// re-plant the canary), DELETE is bodyless, and an
 		// update with no body tampers with nothing.
@@ -280,6 +323,7 @@ func Validate(r Recipe) []string {
 			problems = append(problems, label+": "+wc.Method+" write check body is empty")
 		}
 		problems = append(problems, checkJSONBody(label+" body template", wc.BodyTemplate)...)
+		problems = append(problems, checkBodyFields(label+" body template", wc.BodyTemplate)...)
 		if !validRestoreMethods[wc.RestoreMethod] {
 			problems = append(problems,
 				fmt.Sprintf("%s: restore method %q is not one of POST, PUT, PATCH", label, wc.RestoreMethod))
@@ -297,6 +341,8 @@ func Validate(r Recipe) []string {
 			wc.RestoreBodyTemplate, map[string]bool{"marker": true, "id": true})...)
 		problems = append(problems,
 			checkJSONBody(label+" restore body template", wc.RestoreBodyTemplate)...)
+		problems = append(problems,
+			checkBodyFields(label+" restore body template", wc.RestoreBodyTemplate)...)
 	}
 
 	return problems
@@ -304,7 +350,125 @@ func Validate(r Recipe) []string {
 
 func hasControl(s string) bool {
 	for _, r := range s {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// boundToCreate reports whether a URL template addresses
+// the created object: the create collection path, then
+// a single {{id}} segment, then an optional action
+// suffix naming no further placeholder.
+func boundToCreate(rawTemplate, createPath string) bool {
+	sub := strings.ReplaceAll(rawTemplate, "{{id}}", "b0la-id-placeholder")
+	u, err := url.Parse(sub)
+	if err != nil {
+		return false
+	}
+	createSegs := strings.Split(strings.Trim(createPath, "/"), "/")
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(segs) <= len(createSegs) {
+		return false
+	}
+	for i, seg := range createSegs {
+		if segs[i] != seg {
+			return false
+		}
+	}
+	if segs[len(createSegs)] != "b0la-id-placeholder" {
+		return false
+	}
+	for _, seg := range segs[len(createSegs)+1:] {
+		if seg == "b0la-id-placeholder" || strings.Contains(seg, "{{") {
+			return false
+		}
+	}
+	return true
+}
+
+// checkBodyFields refuses credential/privilege field
+// names anywhere in a body template (review
+// 2026-12-26): a canary recipe plants and tampers with
+// an ordinary object; {"is_admin":true} on create or
+// {"role":"admin"} on the write leg is privilege
+// escalation, and a password/api-key field is
+// credential-bearing traffic, not a canary check.
+func checkBodyFields(label, body string) []string {
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	sub := strings.NewReplacer(
+		"{{marker}}", "b0la-canary-00000000000000000000000000000000",
+		"{{id}}", "123",
+	).Replace(body)
+	var v any
+	if json.Unmarshal([]byte(sub), &v) != nil {
+		return nil // checkJSONBody reports the shape
+	}
+	found := false
+	var walk func(any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			for k, val := range t {
+				if sensitiveBodyField(k) {
+					found = true
+				}
+				walk(val)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	if found {
+		return []string{label + " contains a credential or privilege field; a canary recipe must not set passwords, tokens, roles or admin flags"}
+	}
+	return nil
+}
+
+func sensitiveBodyField(name string) bool {
+	var words []string
+	var cur []rune
+	prevLower := false
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			prevLower = false
+			continue
+		}
+		if prevLower && r >= 'A' && r <= 'Z' {
+			flush()
+		}
+		cur = append(cur, r)
+		prevLower = r >= 'a' && r <= 'z'
+	}
+	flush()
+	joined := strings.Join(words, "")
+	switch joined {
+	case "apikey", "accesskey", "privatekey", "secretkey",
+		"isadmin", "issuperuser", "clientsecret":
+		return true
+	}
+	for _, w := range words {
+		switch w {
+		case "password", "passwd", "pwd", "passcode",
+			"secret", "token", "tokens", "credential",
+			"credentials", "auth", "cookie", "session",
+			"otp", "role", "roles", "admin", "superuser",
+			"permission", "permissions", "privilege",
+			"privileges":
 			return true
 		}
 	}
@@ -372,10 +536,46 @@ func parseTemplateURL(label, raw string) (*url.URL, []string) {
 	if u.Fragment != "" {
 		problems = append(problems, label+" must not contain a fragment")
 	}
+	// Review 2026-12-26: out-of-range ports, backslash
+	// or dot-segment path escapes, encoded separators
+	// and cleartext http to a non-loopback host (identity
+	// auth and the marker would travel in clear) all
+	// validated clean.
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			problems = append(problems, label+" has a port outside 1-65535")
+		}
+	}
+	if strings.Contains(raw, `\`) {
+		problems = append(problems, label+" contains a backslash")
+	}
+	esc := strings.ToLower(u.EscapedPath())
+	if strings.Contains(esc, "%2f") || strings.Contains(esc, "%5c") {
+		problems = append(problems, label+" contains an encoded path separator")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			problems = append(problems, label+" contains a dot path segment")
+			break
+		}
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		problems = append(problems,
+			label+" is cleartext http to a non-loopback host; use https or a loopback lab address")
+	}
 	if len(problems) > 0 {
 		return nil, problems
 	}
 	return u, nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func originOf(u *url.URL) string {

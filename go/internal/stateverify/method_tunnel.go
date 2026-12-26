@@ -64,8 +64,54 @@ func identityOverrideRefusal(identities ...models.Identity) error {
 	return nil
 }
 
+// Tunnel names other frameworks honour beside _method /
+// method_override (2026-12-26): the override header names
+// sent as form/JSON fields, and http_method_override.
 var jsonMethodTunnelRe = regexp.MustCompile(
-	`(?i)["'](_method|method_override)["']\s*:\s*["']([^"']*)["']`)
+	`(?i)["'](_method|method_override|http_method_override|x-http-method-override|x-method-override)["']\s*:\s*(?:\[\s*)?["']([^"']*)["']`)
+
+var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
+// decodeJSONUnicodeEscapes folds \uXXXX escapes to the
+// runes a JSON parser would produce, for tunnel scanning
+// only: "\u005fmethod" is "_method" to the server, and
+// the raw-text pattern alone let it through (2026-12-26;
+// mirrors replay lane J). The body sent is never rewritten.
+func decodeJSONUnicodeEscapes(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	return jsonUnicodeEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
+		var n int
+		for _, c := range m[2:] {
+			n *= 16
+			switch {
+			case c >= '0' && c <= '9':
+				n += int(c - '0')
+			case c >= 'a' && c <= 'f':
+				n += int(c-'a') + 10
+			default:
+				n += int(c-'A') + 10
+			}
+		}
+		if n == 0 {
+			return "\x00"
+		}
+		return string(rune(n))
+	})
+}
+
+func tunnelName(name string) bool {
+	for _, known := range []string{
+		"_method", "method_override", "http_method_override",
+		"x-http-method-override", "x-method-override",
+	} {
+		if strings.EqualFold(name, known) {
+			return true
+		}
+	}
+	return false
+}
 
 // tunnelMismatchVerb returns the first non-empty verb an
 // _method / method_override tunnel names in the leg's URL
@@ -94,7 +140,7 @@ func tunnelMismatchVerb(leg models.Exchange) string {
 		verbs = append(verbs, tunnelVerbsIn(q)...)
 	}
 	verbs = append(verbs, tunnelVerbsIn(leg.RequestBody)...)
-	for _, m := range jsonMethodTunnelRe.FindAllStringSubmatch(leg.RequestBody, -1) {
+	for _, m := range jsonMethodTunnelRe.FindAllStringSubmatch(decodeJSONUnicodeEscapes(leg.RequestBody), -1) {
 		if v := strings.ToUpper(strings.TrimSpace(m[2])); v != "" {
 			verbs = append(verbs, v)
 		}
@@ -124,8 +170,7 @@ func tunnelVerbsIn(pairs string) []string {
 		if i := strings.IndexByte(name, '['); i >= 0 {
 			name = name[:i]
 		}
-		if !strings.EqualFold(name, "_method") &&
-			!strings.EqualFold(name, "method_override") {
+		if !tunnelName(name) {
 			continue
 		}
 		if un, err := url.QueryUnescape(value); err == nil {

@@ -32,6 +32,35 @@ func snapshotReadSafe(read models.Exchange) bool {
 	if err != nil {
 		return false
 	}
+	// Matrix carriers ride in the path, outside RawQuery:
+	// /notes/note-1;_method=DELETE or ;query=mutation{...}
+	// turns the owner snapshot into a delete/mutation on
+	// frameworks that parse matrix parameters, destroying
+	// the canary before the write under test (2026-12-26).
+	// Any GraphQL/tunnel/persisted carrier there refuses;
+	// ordinary matrix parameters (;jsessionid=...) stay.
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		for _, param := range strings.Split(seg, ";")[1:] {
+			rawName, _, _ := strings.Cut(param, "=")
+			name, err := url.PathUnescape(rawName)
+			if err != nil {
+				return false
+			}
+			name = strings.TrimSpace(strings.SplitN(name, "[", 2)[0])
+			switch {
+			case strings.EqualFold(name, "query"),
+				strings.EqualFold(name, "operationName"),
+				strings.EqualFold(name, "mutation"),
+				tunnelName(name),
+				strings.EqualFold(name, "extensions"),
+				strings.EqualFold(name, "doc_id"),
+				strings.EqualFold(name, "documentId"),
+				strings.EqualFold(name, "document_id"),
+				strings.EqualFold(name, "persistedQuery"):
+				return false
+			}
+		}
+	}
 	// Parse the raw query by hand: Go's Query() silently
 	// drops semicolon-separated pairs and is case-
 	// sensitive, while some servers split on ';' and

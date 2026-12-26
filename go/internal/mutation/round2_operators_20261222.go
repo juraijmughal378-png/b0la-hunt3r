@@ -354,7 +354,8 @@ func pairOverrideValues(pairs string) []string {
 // its form/XML siblings stayed safe.
 func bodyHasOverrideShape(body string) bool {
 	if strings.Contains(body, "<_method>") ||
-		strings.Contains(body, "<method_override>") {
+		strings.Contains(body, "<method_override>") ||
+		strings.Contains(body, "<http_method_override>") {
 		return true
 	}
 	for _, line := range strings.Split(body, "\n") {
@@ -366,7 +367,8 @@ func bodyHasOverrideShape(body string) bool {
 		// any quoting/spacing, is treated as the shape:
 		// over-classing a filename is fail-closed.
 		if strings.Contains(lower, "_method") ||
-			strings.Contains(lower, "method_override") {
+			strings.Contains(lower, "method_override") ||
+			strings.Contains(lower, "http_method_override") {
 			return true
 		}
 	}
@@ -553,8 +555,14 @@ func scanJSONValueEnd(body string, start int) int {
 func isOverrideKey(key string) bool {
 	key = strings.TrimSpace(key)
 	key = strings.TrimSuffix(key, "[]")
-	switch strings.ToLower(key) {
-	case "_method", "method_override", "method",
+	// Review 2026-12-26: http_method_override and the
+	// underscore spellings of the header carriers
+	// (x_http_method_override) tunnel the same verb;
+	// fold separators before judging.
+	key = strings.ReplaceAll(strings.ToLower(key), "_", "-")
+	switch key {
+	case "-method", "method-override", "method",
+		"http-method-override",
 		"x-http-method-override", "x-method-override",
 		"x-http-method", "x-original-http-method":
 		return true
@@ -602,6 +610,12 @@ var destructiveActionWords = map[string]bool{
 	"restore": true, "undelete": true, "erase": true,
 	"deactivate": true, "disable": true, "cancel": true,
 	"refund": true, "void": true, "suspend": true,
+	// Review 2026-12-26 (mirrors planlint).
+	"promote": true, "demote": true, "impersonate": true,
+	"elevate": true, "ban": true, "block": true,
+	"lock": true, "unlock": true, "kill": true,
+	"terminate": true, "truncate": true,
+	"unpublish": true, "deprovision": true, "expire": true,
 }
 
 func hasDestructiveWord(s string) bool {

@@ -58,8 +58,17 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewShapes(e.Shapes, "credentials.create", "PublicKeyCredential", "PublicKeyCredential.getClientCapabilities"), ", ")
+	if e.Verdict != VerdictInsecureContext && e.Verdict != VerdictCreate &&
+		e.Verdict != VerdictPublicKeyCredential && e.Verdict != VerdictGetClientCapabilities {
+		return fmt.Sprintf("%s %s webauthnguard shape could not be judged from the recording; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses WebAuthn Create (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -93,7 +102,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -710,34 +719,11 @@ func isFormatRune(r rune) bool {
 // control characters, so padded spellings of one
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		if isFormatRune(r) {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0x00a0 ||
-			isFormatRune(r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // shadowedGlobal reports whether the snippet declares a
 // local binding with the global's name (class/function/
@@ -901,7 +887,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

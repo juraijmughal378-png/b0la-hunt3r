@@ -331,12 +331,20 @@ func normaliseSharingKey(k string) string {
 func visibilityDecl(word string) (public, publicWrite bool) {
 	switch normaliseSharingKey(word) {
 	case "publicread", "anyonecanview", "anyonecanread",
-		"worldreadable", "publiclyvisible", "publicview":
+		"worldreadable", "publiclyvisible", "publicview",
+		// Any-authenticated-user visibility is public
+		// for read: B receiving it is by design, not
+		// BOLA. It grants no write (review 2026-12-26).
+		"authenticated", "allusers", "registeredusers",
+		"loggedinusers", "anyauthenticateduser":
 		return true, false
 	case "public", "anyone", "everyone", "link",
 		"anyonewithlink", "anyonewiththelink",
 		"publiclink", "open", "publicaccess",
-		"anyonecanedit", "unlistedpublic":
+		"anyonecanedit", "unlistedpublic",
+		// Review 2026-12-26 spellings.
+		"world", "global", "linksharing",
+		"sharedwitheveryone", "visibletoeveryone":
 		return true, true
 	}
 	return false, false
@@ -357,7 +365,7 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 	var out sharingDecl
 	for k, v := range obj {
 		switch normaliseSharingKey(k) {
-		case "visibility", "accesslevel", "privacy",
+		case "visibility", "accesslevel",
 			"sharingmode", "sharemode", "audience":
 			// A word, or a list of words
 			// ("visibility":["public"]).
@@ -377,7 +385,18 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 				out.Public = out.Public || pub
 				out.PublicWrite = out.PublicWrite || pubWrite
 			}
-		case "sharing", "access", "privacysettings",
+		case "meta", "metadata":
+			// A declaration nested in an ancestor's
+			// meta object ({"data":{...},"meta":
+			// {"shared_with":["bob"]}}) describes the
+			// proof object as surely as a top-level
+			// one (review 2026-12-26). Ancestor-only
+			// still applies: a sibling's meta is never
+			// an ancestor of the needle.
+			if t, ok := v.(map[string]any); ok {
+				mergeSharing(&out, sharingDeclOf(t))
+			}
+		case "sharing", "access", "privacy", "privacysettings",
 			"sharingsettings":
 			// Nested declaration object, or access
 			// spelled as a visibility word.
@@ -401,6 +420,14 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 				pub, pubWrite := visibilityDecl(t)
 				out.Public = out.Public || pub
 				out.PublicWrite = out.PublicWrite || pubWrite
+			case []any:
+				// {"sharing":["bob"]}: a bare sharee list.
+				collectSharingNames(t, &out, true)
+			}
+		case "linksharingenabled", "linksharing":
+			if truthySharingValue(v) {
+				out.Public = true
+				out.PublicWrite = true
 			}
 		case "ispublic", "public", "publiclyvisible",
 			"sharedpublicly", "issharedpublicly",
@@ -420,11 +447,15 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			}
 		case "viewers", "canview", "canread",
 			"readonlyusers", "commenters", "sharedviewers",
-			"readers", "viewerids", "canviewusers":
+			"readers", "viewerids", "canviewusers",
+			// Review 2026-12-26 read-only spellings.
+			"visibleto", "viewableby", "viewerslist",
+			"readerslist":
 			collectSharingNames(v, &out, false)
 		case "editors", "canedit", "canwrite", "candelete",
 			"sharededitors", "writers", "editorids",
-			"caneditusers":
+			"caneditusers",
+			"editableby", "editorslist", "writerslist":
 			collectSharingNames(v, &out, true)
 		case "sharedwith", "sharedto", "collaborators",
 			"members", "grantees",
@@ -438,7 +469,15 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			"sharedtousers", "accesscontrol",
 			"accesscontrols", "collaboratorids",
 			"collaboratorid", "sharedwithpeople",
-			"sharedpeople", "sharedaccounts":
+			"sharedpeople", "sharedaccounts",
+			// Review 2026-12-26 spellings.
+			"sharewith", "sharedwithuser", "sharedwithid",
+			"collaborator", "allowed", "permittedusers",
+			"accessusers", "grantedtousers", "aclusers",
+			"sharees", "recipients", "accessibleby",
+			"accessibleto", "userswithaccess",
+			"peoplewithaccess", "participantids",
+			"sharedids":
 			// Capability unstated: ambiguous, counts as
 			// a write grant unless an entry bounds it.
 			collectSharingNames(v, &out, true)
@@ -697,7 +736,13 @@ func collectSharingNames(v any, out *sharingDecl, write bool) {
 				switch normaliseSharingKey(k) {
 				case "label", "id", "userid", "username", "email",
 					"name", "user", "principal", "accountid",
-					"memberid", "identity", "uid", "subject":
+					"memberid", "identity", "uid", "subject",
+					// Review 2026-12-26 entry identities;
+					// without these the entry invented a
+					// sharee named after the key itself.
+					"principalid", "account", "member",
+					"grantee", "sharee", "recipient",
+					"login", "handle":
 					switch id := e.(type) {
 					case string:
 						add(id, capability)

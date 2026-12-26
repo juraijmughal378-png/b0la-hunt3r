@@ -29,7 +29,12 @@ type Row struct {
 	Name string `json:"name"`
 	// Kind is read|write|function when the matrix run
 	// recorded it (2026-12-16); absent in older JSON.
-	Kind            string `json:"kind,omitempty"`
+	Kind string `json:"kind,omitempty"`
+	// Owner/AccessedAs/Path (2026-12-26): perm-coverage
+	// tuple fields; absent in older JSON.
+	Owner           string `json:"owner,omitempty"`
+	AccessedAs      string `json:"accessed_as,omitempty"`
+	Path            string `json:"path,omitempty"`
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`
@@ -210,7 +215,7 @@ func nonReportableClass(class string) bool {
 // (wave3 lane P 2026-12-25: only -/space/tab folded
 // before, and every other spelling was promoted).
 func canonicalClass(class string) (canonical string, known bool) {
-	normalised := strings.ToLower(strings.TrimSpace(foldDisguise(class)))
+	normalised := proofcontract.FoldIdentityLabel(class)
 	var b strings.Builder
 	sep := false
 	for _, r := range normalised {
@@ -230,6 +235,25 @@ func canonicalClass(class string) (canonical string, known bool) {
 		"object_delete", "state_transition", "cache_leak",
 		"function_level":
 		return collapsed, true
+	}
+	// Glued spellings bind too (wave-7 2026-12-26):
+	// FoldIdentityLabel drops zero-width characters, so
+	// "cache\u200bleak" arrives as "cacheleak".
+	switch strings.ReplaceAll(collapsed, "_", "") {
+	case "objectread":
+		return "object_read", true
+	case "fieldstrippedread":
+		return "field_stripped_read", true
+	case "objectwrite":
+		return "object_write", true
+	case "objectdelete":
+		return "object_delete", true
+	case "statetransition":
+		return "state_transition", true
+	case "cacheleak":
+		return "cache_leak", true
+	case "functionlevel":
+		return "function_level", true
 	}
 	if collapsed == "" {
 		return "", false
@@ -259,7 +283,7 @@ func classLabel(row Row) string {
 	}
 	canonical, known := canonicalClass(row.Class)
 	kind := strings.ReplaceAll(
-		strings.ToLower(strings.TrimSpace(foldDisguise(row.Kind))), "_", "-")
+		proofcontract.FoldIdentityLabel(row.Kind), "_", "-")
 	kindKnown := kind == "read" || kind == "write" || kind == "function" || kind == "markerless-delete"
 	kindSuffix := ""
 	if kind != "" && !kindKnown {
@@ -307,7 +331,7 @@ func kindMatchesClass(kind, class string) bool {
 func verdictIs(verdict, canonical string) bool {
 	var b strings.Builder
 	separator := false
-	for _, r := range strings.ToUpper(strings.TrimSpace(verdict)) {
+	for _, r := range strings.ToUpper(proofcontract.FoldIdentityLabel(verdict)) {
 		if r == ' ' || r == '\t' || r == '-' || r == '_' {
 			separator = true
 			continue
@@ -509,13 +533,14 @@ var (
 	// client_secret: ... Ordinary prose ("password
 	// reset required") has neither and is left alone.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|private[-_ ]?key)(["']?\s*[:=]\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*[:=]\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	querySecretRe = regexp.MustCompile(`(?i)([?&](?:session|auth|key|sig|signature|access_token|token|api_key|password|secret)=)[^\s&]+`)
 	// Well-known token shapes pasted bare into free text.
-	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{8,}|sk_test_[A-Za-z0-9]{8,}|rk_live_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{8,}|hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 )
 
@@ -584,5 +609,6 @@ func scrubText(s string) string {
 	})
 	s = urlCredRe.ReplaceAllString(s, "$1[redacted]@")
 	s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
+	s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	return s
 }

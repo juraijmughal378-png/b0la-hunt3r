@@ -169,7 +169,10 @@ func TestHardening20261219MarkerEscapingEverywhere(t *testing.T) {
 
 	// SARIF is a public exporter on a mutable Pack: marker
 	// values smuggled into contract fields after Build
-	// must still be masked on export.
+	// must never reach a dashboard. Review 2026-12-26:
+	// SARIF requires the whole proof contract, so the
+	// mutated pack is refused outright (problems
+	// withheld) instead of masked-and-exported.
 	pack.Contract.Remediation += " " + marker
 	pack.Contract.Identities.Owner += " " + marker
 	pack.Contract.Oracle.Detail += " " + marker
@@ -180,10 +183,11 @@ func TestHardening20261219MarkerEscapingEverywhere(t *testing.T) {
 		}
 	}
 	raw, err := pack.SARIF()
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("marker-mutated contract exported SARIF")
 	}
-	if strings.Contains(string(raw), marker) {
+	if strings.Contains(string(raw), marker) ||
+		strings.Contains(err.Error(), marker) {
 		t.Errorf("SARIF leaks marker from mutated contract:\n%s", raw)
 	}
 }

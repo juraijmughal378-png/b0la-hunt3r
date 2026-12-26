@@ -1032,6 +1032,7 @@ func foldFullwidth(s string) string {
 func canonicalIdentity(s string, kind identityKind) string {
 	s = sanitiseText(s, false)
 	s = foldFullwidth(s)
+	s = foldLookalikesCasePreserving(s)
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\u200B' || r == '\uFEFF':
@@ -1142,9 +1143,10 @@ func canonicalMarker(match string) string {
 }
 
 func kvSecretPattern(bareValue string) *regexp.Regexp {
-	label := `(password|passwd|pwd|api[-_]?key|access[-_]?token|` +
+	label := `(password|passwd|pwd|api[-_.]?key|access[-_]?token|` +
 		`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
-		`secret|token|session[-_]?id|session|authorization|auth|` +
+		`secret|token|session[-_]?id|session|sid|otp|totp|pin|cvv|` +
+		`signature|auth[-_]?code|verification[-_]?code|authorization|auth|` +
 		`private[-_]?key)`
 	return regexp.MustCompile(`(?i)\b` + label +
 		`(?:(\s*["']?\s*[:=]\s*")([^"]*)"` +
@@ -1182,7 +1184,9 @@ var (
 	knownTokenRe = regexp.MustCompile(
 		`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|` +
 			`github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
-			`sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})\b`)
+			`sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{8,}|sk_test_[A-Za-z0-9]{8,}|` +
+			`rk_live_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{8,}|` +
+			`hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{35})\b`)
 	emailRe = regexp.MustCompile(
 		`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 )

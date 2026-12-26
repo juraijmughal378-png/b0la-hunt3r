@@ -90,6 +90,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -122,6 +123,14 @@ const (
 	maxEntries     = 10000
 	maxJSONDepth   = 64
 	maxRedactBytes = 256 << 10
+	// maxScannedNames bounds one directory listing
+	// (review 2026-12-26): Scan and packGrandchildren
+	// used os.ReadDir, reading every name of a hostile
+	// root into memory before the entry cap ran — the
+	// cap bounded indexed packs, not the listing. Past
+	// the bound the index reports truncation instead
+	// of looking complete.
+	maxScannedNames = 20000
 )
 
 // Entry is one indexed pack directory.
@@ -197,7 +206,7 @@ func Scan(root string) ([]Entry, error) {
 		entries = append(entries, scanDir(root, true))
 	}
 
-	dirEntries, err := os.ReadDir(root)
+	dirEntries, namesTruncated, err := boundedDirEntries(root)
 	if err != nil {
 		return nil, scanError(err)
 	}
@@ -225,7 +234,14 @@ func Scan(root string) ([]Entry, error) {
 			// an out-dir parent holds packs one level
 			// deeper. Index those grandchildren
 			// instead of reporting the parent invalid.
-			if grandchildren, others := packGrandchildren(sub); len(grandchildren) > 0 {
+			if grandchildren, others, gcTruncated := packGrandchildren(sub); len(grandchildren) > 0 {
+				if gcTruncated {
+					entries = append(entries, redactEntry(Entry{
+						Dir: sub,
+						Problems: []string{
+							"index truncated: directory holds too many entries to scan; remaining packs not indexed"},
+					}))
+				}
 				// Non-pack siblings under a replay parent
 				// are indexed as invalid too: an incomplete
 				// finding directory must not hide just
@@ -250,6 +266,13 @@ func Scan(root string) ([]Entry, error) {
 				maxEntries)},
 		}))
 	}
+	if namesTruncated {
+		entries = append(entries, redactEntry(Entry{
+			Dir: root,
+			Problems: []string{
+				"index truncated: root holds too many entries to scan; remaining packs not indexed"},
+		}))
+	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
 		return lessEntry(entries[i], entries[j])
@@ -257,14 +280,53 @@ func Scan(root string) ([]Entry, error) {
 	return entries, nil
 }
 
+// boundedDirEntries lists path in batches, stopping
+// past maxScannedNames names and reporting truncation
+// instead of reading a hostile directory in full
+// (review 2026-12-26). Collected entries are sorted by
+// name, matching os.ReadDir order for the scanned set.
+func boundedDirEntries(path string) ([]os.DirEntry, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	var out []os.DirEntry
+	for {
+		batch, err := f.ReadDir(256)
+		out = append(out, batch...)
+		if len(out) > maxScannedNames {
+			sort.Slice(out, func(i, j int) bool {
+				return out[i].Name() < out[j].Name()
+			})
+			return out[:maxScannedNames], true, nil
+		}
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, false, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name() < out[j].Name()
+	})
+	return out, false, nil
+}
+
 // packGrandchildren returns sub's immediate
 // subdirectories split into those that contain a pack
-// file and the rest, each in ReadDir order. Symlinks and
-// dot-dirs are skipped, matching Scan's own rules.
-func packGrandchildren(sub string) (packs, others []string) {
-	entries, err := os.ReadDir(sub)
+// file and the rest, each in name order, plus whether
+// the listing was truncated at maxScannedNames.
+// Symlinks and dot-dirs are skipped, matching Scan's
+// own rules.
+func packGrandchildren(sub string) (packs, others []string, truncated bool) {
+	entries, truncated, err := boundedDirEntries(sub)
 	if err != nil {
-		return nil, nil
+		return nil, nil, false
 	}
 	for _, de := range entries {
 		if strings.HasPrefix(de.Name(), ".") || !de.IsDir() {
@@ -277,7 +339,7 @@ func packGrandchildren(sub string) (packs, others []string) {
 			others = append(others, gc)
 		}
 	}
-	return packs, others
+	return packs, others, truncated
 }
 
 // lessEntry is the canonical entry order: Dir first, then
@@ -361,7 +423,36 @@ func scanDir(dir string, isRoot bool) Entry {
 	}
 	entry := scanDirContract(dir)
 	entry.SignedFilePresent = signatureFilePresent(dir, true)
+	// Case-variant artefacts (review 2026-12-26): a
+	// manifest renamed to MANIFEST.JSON evaded the
+	// integrity bar and indexed as a legacy pack,
+	// Valid=yes, indistinguishable in verdict from a
+	// pack that never had a manifest — on a
+	// case-insensitive filesystem it IS the manifest.
+	// A case-variant signature inside the pack likewise
+	// went unrecorded. Both are looked for in one
+	// bounded anchored listing.
+	manifestVariant, sigVariant, namesTooMany := caseVariantArtefacts(dir, isRoot)
+	if sigVariant {
+		entry.SignedFilePresent = true
+	}
 	if _, err := os.Lstat(filepath.Join(dir, packverify.ManifestFile)); err != nil {
+		if os.IsNotExist(err) && manifestVariant {
+			entry.ManifestPresent = true
+			entry.Problems = append(entry.Problems,
+				"manifest present only in a case-variant spelling; integrity not verified")
+			entry.Valid = false
+			entry.Problems = normaliseProblems(entry.Problems)
+			return entry
+		}
+		if os.IsNotExist(err) && namesTooMany {
+			entry.ManifestPresent = true
+			entry.Problems = append(entry.Problems,
+				"pack directory holds too many entries to inspect; integrity not verified")
+			entry.Valid = false
+			entry.Problems = normaliseProblems(entry.Problems)
+			return entry
+		}
 		if !os.IsNotExist(err) {
 			// Fail closed as present-but-unverified:
 			// claiming "no manifest" would be as
@@ -424,6 +515,55 @@ func signatureFilePresent(dir string, includeInside bool) bool {
 		}
 	}
 	return false
+}
+
+// caseVariantArtefacts reports whether the pack
+// directory holds a case-variant spelling of the
+// manifest name, or a regular case-variant signature
+// file, from one bounded anchored listing. tooMany
+// reports the listing exceeded maxScannedNames, so a
+// variant may hide past the bound. Any failure to list
+// reports tooMany only when the directory exists but
+// cannot be bounded; an unreadable directory already
+// fails the contract bar above.
+func caseVariantArtefacts(dir string, isRoot bool) (manifestVariant, sigVariant, tooMany bool) {
+	if isRoot {
+		// The root may be the caller's symlink; resolve
+		// it once, then anchor like packverify does.
+		if info, err := os.Lstat(dir); err == nil &&
+			info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				return false, false, false
+			}
+			dir = resolved
+		}
+	}
+	anchored, err := safefile.OpenDir(dir)
+	if err != nil {
+		return false, false, false
+	}
+	defer anchored.Close()
+	names, err := anchored.NamesLimit(maxScannedNames)
+	if err != nil {
+		// NamesLimit returns the first names alongside
+		// ErrTooManyEntries; still scan what was read.
+		tooMany = true
+	}
+	for _, name := range names {
+		switch {
+		case name != packverify.ManifestFile &&
+			strings.EqualFold(name, packverify.ManifestFile):
+			manifestVariant = true
+		case name != packsign.SignatureFile &&
+			strings.EqualFold(name, packsign.SignatureFile):
+			if info, err := anchored.StatEntry(name); err == nil &&
+				info.Mode().IsRegular() {
+				sigVariant = true
+			}
+		}
+	}
+	return manifestVariant, sigVariant, tooMany
 }
 
 // isContractDuplicate reports whether a VerifyDir
@@ -605,16 +745,99 @@ func jsonDepthExceeded(data []byte, max int) bool {
 func verdictRuleProblem(verdict, rule string) string {
 	cleanedVerdict, _ := cleanField(verdict, maxFieldBytes, true, true)
 	cleanedRule, _ := cleanField(rule, maxFieldBytes, true, false)
-	normalized := proofcontract.NormalizeRuleName(cleanedRule)
+	// Review 2026-12-26: homoglyph and styled-letter
+	// spellings survive cleanField (a Cyrillic с, math
+	// bold, circled letters render as the Latin word),
+	// so "сonfirmed" beside access_refused — and a
+	// math-bold access_refused beside confirmed —
+	// rendered Valid=yes. Judge the folded spelling a
+	// reader sees, for both sides of the pair.
+	normalized := proofcontract.NormalizeRuleName(foldDisguised(cleanedRule))
+	confirmed := foldedLetters(cleanedVerdict) == proofcontract.VerdictConfirmed
 	switch {
-	case strings.EqualFold(cleanedVerdict, proofcontract.VerdictConfirmed) &&
-		proofcontract.IsNonConfirmingRule(normalized):
+	case confirmed && proofcontract.IsNonConfirmingRule(normalized):
 		return "oracle.rule does not confirm a finding but oracle.verdict is confirmed"
-	case !strings.EqualFold(cleanedVerdict, proofcontract.VerdictConfirmed) &&
-		proofcontract.IsConfirmingRule(normalized):
+	case !confirmed && proofcontract.IsConfirmingRule(normalized):
 		return "oracle.rule confirms a finding but oracle.verdict is not confirmed"
 	}
 	return ""
+}
+
+// foldDisguised maps lookalike and styled letters to
+// the Latin letters a reader sees: Cyrillic/Greek
+// homoglyphs (both cases), mathematical alphanumeric
+// styles (bold/italic/script/fraktur/double-struck/
+// sans/monospace), circled and parenthesised letters,
+// small caps and fullwidth. Everything else passes
+// through, so free text folds only where it is
+// visually the Latin spelling.
+func foldDisguised(s string) string {
+	return strings.Map(func(r rune) rune {
+		if latin, ok := disguisedLookalikes[r]; ok {
+			return latin
+		}
+		switch {
+		case 'Ａ' <= r && r <= 'Ｚ':
+			return 'a' + (r - 'Ａ')
+		case 'ａ' <= r && r <= 'ｚ':
+			return 'a' + (r - 'ａ')
+		case 0x24b6 <= r && r <= 0x24cf: // circled A-Z
+			return 'a' + (r - 0x24b6)
+		case 0x24d0 <= r && r <= 0x24e9: // circled a-z
+			return 'a' + (r - 0x24d0)
+		case 0x249c <= r && r <= 0x24b5: // parenthesised a-z
+			return 'a' + (r - 0x249c)
+		}
+		// Mathematical alphanumeric blocks: thirteen
+		// 52-letter styles starting at U+1D400, each
+		// A-Z then a-z (a few code points are reserved
+		// holes for letters that live in Letterlike
+		// Symbols; mapping a hole to its letter is
+		// harmless here).
+		if 0x1d400 <= r && r < 0x1d400+13*52 {
+			off := (r - 0x1d400) % 52
+			if off < 26 {
+				return 'a' + off
+			}
+			return 'a' + (off - 26)
+		}
+		return r
+	}, s)
+}
+
+var disguisedLookalikes = map[rune]rune{
+	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+	'А': 'a', 'В': 'b', 'С': 'c', 'Е': 'e', 'Н': 'h',
+	'К': 'k', 'М': 'm', 'О': 'o', 'Р': 'p', 'Т': 't',
+	'Х': 'x', 'І': 'i', 'Ј': 'j', 'Ѕ': 's', 'Ү': 'y',
+	'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h', 'Ι': 'i',
+	'Κ': 'k', 'Μ': 'm', 'Ν': 'n', 'Ο': 'o', 'Ρ': 'p',
+	'Τ': 't', 'Χ': 'x', 'Ζ': 'z',
+	'ɑ': 'a', 'ı': 'i', 'ſ': 's', 'K': 'k', 'ϲ': 'c',
+	'ᴁ': 'a', 'ᴃ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u',
+	'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
+}
+
+// foldedLetters is the letters-only folded spelling:
+// "confirmed!", "c.o.n.f.i.r.m.e.d" and the homoglyph
+// spellings all read as the verdict they imitate,
+// while "not confirmed" and "unconfirmed" stay
+// distinct words.
+func foldedLetters(s string) string {
+	var b strings.Builder
+	for _, r := range foldDisguised(strings.ToLower(s)) {
+		if 'a' <= r && r <= 'z' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // redactEntry makes an entry safe to store and render:
@@ -878,10 +1101,13 @@ var (
 	// indexed raw and valid), and the prefix letters
 	// accept Cyrillic/Greek confusables (b0la-c\u0430nary-…)
 	// whose hex body is just as readable.
+	// Confusable classes widened (review 2026-12-26,
+	// mirrors packverify): I/1 for l, ϲ for c, Ь for
+	// b, ո for n, г for r, ү for y.
 	markerRe = regexp.MustCompile(
-		`(?i)b[0o\x{043e}\x{03bf}]l[a\x{0430}\x{03b1}]` +
+		`(?i)[b\x{042c}][0o\x{043e}\x{03bf}][lI1|][a\x{0430}\x{03b1}\x{0251}]` +
 			`[-_ .:/\\|+#@%=;~]+` +
-			`c[a\x{0430}\x{03b1}]n[a\x{0430}\x{03b1}]r[y\x{0443}\x{03b3}]` +
+			`[c\x{03f2}][a\x{0430}\x{03b1}\x{0251}][n\x{0578}][a\x{0430}\x{03b1}\x{0251}][r\x{0433}][y\x{0443}\x{03b3}\x{04af}]` +
 			`[-_ .:/\\|+#@%=;~]+` +
 			`(?:[0-9a-f][-_ .:/\\|+#@%=;~]?){31}[0-9a-f]`)
 	encodedMarkerRe = regexp.MustCompile(encodedMarkerPattern())
@@ -920,12 +1146,18 @@ var (
 	// lane H, this copy did not, so signature=<value>
 	// in a title indexed raw and valid). \b keeps
 	// monkey=/keyboard=/token_count= readable.
+	// Review 2026-12-26 (mirrors packverify): digit
+	// suffixes (password2=) and camelCase prefixes
+	// (myPassword=, oauthToken=) echoed raw and valid.
 	assignRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
 			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
 			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
+			`(?:[_-]?[0-9]+)?` +
+			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
+			`|(?-i:(\b[a-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac)(?:[_-]?[0-9]+)?))` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	passwordIsRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
@@ -934,10 +1166,19 @@ var (
 	knownTokenRe = regexp.MustCompile(
 		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
 			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
-			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
+			`(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
 			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
 			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
-			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b`)
+			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|` +
+			`hf_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}|` +
+			`xai-[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|dop_v1_[a-f0-9]{32,}|` +
+			`shpat_[a-f0-9]{32}|sq0(?:atp|csp)-[A-Za-z0-9_-]{16,})\b`)
+	// Webhook URLs carry the credential in the path
+	// (review 2026-12-26): no assignment, no known-token
+	// prefix, so a Slack/Discord webhook in a title
+	// indexed raw and valid.
+	webhookRe = regexp.MustCompile(
+		`(?i)(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|discord(?:app)?\.com/api/webhooks/[0-9]+/)[A-Za-z0-9_-]+`)
 	// A PEM private-key block: header, any header lines
 	// and base64 body lines, and the END line. Redacting
 	// only the header would leave the key body readable.
@@ -976,7 +1217,7 @@ var (
 	// assignment patterns never saw them. Prose
 	// compounds are excluded in redactSecrets.
 	dashSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_+.~])([A-Za-z0-9][^\s,;]{3,})`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
@@ -1062,8 +1303,10 @@ func markerHexTail(m string) string {
 // knownTokenRe alternative (lane X guard).
 var knownTokenPrefixes = []string{
 	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-	"glpat-", "xox", "AKIA", "AIza", "sk-", "rk_",
-	"whsec_", "npm_", "SG.",
+	"glpat-", "xox", "AKIA", "ASIA", "ABIA", "ACCA",
+	"AIza", "sk-", "rk_", "whsec_", "npm_", "SG.",
+	"hf_", "GOCSPX-", "ya29.", "xai-", "pypi-",
+	"dop_v1_", "shpat_", "sq0",
 }
 
 func containsAnySubstring(s string, subs []string) bool {
@@ -1116,9 +1359,15 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	}
 	if strings.ContainsAny(s, ":=%") {
-		s = assignRe.ReplaceAllString(s, "$1$2[redacted]")
+		s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := assignRe.FindStringSubmatch(m)
+			if parts[1] != "" {
+				return parts[1] + parts[2] + "[redacted]"
+			}
+			return parts[3] + parts[4] + "[redacted]"
+		})
 	}
-	if strings.ContainsAny(s, "-_") {
+	if strings.ContainsAny(s, "-_+.~") {
 		s = dashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
 			parts := dashSecretRe.FindStringSubmatch(m)
 			value := strings.ToLower(parts[3])
@@ -1151,6 +1400,10 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	// these literal prefixes.
 	if containsAnySubstring(s, knownTokenPrefixes) {
 		s = knownTokenRe.ReplaceAllString(s, "[redacted]")
+	}
+	if strings.Contains(s, "hooks.slack.com") ||
+		strings.Contains(s, "discord") {
+		s = webhookRe.ReplaceAllString(s, "[redacted]")
 	}
 	if strings.Contains(s, "-----BEGIN") {
 		s = pemRe.ReplaceAllString(s, "[redacted]")
@@ -1434,6 +1687,20 @@ func decodeBase64Token(token string) (string, bool) {
 	return string(raw), true
 }
 
+// validGeneratedAt mirrors proofcontract's stamp bar:
+// UTC RFC 3339, canonical spelling, non-zero.
+func validGeneratedAt(s string) bool {
+	if !strings.HasSuffix(s, "Z") {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil || t.IsZero() {
+		return false
+	}
+	return t.Format(time.RFC3339Nano) == s ||
+		t.Format(time.RFC3339) == s
+}
+
 // Markdown renders entries as a Markdown summary: total,
 // valid and invalid counts, then one table row per entry.
 // Rows are rendered in the canonical entry order (see
@@ -1489,6 +1756,47 @@ func Markdown(entries []Entry) string {
 		if rows[i].ReproductionRuns < 0 || rows[i].RunTimestamps < 0 {
 			rows[i].Problems = append(rows[i].Problems,
 				"reproduction counts must not be negative")
+		}
+		// Implausible manual fields fail closed too
+		// (review 2026-12-26): a hand-built entry with
+		// 100001 runs, timestamps that do not match the
+		// run count, a severity/verdict outside the
+		// contract enums, or a generated_at that is not
+		// a UTC RFC 3339 stamp rendered Valid=yes beside
+		// claims no real pack could carry. Empty fields
+		// stay allowed: a partial manual entry is not
+		// thereby a false one.
+		if rows[i].ReproductionRuns > 100000 {
+			rows[i].Problems = append(rows[i].Problems,
+				"reproduction runs implausible (max 100000)")
+		}
+		if rows[i].RunTimestamps > 0 &&
+			rows[i].RunTimestamps != rows[i].ReproductionRuns {
+			rows[i].Problems = append(rows[i].Problems,
+				"run timestamps do not match reproduction runs")
+		}
+		if sev := foldedLetters(rows[i].Severity); sev != "" {
+			switch sev {
+			case "critical", "high", "medium", "low", "info":
+			default:
+				rows[i].Problems = append(rows[i].Problems,
+					"severity is not critical|high|medium|low|info")
+			}
+		}
+		if verdict := foldedLetters(rows[i].Verdict); verdict != "" {
+			switch verdict {
+			case proofcontract.VerdictConfirmed,
+				proofcontract.VerdictRefused,
+				proofcontract.VerdictInconclusive:
+			default:
+				rows[i].Problems = append(rows[i].Problems,
+					"verdict is not confirmed|refused|inconclusive")
+			}
+		}
+		if gen := strings.TrimSpace(rows[i].GeneratedAt); gen != "" &&
+			!validGeneratedAt(gen) {
+			rows[i].Problems = append(rows[i].Problems,
+				"generated_at is not a UTC RFC 3339 timestamp")
 		}
 		// IntegrityVerified without a manifest is a
 		// claim with nothing behind it; never render

@@ -167,6 +167,8 @@ func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, 
 			r, end, ok = decodeEntityUnit(s, i)
 		case '\\':
 			r, end, ok = decodeEscapeUnit(s, i)
+		case '=':
+			r, end, ok = decodeQuotedPrintableUnit(s, i)
 		}
 		if ok {
 			// A decoded '%', '&' or '\\' can itself start
@@ -265,6 +267,16 @@ func foldMarkerRune(r rune) rune {
 		}
 	}
 	switch {
+	case 0x1f110 <= r && r <= 0x1f129: // parenthesised capitals
+		return 'A' + r - 0x1f110
+	case 0x1f130 <= r && r <= 0x1f149: // squared capitals
+		return 'A' + r - 0x1f130
+	case 0x1f150 <= r && r <= 0x1f169: // negative circled capitals
+		return 'A' + r - 0x1f150
+	case 0x1f170 <= r && r <= 0x1f189: // negative squared capitals
+		return 'A' + r - 0x1f170
+	case 0x1f1e6 <= r && r <= 0x1f1ff: // regional indicators
+		return 'A' + r - 0x1f1e6
 	case 0x24b6 <= r && r <= 0x24cf: // circled capitals
 		return 'A' + r - 0x24b6
 	case 0x24d0 <= r && r <= 0x24e9: // circled small
@@ -308,6 +320,7 @@ var confusableFold = map[rune]rune{
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
 	'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X',
 	'Ζ': 'Z',
+	'օ': 'o', 'ո': 'n', 'ս': 'u', // Armenian lookalikes
 }
 
 func hexDigit(c byte) (byte, bool) {
@@ -454,6 +467,44 @@ func decodeEntityBody(s string, i int) (rune, int, bool) {
 		j++
 	}
 	return rune(v), j, true
+}
+
+// decodeQuotedPrintableUnit decodes one quoted-printable
+// unit at s[i]=='=': =XX is the byte XX (mail/log pipelines
+// echo a marker as b0la=2Dcanary=2D... or fully =62=30...),
+// and a soft line break (=CRLF / =LF) is invisible
+// (review 2026-12-26).
+func decodeQuotedPrintableUnit(s string, i int) (rune, int, bool) {
+	if i+1 < len(s) && s[i+1] == '\n' {
+		return '\u200b', i + 2, true
+	}
+	if i+2 < len(s) && s[i+1] == '\r' && s[i+2] == '\n' {
+		return '\u200b', i + 3, true
+	}
+	if i+2 >= len(s) {
+		return 0, i, false
+	}
+	hi, ok1 := hexDigit(s[i+1])
+	lo, ok2 := hexDigit(s[i+2])
+	if !ok1 || !ok2 {
+		return 0, i, false
+	}
+	return rune(hi<<4 | lo), i + 3, true
+}
+
+// hasQuotedPrintableUnit reports whether s carries a
+// quoted-printable unit, so the MaskMarkers gate does not
+// skip a fully QP-encoded echo (which contains neither
+// "canary" nor a %, & or \\ introducer).
+func hasQuotedPrintableUnit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '=' {
+			if _, _, ok := decodeQuotedPrintableUnit(s, i); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // decodeEscapeUnit decodes one JSON/JS escape unit at
@@ -753,40 +804,75 @@ func maskExactMarkerSpellings(s string) string {
 func maskTransformedMarkers(s string) string {
 	const markerLen = len(MarkerPrefix) + MarkerEntropyBytes*2
 	if containsFoldASCII(s, "pnanel") {
-		rot := []byte(s)
-		for i, c := range rot {
-			switch {
-			case 'a' <= c && c <= 'z':
-				rot[i] = 'a' + (c-'a'+13)%26
-			case 'A' <= c && c <= 'Z':
-				rot[i] = 'A' + (c-'A'+13)%26
+		// Scan every occurrence (review 2026-12-26): a benign
+		// ROT13 prefix before the real marker used to end the
+		// scan with the marker still readable.
+		for {
+			rot := []byte(s)
+			for i, c := range rot {
+				switch {
+				case 'a' <= c && c <= 'z':
+					rot[i] = 'a' + (c-'a'+13)%26
+				case 'A' <= c && c <= 'Z':
+					rot[i] = 'A' + (c-'A'+13)%26
+				}
 			}
-		}
-		lower := strings.ToLower(string(rot))
-		if idx := strings.Index(lower, MarkerPrefix); idx >= 0 &&
-			idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
-			s = s[:idx] + "canary-sha256:" +
-				Hash(lower[idx:idx+markerLen]) + s[idx+markerLen:]
-			// Lengths changed; restart on the new string
-			// only if another ROT13 prefix remains.
-			if containsFoldASCII(s, "pnanel") {
-				return maskTransformedMarkers(s)
+			lower := strings.ToLower(string(rot))
+			masked := false
+			for at := 0; ; {
+				idx := strings.Index(lower[at:], MarkerPrefix)
+				if idx < 0 {
+					break
+				}
+				idx += at
+				if idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
+					s = s[:idx] + "canary-sha256:" +
+						Hash(lower[idx:idx+markerLen]) + s[idx+markerLen:]
+					masked = true
+					break
+				}
+				// Mixed spelling: ROT13 prefix with the hex
+				// body left plain still carries the body.
+				if idx+markerLen <= len(s) &&
+					isLowerHex(strings.ToLower(s[idx+len(MarkerPrefix):idx+markerLen])) {
+					body := strings.ToLower(s[idx+len(MarkerPrefix) : idx+markerLen])
+					s = s[:idx] + "canary-sha256:" +
+						Hash(MarkerPrefix+body) + s[idx+markerLen:]
+					masked = true
+					break
+				}
+				at = idx + 1
+			}
+			if !masked {
+				break
 			}
 		}
 	}
 	if containsFoldASCII(s, "yranac") {
-		rev := make([]byte, len(s))
-		for i := 0; i < len(s); i++ {
-			rev[len(s)-1-i] = s[i]
-		}
-		lower := strings.ToLower(string(rev))
-		if idx := strings.Index(lower, MarkerPrefix); idx >= 0 &&
-			idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
-			start := len(s) - idx - markerLen
-			s = s[:start] + "canary-sha256:" +
-				Hash(lower[idx:idx+markerLen]) + s[start+markerLen:]
-			if containsFoldASCII(s, "yranac") {
-				return maskTransformedMarkers(s)
+		for {
+			rev := make([]byte, len(s))
+			for i := 0; i < len(s); i++ {
+				rev[len(s)-1-i] = s[i]
+			}
+			lower := strings.ToLower(string(rev))
+			masked := false
+			for at := 0; ; {
+				idx := strings.Index(lower[at:], MarkerPrefix)
+				if idx < 0 {
+					break
+				}
+				idx += at
+				if idx+markerLen <= len(s) && Valid(lower[idx:idx+markerLen]) {
+					start := len(s) - idx - markerLen
+					s = s[:start] + "canary-sha256:" +
+						Hash(lower[idx:idx+markerLen]) + s[start+markerLen:]
+					masked = true
+					break
+				}
+				at = idx + 1
+			}
+			if !masked {
+				break
 			}
 		}
 	}
@@ -798,7 +884,7 @@ func maskTransformedMarkers(s string) string {
 // "0x62,0x30,..."). A run of at least 44 pairs is decoded
 // and replaced only when the decoding contains a marker.
 func maskSeparatedHexMarkers(s string) string {
-	if len(s) < 44*3-1 || !strings.ContainsAny(s, " :,-") {
+	if len(s) < 44*3-1 || !strings.ContainsAny(s, " :,-_.;|/\t\n\r") {
 		return s
 	}
 	isHex := func(c byte) bool {
@@ -835,8 +921,7 @@ func maskSeparatedHexMarkers(s string) string {
 			pairs++
 			j = k + 2
 			// One separator, then another pair must follow.
-			if j < len(s) && (s[j] == ' ' || s[j] == ':' ||
-				s[j] == ',' || s[j] == '-') {
+			if j < len(s) && strings.IndexByte(" :,-_.;|/\t\n\r", s[j]) >= 0 {
 				next := j + 1
 				if next < len(s) && s[next] == ' ' {
 					next++
@@ -917,7 +1002,8 @@ func MaskMarkers(s string) string {
 	// non-ASCII). Without one, no spelling can match. This
 	// runs per scrubbed string in report rendering, where
 	// markers are the rare case.
-	if !strings.ContainsAny(s, "%&\\") && !containsFoldASCII(s, "canary") {
+	if !strings.ContainsAny(s, "%&\\") && !containsFoldASCII(s, "canary") &&
+		!hasQuotedPrintableUnit(s) {
 		// A base64/hex echo of the marker contains
 		// neither "canary" nor an encoding introducer;
 		// it is still the raw marker to any reader who
@@ -1204,6 +1290,15 @@ func encodedSignatureHit(s string) bool {
 				if idx == -2 { // non-ASCII byte
 					goto unicodePath
 				}
+				// Chunk separators (review 2026-12-26):
+				// an echo wrapped as "YjBsYS1j.YW5hcnkt..."
+				// splits the signature itself, so separators
+				// do not reset the scan. This only loosens
+				// the gate; decoding still verifies exactly.
+				if isEncodedWhitespace(s[i]) || s[i] == '.' ||
+					s[i] == ':' || s[i] == ';' || s[i] == '|' {
+					continue
+				}
 				state = 0
 				continue
 			}
@@ -1223,7 +1318,13 @@ unicodePath:
 		}
 	}
 	if !ascii {
-		lower := strings.ToLower(s)
+		lower := strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+				r == '.' || r == ':' || r == ';' || r == '|' {
+				return -1
+			}
+			return r
+		}, strings.ToLower(s))
 		for _, sig := range encodedMarkerSignaturesLower {
 			if strings.Contains(lower, sig) {
 				return true
@@ -1340,7 +1441,13 @@ func maskEncodedSpan(s string, i, j int) (string, int, bool) {
 			return "", j, false
 		}
 		k := end
-		for k < len(s) && isEncodedWhitespace(s[k]) {
+		// Chunk separators beyond whitespace (review
+		// 2026-12-26): structured logs wrap an echo as
+		// "YjBsYS1j.YW5hcnkt...." or with ':'/';'/'|'.
+		// Joining only ever replaces when the joined
+		// decoding actually contains a marker.
+		for k < len(s) && (isEncodedWhitespace(s[k]) ||
+			s[k] == '.' || s[k] == ':' || s[k] == ';' || s[k] == '|') {
 			k++
 		}
 		if k == end || k >= len(s) || !isEncodedTokenByte(s[k]) {
@@ -1430,7 +1537,8 @@ func maskEncodedViewMarkersView(s string, view []byte, starts, ends []int) strin
 		masked, start, ok := maskEncodedTokenAt(joined)
 		for joins := 0; !ok && joins < 16; joins++ {
 			k := end
-			for k < len(view) && view[k] == ' ' {
+			for k < len(view) && (view[k] == ' ' || view[k] == '.' ||
+				view[k] == ':' || view[k] == ';' || view[k] == '|') {
 				k++
 			}
 			if k == end || k >= len(view) || !isEncodedTokenByte(view[k]) {
@@ -1784,6 +1892,19 @@ func (c Canary) markerHash() string {
 	return Hash(c.Marker)
 }
 
+// maskedBindingField renders a binding field for reports:
+// marker spellings masked, and a field carrying credential
+// material (a token parameter, userinfo, a provider secret)
+// redacted whole — a hand-built Canary bypasses Register's
+// refusal, so printing must not leak what Register would
+// have refused (review 2026-12-26).
+func maskedBindingField(v string) string {
+	if checkEndpointCredentials("", v) != nil {
+		return "{redacted}"
+	}
+	return MaskMarkers(v)
+}
+
 // String renders the canary hash-only, so logging or
 // formatting one (%v/%+v/%s/%q, slog) can never leak the
 // raw marker. Binding fields are masked too: a hand-built
@@ -1791,9 +1912,9 @@ func (c Canary) markerHash() string {
 // SourceEndpoint is still safe to print (wave 14B).
 func (c Canary) String() string {
 	return "Canary{MarkerHash:" + strconv.Quote(c.markerHash()) +
-		", OwnerLabel:" + strconv.Quote(MaskMarkers(c.OwnerLabel)) +
-		", ObjectID:" + strconv.Quote(MaskMarkers(c.ObjectID)) +
-		", SourceEndpoint:" + strconv.Quote(MaskMarkers(c.SourceEndpoint)) + "}"
+		", OwnerLabel:" + strconv.Quote(maskedBindingField(c.OwnerLabel)) +
+		", ObjectID:" + strconv.Quote(maskedBindingField(c.ObjectID)) +
+		", SourceEndpoint:" + strconv.Quote(maskedBindingField(c.SourceEndpoint)) + "}"
 }
 
 // GoString keeps %#v formatting hash-only too.
@@ -1812,9 +1933,9 @@ func (c Canary) MarshalJSON() ([]byte, error) {
 		SourceEndpoint string `json:"source_endpoint,omitempty"`
 	}{
 		MarkerSHA256:   c.markerHash(),
-		OwnerLabel:     MaskMarkers(c.OwnerLabel),
-		ObjectID:       MaskMarkers(c.ObjectID),
-		SourceEndpoint: MaskMarkers(c.SourceEndpoint),
+		OwnerLabel:     maskedBindingField(c.OwnerLabel),
+		ObjectID:       maskedBindingField(c.ObjectID),
+		SourceEndpoint: maskedBindingField(c.SourceEndpoint),
 	})
 }
 
@@ -1832,9 +1953,9 @@ func (c Canary) MarshalText() ([]byte, error) {
 func (c Canary) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("marker_sha256", c.markerHash()),
-		slog.String("owner_label", MaskMarkers(c.OwnerLabel)),
-		slog.String("object_id", MaskMarkers(c.ObjectID)),
-		slog.String("source_endpoint", MaskMarkers(c.SourceEndpoint)),
+		slog.String("owner_label", maskedBindingField(c.OwnerLabel)),
+		slog.String("object_id", maskedBindingField(c.ObjectID)),
+		slog.String("source_endpoint", maskedBindingField(c.SourceEndpoint)),
 	)
 }
 
@@ -1911,7 +2032,8 @@ func (r *Registry) register(c Canary) (existed bool, err error) {
 	if prev, ok := r.byMarker[c.Marker]; ok {
 		if foldOwnerKey(prev.OwnerLabel) != foldOwnerKey(c.OwnerLabel) {
 			return true, fmt.Errorf("canary %s already registered to %q, cannot reassign to %q",
-				Hash(c.Marker), prev.OwnerLabel, c.OwnerLabel)
+				Hash(c.Marker), maskedBindingField(prev.OwnerLabel),
+				maskedBindingField(c.OwnerLabel))
 		}
 		// Re-registering must not erase the planted object
 		// binding: the cleanup list is built from it, and
@@ -2091,6 +2213,22 @@ func checkLabel(what, value string, maxBytes int) error {
 	if !utf8.ValidString(value) {
 		return fmt.Errorf("%s is not valid UTF-8", what)
 	}
+	if MaskMarkers(value) != value {
+		// Encoded/transformed spellings (base64, hex, ROT13,
+		// quoted-printable) are the marker to any reader who
+		// decodes them; storing one in a label or binding
+		// leaks it into every cleanup list (review
+		// 2026-12-26).
+		return fmt.Errorf("%s must not contain a raw canary marker", what)
+	}
+	for _, seg := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == '/' || r == '?' || r == '#' || r == '&' ||
+			r == ';' || r == '=' || r == ' ' || r == '\t'
+	}) {
+		if jwtShapedSegment(seg) || secretPrefixedSegment(seg) {
+			return fmt.Errorf("%s must not carry credential material", what)
+		}
+	}
 	if containsRawMarker(value) {
 		// A label carrying the raw marker would leak it into
 		// every report, cleanup list and error that prints
@@ -2199,7 +2337,7 @@ var sensitiveEndpointParams = map[string]bool{
 // is refused; a host:port colon never has a credential
 // word before it.
 var (
-	endpointColonCredRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])["']?[a-z0-9_-]*?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|jwt|credential)[a-z0-9_-]*["']?\s*:\s*["']?[^\s"',;]+`)
+	endpointColonCredRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])["']?[a-z0-9_-]*?(?:password|passwd|passphrase|passcode|token|secret|api[_-]?key|authorization|auth|session|cookie|signature|hmac|oauth|jwt|credential|sid|refresh|pass|pin|cred|sso)[a-z0-9_-]*["']?\s*:\s*["']?[^\s"',;]+`)
 	endpointBearerRe    = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{8,}`)
 )
 
@@ -2436,8 +2574,20 @@ func sensitiveEndpointParam(key string) bool {
 		"signature", "sig", "credential", "credentials", "session",
 		"auth", "authorization", "authentication", "authorisation",
 		"jwt", "bearer", "otp", "csrf", "xsrf", "apikey", "passphrase",
-		"cookie", "hmac", "totp", "passcode", "authcode", "assertion":
+		"cookie", "hmac", "totp", "passcode", "authcode", "assertion",
+		"sid", "sess", "refresh", "pass", "pin", "cred",
+		"sso", "saml", "oidc":
 		return true
+	case "value", "val", "data", "content":
+		// token.value / session.data carry the credential
+		// itself, unlike token_count (review 2026-12-26).
+		if len(words) >= 2 {
+			switch words[len(words)-2] {
+			case "token", "secret", "session", "auth",
+				"credential", "password", "jwt", "cookie":
+				return true
+			}
+		}
 	case "code":
 		// Bare "code" is the OAuth authorisation code; a
 		// compound code is credential material only when
@@ -2486,5 +2636,24 @@ func normalizeOwner(label string) string {
 // significant, as pinned. The stored label is unchanged;
 // only comparison folds.
 func foldOwnerKey(label string) string {
-	return strings.Map(foldMarkerRune, label)
+	var b strings.Builder
+	for _, r := range label {
+		switch r {
+		case '\ufb00':
+			b.WriteString("ff")
+		case '\ufb01':
+			b.WriteString("fi")
+		case '\ufb02':
+			b.WriteString("fl")
+		case '\ufb03':
+			b.WriteString("ffi")
+		case '\ufb04':
+			b.WriteString("ffl")
+		case '\ufb05', '\ufb06':
+			b.WriteString("st")
+		default:
+			b.WriteRune(foldMarkerRune(r))
+		}
+	}
+	return b.String()
 }

@@ -12,6 +12,7 @@ package evidence
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
@@ -892,14 +894,25 @@ func redactValues(s string, values []string) string {
 		for _, form := range encodedForms(v) {
 			s = strings.ReplaceAll(s, form, replacement)
 		}
+		s = maskDisguisedValue(s, v, replacement)
 	}
 	return scrubCredentialText(s)
 }
 
 // encodedForms returns v plus the encodings it may carry
-// inside a URL or form body.
+// inside a URL or form body, and the whole-value echoes
+// a trace or reason may quote (review 2026-12-26:
+// base64 and hex spellings of the private proof value
+// leaked into every artefact).
 func encodedForms(v string) []string {
-	forms := []string{v, url.QueryEscape(v), url.PathEscape(v)}
+	forms := []string{v, url.QueryEscape(v), url.PathEscape(v),
+		base64.StdEncoding.EncodeToString([]byte(v)),
+		base64.RawStdEncoding.EncodeToString([]byte(v)),
+		base64.URLEncoding.EncodeToString([]byte(v)),
+		base64.RawURLEncoding.EncodeToString([]byte(v)),
+		hex.EncodeToString([]byte(v)),
+		strings.ToUpper(hex.EncodeToString([]byte(v))),
+	}
 	var upper, lower strings.Builder
 	for i := 0; i < len(v); i++ {
 		c := v[i]
@@ -923,6 +936,163 @@ func encodedForms(v string) []string {
 	return out
 }
 
+// maskDisguisedValue masks v in s under the spellings a
+// reader (or a renderer) folds back to v: case changes,
+// fullwidth/lookalike letters, invisible splits
+// (zero-width, variation selector, combining marks),
+// and character escapes (HTML entities, \uXXXX, \xXX,
+// percent-encoding). Review 2026-12-26: each of those
+// spellings of the private proof value leaked into the
+// artefacts, because encodedForms only knew whole-value
+// encodings. The scan builds a folded view of s with
+// byte spans, finds v in the view, and rewrites the
+// original span.
+func maskDisguisedValue(s, v, replacement string) string {
+	target := foldValueRunes(v)
+	if len(target) == 0 {
+		return s
+	}
+	for {
+		view, starts, ends := disguisedValueView(s)
+		at := -1
+		for i := 0; i+len(target) <= len(view); i++ {
+			match := true
+			for j, r := range target {
+				if view[i+j] != r {
+					match = false
+					break
+				}
+			}
+			if match {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			return s
+		}
+		s = s[:starts[at]] + replacement + s[ends[at+len(target)-1]:]
+	}
+}
+
+// foldValueRunes folds a proof value to the runes its
+// disguised spellings fold to.
+func foldValueRunes(v string) []rune {
+	var out []rune
+	for _, r := range v {
+		if folded, keep := foldValueRune(r); keep {
+			out = append(out, folded)
+		}
+	}
+	return out
+}
+
+func foldValueRune(r rune) (rune, bool) {
+	if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) ||
+		unicode.Is(unicode.Me, r) {
+		return 0, false
+	}
+	switch {
+	case r >= '！' && r <= '～': // fullwidth ASCII
+		r -= '！' - '!'
+	case r == '　':
+		r = ' '
+	}
+	if latin, ok := valueLookalikes[r]; ok {
+		r = latin
+	}
+	return unicode.ToLower(r), true
+}
+
+var valueLookalikes = map[rune]rune{
+	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+}
+
+// disguisedValueView decodes character escapes in s and
+// folds each resulting rune, returning the folded view
+// with the byte span each view rune came from.
+func disguisedValueView(s string) (view []rune, starts, ends []int) {
+	push := func(r rune, start, end int) {
+		if folded, keep := foldValueRune(r); keep {
+			view = append(view, folded)
+			starts = append(starts, start)
+			ends = append(ends, end)
+		}
+	}
+	for i := 0; i < len(s); {
+		if r, n, ok := decodeValueEscape(s[i:]); ok {
+			push(r, i, i+n)
+			i += n
+			continue
+		}
+		r, size := decodeRune(s[i:])
+		push(r, i, i+size)
+		i += size
+	}
+	return view, starts, ends
+}
+
+func decodeRune(s string) (rune, int) {
+	return utf8.DecodeRuneInString(s)
+}
+
+// decodeValueEscape decodes one character escape at the
+// start of s: HTML entity, \uXXXX, \xXX or %XX.
+func decodeValueEscape(s string) (rune, int, bool) {
+	switch {
+	case strings.HasPrefix(s, "&#"):
+		end := strings.IndexByte(s, ';')
+		if end < 0 || end > 10 {
+			return 0, 0, false
+		}
+		body := s[2:end]
+		var n int
+		var err error
+		if strings.HasPrefix(body, "x") || strings.HasPrefix(body, "X") {
+			_, err = fmt.Sscanf(body[1:], "%x", &n)
+		} else {
+			_, err = fmt.Sscanf(body, "%d", &n)
+		}
+		if err != nil || n < 0 || n > 0x10ffff {
+			return 0, 0, false
+		}
+		return rune(n), end + 1, true
+	case strings.HasPrefix(s, "&amp;"):
+		return '&', 5, true
+	case strings.HasPrefix(s, "&lt;"):
+		return '<', 4, true
+	case strings.HasPrefix(s, "&gt;"):
+		return '>', 4, true
+	case strings.HasPrefix(s, "&quot;"):
+		return '"', 6, true
+	case strings.HasPrefix(s, "&apos;"):
+		return '\'', 6, true
+	case strings.HasPrefix(s, `\u`) && len(s) >= 6:
+		var n int
+		if _, err := fmt.Sscanf(s[2:6], "%04x", &n); err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 6, true
+	case strings.HasPrefix(s, `\x`) && len(s) >= 4:
+		var n int
+		if _, err := fmt.Sscanf(s[2:4], "%02x", &n); err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 4, true
+	case strings.HasPrefix(s, "%") && len(s) >= 3:
+		var n int
+		if _, err := fmt.Sscanf(s[1:3], "%02x", &n); err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 3, true
+	}
+	return 0, 0, false
+}
+
 var (
 	credentialHeaderRe = regexp.MustCompile(
 		`(?im)^([ \t]*(?:authorization|cookie|set-cookie|x-api-key|api-key)[ \t]*:)[^\r\n]*`)
@@ -930,21 +1100,38 @@ var (
 		`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+`)
 	credentialJSONRe = regexp.MustCompile(
 		`(?i)("[^"]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[^"]*"[ \t]*:[ \t]*")[^"]*(")`)
+	// Review 2026-12-26: the shapes below rode verbatim
+	// into every artefact — single-quoted JSON-ish
+	// fields, XML element content, colon/YAML values
+	// ("password: ..."), quoted form values
+	// (token='...') and exact short credential names
+	// (pin/pass/jwt/sig/otp/authcode) the keyword list
+	// above does not carry.
+	credentialJSONSingleRe = regexp.MustCompile(
+		`(?i)('[^']*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[^']*'[ \t]*:[ \t]*')[^']*(')`)
+	credentialXMLRe = regexp.MustCompile(
+		`(?i)(<[A-Za-z0-9_.:-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.:-]*(?:\s[^>]*)?>)[^<]*(</[A-Za-z0-9_.:-]+>)`)
+	credentialXMLShortRe = regexp.MustCompile(
+		`(?i)(<(?:pin|pass|jwt|sig|otp)(?:\s[^>]*)?>)[^<]*(</(?:pin|pass|jwt|sig|otp)>)`)
+	credentialColonRe = regexp.MustCompile(
+		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*[ \t]*:[ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;}\]<]+)`)
 	credentialFormRe = regexp.MustCompile(
-		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=[^&\s"']+`)
+		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=(?:"[^"]*"|'[^']*'|[^&\s"']+)`)
+	credentialShortRe = regexp.MustCompile(
+		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode)[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
 )
 
 // scrubCredentialText redacts credential-shaped values in
 // free text (traces, request bodies, reasons): auth and
 // cookie headers, bearer/basic tokens, and sensitive
-// JSON or form fields such as a GraphQL accessToken
-// variable. Ordinary prose mentioning authorization is
-// untouched — a value shape is required.
+// JSON, form, colon/YAML or XML fields such as a GraphQL
+// accessToken variable. Ordinary prose mentioning
+// authorization is untouched — a value shape is required.
 //
 // Each regex runs only behind an exact necessary-condition
 // gate (credentialGates): this runs on every rendered
 // field, and most fields (severity, CWE, titles, URLs)
-// cannot match any of the four patterns. The gates never
+// cannot match any of the patterns. The gates never
 // skip a possible match — see credentialGates.
 func scrubCredentialText(s string) string {
 	gates := credentialGates(s)
@@ -956,22 +1143,37 @@ func scrubCredentialText(s string) string {
 	}
 	if gates&gateCredentialJSON != 0 {
 		s = credentialJSONRe.ReplaceAllString(s, "${1}REDACTED${2}")
+		s = credentialJSONSingleRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	}
+	if gates&gateCredentialXML != 0 {
+		s = credentialXMLRe.ReplaceAllString(s, "${1}REDACTED${2}")
+		s = credentialXMLShortRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	}
+	if gates&gateCredentialColon != 0 {
+		s = credentialColonRe.ReplaceAllString(s, "${1}REDACTED")
 	}
 	if gates&gateCredentialForm != 0 {
 		s = credentialFormRe.ReplaceAllString(s, "$1=REDACTED")
 	}
+	if gates&gateCredentialShort != 0 {
+		s = credentialShortRe.ReplaceAllString(s, "${1}${2}REDACTED")
+	}
 	return s
 }
 
-type credentialGate uint8
+type credentialGate uint16
 
 const (
 	gateCredentialHeader credentialGate = 1 << iota
 	gateCredentialBearer
 	gateCredentialJSON
 	gateCredentialForm
+	gateCredentialXML
+	gateCredentialColon
+	gateCredentialShort
 	gateCredentialAll = gateCredentialHeader | gateCredentialBearer |
-		gateCredentialJSON | gateCredentialForm
+		gateCredentialJSON | gateCredentialForm |
+		gateCredentialXML | gateCredentialColon | gateCredentialShort
 )
 
 // credentialGates reports which credential regexes could
@@ -980,15 +1182,20 @@ const (
 //   - Every pattern requires a literal keyword substring
 //     (header: authorization/cookie/api-key — set-cookie
 //     and x-api-key contain cookie/api-key; bearer:
-//     bearer/basic; JSON/form: token, secret, password,
-//     passwd, authorization, cookie, apikey, api-key,
-//     api_key, session, credential, privatekey,
+//     bearer/basic; JSON/form/XML/colon: token, secret,
+//     password, passwd, authorization, cookie, apikey,
+//     api-key, api_key, session, credential, privatekey,
 //     private-key or private_key — the api[-_]?key and
-//     private[-_]?key alternatives spelled out).
-//   - Header additionally requires ':', JSON '"' and ':',
-//     form '='. The earlier replacements in the chain add
+//     private[-_]?key alternatives spelled out; XML/short
+//     additionally pin, pass, jwt, sig, otp, authcode,
+//     passcode — passcode contains pass, so the short
+//     keyword set is spelled out below).
+//   - Header additionally requires ':', JSON a quote and
+//     ':', form '=', XML '<', colon ':', short ':' or
+//     '='. The earlier replacements in the chain add
 //     none of those bytes (they insert only " REDACTED" /
-//     "REDACTED" and delete matched values), and REDACTED
+//     "REDACTED" and delete matched values; kept
+//     punctuation was already in s), and REDACTED
 //     neither contains nor completes a keyword across
 //     either boundary, so a keyword/punctuation byte in a
 //     later stage's input was already in s. The bearer
@@ -1005,7 +1212,7 @@ const (
 // The scan is allocation-free and fails fast: keyword
 // checks dispatch on the folded first letter only.
 func credentialGates(s string) credentialGate {
-	var headerKw, bearerKw, sensitive, colon, equals, quote bool
+	var headerKw, bearerKw, sensitive, colon, equals, quote, angle bool
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
@@ -1018,8 +1225,11 @@ func credentialGates(s string) credentialGate {
 		case '=':
 			equals = true
 			continue
-		case '"':
+		case '"', '\'':
 			quote = true
+			continue
+		case '<':
+			angle = true
 			continue
 		}
 		rest := s[i:]
@@ -1027,7 +1237,8 @@ func credentialGates(s string) credentialGate {
 		case 'a':
 			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") {
 				headerKw, sensitive = true, true
-			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") {
+			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") ||
+				foldHasPrefix(rest, "authcode") {
 				sensitive = true
 			}
 		case 'b':
@@ -1040,14 +1251,24 @@ func credentialGates(s string) credentialGate {
 			} else if foldHasPrefix(rest, "credential") {
 				sensitive = true
 			}
+		case 'j':
+			if foldHasPrefix(rest, "jwt") {
+				sensitive = true
+			}
+		case 'o':
+			if foldHasPrefix(rest, "otp") {
+				sensitive = true
+			}
 		case 'p':
 			if foldHasPrefix(rest, "password") || foldHasPrefix(rest, "passwd") ||
 				foldHasPrefix(rest, "privatekey") || foldHasPrefix(rest, "private-key") ||
-				foldHasPrefix(rest, "private_key") {
+				foldHasPrefix(rest, "private_key") ||
+				foldHasPrefix(rest, "pass") || foldHasPrefix(rest, "pin") {
 				sensitive = true
 			}
 		case 's':
-			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") {
+			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") ||
+				foldHasPrefix(rest, "sig") {
 				sensitive = true
 			}
 		case 't':
@@ -1068,6 +1289,15 @@ func credentialGates(s string) credentialGate {
 	}
 	if sensitive && equals {
 		gates |= gateCredentialForm
+	}
+	if sensitive && angle {
+		gates |= gateCredentialXML
+	}
+	if sensitive && colon {
+		gates |= gateCredentialColon
+	}
+	if sensitive && (colon || equals) {
+		gates |= gateCredentialShort
 	}
 	return gates
 }
@@ -1214,11 +1444,44 @@ func mdRemediation(in Input, s string) string {
 		case strings.HasPrefix(trimmed, "#"),
 			strings.HasPrefix(trimmed, "```"),
 			strings.HasPrefix(trimmed, "~~~"),
-			strings.HasPrefix(trimmed, "|"):
+			strings.HasPrefix(trimmed, "|"),
+			// Setext heading underline / thematic
+			// break (review 2026-12-26): a line of
+			// only '=' or '-' turned the line above
+			// it into a forged report heading.
+			isSetextOrBreakLine(trimmed):
 			lines[i] = indent + `\` + trimmed
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// isSetextOrBreakLine reports whether a line is only
+// '=' or '-' characters (and spaces): a setext heading
+// underline or thematic break in Markdown.
+func isSetextOrBreakLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	for _, r := range trimmed {
+		if r != '=' && r != '-' && r != ' ' && r != '\t' {
+			return false
+		}
+	}
+	return strings.ContainsAny(trimmed, "=-")
+}
+
+// isReportInvisibleRune reports whether r is invisible
+// in a rendered report: format characters, variation
+// selectors and the combining grapheme joiner (review
+// 2026-12-26: the variation-selector spellings survived
+// the Cf-only fold in every report surface).
+func isReportInvisibleRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		r >= '\ufe00' && r <= '\ufe0f' ||
+		r >= '\U000e0100' && r <= '\U000e01ef' ||
+		r == '\u034f'
 }
 
 // mdText makes a dynamic value safe for Markdown: line
@@ -1232,7 +1495,7 @@ func mdText(s string) string {
 	s = scrubCredentialText(replay.MaskCanaries(s))
 	s = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 ||
-			r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Cf, r) {
+			r == '\u2028' || r == '\u2029' || isReportInvisibleRune(r) {
 			return ' '
 		}
 		return r
@@ -1250,6 +1513,7 @@ func sensitiveParam(name string) bool {
 	for _, w := range paramWords(name) {
 		switch w {
 		case "token", "auth", "authorization", "password", "passwd", "pwd",
+			"pass", "pin", "authcode", "passcode",
 			"secret", "session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp", "csrf", "xsrf",
 			"apikey", "key", "private", "canary", "marker",

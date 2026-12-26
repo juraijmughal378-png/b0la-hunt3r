@@ -611,7 +611,7 @@ var (
 	stringLitRe = regexp.MustCompile(`"((?:\\.|[^"\\])*)"`)
 	varRefRe    = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)$`)
 	// $name: Type = "value" / = ["a", "b"] variable defaults.
-	varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[A-Za-z_][A-Za-z0-9_\[\]!]*\s*=\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*")`)
+	varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[\[\]A-Za-z_][A-Za-z0-9_\[\]!]*\s*=\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*"|-?[0-9]+)`)
 )
 
 // ScanQuery extracts ID references from GraphQL query
@@ -661,8 +661,7 @@ func ScanQuery(query string) []Reference {
 			nodeArg := isNode && (name == "id" || name == "ids")
 			switch {
 			case strings.HasPrefix(raw, "["):
-				for _, lit := range stringLitRe.FindAllStringSubmatch(raw, -1) {
-					value := unquote(lit[1])
+				for _, value := range listLiterals(raw) {
 					if nodeArg || idNameRe.MatchString(name) {
 						add(Reference{Field: field, Argument: name, Value: value, IsNodeField: isNode})
 					} else if _, ok := Decode(value); ok {
@@ -698,8 +697,7 @@ func ScanQuery(query string) []Reference {
 		}
 		name, raw := clean[loc[2]:loc[3]], clean[loc[4]:loc[5]]
 		if strings.HasPrefix(raw, "[") {
-			for _, lit := range stringLitRe.FindAllStringSubmatch(raw, -1) {
-				value := unquote(lit[1])
+			for _, value := range listLiterals(raw) {
 				if idNameRe.MatchString(name) {
 					add(Reference{Variable: name, Value: value})
 				} else if _, ok := Decode(value); ok {
@@ -708,11 +706,62 @@ func ScanQuery(query string) []Reference {
 			}
 			continue
 		}
-		value := unquote(raw[1 : len(raw)-1])
+		value := raw
+		if strings.HasPrefix(raw, `"`) {
+			value = unquote(raw[1 : len(raw)-1])
+		}
 		if idNameRe.MatchString(name) {
 			add(Reference{Variable: name, Value: value})
 		} else if _, ok := Decode(value); ok {
 			add(Reference{Variable: name, Value: value})
+		}
+	}
+	return out
+}
+
+// listLiterals returns a GraphQL list literal's string and
+// numeric values in document order. Numeric IDs in a list
+// (nodes(ids: [1, 2])) are references exactly like string
+// ones; numbers inside string literals are string content,
+// never separate values (review 2026-12-26).
+func listLiterals(raw string) []string {
+	var out []string
+	for i := 0; i < len(raw); i++ {
+		switch {
+		case raw[i] == '"':
+			j := i + 1
+			for j < len(raw) {
+				if raw[j] == '\\' {
+					j += 2
+					continue
+				}
+				if raw[j] == '"' {
+					break
+				}
+				j++
+			}
+			if j < len(raw) {
+				out = append(out, unquote(raw[i+1:j]))
+				i = j
+			}
+		case raw[i] >= '0' && raw[i] <= '9' ||
+			raw[i] == '-' && i+1 < len(raw) &&
+				raw[i+1] >= '0' && raw[i+1] <= '9':
+			j := i
+			if raw[j] == '-' {
+				j++
+			}
+			for j < len(raw) && raw[j] >= '0' && raw[j] <= '9' {
+				j++
+			}
+			// A float/exponent tail means this is not an
+			// integer ID literal.
+			if j < len(raw) && (raw[j] == '.' || raw[j] == 'e' || raw[j] == 'E') {
+				i = j
+				continue
+			}
+			out = append(out, raw[i:j])
+			i = j - 1
 		}
 	}
 	return out
@@ -1067,6 +1116,7 @@ func ScanBody(body string) []Reference {
 				byVariable[r.Variable] = append(byVariable[r.Variable], r)
 			}
 		}
+		consumed := map[string]bool{}
 		for _, r := range ScanQuery(effectiveQuery(env.Query, env.OperationName)) {
 			if r.Variable != "" && r.Value == "" {
 				resolved := byVariable[r.Variable]
@@ -1076,6 +1126,7 @@ func ScanBody(body string) []Reference {
 					continue
 				}
 				for _, v := range resolved {
+					consumed[v.Path+"\x00"+v.Value] = true
 					merged := r
 					merged.Value = v.Value
 					merged.Global, merged.IsGlobal = v.Global, v.IsGlobal
@@ -1087,6 +1138,12 @@ func ScanBody(body string) []Reference {
 			add(r)
 		}
 		for _, r := range varRefs {
+			// A variable already counted through its resolved
+			// query reference is one reference, not two
+			// (review 2026-12-26).
+			if consumed[r.Path+"\x00"+r.Value] {
+				continue
+			}
 			r.Path = prefix + r.Path
 			add(r)
 		}

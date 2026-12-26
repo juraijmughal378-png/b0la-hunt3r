@@ -519,6 +519,17 @@ func Lint(plan Plan) []Problem {
 				check.SecondObjectToken == check.ObjectToken {
 				add(label, SeverityError, "second_object_token equals object_token: the second run needs a fresh object")
 			}
+			// Review 2026-12-26: object == control (or
+			// second == control) makes the surviving-
+			// control proof meaningless.
+			if check.ObjectToken != "" &&
+				check.ObjectToken == check.ControlToken {
+				add(label, SeverityError, "object_token equals control_token: the control must be a different surviving object")
+			}
+			if check.SecondObjectToken != "" &&
+				check.SecondObjectToken == check.ControlToken {
+				add(label, SeverityError, "second_object_token equals control_token: the second run needs a fresh object distinct from the control")
+			}
 		}
 		// The read_url leg is a snapshot read for write
 		// and markerless-delete kinds too, not only for
@@ -598,6 +609,7 @@ func Lint(plan Plan) []Problem {
 			if strings.TrimSpace(check.WriteURL) == "" {
 				add(label, SeverityError, "markerless-delete check is missing write_url")
 			}
+			lintMarkerlessBinding(add, label, check)
 			lintIgnoredFunctionFields(add, label, check)
 		default:
 			lintWrite(add, label, check)
@@ -788,6 +800,13 @@ var destructiveWords = map[string]bool{
 	"erase": true, "deactivate": true, "disable": true,
 	"cancel": true, "refund": true, "void": true,
 	"suspend": true,
+	// Review 2026-12-26: privilege/state actions a read
+	// leg must never perform either.
+	"promote": true, "demote": true, "impersonate": true,
+	"elevate": true, "ban": true, "block": true,
+	"lock": true, "unlock": true, "kill": true,
+	"terminate": true, "truncate": true,
+	"unpublish": true, "deprovision": true, "expire": true,
 }
 
 // actionWords splits s into lower-cased words on every
@@ -847,6 +866,10 @@ func carrierAction(name, value string) string {
 	// same destructive action and were accepted clean.
 	normalised := strings.TrimSuffix(strings.TrimSpace(name), "[]")
 	normalised = strings.TrimLeft(strings.ToLower(normalised), "_-")
+	// Review 2026-12-26: underscore spellings of the
+	// override carriers (x_http_method_override,
+	// http_method_override) tunnel the same verb.
+	normalised = strings.ReplaceAll(normalised, "_", "-")
 	switch normalised {
 	case "action", "operation", "op", "cmd", "command",
 		"verb", "intent", "do", "task":
@@ -855,7 +878,9 @@ func carrierAction(name, value string) string {
 				return w
 			}
 		}
-	case "_method", "method":
+	case "method", "method-override", "http-method-override",
+		"x-http-method-override", "x-method-override",
+		"x-http-method", "x-original-http-method":
 		switch strings.ToUpper(strings.TrimSpace(value)) {
 		case "PUT", "PATCH", "DELETE", "POST":
 			return strings.ToLower(strings.TrimSpace(value))
@@ -1338,6 +1363,31 @@ func lintFunction(add addFunc, label string, check Check) {
 		add(label, SeverityWarning,
 			"templated function state check has no restore_url: a confirmed effect is left in place and cleanup is unverified")
 	}
+	// Review 2026-12-26: verify/restore legs on a
+	// different origin than the recorded request send
+	// identity credentials to a host the plan never
+	// proved in scope for this check.
+	originOf := func(raw string) string {
+		return strings.ReplaceAll(raw, markerPlaceholder, "b0la-marker")
+	}
+	if bindableURL(originOf(check.URL)) {
+		for _, leg := range []struct{ name, raw string }{
+			{"verify_url", check.VerifyURL},
+			{"restore_url", check.RestoreURL},
+		} {
+			if strings.TrimSpace(leg.raw) == "" || !bindableURL(originOf(leg.raw)) {
+				continue
+			}
+			if !sameOrigin(originOf(check.URL), originOf(leg.raw)) {
+				add(label, SeverityWarning,
+					"%s is on a different origin than url: the leg would send identity credentials to a different host than the recorded request", leg.name)
+			}
+		}
+	}
+	if hasVerify && expect != "" && expectInRequest(check.VerifyURL, "", expect) {
+		add(label, SeverityError,
+			"expect value appears in verify_url; a verify response match would be reflection, not proof")
+	}
 	if !hasVerify && expect != "" && expectInRequest(check.URL, check.Body, expect) {
 		add(label, SeverityError,
 			"expect value appears in the recorded request (url/body); a response match would be reflection, not proof")
@@ -1478,9 +1528,175 @@ func lintURL(add addFunc, label, field, raw string) {
 			return
 		}
 	}
+	// Review 2026-12-26: credential material in a query
+	// or matrix parameter rides every leg verbatim
+	// (userinfo was already refused); identities supply
+	// auth. A {{marker}} value is the canary plant, not
+	// a credential. The value is never echoed.
+	if credentialURLParam(u) {
+		add(label, SeverityError,
+			"%s carries a credential parameter (token/password/api-key shaped); identities supply auth, remove it from the URL", field)
+		return
+	}
 	if strings.Contains(raw, "#") {
 		add(label, SeverityWarning,
 			"%s has a fragment; fragments are never sent, so anything after # is ignored", field)
+	}
+}
+
+// credentialURLParam reports whether any query or matrix
+// parameter name is credential-shaped with a non-empty,
+// non-marker value.
+func credentialURLParam(u *url.URL) bool {
+	judge := func(params string) bool {
+		for _, pair := range strings.FieldsFunc(params,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, value, found := strings.Cut(pair, "=")
+			if !found || value == "" {
+				continue
+			}
+			if decoded, err := url.QueryUnescape(value); err == nil {
+				value = decoded
+			}
+			if value == markerPlaceholder {
+				continue
+			}
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(name)
+				if err != nil || decoded == name {
+					break
+				}
+				name = decoded
+			}
+			if credentialParamName(name) {
+				return true
+			}
+		}
+		return false
+	}
+	if judge(u.RawQuery) {
+		return true
+	}
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if _, matrix, ok := strings.Cut(seg, ";"); ok && judge(matrix) {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialParamName judges a parameter name by whole
+// words (access_token, apiKey, csrf-token count;
+// author_id, monkey and token_type do not).
+func credentialParamName(name string) bool {
+	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
+	words := actionWords(name)
+	joined := strings.Join(words, "")
+	switch joined {
+	case "apikey", "accesskey", "privatekey", "secretkey",
+		"clientsecret", "authcode", "verificationcode",
+		"securitycode", "recoverycode", "passcode",
+		"cardnumber", "iban":
+		return true
+	}
+	for i, w := range words {
+		switch w {
+		case "password", "passwd", "pwd", "passcode",
+			"secret", "secrets", "credential", "credentials",
+			"auth", "authorization", "cookie", "cookies",
+			"session", "sessions", "otp", "totp", "csrf",
+			"xsrf", "jwt", "bearer", "hmac", "signature",
+			"iban", "passport":
+			return true
+		case "token", "tokens":
+			// token_type names a scheme, not a secret.
+			if i+1 < len(words) && words[i+1] == "type" {
+				continue
+			}
+			return true
+		case "key", "keys":
+			if i > 0 {
+				switch words[i-1] {
+				case "api", "access", "private", "secret",
+					"encryption", "master", "signing":
+					return true
+				}
+			}
+		case "code":
+			if i > 0 {
+				switch words[i-1] {
+				case "verification", "auth", "security",
+					"recovery", "mfa", "invite":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sameOrigin(a, b string) bool {
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host)
+}
+
+// markerlessTokenID extracts the single "id" value a
+// composite token names, mirroring stateverify: every
+// id field in the token must agree.
+var markerlessTokenID = regexp.MustCompile(`(?i)"id"\s*:\s*"?([A-Za-z0-9_-]+)`)
+
+func tokenObjectID(token string) (string, bool) {
+	matches := markerlessTokenID.FindAllStringSubmatch(token, -1)
+	if len(matches) == 0 {
+		return "", false
+	}
+	for _, m := range matches[1:] {
+		if m[1] != matches[0][1] {
+			return "", false
+		}
+	}
+	return matches[0][1], true
+}
+
+// lintMarkerlessBinding mirrors the runner's pre-traffic
+// refusal offline (review 2026-12-26): the DELETE legs
+// must sit on the read leg's scheme+host, carry no
+// query/fragment carrier naming a different object, and
+// end in the object id their token names. Before this a
+// cross-host or wrong-id DELETE linted clean.
+func lintMarkerlessBinding(add addFunc, label string, check Check) {
+	legs := []struct{ name, raw, token string }{
+		{"write_url", check.WriteURL, check.ObjectToken},
+		{"second_write_url", check.SecondWriteURL, check.SecondObjectToken},
+	}
+	for _, leg := range legs {
+		if strings.TrimSpace(leg.raw) == "" || !bindableURL(leg.raw) {
+			continue
+		}
+		u, err := url.Parse(leg.raw)
+		if err != nil {
+			continue
+		}
+		if bindableURL(check.ReadURL) && !sameOrigin(check.ReadURL, leg.raw) {
+			add(label, SeverityError,
+				"%s is not on the read_url scheme+host; the owner view never proved this object on that host", leg.name)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			add(label, SeverityError,
+				"%s carries a query/fragment carrier; a carrier can name a different object than the path segment binding the token", leg.name)
+		}
+		if id, ok := tokenObjectID(leg.token); ok {
+			parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+			if len(parts) == 0 || parts[len(parts)-1] != id {
+				add(label, SeverityError,
+					"%s does not end in the object id its token names; the runner refuses an unbound DELETE target", leg.name)
+			}
+		}
 	}
 }
 

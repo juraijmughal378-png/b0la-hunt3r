@@ -26,7 +26,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -54,10 +53,20 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewShapes(e.Shapes, "new BroadcastChannel"), ", ")
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses BroadcastChannel (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
+	switch e.Verdict {
+	case VerdictChannel:
+	default:
+		return fmt.Sprintf("%s %s shape (%s) — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s uses BroadcastChannel (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
@@ -89,7 +98,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -101,7 +110,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if identity := normalizeLabel(ex.IdentityLabel); identity != "" {
+				g.identities[identity] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -269,18 +280,7 @@ func parsePage(raw string) (*url.URL, error) {
 // control characters, so padded spellings of one
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return ' '
-		}
-		if r < 0x20 || r == 0x7f || isFormatRune(r) {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(label), " ")
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // isFormatRune reports zero-width / bidi format
 // characters that pad a label or method invisibly.
@@ -293,16 +293,7 @@ func isFormatRune(r rune) bool {
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
-			isFormatRune(r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // isLoopbackHost reports whether the host is one
 // browsers treat as a secure context even over http:
@@ -401,7 +392,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

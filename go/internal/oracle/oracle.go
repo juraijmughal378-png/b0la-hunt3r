@@ -237,6 +237,19 @@ func Judge(in Input) Decision {
 		return d
 	}
 
+	// A body recorded beside a status that carries no
+	// body (1xx interim, 204/205, 304) is an inconsistent
+	// record — merged or fabricated evidence — however
+	// strong the marker inside it looks (review
+	// 2026-12-26). A 403 error body still leaks and
+	// still confirms below.
+	if strings.TrimSpace(body) != "" &&
+		(status < 200 || status == 204 || status == 205 || status == 304) {
+		d.Verdict, d.Rule = Inconclusive, RuleTransportError
+		d.Reason = fmt.Sprintf("status %d carries no response body, but a body was recorded; inconsistent evidence record, cannot judge", status)
+		return d
+	}
+
 	// A downgraded proof (shared/reflected/public) does not
 	// mask a second, clean proof in the same body: record
 	// the first downgrade and keep scanning; it decides
@@ -400,6 +413,17 @@ func Judge(in Input) Decision {
 	}
 
 	switch {
+	case status >= 400 && status < 500 &&
+		(systematicWriteRefusalBody(body) ||
+			writeAuthChallenge(res.Exchange.ResponseHeaders)):
+		// A refusal status wearing a systematic body is
+		// still systematic: 403 "session has ended" is an
+		// expired B session, not an authorization
+		// decision, and repeats on the second run
+		// (review 2026-12-26). Any canary/private leak
+		// in such a body already confirmed above.
+		d.Verdict, d.Rule = Inconclusive, RuleSystematicRefusal
+		d.Reason = fmt.Sprintf("status %d response is a systematic refusal shape (session/token expiry, throttling, login bounce or auth challenge); authorization was never judged — re-authenticate/retry and re-run", status)
 	case status == 403 || status == 404:
 		d.Verdict, d.Rule = NotConfirmed, RuleRefused
 		d.Reason = fmt.Sprintf("access refused with status %d and no private data in body", status)
@@ -796,6 +820,9 @@ func (m valueMatcher) controlContains(haystack string) bool {
 	if m.contains(haystack) {
 		return true
 	}
+	if len(haystack) <= maxDecodeBytes && m.controlSpellingContains(haystack) {
+		return true
+	}
 	if m.lower == m.needle && m.upper == m.needle {
 		return false // no case to fold (digits/punctuation)
 	}
@@ -807,6 +834,86 @@ func (m valueMatcher) controlContains(haystack string) bool {
 		if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail) {
 			return true
 		}
+	}
+	return false
+}
+
+// controlSpellingContains is the downgrade-only
+// spelling scan a reflecting endpoint plausibly echoes
+// (review 2026-12-26): base64/hex wrapped or separated
+// (newlines, spaces, colons), the value with whitespace
+// runs collapsed, and a digit-heavy value (phone) with
+// its separators re-spelled. Each was missed by the
+// control matcher, so a reflected raw match confirmed.
+// Downgrade-only: proof matching is unchanged, so the
+// broader net can only cost a finding, never create one.
+func (m valueMatcher) controlSpellingContains(haystack string) bool {
+	// Wrapped/separated encodings: strip the separators
+	// a wrapper inserts and search the encoded spellings
+	// (and case variants) in the joined text.
+	joined := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n', ':':
+			return -1
+		}
+		return r
+	}, haystack)
+	if joined != haystack {
+		for _, spellings := range [][]string{m.spellings, m.lowerSpellings, m.upperSpellings} {
+			for _, spelling := range spellings {
+				if spelling != "" && strings.Contains(joined, spelling) {
+					return true
+				}
+			}
+		}
+	}
+	// Whitespace-collapsed value: "12  Rose\nStreet"
+	// echoes "12 Rose Street".
+	collapse := func(s string) string {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	if needle := collapse(m.needle); needle != "" &&
+		strings.Contains(collapse(haystack), needle) {
+		return true
+	}
+	// Re-separated digit-heavy value: a contiguous
+	// digit/separator run whose digits equal the
+	// needle's digits ("+92 300 123 4567" echoes
+	// "+92-300-1234567"). Scattered digits elsewhere in
+	// the body do not count.
+	digits := func(s string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			if '0' <= s[i] && s[i] <= '9' {
+				b.WriteByte(s[i])
+			}
+		}
+		return b.String()
+	}
+	want := digits(m.needle)
+	if len(want) < 7 || len(want)*2 < len(m.needle) {
+		return false
+	}
+	for i := 0; i < len(haystack); {
+		c := haystack[i]
+		if !('0' <= c && c <= '9' || c == '+' || c == '(') {
+			i++
+			continue
+		}
+		j := i
+		for j < len(haystack) {
+			c = haystack[j]
+			if '0' <= c && c <= '9' || c == '+' || c == '(' || c == ')' ||
+				c == '-' || c == '.' || c == ' ' {
+				j++
+				continue
+			}
+			break
+		}
+		if digits(haystack[i:j]) == want {
+			return true
+		}
+		i = j
 	}
 	return false
 }
@@ -947,7 +1054,15 @@ func foldSpellingVariant(s string) string {
 
 func isZeroWidthRune(r rune) bool {
 	switch r {
-	case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad':
+	case '\u200b', '\u200c', '\u200d', '\u2060', '\ufeff', '\u00ad',
+		// Bidi/format controls split a marker or value
+		// the same way zero-width chars do; a control
+		// echo split by them was missed (review
+		// 2026-12-26).
+		'\u061c', '\u180e',
+		'\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+		'\u2066', '\u2067', '\u2068', '\u2069',
+		'\u206a', '\u206b', '\u206c', '\u206d', '\u206e', '\u206f':
 		return true
 	}
 	return false

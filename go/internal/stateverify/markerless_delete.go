@@ -177,6 +177,16 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 		WriteStatus: wres.Exchange.Status, WriteBody: wres.Exchange.ResponseBody,
 		PostStatus: post.Exchange.Status, PostBody: post.Exchange.ResponseBody,
 	})
+	if decision.Verdict == oracle.NotConfirmed && wres.Exchange.Status == 202 {
+		// Async acceptance with the object intact is not
+		// enforcement: the delete may land after the
+		// post-state read (2026-12-26; mirrors JudgeWrite).
+		decision = oracle.Decision{
+			Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
+			OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+			Reason: "delete was accepted asynchronously (202) and the object is intact so far; settle/poll before judging enforcement",
+		}
+	}
 	// Post-state stability: an immediate owner re-read
 	// must show the identical state. A list view that
 	// flaps (resurrection, replica lag, pagination shift)
@@ -228,10 +238,14 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 var tokenIDField = regexp.MustCompile(`(?i)"id"\s*:\s*"?([A-Za-z0-9_-]+)`)
 
 // writeURLBindsToken requires the token's object id as
-// a full path segment of the DELETE URL. A token
-// naming two different id values (a nested product id
-// beside the basket-item id) binds neither: taking the
-// first id would aim the DELETE at the nested object.
+// the LAST full path segment of the DELETE URL: an id
+// appearing as a parent segment (/items/12/comments/34)
+// binds a child delete, not the object itself, and a
+// matrix tunnel after the id changes the invoked verb
+// (2026-12-26). A token naming two different id values
+// (a nested product id beside the basket-item id) binds
+// neither: taking the first id would aim the DELETE at
+// the nested object.
 func writeURLBindsToken(writeURL, token string) bool {
 	matches := tokenIDField.FindAllStringSubmatch(token, -1)
 	if len(matches) == 0 {
@@ -244,13 +258,9 @@ func writeURLBindsToken(writeURL, token string) bool {
 		}
 	}
 	u, err := url.Parse(writeURL)
-	if err != nil {
+	if err != nil || unsafePathSegments(u.Path) || encodedSeparator(u) {
 		return false
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == id {
-			return true
-		}
-	}
-	return false
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	return len(parts) > 0 && parts[len(parts)-1] == id
 }

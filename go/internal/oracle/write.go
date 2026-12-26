@@ -177,6 +177,15 @@ type Snapshot struct {
 	// claimed — a systematic session refusal, not
 	// state proof in either direction.
 	AuthChallenge bool
+	// SystematicRefusal: the body is a systematic
+	// refusal shape (session/token expiry, throttling,
+	// login bounce) whatever its status claimed. A
+	// non-2xx owner post-state wearing one (403
+	// "session expired", 404 "token has expired") is
+	// the owner's session failing, not B deleting or
+	// transferring the object (review 2026-12-26; the
+	// SoftError guard only covered existing post-states).
+	SystematicRefusal bool
 }
 
 // SharedWith reports whether the snapshot's object
@@ -269,6 +278,8 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 		!(s.ObjectNull && graphqlNotFoundOnly(body))
 	s.GraphQLError = graphqlError(body) && !(s.ObjectNull && graphqlNotFoundOnly(body))
 	s.AuthChallenge = writeAuthChallenge(res.Exchange.ResponseHeaders)
+	s.SystematicRefusal = systematicWriteRefusalBody(body) &&
+		!(s.ObjectNull && graphqlNotFoundOnly(body))
 	if s.MarkerPresent {
 		decl := sharingForNeedle(body, marker)
 		s.SharingKnown = true
@@ -552,9 +563,9 @@ func JudgeWrite(in WriteInput) Decision {
 		return d
 	}
 	d.MarkerHash = in.Pre.MarkerHash
-	if in.Pre.AuthChallenge {
+	if in.Pre.AuthChallenge || in.Pre.SystematicRefusal {
 		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
-		d.Reason = "owner pre-state carried an authentication challenge; a challenged read is not a canary baseline"
+		d.Reason = "owner pre-state carried an authentication challenge or systematic refusal shape; a challenged read is not a canary baseline"
 		return d
 	}
 	// Shared-by-design: the canary object declares
@@ -589,7 +600,8 @@ func JudgeWrite(in WriteInput) Decision {
 	// the login page (3xx) repeats identically on the
 	// second clean run, so ConfirmTwice cannot rescue
 	// it. Never confirm on these.
-	if in.Post.AuthChallenge || in.Post.Status == 401 || in.Post.Status == 407 || in.Post.Status == 408 ||
+	if in.Post.AuthChallenge || in.Post.SystematicRefusal ||
+		in.Post.Status == 401 || in.Post.Status == 407 || in.Post.Status == 408 ||
 		in.Post.Status == 421 || in.Post.Status == 425 || in.Post.Status == 429 ||
 		(in.Post.Status >= 300 && in.Post.Status < 400) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
@@ -1283,13 +1295,35 @@ var refusalPhrases = []string{
 	"bot detected", "verify you are human",
 	"request blocked", "temporarily unavailable",
 	"slow down",
+	// Review 2026-12-26: spellings real APIs emit that
+	// matched nothing — DRF credentials-not-provided,
+	// "token has/is expired", session-ended/signed-out,
+	// too-many-attempts throttling, re-authenticate,
+	// OAuth invalid_grant, JWT signature failures.
+	// Beside no private data each judged enforcement
+	// proven although authorization was never judged.
+	"credentials were not provided",
+	"credentials not provided", "token has expired",
+	"token is expired", "session has ended",
+	"session ended", "signed out", "logged out",
+	"too many attempts", "re authenticate",
+	"reauthenticate", "invalid grant",
+	"invalid signature", "signature has expired",
+	"signature expired", "jwt malformed",
+	"malformed token", "invalid authentication",
+	"has expired", "is expired",
 }
 
 func refusalPhrase(s string) bool {
 	norm := strings.NewReplacer("_", " ", "-", " ").
 		Replace(strings.ToLower(s))
+	// Compact form catches camelCase/joined spellings
+	// ("ExpiredTokenException", "SessionExpired") that
+	// the spaced phrases cannot (review 2026-12-26).
+	compact := strings.ReplaceAll(norm, " ", "")
 	for _, p := range refusalPhrases {
-		if strings.Contains(norm, p) {
+		if strings.Contains(norm, p) ||
+			strings.Contains(compact, strings.ReplaceAll(p, " ", "")) {
 			return true
 		}
 	}
@@ -1379,7 +1413,12 @@ func writeRefusedMap(v map[string]any, depth int) bool {
 		case "FORBIDDEN", "UNAUTHORIZED", "UNAUTHENTICATED",
 			"PERMISSION_DENIED", "ACCESS_DENIED", "NOT_FOUND",
 			"VALIDATION_ERROR", "RATE_LIMITED",
-			"TOO_MANY_REQUESTS", "SESSION_EXPIRED", "TOKEN_EXPIRED":
+			"TOO_MANY_REQUESTS", "SESSION_EXPIRED", "TOKEN_EXPIRED",
+			"TOO_MANY_ATTEMPTS", "SESSION_ENDED",
+			"AUTHENTICATION_REQUIRED", "NOT_AUTHENTICATED",
+			"TOKEN_MISSING", "MISSING_TOKEN", "INVALID_GRANT",
+			"INVALID_AUTHENTICATION_TOKEN", "EXPIRED_TOKEN",
+			"SIGNATURE_EXPIRED", "INVALID_SIGNATURE":
 			return true
 		}
 	}
@@ -1622,6 +1661,7 @@ func systematicWriteRefusalBody(body string) bool {
 	}
 	norm := strings.NewReplacer("_", " ", "-", " ").
 		Replace(strings.ToLower(body))
+	compact := strings.ReplaceAll(norm, " ", "")
 	for _, phrase := range []string{
 		"unauthenticated", "unauthorized",
 		"authentication required", "auth required",
@@ -1649,8 +1689,20 @@ func systematicWriteRefusalBody(body string) bool {
 		"verify you are human", "request blocked",
 		"ip not allowed", "not in allowlist",
 		"challenge required",
+		// Review 2026-12-26 spellings (see refusalPhrases).
+		"credentials were not provided",
+		"credentials not provided", "token has expired",
+		"token is expired", "session has ended",
+		"session ended", "signed out", "logged out",
+		"too many attempts", "re authenticate",
+		"reauthenticate", "invalid grant",
+		"invalid signature", "signature has expired",
+		"signature expired", "jwt malformed",
+		"malformed token", "invalid authentication",
+		"has expired", "is expired",
 	} {
-		if strings.Contains(norm, phrase) {
+		if strings.Contains(norm, phrase) ||
+			strings.Contains(compact, strings.ReplaceAll(phrase, " ", "")) {
 			return true
 		}
 	}
@@ -1701,7 +1753,12 @@ func envelopeSystematicCodeMap(v map[string]any, depth int) bool {
 				"TOKEN_INVALID", "INVALID_TOKEN",
 				"SESSION_TIMEOUT", "CAPTCHA_REQUIRED",
 				"CSRF_TOKEN_MISMATCH", "ACCOUNT_LOCKED",
-				"QUOTA_EXCEEDED", "THROTTLED":
+				"QUOTA_EXCEEDED", "THROTTLED",
+				"TOO_MANY_ATTEMPTS", "SESSION_ENDED",
+				"AUTHENTICATION_REQUIRED", "NOT_AUTHENTICATED",
+				"TOKEN_MISSING", "MISSING_TOKEN", "INVALID_GRANT",
+				"INVALID_AUTHENTICATION_TOKEN", "EXPIRED_TOKEN",
+				"SIGNATURE_EXPIRED", "INVALID_SIGNATURE":
 				return true
 			}
 		}

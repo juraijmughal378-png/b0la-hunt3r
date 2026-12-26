@@ -3,7 +3,6 @@ package evidence
 import (
 	"fmt"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
@@ -251,7 +250,7 @@ func esc(s string) string {
 	s = scrubCredentialText(replay.MaskCanaries(s))
 	s = strings.Map(func(r rune) rune {
 		if r == 0x85 || r == '\u2028' || r == '\u2029' ||
-			unicode.Is(unicode.Cf, r) {
+			isReportInvisibleRune(r) {
 			return ' '
 		}
 		return r

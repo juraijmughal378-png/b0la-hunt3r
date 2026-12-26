@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
@@ -25,6 +24,15 @@ import (
 // SARIF refuses anything that is not a confirmed finding
 // with an accessed exchange to point at — an empty or
 // unconfirmed pack must not produce a dashboard result.
+// Review 2026-12-26: the bar is the whole proof
+// contract, not an overclaim subset. Lane M's subset
+// still exported a class-mislabelled title/OWASP pair,
+// a credential-bearing accessed URL, a v1 label over v2
+// fields and an out-of-scope URL as a level=error
+// confirmed finding; a dashboard result is a finding
+// claim, so it must clear the same contract Build
+// enforces. Problems are withheld: they quote pack
+// values, and the error lands in logs.
 func (p Pack) SARIF() ([]byte, error) {
 	c := p.Contract
 	if c.Oracle.Verdict != proofcontract.VerdictConfirmed {
@@ -57,6 +65,9 @@ func (p Pack) SARIF() ([]byte, error) {
 	if err := sarifPackBar(c, accessed); err != nil {
 		return nil, err
 	}
+	if res := proofcontract.Validate(c); !res.Valid {
+		return nil, fmt.Errorf("sarif export requires a pack that clears the proof contract (problems withheld)")
+	}
 
 	toolName := c.Tool.Name
 	if toolName == "" {
@@ -75,7 +86,7 @@ func (p Pack) SARIF() ([]byte, error) {
 	}
 
 	ruleName := "BrokenObjectLevelAuthorization"
-	if c.Finding.OWASP == "API5:2023" {
+	if sarifIsFunctionLevel(c) {
 		ruleName = "BrokenFunctionLevelAuthorization"
 	}
 	rule := sarifRule{
@@ -211,16 +222,9 @@ func sarifPackBar(c proofcontract.Pack, accessed *proofcontract.Exchange) error 
 	}
 	owner := strings.TrimSpace(c.Identities.Owner)
 	accessedAs := strings.TrimSpace(c.Identities.AccessedAs)
-	stripCf := func(s string) string {
-		return strings.Map(func(r rune) rune {
-			if unicode.Is(unicode.Cf, r) {
-				return -1
-			}
-			return r
-		}, s)
-	}
 	if owner == "" || accessedAs == "" ||
-		strings.EqualFold(stripCf(owner), stripCf(accessedAs)) {
+		proofcontract.FoldIdentityLabel(owner) ==
+			proofcontract.FoldIdentityLabel(accessedAs) {
 		return fmt.Errorf("sarif export requires two distinct identities")
 	}
 	if !strings.EqualFold(strings.TrimSpace(accessed.Identity), accessedAs) {
@@ -261,7 +265,7 @@ func sarifText(s string) string {
 	s = scrubCredentialText(replay.MaskCanaries(s))
 	return strings.Map(func(r rune) rune {
 		if r == 0x85 || r == '\u2028' || r == '\u2029' ||
-			unicode.Is(unicode.Cf, r) {
+			isReportInvisibleRune(r) {
 			return ' '
 		}
 		return r
@@ -286,7 +290,7 @@ func sarifRuleID(c proofcontract.Pack) string {
 		suffix = proofcontract.VerdictConfirmed
 	}
 	prefix := "BOLA-"
-	if c.Finding.OWASP == "API5:2023" {
+	if sarifIsFunctionLevel(c) {
 		prefix = "BFLA-"
 	}
 	return prefix + suffix
@@ -368,18 +372,30 @@ type sarifRegion struct {
 	StartLine int `json:"startLine"`
 }
 
+// sarifIsFunctionLevel reports whether the pack's OWASP
+// mapping is the function-level category, in any honest
+// spelling the contract accepts (case, padding, free-text
+// suffix). Review 2026-12-26: the exact "API5:2023"
+// comparison labelled a lowercase/padded/suffixed BFLA
+// pack as BOLA in the rule id, name, description and
+// tags.
+func sarifIsFunctionLevel(c proofcontract.Pack) bool {
+	return strings.HasPrefix(
+		strings.ToUpper(strings.TrimSpace(c.Finding.OWASP)), "API5:2023")
+}
+
 // sarifShortDescription names the proven class: a
 // function-level (BFLA) pack must never be described
 // as an object-level (BOLA) result in a dashboard.
 func sarifShortDescription(c proofcontract.Pack) string {
-	if c.Finding.OWASP == "API5:2023" {
+	if sarifIsFunctionLevel(c) {
 		return "Broken function level authorization (BFLA): a low-privilege identity achieved a privileged function"
 	}
 	return "Broken object level authorization (BOLA): one identity reached another identity's private object"
 }
 
 func sarifTags(c proofcontract.Pack) []string {
-	if c.Finding.OWASP == "API5:2023" {
+	if sarifIsFunctionLevel(c) {
 		return []string{"security", "bfla", "access-control"}
 	}
 	return []string{"security", "bola", "access-control"}

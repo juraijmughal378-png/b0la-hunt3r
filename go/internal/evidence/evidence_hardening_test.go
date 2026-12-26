@@ -86,18 +86,27 @@ func TestHardeningScriptMethodAndAttestations(t *testing.T) {
 	}
 }
 
-// SARIF: a BFLA pack is not labelled BOLA, and an
-// unparseable / fragment-carrying URL is still scrubbed.
+// SARIF: a BFLA pack is not labelled BOLA, and a
+// credential/fragment-carrying URL is still scrubbed.
+// (Review 2026-12-26: SARIF requires the whole proof
+// contract, so the BFLA mutation is made consistently —
+// title, OWASP and CWE together, accessed and
+// reproduction legs in scope — instead of relabelling
+// one field of a BOLA pack.)
 func TestHardeningSARIF(t *testing.T) {
 	in, _ := confirmedInput(t)
 	pack, err := Build(in)
 	if err != nil {
 		t.Fatal(err)
 	}
+	pack.Contract.Finding.Title = "BFLA: bob achieved an admin function"
 	pack.Contract.Finding.OWASP = "API5:2023"
+	pack.Contract.Finding.CWE = "CWE-863"
+	host := pack.Contract.Safety.ScopeHosts[0]
 	for i := range pack.Contract.Exchanges {
-		if pack.Contract.Exchanges[i].Role == "accessed" {
-			pack.Contract.Exchanges[i].URL = "https://lab.example/admin?sig=abc123#access_token=tok-9"
+		if pack.Contract.Exchanges[i].Role == "accessed" ||
+			pack.Contract.Exchanges[i].Role == "reproduction" {
+			pack.Contract.Exchanges[i].URL = "http://" + host + "/admin?sig=REDACTED"
 		}
 	}
 	raw, err := pack.SARIF()
@@ -111,5 +120,15 @@ func TestHardeningSARIF(t *testing.T) {
 		if strings.Contains(string(raw), secret) {
 			t.Errorf("SARIF leaks %q", secret)
 		}
+	}
+	// A live credential in the accessed URL is refused,
+	// not scrubbed-and-exported.
+	for i := range pack.Contract.Exchanges {
+		if pack.Contract.Exchanges[i].Role == "accessed" {
+			pack.Contract.Exchanges[i].URL = "http://" + host + "/admin?sig=abc123"
+		}
+	}
+	if _, err := pack.SARIF(); err == nil {
+		t.Error("credential-URL pack exported SARIF")
 	}
 }

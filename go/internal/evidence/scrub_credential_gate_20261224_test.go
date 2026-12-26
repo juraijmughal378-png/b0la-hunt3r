@@ -7,17 +7,24 @@ import (
 
 // Lane BM (2026-12-24): scrubCredentialText regexes run
 // behind exact necessary-condition gates. Equivalence is
-// pinned against the ungated four-regex chain over a
+// pinned against the ungated regex chain over a
 // corpus covering every pattern, near-misses (keyword
 // without value shape, punctuation without keyword), and
 // the Unicode fold spellings the ASCII gate must not
 // trust (long s, Kelvin sign — any non-ASCII byte opens
-// every gate).
+// every gate). The chain grew colon/XML/single-quote/
+// short-name shapes in review 2026-12-26; the ungated
+// copy below is the same chain, ungated.
 func ungatedScrubCredentialText(s string) string {
 	s = credentialHeaderRe.ReplaceAllString(s, "$1 REDACTED")
 	s = credentialBearerRe.ReplaceAllString(s, "$1 REDACTED")
 	s = credentialJSONRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = credentialJSONSingleRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = credentialXMLRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = credentialXMLShortRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = credentialColonRe.ReplaceAllString(s, "${1}REDACTED")
 	s = credentialFormRe.ReplaceAllString(s, "$1=REDACTED")
+	s = credentialShortRe.ReplaceAllString(s, "${1}${2}REDACTED")
 	return s
 }
 
@@ -120,14 +127,19 @@ func TestCredentialGates(t *testing.T) {
 		{"critical", 0},
 		{"CWE-639", 0},
 		{`{"id":42}`, 0},
-		{"Authorization: x", gateCredentialHeader},
+		{"Authorization: x", gateCredentialHeader |
+			gateCredentialColon | gateCredentialShort},
 		{"authorization discussed", 0},
 		{"Bearer abc", gateCredentialBearer},
 		{"basic abc", gateCredentialBearer},
-		{`{"token":"x"}`, gateCredentialJSON},
-		{"token=x", gateCredentialForm},
-		{"token discussed: at length", 0},
+		{`{"token":"x"}`, gateCredentialJSON |
+			gateCredentialColon | gateCredentialShort},
+		{"token=x", gateCredentialForm | gateCredentialShort},
+		{"token discussed: at length", gateCredentialColon |
+			gateCredentialShort},
 		{`{"token" discussed}`, 0},
+		{"<token>x</token>", gateCredentialXML},
+		{"pin: 1234", gateCredentialColon | gateCredentialShort},
 		{"caf\u00e9", gateCredentialAll},
 		{"to\u212aen=x", gateCredentialAll},
 	}

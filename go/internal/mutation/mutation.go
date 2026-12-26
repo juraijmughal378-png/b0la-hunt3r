@@ -408,6 +408,12 @@ func isScheme(s string) bool {
 // quoted into a mutation Description, so a hostile
 // parameter name cannot forge log lines.
 func cleanName(name string) string {
+	// Review 2026-12-26: a very long parameter name is
+	// secret-shaped (a token pasted as a key); naming it
+	// in a Description republishes it into plans/logs.
+	if len(name) > 32 {
+		return "<redacted>"
+	}
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return '\ufffd'
@@ -778,6 +784,7 @@ func lowerPercentHex(s string) string {
 func pathHits(path, ownerID string) []hit {
 	var hits []hit
 	segment := 0
+	prevSeg := ""
 	for offset := 0; offset <= len(path); {
 		end := strings.IndexByte(path[offset:], '/')
 		var seg string
@@ -798,6 +805,22 @@ func pathHits(path, ownerID string) []hit {
 			if i := strings.IndexByte(judged, ';'); i >= 0 {
 				judged = judged[:i]
 			}
+			// Review 2026-12-26: a value under a
+			// credential path segment (/reset-password/42,
+			// /session/42, token-42) is credential
+			// material, not an object reference; swapping
+			// it tests authentication plumbing and can
+			// manufacture proof, like credential fields.
+			if credentialPathSegment(prevSeg) ||
+				credentialPathSegment(judged) {
+				prevSeg = judged
+				if end < 0 {
+					break
+				}
+				offset = segEnd + 1
+				continue
+			}
+			prevSeg = judged
 			for _, h := range findOccurrences(judged, escapedNeedles(ownerID)) {
 				h.start += offset
 				h.end += offset
@@ -867,7 +890,12 @@ func credentialFieldName(name string) bool {
 		"cookie", "session", "sessionid", "jsessionid",
 		"phpsessid", "otp", "totp", "pin", "cvv", "cvc",
 		"ssn", "credential", "credentials", "bearer",
-		"jwt", "csrf", "xsrf", "hmac", "signature", "sig":
+		"jwt", "csrf", "xsrf", "hmac", "signature", "sig",
+		// Review 2026-12-26.
+		"passcode", "authcode", "verificationcode",
+		"securitycode", "recoverycode", "magiclink",
+		"cardnumber", "passportnumber", "nationalid",
+		"iban":
 		return true
 	}
 	for _, w := range words {
@@ -878,20 +906,65 @@ func credentialFieldName(name string) bool {
 			"auth", "authorization", "cookie", "cookies",
 			"session", "sessions", "otp", "totp", "cvv", "cvc",
 			"ssn", "csrf", "xsrf", "jwt", "bearer",
-			"hmac":
+			"hmac", "passcode", "iban", "passport":
 			return true
+		}
+	}
+	// "<qualifier>_code": a verification/auth/security/
+	// recovery/mfa/invite code is a credential; a bare
+	// object "code" is not (review 2026-12-26).
+	for i, w := range words {
+		if w == "code" && i > 0 {
+			switch words[i-1] {
+			case "verification", "auth", "security",
+				"recovery", "mfa", "invite", "one":
+				return true
+			}
 		}
 	}
 	// "<qualifier>_key": api/access/private/secret/
 	// encryption/master/signing key is credential
 	// material; a bare or object "key" is not.
 	for i, w := range words {
-		if w == "key" && i > 0 {
+		if (w == "key" || w == "keys") && i > 0 {
 			switch words[i-1] {
 			case "api", "access", "private", "secret",
 				"encryption", "master", "signing":
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// credentialPathSegment reports whether a path segment
+// names credential material, so the value under it (or
+// embedded in it, token-42) is never swapped. Object
+// collections stay swappable: /api-keys/42 names an
+// object, /session/42 presents a credential.
+func credentialPathSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == seg {
+			break
+		}
+		seg = decoded
+	}
+	words := fieldWords(seg)
+	switch strings.Join(words, "") {
+	case "resetpassword", "forgotpassword", "magiclink":
+		return true
+	}
+	for _, w := range words {
+		switch w {
+		case "token", "tokens", "password", "passwd",
+			"session", "auth", "secret", "otp",
+			"passcode", "credential", "credentials",
+			"invite", "verification":
+			return true
 		}
 	}
 	return false
