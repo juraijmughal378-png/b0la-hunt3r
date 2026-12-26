@@ -337,14 +337,15 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if containsSecretShape(seg) {
+		if containsSecretShape(seg) || isEmailShaped(seg) ||
+			credentialPrefixedValue(seg) {
 			parts = append(parts, "{redacted}")
 			continue
 		}
 		if utf8.RuneCountInString(seg) > 128 {
 			parts = append(parts, "{redacted}")
-		} else if isIDShaped(seg) {
-			parts = append(parts, "{id}")
+		} else if folded, ok := foldIDSegment(seg); ok {
+			parts = append(parts, folded)
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
 		}
@@ -370,6 +371,48 @@ func isIDShaped(seg string) bool {
 			}
 		}
 		return true
+	}
+	return false
+}
+
+// foldIDSegment folds identifier spellings the bare
+// numeric/UUID/ObjectId rule misses: signed numbers,
+// prefixed sequential IDs (usr_41, doc-9) and an ID
+// with a file extension (42.json), cspguard parity
+// (2026-12-26: these printed the ID verbatim).
+func foldIDSegment(seg string) (string, bool) {
+	if isIDShaped(seg) {
+		return "{id}", true
+	}
+	if len(seg) > 1 && (seg[0] == '-' || seg[0] == '+') &&
+		isAllDigits(seg[1:]) {
+		return "{id}", true
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 &&
+		isAllDigits(seg[:i]) && isAllLetters(seg[i+1:]) {
+		return "{id}." + seg[i+1:], true
+	}
+	if i := strings.LastIndexAny(seg, "-_"); i > 0 &&
+		isAllDigits(seg[i+1:]) && hasLetter(seg[:i]) {
+		return seg[:i+1] + "{id}", true
+	}
+	return "", false
+}
+
+func isAllLetters(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			return true
+		}
 	}
 	return false
 }
@@ -883,8 +926,11 @@ func scrubTemplate(template string) string {
 	parts := strings.Split(template, "/")
 	for i, seg := range parts {
 		seg = cleanSegment(seg)
-		if utf8.RuneCountInString(seg) > 128 || containsSecretShape(seg) {
+		if utf8.RuneCountInString(seg) > 128 || containsSecretShape(seg) ||
+			isEmailShaped(seg) || credentialPrefixedValue(seg) {
 			seg = "{redacted}"
+		} else if folded, ok := foldIDSegment(seg); ok {
+			seg = folded
 		}
 		parts[i] = seg
 	}
@@ -897,6 +943,8 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+	"ghp-", "gho-",
 }
 
 func isAlnumByte(c byte) bool {
@@ -944,9 +992,10 @@ func containsSecretShape(s string) bool {
 }
 
 func isEmailShaped(s string) bool {
+	// No dot required after the @: alice@intranet is
+	// still address-shaped (2026-12-26).
 	for _, field := range strings.Fields(s) {
-		at := strings.LastIndex(field, "@")
-		if at > 0 && strings.Contains(field[at:], ".") {
+		if at := strings.LastIndex(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
 	}
@@ -958,6 +1007,9 @@ func isEmailShaped(s string) bool {
 // collapsed, so padded/confusable spellings of one
 // identity aggregate together.
 func normalizeLabel(label string) string {
+	// Commas/semicolons cannot forge a multi-identity
+	// list in Detail (2026-12-26).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	cleaned := strings.Map(func(r rune) rune {
 		if isFormatRune(r) {
 			return -1
@@ -1030,7 +1082,8 @@ func displayHost(host string) string {
 			}
 			return r
 		}, label)
-		if containsSecretShape(label) || models.IsTokenPathSegment(label) {
+		if containsSecretShape(label) || models.IsTokenPathSegment(label) ||
+			credentialPrefixedValue(label) {
 			label = "{redacted}"
 		}
 		labels[i] = label

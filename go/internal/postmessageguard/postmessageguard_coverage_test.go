@@ -27,11 +27,14 @@ func TestDetailJSONParseAndUnknownVerdict(t *testing.T) {
 		}
 	}
 
-	// An unrecognised verdict falls through to the explicit-target wording.
+	// An unrecognised verdict claims nothing (2026-12-26
+	// honesty semantics: it used to fall through to the
+	// explicit-target wording).
 	e.Verdict = "postmessageguard_something_new"
 	e.Shapes = []string{"explicit-target:parent.example.test"}
 	d = e.Detail()
-	if !strings.Contains(d, "sends postMessage to an explicit origin") ||
+	if strings.Contains(d, "sends postMessage to an explicit origin") ||
+		!strings.Contains(d, "verdict not judged") ||
 		!strings.Contains(d, "explicit-target:parent.example.test") {
 		t.Fatalf("unknown-verdict detail = %s", d)
 	}

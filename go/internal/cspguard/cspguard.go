@@ -62,9 +62,11 @@ package cspguard
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -224,7 +226,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !h.Present {
 				continue
 			}
-			switch strings.ToLower(strings.TrimSpace(h.Name)) {
+			switch normalizeHeaderName(h.Name) {
 			case "content-security-policy":
 				if h.CSP != nil {
 					sawShapedCSP = true
@@ -334,30 +336,233 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // the same path on different hosts/schemes merged into
 // one entry, pooling identities and hits across origins
 // (csrfguard host-key parity). The key is never printed.
+// Host identity is IDNA-only: a homograph/math-letter
+// host is a different origin, while punycode/unicode,
+// inet_aton, percent-encoded and IP-literal spellings
+// of one host group together (2026-12-26).
 func originKey(raw string) string {
-	raw = perfReplacer1.
-		Replace(strings.ReplaceAll(raw, "\\", "/"))
-	raw = strings.Trim(raw,
-		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
-			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
-			"\x1c\x1d\x1e\x1f ")
-	u, err := url.Parse(raw)
+	cleaned := cleanRawURL(raw)
+	u, err := url.Parse(cleaned)
 	if err != nil || u.Host == "" {
+		if authority := rawAuthority(cleaned); authority != "" {
+			return "raw|" + authority
+		}
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(u.Hostname())), ".")
+	host := strings.TrimRight(strings.ToLower(foldHostIDNA(u.Hostname())), ".")
+	host = canonicalOriginHost(host)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			host = ip4.String()
+		} else {
+			host = ip.String()
+		}
+	} else if canonical, ok := parseWHATWGIPv4(host); ok {
+		host = canonical
+	}
 	port := strings.TrimLeft(u.Port(), "0")
 	if u.Port() != "" && port == "" {
 		port = "0"
 	}
-	if scheme == "https" && port == "443" || scheme == "http" && port == "80" {
+	if scheme == "https" && port == "443" || scheme == "http" && port == "80" ||
+		scheme == "wss" && port == "443" || scheme == "ws" && port == "80" {
 		port = ""
 	}
 	if port != "" {
 		host += "|" + port
 	}
 	return scheme + "|" + host
+}
+
+// rawAuthority extracts the lower-cased authority of a
+// URL Go could not parse, userinfo stripped, so
+// distinct unparseable origins do not pool into the
+// hostless bucket (2026-12-26). Never printed.
+func rawAuthority(raw string) string {
+	rest := raw
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	} else if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+	} else {
+		return ""
+	}
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		rest = rest[:j]
+	}
+	if j := strings.LastIndex(rest, "@"); j >= 0 {
+		rest = rest[j+1:]
+	}
+	return strings.TrimRight(strings.ToLower(rest), ".")
+}
+
+// cleanRawURL applies the browser/recorder cleanups a
+// recorded URL needs before parsing: backslashes are
+// path separators, leading/trailing C0/BOM trim, and a
+// percent-encoded host decodes (Go rejects it outright,
+// which pooled every percent-host origin into "/").
+func cleanRawURL(raw string) string {
+	raw = perfReplacer1.Replace(strings.ReplaceAll(raw, "\\", "/"))
+	raw = strings.Trim(raw,
+		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
+			"\x1c\x1d\x1e\x1f \ufeff\u200b\u2060\u00ad")
+	if i := strings.Index(raw, "://"); i > 0 {
+		raw = raw[:i+3] + decodeHostAuthority(raw[i+3:])
+	} else if strings.HasPrefix(raw, "//") {
+		raw = "//" + decodeHostAuthority(raw[2:])
+	}
+	return raw
+}
+
+// decodeHostAuthority percent-decodes the host part of
+// an authority when the result stays host-shaped
+// (cookieprefix parity).
+func decodeHostAuthority(authorityAndTail string) string {
+	authority, tail := authorityAndTail, ""
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		authority, tail = authority[:i], authority[i:]
+	}
+	userinfo, hostport := "", authority
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		userinfo, hostport = authority[:i+1], authority[i+1:]
+	}
+	if strings.HasPrefix(hostport, "[") {
+		return authorityAndTail
+	}
+	host, port := hostport, ""
+	if i := strings.LastIndex(hostport, ":"); i >= 0 {
+		host, port = hostport[:i], hostport[i:]
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil || decoded == host {
+		return authorityAndTail
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '-' || r == '.' ||
+			r == '_' || r > 127) {
+			return authorityAndTail
+		}
+	}
+	return userinfo + decoded + port + tail
+}
+
+// foldHostIDNA folds a host the way a browser URL
+// parser does: fullwidth, unicode full stops and
+// format characters. Homoglyph/math-letter hosts are
+// different origins (2026-12-26).
+func foldHostIDNA(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff0e || r == 0xff61:
+			return '.'
+		case isFormatRune(r):
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// parseWHATWGIPv4 folds inet_aton IPv4 spellings
+// (127.1, 0x7f000001, 0177.0.0.1) to dotted decimal,
+// cookieprefix parity.
+func parseWHATWGIPv4(host string) (string, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) == 0 || len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return "", false
+		}
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for i := 0; i < len(nums)-1; i++ {
+		if nums[i] > 255 {
+			return "", false
+		}
+	}
+	last := nums[len(nums)-1]
+	if last >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	var addr uint32
+	for i := 0; i < len(nums)-1; i++ {
+		addr |= uint32(nums[i]) << (8 * (3 - i))
+	}
+	addr |= uint32(last)
+	return strconv.Itoa(int(addr>>24)) + "." +
+		strconv.Itoa(int(addr>>16&0xff)) + "." +
+		strconv.Itoa(int(addr>>8&0xff)) + "." +
+		strconv.Itoa(int(addr&0xff)), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	base := 10
+	digits := part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	if digits == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// normalizeHeaderName folds recorder drift in a header
+// name: lookalike/small-cap letters, unicode hyphens,
+// stray internal whitespace and a trailing colon name
+// the same header (cookieprefix wave-41 parity).
+// Underscore stays a different header (2026-12-26).
+func normalizeHeaderName(name string) string {
+	name = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x2010 && r <= 0x2015 || r == 0x2212:
+			return '-'
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
+			r == 0x00a0 || r >= 0x2000 && r <= 0x200a ||
+			r == 0x202f || r == 0x205f || r == 0x3000:
+			return '-'
+		}
+		return r
+	}, foldLookalikes(name))
+	name = strings.TrimRight(strings.ToLower(name), ":")
+	for strings.Contains(name, "--") {
+		name = strings.ReplaceAll(name, "--", "-")
+	}
+	return strings.Trim(name, "-")
+}
+
+// contentTypeValue reads the recorded Content-Type
+// with the same header-name drift folding, instead of
+// the exact-name models lookup (2026-12-26).
+func contentTypeValue(ex models.Exchange) (string, bool) {
+	for _, h := range ex.ResponseHeaders {
+		if h.Present && h.Value != "" &&
+			normalizeHeaderName(h.Name) == "content-type" {
+			return h.Value, true
+		}
+	}
+	return "", false
 }
 
 func judgeShape(ex models.Exchange, template string, shape models.CSPShape,
@@ -445,6 +650,12 @@ func metaPolicy(body string) (models.CSPShape, bool) {
 // module suppress a meta policy or a missing-policy
 // verdict on it (wave15).
 func mediaEssence(ct string) string {
+	ct = strings.Map(func(r rune) rune {
+		if r == 0x2215 || r == 0x2044 || r == 0x29f5 {
+			return '/'
+		}
+		return r
+	}, foldLookalikes(ct))
 	essence, _, _ := strings.Cut(ct, ";")
 	essence = strings.TrimSpace(essence)
 	typ, sub, ok := strings.Cut(essence, "/")
@@ -473,7 +684,7 @@ func isMediaToken(s string) bool {
 // explicitNonHTML reports whether a captured content type
 // says this body is not an HTML document.
 func explicitNonHTML(ex models.Exchange) bool {
-	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	ct, ok := contentTypeValue(ex)
 	if !ok {
 		return false
 	}
@@ -482,7 +693,7 @@ func explicitNonHTML(ex models.Exchange) bool {
 }
 
 func isHTML(ex models.Exchange, body string) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
+	if ct, ok := contentTypeValue(ex); ok {
 		// The media-type essence decides: a parameter
 		// mentioning text/html, or text/htmlx, is not an
 		// HTML page (hardening 2026-12-16). An
@@ -498,13 +709,7 @@ func templateOf(raw string) string {
 	// Browsers treat backslash as a path separator in
 	// special-scheme URLs; the recorded spelling must
 	// template as the route it served.
-	raw = perfReplacer1.
-		Replace(strings.ReplaceAll(raw, "\\", "/"))
-	raw = strings.Trim(raw,
-		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
-			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
-			"\x1c\x1d\x1e\x1f ")
-	u, err := url.Parse(raw)
+	u, err := url.Parse(cleanRawURL(raw))
 	if err != nil || u.Path == "" {
 		return "/"
 	}
@@ -615,7 +820,8 @@ func displaySegment(seg string) string {
 			return left + ":{redacted}"
 		}
 	}
-	if containsSecretShape(seg) {
+	if containsSecretShape(seg) || isEmailShaped(seg) ||
+		credentialPrefixedValue(seg) {
 		return "{redacted}"
 	}
 	if folded, ok := foldGluedUUID(seg); ok {

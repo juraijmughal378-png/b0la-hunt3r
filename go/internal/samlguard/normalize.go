@@ -7,10 +7,15 @@ package samlguard
 // group together.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -32,9 +37,14 @@ func cleanDetail(value string) string {
 	}, value)
 }
 
-// normalizeLabel folds identity padding: controls become
-// field breaks, format characters drop, first field wins.
+// normalizeLabel folds identity padding and lookalike
+// spellings (twins aggregate), first field wins, and a
+// secret/email-shaped or oversized label renders
+// {redacted}~hash instead of printing (2026-12-26: a
+// whsec_/email label printed verbatim, and a comma in a
+// label forged a multi-identity list in Detail).
 func normalizeLabel(label string) string {
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	label = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -43,11 +53,67 @@ func normalizeLabel(label string) string {
 			return -1
 		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		utf8.RuneCountInString(label) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+// containsSecretShape reports whether a label carries a
+// credential shape anywhere in it.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_",
+		"ghp_", "gho_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "dop_v1_", "pypi-", "shpat_", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return models.IsTokenPathSegment(s)
+}
+
+// foldLookalikes folds fullwidth, homoglyph, math-bold,
+// circled and small-cap spellings to the plain letters
+// they render as (2026-12-26).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := smallCapLatin[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
+	'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't', 'ν': 'v', 'κ': 'k',
+	'ι': 'i', 'ω': 'w', 'χ': 'x',
 }
 
 // normalizeMethod drops whitespace/control/zero-width
@@ -60,7 +126,7 @@ func normalizeMethod(method string) string {
 			return -1
 		}
 		return r
-	}, method)
+	}, foldLookalikes(method))
 	return strings.ToUpper(method)
 }
 
@@ -215,13 +281,25 @@ func canonicalHostPort(scheme, host string) string {
 		name = host[1 : len(host)-1]
 	}
 	name = strings.TrimSuffix(name, ".")
+	if strings.Contains(name, "xn--") {
+		labels := strings.Split(name, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		name = strings.Join(labels, ".")
+	}
 	switch {
 	case isLoopbackHost(name) && !strings.HasSuffix(name, ".localhost"):
 		name = "localhost"
 	default:
 		if ip := net.ParseIP(name); ip != nil {
 			name = ip.String()
-		} else if addr, ok := parseAton(name); ok && strings.Contains(name, ".") {
+		} else if addr, ok := parseAton(name); ok &&
+			(strings.Contains(name, ".") || addr >= 1<<24) {
 			name = net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)).String()
 		}
 	}
@@ -266,6 +344,7 @@ func cleanSegment(seg string) string {
 // padded, zero-width-joined or array-spelled
 // SAMLResponse is still inventoried (wave38).
 func normalizeParamName(name string) string {
+	name = foldLookalikes(name)
 	name = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || unicode.IsControl(r) ||
 			unicode.Is(unicode.Cf, r) {
@@ -274,4 +353,137 @@ func normalizeParamName(name string) string {
 		return r
 	}, name)
 	return strings.TrimSuffix(name, "[]")
+}
+
+// smallCapLatin folds small-cap and modifier capital
+// letters to the Latin letter they imitate (2026-12-26):
+// a small-cap method/header/identity rendered as the
+// plain spelling but evaded judgement or split twins.
+var smallCapLatin = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u1d2c': 'A', '\u1d2e': 'B', '\u1d30': 'D', '\u1d31': 'E',
+	'\u1d33': 'G', '\u1d34': 'H', '\u1d35': 'I', '\u1d36': 'J',
+	'\u1d37': 'K', '\u1d38': 'L', '\u1d39': 'M', '\u1d3a': 'N',
+	'\u1d3c': 'O', '\u1d3e': 'P', '\u1d3f': 'R', '\u1d40': 'T',
+	'\u1d41': 'U', '\u2c7d': 'V', '\u1d42': 'W',
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-25, cookieprefix wave-41 parity): a
+// math-bold identity twin fabricated a multi-identity
+// verdict, a math-bold credential label printed readable,
+// and a math-bold method/header evaded judgement.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		d := i - oldi
+		if oldi == 0 {
+			d /= 700
+		} else {
+			d /= 2
+		}
+		d += d / outLen
+		k := 0
+		for d > (base-tmin)*tmax/2 {
+			d /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*d/(d+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

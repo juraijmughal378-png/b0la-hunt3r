@@ -9,6 +9,9 @@ import "strings"
 // disguised host is a different host a browser resolves,
 // so host canonicalisation must not use this fold.
 func foldDisguisedRune(r rune) rune {
+	if folded, ok := foldExtraDisguise(r); ok {
+		return folded
+	}
 	switch {
 	case r >= 0x1d400 && r < 0x1d6a4: // math A-Z/a-z blocks of 52
 		off := (r - 0x1d400) % 52

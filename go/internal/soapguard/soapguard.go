@@ -132,8 +132,32 @@ type Entry struct {
 // operation local name and fault categories only, never
 // XML text or values.
 func (e Entry) Detail() string {
+	// Hand-built entries: scrub, dedupe, clamp, claim
+	// only what the fields support (2026-12-26).
+	labels := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		labels[i] = normalizeLabel(id)
+	}
+	e.Identities = reviewDedupeStrings(labels)
+	e.Statuses = reviewDedupeInts(e.Statuses)
+	e.Hits = reviewClampHits(e.Hits)
+	e.Operation = foldExtraLetters(e.Operation)
+	if reviewSecretShaped(e.Operation) || reviewCredentialPair(e.Operation) ||
+		strings.Contains(e.Operation, "@") || len([]rune(e.Operation)) > 128 {
+		e.Operation = "{redacted}"
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	served := false
+	for _, status := range e.Statuses {
+		if status >= 200 && status <= 299 {
+			served = true
+		}
+	}
+	if !served && e.Verdict != VerdictFaultDetail && e.Verdict != VerdictActionMismatch {
+		return fmt.Sprintf("SOAP operation %s recorded without a 2xx serve in its own statuses; %s",
+			e.Operation, seen)
+	}
 	op := e.Operation
 	if op == "" {
 		op = "(unknown operation)"
@@ -208,7 +232,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		resp := scanEnvelope(e.ResponseBody)
 		hasAction := len(recordedActions(e.RequestHeaders)) > 0
 		ctSOAP := soapContentType(e.RequestHeaders) &&
-			(models.HasHeader(e.RequestHeaders, "soapaction") || hasAction)
+			(hasHeaderFolded(e.RequestHeaders, "soapaction") || hasAction)
 		wsdlQuery := hasWSDLQuery(e.URL)
 		detected := req.envelope || resp.envelope || ctSOAP || wsdlQuery
 
@@ -307,6 +331,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // still user-shaped. A name with no segment boundaries at
 // all falls back to substring matching.
 func sensitiveOperation(operation string) bool {
+	operation = foldExtraLetters(operation)
 	segments := nameSegments(operation)
 	if len(segments) <= 1 {
 		lower := strings.ToLower(operation)
@@ -450,8 +475,8 @@ func jsonContentType(headers []models.HeaderRecord) bool {
 func contentTypeEssences(headers []models.HeaderRecord) []string {
 	var out []string
 	for _, h := range headers {
-		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), "content-type") && h.Value != "" {
-			out = append(out, strings.ToLower(strings.TrimSpace(strings.SplitN(h.Value, ";", 2)[0])))
+		if h.Present && strings.EqualFold(foldExtraLetters(strings.TrimSpace(h.Name)), "content-type") && h.Value != "" {
+			out = append(out, strings.ToLower(foldExtraLetters(strings.TrimSpace(strings.SplitN(h.Value, ";", 2)[0]))))
 		}
 	}
 	return out
@@ -474,11 +499,11 @@ func recordedAction(headers []models.HeaderRecord) (string, bool) {
 // the first: which duplicate a filter or dispatcher reads
 // is stack-dependent, so each is judged.
 func recordedActions(headers []models.HeaderRecord) []string {
-	actions := models.HeaderValues(headers, "soapaction")
-	for _, ct := range models.HeaderValues(headers, "content-type") {
+	actions := headerValuesFolded(headers, "soapaction")
+	for _, ct := range headerValuesFolded(headers, "content-type") {
 		for _, param := range splitContentTypeParams(ct)[1:] {
 			name, value, found := strings.Cut(param, "=")
-			if found && strings.EqualFold(strings.TrimSpace(name), "action") {
+			if found && strings.EqualFold(foldExtraLetters(strings.TrimSpace(name)), "action") {
 				actions = append(actions, strings.TrimSpace(value))
 			}
 		}
@@ -562,7 +587,7 @@ func actionNamesOtherOperation(action, operation string) bool {
 			continue
 		}
 		named = true
-		if strings.EqualFold(candidate, operation) {
+		if strings.EqualFold(foldExtraLetters(candidate), foldExtraLetters(operation)) {
 			return false
 		}
 	}
@@ -585,7 +610,7 @@ func hasWSDLQuery(rawURL string) bool {
 		if unescaped, err := url.QueryUnescape(name); err == nil {
 			name = unescaped
 		}
-		if strings.EqualFold(strings.TrimSpace(name), "wsdl") {
+		if strings.EqualFold(foldExtraLetters(strings.TrimSpace(name)), "wsdl") {
 			return true
 		}
 	}
@@ -607,7 +632,7 @@ func templateOf(rawURL string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if isIDShaped(seg) || reviewIDSegment(seg) || reviewSecretShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))

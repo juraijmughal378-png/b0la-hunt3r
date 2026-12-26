@@ -175,8 +175,33 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	libs := strings.Join(e.Libraries, ", ")
+	// Hand-built entries render only what their own
+	// fields support: duplicates collapse, secret
+	// shapes redact, counts clamp (review 2026-12-26).
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	e.Hits = hits
+	e.Method = cleanMethodReview(e.Method)
+	e.Template = templateOf(e.Template)
+	ids := strings.Join(dedupeReview(e.Identities, cleanIdentityReview), ", ")
+	libs := strings.Join(dedupeReview(e.Libraries, func(s string) string {
+		s = foldExtraLetters(strings.TrimSpace(s))
+		if reviewSecretShaped(s) || reviewCredentialPair(s) {
+			return "{redacted}"
+		}
+		return s
+	}), ", ")
+	statusSeen := map[int]bool{}
+	statuses := []int{}
+	for _, st := range e.Statuses {
+		if st >= 100 && st <= 599 && !statusSeen[st] {
+			statusSeen[st] = true
+			statuses = append(statuses, st)
+		}
+	}
+	e.Statuses = statuses
 	switch e.Verdict {
 	case VerdictOutdatedVulnerable:
 		return fmt.Sprintf("%s %s loads outdated JS librar(ies) %s below known-fixed thresholds — published client-side CVEs apply; %d hit(s), identities %s, statuses %v — signal only: confirm the library is actually used and unpatched; fix if confirmed: upgrade past the threshold in the package table and re-test",
@@ -187,8 +212,11 @@ func (e Entry) Detail() string {
 	case VerdictDeprecated:
 		return fmt.Sprintf("%s %s loads deprecated JS librar(ies) %s; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictVersioned:
 		return fmt.Sprintf("%s %s loads versioned JS librar(ies) %s at or above known thresholds; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s has no jslib verdict for librar(ies) %s; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, libs, e.Hits, ids, e.Statuses)
 	}
 }
@@ -245,7 +273,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, library string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := cleanMethodReview(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -258,7 +286,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		g.identities[cleanIdentityReview(ex.IdentityLabel)] = true
 		g.statuses[ex.Status] = true
 		g.libraries[library] = true
 	}
@@ -412,6 +440,9 @@ func templateOf(raw string) string {
 }
 
 func isIDShaped(seg string) bool {
+	if reviewIDShaped(seg) {
+		return true
+	}
 	if isAllDigits(seg) {
 		return true
 	}

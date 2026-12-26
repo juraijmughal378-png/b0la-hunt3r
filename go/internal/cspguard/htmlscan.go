@@ -330,6 +330,9 @@ func foldLookalikes(s string) string {
 // verdict, a math-bold credential label printed readable,
 // and a math-bold method/header evaded judgement.
 func foldMathCircled(r rune) (rune, bool) {
+	if folded, ok := foldExtraDisguise(r); ok {
+		return folded, true
+	}
 	for _, base := range []rune{
 		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
 		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
@@ -389,6 +392,8 @@ func containsSecretShape(s string) bool {
 		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_",
 		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin",
+		"sk-", "sk_live_", "rk_live_", "whsec_", "npm_",
+		"hf_", "pypi-", "xoxe-", "ghp-", "gho-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
@@ -412,10 +417,14 @@ func containsSecretShape(s string) bool {
 }
 
 func isEmailShaped(s string) bool {
-	at := strings.LastIndex(s, "@")
-	return at > 0 && at < len(s)-1 &&
-		strings.Contains(s[at+1:], ".") &&
-		!strings.ContainsAny(s, " \t")
+	// No dot required after the @: alice@intranet is
+	// still address-shaped (2026-12-26), in any field.
+	for _, field := range strings.Fields(s) {
+		if at := strings.LastIndex(field, "@"); at > 0 && at < len(field)-1 {
+			return true
+		}
+	}
+	return false
 }
 
 func shortHash(s string) string {
@@ -432,6 +441,9 @@ func shortHash(s string) string {
 // credential; over-long labels cap with a hash suffix.
 // An empty result is not an identity.
 func cleanIdentity(label string) string {
+	// Commas/semicolons cannot forge a multi-identity
+	// list in Detail (2026-12-26).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	folded := strings.ToLower(strings.Join(
 		strings.Fields(foldLookalikes(label)), " "))
 	if folded == "" {

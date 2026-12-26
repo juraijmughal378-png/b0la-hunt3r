@@ -109,8 +109,13 @@ func (e Entry) Detail() string {
 	if len(identities) == 0 {
 		identities = []string{"(unlabelled)"}
 	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "),
+		joinStatuses(cleanStatuses(e.Statuses)))
 	families := scrubNames(e.Families)
 	probes := scrubNames(e.Probes)
 	switch e.Verdict {
@@ -123,10 +128,39 @@ func (e Entry) Detail() string {
 	case VerdictOperatorAccepted:
 		return fmt.Sprintf("%s %s accepted a NoSQL operator object (%s) in a served request body (%s) — signal only: operator injection can widen a query past its intended filter; fix if confirmed: validate body shapes against a schema and reject $-prefixed keys from clients",
 			method, template, strings.Join(probes, ", "), seen)
-	default:
+	case VerdictProbeRefused:
 		return fmt.Sprintf("%s %s refused injection-shaped input (%s) with no error signature (%s) — validation working, inventoried quiet",
 			method, template, strings.Join(probes, ", "), seen)
+	default:
+		return fmt.Sprintf("%s %s injection-marker inventory entry (%s) — signal only, verdict unrecognised, no claim made",
+			method, template, seen)
 	}
+}
+
+// cleanStatuses dedupes and drops out-of-range statuses
+// so a hand-built entry cannot inflate its Detail line.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, st := range statuses {
+		if st >= 100 && st <= 599 && !seen[st] {
+			seen[st] = true
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+// credentialPairLabel reports name=value / name:value
+// labels whose name is a credential word.
+func credentialPairLabel(label string) bool {
+	for _, sep := range []string{"=", ":"} {
+		if name, _, ok := strings.Cut(label, sep); ok &&
+			credentialSegmentNames[strings.ToLower(name)] {
+			return true
+		}
+	}
+	return false
 }
 
 // scrubNames renders family/probe names safe to print: a
@@ -245,6 +279,7 @@ const maxBodyScan = 256 * 1024
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]string // full normalised label -> display form
 		statuses   map[int]bool
 		families   map[string]bool
@@ -254,11 +289,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	add := func(ex models.Exchange, verdict string, loud bool, families, probes []string) {
 		method := normalizeMethod(ex.Method)
 		template := templateOf(ex.URL)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping: same path on two hosts
+		// is different evidence and must not pool.
+		origin := originKeyOf(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: displayMethod(method), Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]string{},
 				statuses:   map[int]bool{},
 				families:   map[string]bool{},
@@ -304,7 +343,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := []ranked{}
 	for _, g := range groups {
 		displays := map[string]bool{}
 		for _, display := range g.identities {
@@ -314,34 +357,64 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Families = sortedKeys(g.families)
 		g.entry.Probes = sortedKeys(g.probes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i].entry, rankedOut[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		if out[i].Verdict != out[j].Verdict {
-			return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		if rankedOut[i].origin != rankedOut[j].origin {
+			return rankedOut[i].origin < rankedOut[j].origin
 		}
 		// Distinct full-form methods can share one display
 		// form ({redacted}); tie-break on the rest of the
 		// row so map order never decides.
-		a := strings.Join(out[i].Identities, ",") + joinStatuses(out[i].Statuses) +
-			strings.Join(out[i].Families, ",") + strings.Join(out[i].Probes, ",")
-		b := strings.Join(out[j].Identities, ",") + joinStatuses(out[j].Statuses) +
-			strings.Join(out[j].Families, ",") + strings.Join(out[j].Probes, ",")
-		if a != b {
-			return a < b
+		ta := strings.Join(a.Identities, ",") + joinStatuses(a.Statuses) +
+			strings.Join(a.Families, ",") + strings.Join(a.Probes, ",")
+		tb := strings.Join(b.Identities, ",") + joinStatuses(b.Statuses) +
+			strings.Join(b.Families, ",") + strings.Join(b.Probes, ",")
+		if ta != tb {
+			return ta < tb
 		}
-		return out[i].Hits < out[j].Hits
+		return a.Hits < b.Hits
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
+}
+
+// originKeyOf scopes aggregation to one origin: scheme
+// plus host with fullwidth/ideographic-dot folding only
+// (a homoglyph host is a different host). Never rendered.
+func originKeyOf(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	host := strings.Map(func(r rune) rune {
+		switch r {
+		case '\u3002', '\uff0e', '\uff61':
+			return '.'
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		return r
+	}, parsed.Hostname())
+	return strings.ToLower(parsed.Scheme) + "|" +
+		strings.TrimRight(strings.ToLower(host), ".") + "|" + parsed.Port()
 }
 
 // probeKinds names the injection-shaped input kinds in
@@ -877,7 +950,8 @@ func displayLabel(label string) string {
 	if label == "" {
 		return "(unlabelled)"
 	}
-	if strings.Contains(label, "@") || containsSecretShape(label) ||
+	if strings.ContainsAny(label, "@,;") || containsSecretShape(label) ||
+		credentialPairLabel(label) ||
 		models.IsTokenPathSegment(label) {
 		return "{redacted}~" + shortHash(label)
 	}
@@ -929,7 +1003,7 @@ func foldLookalike(r rune) rune {
 	if folded, ok := lookalikes[r]; ok {
 		return folded
 	}
-	return r
+	return foldExtraRune(r)
 }
 
 var lookalikes = map[rune]rune{
@@ -952,7 +1026,9 @@ var lookalikes = map[rune]rune{
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
-	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin", "whsec_",
+	"hf_", "npm_", "pypi-", "xoxe-", "glpat-", "dop_v1_",
+	"shpat_",
 }
 
 func hasSecretPrefix(s string) bool {

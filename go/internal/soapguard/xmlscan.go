@@ -161,7 +161,7 @@ func parseTag(body string, i int) (tag, bool) {
 		return tag{}, false
 	}
 	t.name = body[nameStart:j]
-	t.local = localName(t.name)
+	t.local = foldExtraLetters(localName(t.name))
 	// Scan attributes to the closing '>', quote-aware.
 	var quote byte
 	for j < len(body) {
@@ -267,7 +267,7 @@ func namespaceValueMatches(value, marker string, boundary bool) bool {
 // for an unprefixed (default-namespace) name.
 func elementPrefix(name string) string {
 	if i := strings.IndexByte(name, ':'); i >= 0 {
-		return name[:i]
+		return foldExtraLetters(name[:i])
 	}
 	return ""
 }
@@ -363,7 +363,7 @@ func parseAttrs(attrs string) []attribute {
 				value = attrs[start:i]
 			}
 		}
-		out = append(out, attribute{name, value})
+		out = append(out, attribute{foldExtraLetters(name), value})
 	}
 	return out
 }
@@ -505,7 +505,7 @@ func conventionalSOAPPrefix(name string) bool {
 	if i < 0 {
 		return false
 	}
-	switch strings.ToLower(name[:i]) {
+	switch strings.ToLower(foldExtraLetters(name[:i])) {
 	case "soap", "env", "soapenv", "soap-env", "s", "soap12":
 		return true
 	}
@@ -535,6 +535,7 @@ func isWSSecurity(t tag, scopes []string) bool {
 // recordable operation: plausible XML name shape (unicode
 // letters allowed), capped length, and not token-shaped.
 func cleanOperation(name string) string {
+	name = foldExtraLetters(name)
 	if name == "" || len(name) > maxOperationBytes ||
 		models.IsTokenPathSegment(name) {
 		return ""
@@ -694,7 +695,7 @@ func faultText(body string, pos int, local string) string {
 // categories by shape markers. The text itself is never
 // returned or stored.
 func categoriseFaultText(text string) []string {
-	lower := strings.ToLower(text)
+	lower := strings.ToLower(foldExtraLetters(text))
 	var cats []string
 	if containsAny(lower, "exception", "traceback", "nullpointer",
 		"nullreference", "fatal error", "panic:") {

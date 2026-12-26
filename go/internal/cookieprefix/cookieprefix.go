@@ -281,25 +281,71 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // the same path on different hosts/schemes merged into
 // one entry, pooling identities, hits and broken-rule
 // shapes across origins (csrfguard host-key parity).
-// The key is never printed.
+// The key is never printed. Host identity is IDNA-only:
+// a homograph/math-letter host is a different origin and
+// must not pool with the Latin host it imitates, while
+// punycode/unicode, inet_aton and IP-literal spellings
+// of one host group together (2026-12-26).
 func originKey(raw string) string {
-	u, err := url.Parse(normalizeRawURL(raw))
+	normalized := normalizeRawURL(raw)
+	u, err := url.Parse(normalized)
 	if err != nil || u.Host == "" {
+		// An unparseable authority still names one
+		// origin: key on the raw authority (userinfo
+		// stripped, never printed) so distinct
+		// authorities do not pool into the hostless
+		// bucket. A genuinely hostless URL has no
+		// authority and keeps the empty key.
+		if authority := rawAuthority(normalized); authority != "" {
+			return "raw|" + authority
+		}
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(u.Hostname())), ".")
+	host := strings.TrimRight(strings.ToLower(
+		perfReplacer1.Replace(foldFullwidthFormat(u.Hostname()))), ".")
+	host = canonicalOriginHost(host)
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			host = ip4.String()
+		} else {
+			host = ip.String()
+		}
+	} else if canonical, ok := parseWHATWGIPv4(host); ok {
+		host = canonical
+	}
 	port := strings.TrimLeft(u.Port(), "0")
 	if u.Port() != "" && port == "" {
 		port = "0"
 	}
-	if scheme == "https" && port == "443" || scheme == "http" && port == "80" {
+	if scheme == "https" && port == "443" || scheme == "http" && port == "80" ||
+		scheme == "wss" && port == "443" || scheme == "ws" && port == "80" {
 		port = ""
 	}
 	if port != "" {
 		host += "|" + port
 	}
 	return scheme + "|" + host
+}
+
+// rawAuthority extracts the lower-cased authority of a
+// URL Go could not parse, userinfo stripped.
+func rawAuthority(raw string) string {
+	rest := raw
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	} else if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+	} else {
+		return ""
+	}
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		rest = rest[:j]
+	}
+	if j := strings.LastIndex(rest, "@"); j >= 0 {
+		rest = rest[j+1:]
+	}
+	return strings.TrimRight(strings.ToLower(rest), ".")
 }
 
 // judge applies the prefix contract to one cookie's
@@ -366,6 +412,7 @@ func normalizePrefixCategory(prefix string) string {
 	prefix = strings.Map(func(r rune) rune {
 		switch {
 		case r == '_' || r == '.' || r == ' ' || r == '\t' ||
+			r == '/' || r == ':' || r == '+' || r == '|' ||
 			r == '\n' || r == '\r' || r == 0x00a0 ||
 			r >= 0x2000 && r <= 0x200a || r == 0x202f ||
 			r == 0x205f || r == 0x3000 ||
@@ -380,6 +427,14 @@ func normalizePrefixCategory(prefix string) string {
 	// A trailing separator ("host-", "secure-") stays
 	// unknown: pinned by the hardening tests, it is
 	// not a category the recorder emits.
+	// Reversed and glued case spellings are the same
+	// recorder category (2026-12-26).
+	switch prefix {
+	case "case-host", "hostcase":
+		return "host-case"
+	case "case-secure", "securecase":
+		return "secure-case"
+	}
 	return prefix
 }
 
@@ -703,7 +758,8 @@ func scrubSegment(seg string) string {
 		// is an identity, not route structure.
 		return "{redacted}"
 	}
-	if containsSecretShape(strings.Trim(seg, "{}")) {
+	if containsSecretShape(strings.Trim(seg, "{}")) ||
+		credentialPrefixedValue(seg) {
 		return "{redacted}"
 	}
 	if name, _, ok := strings.Cut(seg, "="); ok && isCredentialName(name) {
@@ -713,7 +769,52 @@ func scrubSegment(seg string) string {
 		(isCredentialName(name) || isColonCredentialName(name)) {
 		return "{redacted}"
 	}
+	if folded, ok := foldIDSegment(seg); ok {
+		return folded
+	}
 	return models.FoldPathSegment(seg)
+}
+
+// foldIDSegment folds identifier spellings the bare
+// numeric/UUID/ObjectId rule misses: signed numbers,
+// prefixed sequential IDs (usr_41, doc-9) and an ID
+// with a file extension (42.json), cspguard parity
+// (2026-12-26: these printed the ID verbatim).
+func foldIDSegment(seg string) (string, bool) {
+	if isIDShaped(seg) {
+		return "{id}", true
+	}
+	if len(seg) > 1 && (seg[0] == '-' || seg[0] == '+') &&
+		isAllDigits(seg[1:]) {
+		return "{id}", true
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 &&
+		isAllDigits(seg[:i]) && isAllLetters(seg[i+1:]) {
+		return "{id}." + seg[i+1:], true
+	}
+	if i := strings.LastIndexAny(seg, "-_"); i > 0 &&
+		isAllDigits(seg[i+1:]) && hasLetter(seg[:i]) {
+		return seg[:i+1] + "{id}", true
+	}
+	return "", false
+}
+
+func isAllLetters(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' {
+			return true
+		}
+	}
+	return false
 }
 
 // scrubTemplate applies segment hygiene to a whole
@@ -810,11 +911,15 @@ func normalizeHeaderName(name string) string {
 		case r == ' ' || r == '\t' || r == '\n' || r == '\r' ||
 			r == 0x00a0 || r >= 0x2000 && r <= 0x200a ||
 			r == 0x202f || r == 0x205f || r == 0x3000:
-			return -1
+			return '-'
 		}
 		return r
 	}, foldLookalikes(name))
-	return strings.TrimRight(strings.ToLower(name), ":")
+	name = strings.TrimRight(strings.ToLower(name), ":")
+	for strings.Contains(name, "--") {
+		name = strings.ReplaceAll(name, "--", "-")
+	}
+	return strings.Trim(name, "-")
 }
 
 func isIDShaped(seg string) bool {
@@ -876,6 +981,10 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
+	// Commas/semicolons cannot forge a list in Detail
+	// (2026-12-26); the first word still judges, as
+	// pinned by wave39 ("alice\nFAKE" is alice).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	fields := strings.Fields(label)
 	if len(fields) == 0 {
 		return ""
@@ -953,6 +1062,9 @@ func foldLookalikes(s string) string {
 // (wave 41). Hostnames deliberately do not use this:
 // a mathematical localhost is not loopback.
 func foldMathCircled(r rune) (rune, bool) {
+	if folded, ok := foldExtraDisguise(r); ok {
+		return folded, true
+	}
 	for _, base := range []rune{
 		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
 		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
@@ -1017,6 +1129,8 @@ func containsSecretShape(s string) bool {
 		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
 		"akia", "asia", "aiza", "-----begin",
+		"sk-", "whsec_", "rk_live_", "npm_", "hf_",
+		"pypi-", "xoxe-", "xoxr-", "ghp-", "gho-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true

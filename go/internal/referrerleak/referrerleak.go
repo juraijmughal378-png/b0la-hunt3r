@@ -221,11 +221,13 @@ func (e Entry) Detail() string {
 	// applies, so a secret-shaped identity, method, host,
 	// parameter name or template segment cannot ride
 	// through Detail verbatim.
-	ids := foldJoin(mapStrings(e.Identities, displayIdentity))
-	params := foldJoin(mapStrings(e.Params, displayParamName))
-	hosts := foldJoin(mapStrings(e.Hosts, displayHost))
+	ids := foldJoin(dedupeReviewStrings(mapStrings(e.Identities, displayIdentity)))
+	params := foldJoin(dedupeReviewStrings(mapStrings(e.Params, displayParamName)))
+	hosts := foldJoin(dedupeReviewStrings(mapStrings(e.Hosts, displayHost)))
 	e.Method = displayMethod(e.Method)
 	e.Template = scrubTemplate(e.Template)
+	e.Hits = clampReviewHits(e.Hits)
+	e.Statuses = cleanReviewStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictSensitiveCrossOrigin:
 		return fmt.Sprintf("%s %s carries sensitive URL parameters (%s) and loads cross-origin subresources (%s) — Referer leakage shape; %d hit(s), identities %s, statuses %v — signal only: the effective referrer policy decides what leaks; fix if confirmed: keep tokens out of URLs and set Referrer-Policy: strict-origin-when-cross-origin or stricter",
@@ -233,9 +235,12 @@ func (e Entry) Detail() string {
 	case VerdictSensitiveURL:
 		return fmt.Sprintf("%s %s carries sensitive URL parameters (%s) with no cross-origin subresources observed; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, params, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictPolicyUnsafe:
 		return fmt.Sprintf("%s %s sets an unsafe referrer policy while loading cross-origin subresources (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, hosts, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s inventoried referrer shape — unrecognised verdict, no claim made; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -805,6 +810,12 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := foldExtraLetter(r); ok {
+			return folded
+		}
+		if r >= 0x300 && r <= 0x36f {
+			return -1
+		}
 		return r
 	}, s)
 }
@@ -824,6 +835,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "glpat-", "-----begin",
+	"whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 }
 
 func hasSecretPrefix(s string) bool {
@@ -889,7 +901,8 @@ func displayIdentity(label string) string {
 	if folded == "" {
 		return ""
 	}
-	if strings.Contains(folded, "@") || containsSecretShape(label) ||
+	if strings.Contains(folded, "@") || strings.ContainsAny(label, ",;") ||
+		reviewSecretShape(label) || containsSecretShape(label) ||
 		models.IsTokenPathSegment(folded) {
 		return "{redacted}~" + shortHash(label)
 	}
@@ -922,7 +935,7 @@ func displayMethod(method string) string {
 // displayHost renders a subresource host: token/secret
 // shaped labels redact, ordinary labels stay readable.
 func displayHost(host string) string {
-	host = canonicalHostname(foldLookalikes(host))
+	host = canonicalHostname(host)
 	labels := strings.Split(host, ".")
 	for i, label := range labels {
 		if containsSecretShape(label) ||
@@ -945,6 +958,9 @@ func scrubSegment(seg string) string {
 	}
 	if containsSecretShape(seg) || utf8.RuneCountInString(seg) > 128 {
 		return "{redacted}"
+	}
+	if folded, ok := reviewTemplateSegment(seg); ok {
+		return folded
 	}
 	return models.FoldPathSegment(seg)
 }

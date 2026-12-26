@@ -152,9 +152,18 @@ func (e Entry) Detail() string {
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 32 {
-		e.Statuses = e.Statuses[:32]
+	statuses := make([]int, 0, len(e.Statuses))
+	seenStatus := map[int]bool{}
+	for _, s := range e.Statuses {
+		if !seenStatus[s] {
+			seenStatus[s] = true
+			statuses = append(statuses, s)
+			if len(statuses) == 32 {
+				break
+			}
+		}
 	}
+	e.Statuses = statuses
 	shapes := make([]string, 0, len(e.Shapes))
 	seenShape := map[string]bool{}
 	for _, shape := range e.Shapes {
@@ -711,6 +720,9 @@ func sortedStatuses(m map[int]bool) []int {
 // label renders {redacted}~hash so distinct labels stay
 // distinct without printing (2026-12-19).
 func normalizeLabel(label string) string {
+	// Commas/semicolons would let one label forge a
+	// multi-identity list in Detail (2026-12-26).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
@@ -793,7 +805,7 @@ func canonicalHostname(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
-	host = strings.TrimRight(strings.ToLower(foldLookalikes(host)), ".")
+	host = strings.TrimRight(strings.ToLower(foldHost(host)), ".")
 	if isLoopbackHost(host) {
 		return "localhost"
 	}
@@ -928,6 +940,12 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := smallCapLatin[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
 		return r
 	}, s)
 }
@@ -949,7 +967,8 @@ func containsSecretShape(s string) bool {
 	for _, prefix := range []string{
 		"sk-live-", "sk_live_", "sk-proj-", "ghp_", "gho_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
-		"dop_v1_", "npm_", "pypi-", "shpat_",
+		"dop_v1_", "npm_", "pypi-", "shpat_", "whsec_",
+		"rk_live_", "hf_",
 		"akia", "asia", "aiza", "-----begin",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -1134,6 +1153,73 @@ func decodePunycodeLabel(input string) (string, bool) {
 		i++
 	}
 	return strings.ToLower(string(output)), true
+}
+
+// smallCapLatin folds small-cap and modifier capital
+// letters to the Latin letter they imitate (2026-12-26):
+// a small-cap method/header/identity rendered as the
+// plain spelling but evaded judgement or split twins.
+var smallCapLatin = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u1d2c': 'A', '\u1d2e': 'B', '\u1d30': 'D', '\u1d31': 'E',
+	'\u1d33': 'G', '\u1d34': 'H', '\u1d35': 'I', '\u1d36': 'J',
+	'\u1d37': 'K', '\u1d38': 'L', '\u1d39': 'M', '\u1d3a': 'N',
+	'\u1d3c': 'O', '\u1d3e': 'P', '\u1d3f': 'R', '\u1d40': 'T',
+	'\u1d41': 'U', '\u2c7d': 'V', '\u1d42': 'W',
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-26, csrfguard parity).
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// foldHost folds only the host spellings a browser's
+// IDNA mapping folds (fullwidth ASCII, unicode dots,
+// format bytes). A Cyrillic/Greek homograph host is a
+// DIFFERENT origin and must never pool with the Latin
+// host it imitates (2026-12-26).
+func foldHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61 || r == 0xff0e:
+			return '.'
+		case r == 0x200b || r == 0x200c || r == 0x200d ||
+			r == 0x200e || r == 0x200f || r == 0x2060 ||
+			r == 0xfeff || r == 0x00ad:
+			return -1
+		}
+		return r
+	}, host)
+	return host
 }
 
 // Hoisted constant replacers (2026-12-23 stress

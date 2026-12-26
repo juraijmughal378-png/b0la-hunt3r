@@ -73,7 +73,40 @@ type Entry struct {
 // Detail renders the human sentence for the entry. It
 // never contains cell contents.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
+	// Scrub every rendered field (wave-9 review
+	// 2026-12-26): a hand-built entry must not leak a
+	// secret-shaped method/template/identity/leading
+	// class or inflate counts.
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplateReview(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	e.Statuses = cleanStatusesReview(e.Statuses)
+	seenID := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if c := normalizeLabel(id); c != "" && !seenID[c] {
+			seenID[c] = true
+			cleanIDs = append(cleanIDs, c)
+			if len(cleanIDs) == 64 {
+				break
+			}
+		}
+	}
+	cleanLeading := []string{}
+	seenLeading := map[string]bool{}
+	for _, class := range e.Leading {
+		if c := scrubShapeReview(class); !seenLeading[c] {
+			seenLeading[c] = true
+			cleanLeading = append(cleanLeading, c)
+			if len(cleanLeading) == 64 {
+				break
+			}
+		}
+	}
+	e.Leading = cleanLeading
+	ids := strings.Join(cleanIDs, ", ")
 	if e.Verdict == VerdictFormulaCells {
 		return fmt.Sprintf("%s %s served a CSV export with %d formula-leading cell(s) (leading classes: %s) — spreadsheet formula-injection shape if any cell is attacker-controlled; identities %s, statuses %v — signal only: first-party report formulas may be deliberate; fix if not: prefix cells starting with = + - @ tab or CR with an apostrophe (or strip the leading character) on export",
 			e.Method, e.Template, e.Hits, strings.Join(e.Leading, ", "), ids, e.Statuses)
@@ -95,7 +128,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, leading string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{originKeyReview(ex.URL), method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -695,7 +728,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -763,19 +796,22 @@ func normalizeLabel(label string) string {
 		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	if secretShapeReview(label) || len([]rune(fields[0])) > 64 {
+		return redactedHashReview(strings.Join(fields, " "))
+	}
+	return fields[0]
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it, including
-// Unicode spaces, separators and zero-widths, so padded
-// spellings aggregate and cannot inject detail lines.
 func normalizeMethod(method string) string {
+	if secretShapeReview(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f || r == 0x85 || r == 0xa0 ||
 			r == 0x1680 || r >= 0x2000 && r <= 0x200d ||
@@ -783,9 +819,18 @@ func normalizeMethod(method string) string {
 			r == 0x205f || r == 0x3000 || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func stripControls(s string) string {

@@ -103,12 +103,41 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	scrubbed := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		scrubbed[i] = scrubDisplay(id)
+	// Hand-built entries are sanitised like recorded ones:
+	// duplicate identities/statuses/families dedupe, bogus
+	// statuses and negative hits never print (2026-12-26).
+	seen := map[string]bool{}
+	scrubbed := []string{}
+	for _, id := range e.Identities {
+		id = scrubDisplay(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			scrubbed = append(scrubbed, id)
+		}
 	}
 	ids := strings.Join(scrubbed, ", ")
-	fams := strings.Join(e.Families, "+")
+	seenFam := map[string]bool{}
+	famList := []string{}
+	for _, fam := range e.Families {
+		fam = scrubDisplay(fam)
+		if fam != "" && !seenFam[fam] {
+			seenFam[fam] = true
+			famList = append(famList, fam)
+		}
+	}
+	fams := strings.Join(famList, "+")
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	statusSeen := map[int]bool{}
+	statuses := []int{}
+	for _, st := range e.Statuses {
+		if st >= 100 && st <= 599 && !statusSeen[st] {
+			statusSeen[st] = true
+			statuses = append(statuses, st)
+		}
+	}
+	e.Statuses = statuses
 	e.Method = scrubDisplay(e.Method)
 	e.Param = scrubDisplay(e.Param)
 	e.Template = scrubTemplate(e.Template)
@@ -125,8 +154,11 @@ func (e Entry) Detail() string {
 	case VerdictObjectParam:
 		return fmt.Sprintf("%s %s parameter %s accepts object syntax (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Param, fams, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictRefused:
 		return fmt.Sprintf("%s %s parameter %s type-variant shape (%s) was refused; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Param, fams, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s parameter %s type-variant shape (%s) could not be judged from the recording; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Param, fams, e.Hits, ids, e.Statuses)
 	}
 }
@@ -338,6 +370,16 @@ func queryObservations(ex models.Exchange) []observation {
 // an array of objects ("id[0][name]") is object structure.
 // Operator names are case-sensitive ($NE is a field).
 func classifyName(name string) (string, string) {
+	// Extra-letter operator spellings ($𝐧𝐞) and format
+	// padding fold; fullwidth brackets stay quiet — a
+	// query parser does not treat them as structure
+	// (hardening pin).
+	name = strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return r
+	}, foldExtraLetters(name))
 	open := strings.Index(name, "[")
 	if open < 0 {
 		return name, "scalar"
@@ -546,7 +588,8 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = strings.ToLower(fields[0])
-	if containsSecretShape(label) || utf8.RuneCountInString(label) > 64 {
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") ||
+		utf8.RuneCountInString(label) > 64 {
 		return "{redacted}~" + shortHash(label)
 	}
 	return label
@@ -621,13 +664,14 @@ func foldLookalikes(s string) string {
 			return folded
 		}
 		return r
-	}, s)
+	}, foldExtraLetters(s))
 }
 
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "pypi-", "xoxe-", "hf_", "glpat-",
 }
 
 // containsSecretShape reports whether s carries a
@@ -646,8 +690,7 @@ func containsSecretShape(s string) bool {
 		if models.IsTokenPathSegment(field) {
 			return true
 		}
-		if at := strings.Index(field, "@"); at > 0 &&
-			strings.Contains(field[at:], ".") {
+		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
 	}
@@ -707,7 +750,10 @@ func displaySegment(seg string) string {
 	if containsSecretShape(seg) || utf8.RuneCountInString(seg) > 128 {
 		return "{redacted}"
 	}
-	if isIDShaped(seg) {
+	if strings.Contains(seg, "@") {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) || idSuffixSegment(seg) {
 		return "{id}"
 	}
 	return models.FoldPathSegment(seg)
@@ -748,8 +794,10 @@ func canonicalOrigin(raw string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(u.Hostname())), ".")
-	if ip := net.ParseIP(host); ip != nil {
+	host := strings.TrimRight(strings.ToLower(foldHostName(u.Hostname())), ".")
+	if atonLoopback(host) {
+		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
 		} else if v4 := ip.To4(); v4 != nil {

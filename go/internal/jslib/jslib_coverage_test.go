@@ -260,7 +260,9 @@ func TestCoverageClassifyAndVersionEdges(t *testing.T) {
 	}
 }
 
-// Detail: unknown verdicts fall back to the versioned wording,
+// Detail: unknown verdicts claim no verdict (review
+// 2026-12-26: the old versioned fallback fabricated an
+// at-or-above-thresholds claim for a bogus verdict),
 // and multiple libraries/identities are joined in stored order.
 func TestCoverageDetailVariants(t *testing.T) {
 	e := Entry{Template: "/dashboard", Method: "GET", Verdict: "something_new",
@@ -269,7 +271,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 	d := e.Detail()
 	for _, want := range []string{
 		"GET /dashboard", "jquery@3.7.1, react@18.3.1",
-		"3 hit(s)", "alice, bob", "[200 201]", "at or above known thresholds",
+		"3 hit(s)", "alice, bob", "[200 201]", "no jslib verdict",
 	} {
 		if !strings.Contains(d, want) {
 			t.Errorf("Detail() = %q, missing %q", d, want)

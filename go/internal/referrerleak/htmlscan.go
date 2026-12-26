@@ -249,6 +249,18 @@ func urlSchemeOf(raw string) string {
 // trailing dot dropped, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
 func canonicalHostname(host string) string {
+	// Fullwidth/full-stop spellings fold as a browser
+	// URL parser folds them (2026-12-26); homoglyph and
+	// math-letter hosts stay different origins.
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff0e || r == 0xff61:
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.ToLower(strings.TrimRight(host, "."))
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip

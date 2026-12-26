@@ -7,9 +7,13 @@ package soapguard
 // group together.
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -22,18 +26,26 @@ var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 // wins.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == ',' || r == ';' || r == '|' {
 			return ' '
 		}
 		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	id := fields[0]
+	if reviewSecretShaped(id) || reviewCredentialPair(id) ||
+		strings.Contains(id, "@") || models.IsTokenPathSegment(id) ||
+		len([]rune(id)) > 64 {
+		sum := sha256.Sum256([]byte(id))
+		return fmt.Sprintf("{redacted}~%x", sum[:4])
+	}
+	return id
 }
 
 // normalizeMethod drops whitespace/control/zero-width
@@ -45,9 +57,13 @@ func normalizeMethod(method string) string {
 			r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	return method
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -82,23 +98,23 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j]) // bytes, not runes: UTF-8 hosts survive
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // cleanSegment strips matrix parameters, control
@@ -125,6 +141,6 @@ func cleanSegment(seg string) string {
 			r == 0xfeff:
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, seg)
 }

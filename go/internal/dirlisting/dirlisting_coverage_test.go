@@ -268,11 +268,12 @@ func TestCovDetailVariants(t *testing.T) {
 			t.Fatalf("blocked detail missing %q: %s", want, d)
 		}
 	}
-	// An unrecognised verdict falls through to the
-	// parent-link wording rather than rendering empty.
+	// An unrecognised verdict renders an honest
+	// not-judged sentence, never a fabricated
+	// parent-link claim (2026-12-26 wave-7).
 	unknown := Entry{Template: "/x", Method: "GET", Verdict: "something_else",
 		Hits: 1, Statuses: []int{200}}
-	if d := unknown.Detail(); !strings.Contains(d, "Parent Directory link") {
+	if d := unknown.Detail(); !strings.Contains(d, "unrecognised directory-listing verdict") {
 		t.Fatalf("unknown verdict detail = %s", d)
 	}
 	// Empty identities/markers still render a sentence.

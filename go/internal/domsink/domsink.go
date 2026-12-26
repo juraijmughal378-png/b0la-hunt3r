@@ -377,19 +377,24 @@ func (e Entry) Detail() string {
 	ids := strings.Join(cleanIDs, ", ")
 	sinks := strings.Join(scrubNames(e.Sinks), ", ")
 	sources := strings.Join(scrubNames(e.Sources), ", ")
+	hits := reviewClampHits(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictSourceAndSink:
 		return fmt.Sprintf("%s %s serves a body with DOM source(s) %s and sink(s) %s — possible DOM XSS flow; %d hit(s), identities %s, statuses %v — signal only: co-occurrence does not prove data flow or absence of sanitisation; fix if confirmed: prefer textContent, sanitise with DOMPurify before any HTML sink, and validate source data",
-			method, template, sources, sinks, e.Hits, ids, e.Statuses)
+			method, template, sources, sinks, hits, ids, statuses)
 	case VerdictJavaScriptURI:
 		return fmt.Sprintf("%s %s serves a javascript: URI in a link/frame attribute — script runs in page origin on activation; %d hit(s), identities %s, statuses %v — signal only: confirm the URI is first-party and deliberate; fix if not: remove javascript: URIs and bind click handlers in script under CSP",
-			method, template, e.Hits, ids, e.Statuses)
+			method, template, hits, ids, statuses)
 	case VerdictEvalFamily:
 		return fmt.Sprintf("%s %s serves a body with code-execution sink(s) %s — any data reaching them runs as code; %d hit(s), identities %s, statuses %v — signal only: confirm no untrusted data reaches them; fix if confirmed: remove eval/new Function/string timers, pass functions instead of strings, and enforce a CSP without unsafe-eval",
-			method, template, sinks, e.Hits, ids, e.Statuses)
-	default:
+			method, template, sinks, hits, ids, statuses)
+	case VerdictSinkOnly:
 		return fmt.Sprintf("%s %s serves a body with DOM sink(s) %s and no known source in the same body; %d hit(s), identities %s, statuses %v",
-			method, template, sinks, e.Hits, ids, e.Statuses)
+			method, template, sinks, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s serves a body with DOM sink(s) %s; %d hit(s), identities %s, statuses %v — verdict not recognised, cannot be judged from the recording alone",
+			method, template, sinks, hits, ids, statuses)
 	}
 }
 
@@ -406,7 +411,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, sinks, sources []string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{method, reviewOriginKey(ex.URL), template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -591,7 +596,8 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = strings.ToLower(fields[0])
-	if containsSecretShape(label) || emailShaped(label) {
+	if containsSecretShape(label) || emailShaped(label) ||
+		reviewLabelShaped(label) {
 		return "{redacted}~" + hashSuffix(label)
 	}
 	if utf8.RuneCountInString(label) > 128 {
@@ -659,6 +665,9 @@ func displaySegment(seg string) string {
 	if isIDShaped(seg) {
 		return "{id}"
 	}
+	if folded, ok := reviewSegment(seg); ok {
+		return folded
+	}
 	return models.FoldPathSegment(seg)
 }
 
@@ -689,12 +698,12 @@ func scrubNames(names []string) []string {
 		}
 		out = append(out, name)
 	}
-	return out
+	return reviewDedupeStrings(out)
 }
 
 func emailShaped(s string) bool {
 	at := strings.Index(s, "@")
-	return at > 0 && at < len(s)-1 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
 }
 
 func hashSuffix(s string) string {
@@ -718,6 +727,9 @@ func isFormatRune(r rune) bool {
 }
 
 func foldLookalike(r rune) rune {
+	if folded := foldExtraLetter(r); folded != r {
+		return folded
+	}
 	if r >= '！' && r <= '～' {
 		return r - 0xFEE0
 	}
@@ -744,6 +756,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "glpat-",
 }
 
 // containsSecretShape reports whether a credential shape

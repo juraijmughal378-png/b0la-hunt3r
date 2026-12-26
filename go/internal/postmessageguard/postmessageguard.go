@@ -37,7 +37,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -113,6 +112,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -128,8 +128,11 @@ func (e Entry) Detail() string {
 	case VerdictListenerWithOriginCheck:
 		return fmt.Sprintf("%s %s serves a postMessage listener with an origin-check pattern (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictExplicitTarget:
 		return fmt.Sprintf("%s %s sends postMessage to an explicit origin (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s postMessage shape (%s) — verdict not judged from this entry; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -146,7 +149,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{method, template, verdict, reviewOriginKey(ex.URL)}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -158,10 +161,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if id := normalizeLabel(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
-			g.shapes[shape] = true
+			g.shapes[reviewScrubShape(shape)] = true
 		}
 	}
 
@@ -220,8 +225,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(stripControlRune, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // stripControlRune drops control characters and the
@@ -239,13 +243,7 @@ func stripControlRune(r rune) rune {
 // padded spellings aggregate and a method cannot
 // inject lines into a rendered detail.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -271,7 +269,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

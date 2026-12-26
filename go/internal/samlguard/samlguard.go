@@ -78,9 +78,17 @@ type Entry struct {
 // Detail renders the human sentence for the entry. It
 // never contains assertion content or parameter values.
 func (e Entry) Detail() string {
-	ids := cleanDetail(strings.Join(e.Identities, ", "))
-	hosts := cleanDetail(strings.Join(e.Hosts, ", "))
-	method, template := cleanDetail(e.Method), cleanDetail(e.Template)
+	// Scrub even hand-built entries (2026-12-26): no
+	// secret-shaped identity/host/template segment
+	// prints, and duplicate/negative counts do not
+	// inflate the sentence.
+	ids := cleanDetail(strings.Join(scrubList(e.Identities, normalizeLabel), ", "))
+	hosts := cleanDetail(strings.Join(scrubList(e.Hosts, scrubHost), ", "))
+	method, template := normalizeMethod(e.Method), scrubTemplate(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	e.Statuses = dedupeStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictUnsignedAssertionShape:
 		return fmt.Sprintf("%s %s carried a SAMLResponse whose decoded assertion has no Signature element — signature-stripping shape if the SP does not verify; %d hit(s), identities %s, statuses %v — signal only: the SP may still reject it; fix if confirmed: require and verify signed assertions (and reject unsigned ones) at the SP, sign assertions at the IdP",
@@ -101,6 +109,68 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s carried a SAMLResponse that is not base64-decodable — shape unjudgeable (encrypted/deflated or malformed); %d hit(s), identities %s, statuses %v",
 			method, template, e.Hits, ids, e.Statuses)
 	}
+}
+
+func scrubList(values []string, scrub func(string) string) []string {
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, v := range values {
+		if cleaned := scrub(v); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
+			out = append(out, cleaned)
+			if len(out) == 32 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func scrubHost(host string) string {
+	labels := strings.Split(strings.TrimSpace(host), ".")
+	for i, label := range labels {
+		if containsSecretShape(label) || models.IsTokenPathSegment(label) {
+			labels[i] = "{redacted}"
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+func scrubTemplate(template string) string {
+	if i := strings.IndexAny(template, "?#"); i >= 0 {
+		template = template[:i]
+	}
+	parts := strings.Split(template, "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		if containsSecretShape(part) {
+			parts[i] = "{redacted}"
+		} else {
+			parts[i] = models.FoldPathSegment(cleanSegment(part))
+		}
+	}
+	out := strings.Join(parts, "/")
+	if out == "" {
+		return "/"
+	}
+	return out
+}
+
+func dedupeStatuses(statuses []int) []int {
+	out := make([]int, 0, len(statuses))
+	seen := map[int]bool{}
+	for _, s := range statuses {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+			if len(out) == 32 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // Analyze inventories SAML shapes in recorded exchanges,

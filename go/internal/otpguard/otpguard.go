@@ -92,8 +92,14 @@ type Entry struct {
 // Detail renders the human sentence for the entry. It
 // never contains a code value, only names and lengths.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	params := strings.Join(e.Params, ", ")
+	// Scrubbed at render too (2026-12-26): a hand-built
+	// entry cannot print a credential or inflate counts.
+	e.Method = displayMethod(e.Method)
+	e.Template = scrubTemplate(e.Template)
+	e.Hits = clampCount(e.Hits)
+	e.Statuses = cleanStatuses(e.Statuses)
+	ids := strings.Join(displayLabels(e.Identities), ", ")
+	params := strings.Join(cleanParams(e.Params), ", ")
 	switch e.Verdict {
 	case VerdictCodeInURL:
 		return fmt.Sprintf("%s %s carries a one-time code in the URL query (%s) — codes land in logs, history and Referer headers; %d hit(s), identities %s, statuses %v — signal only: confirm the parameter is really a code; fix if confirmed: submit codes in a POST body over https only",
@@ -138,7 +144,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		params     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, host, template, verdict string, loud bool, param string) {
+	add := func(ex models.Exchange, host, template, verdict string, loud bool, param string, countHit bool) {
 		method := normalizeMethod(ex.Method)
 		key := strings.Join([]string{host, method, template, verdict}, "\x00")
 		g, ok := groups[key]
@@ -152,7 +158,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			groups[key] = g
 		}
-		g.entry.Hits++
+		if countHit {
+			g.entry.Hits++
+		}
 		if label := normalizeLabel(ex.IdentityLabel); label != "" {
 			g.identities[label] = true
 		}
@@ -177,15 +185,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if pc, ok := pathCode(page.Path); ok {
 			queryCodes = append(queryCodes, pc)
 		}
+		// Matrix parameters carry codes in the URL too
+		// (/auth/otp;otp=123456, 2026-12-26).
+		for _, seg := range strings.Split(page.Path, "/") {
+			if i := strings.Index(seg, ";"); i >= 0 {
+				queryCodes = append(queryCodes, parseFormCodes(seg[i+1:])...)
+			}
+		}
 
+		countedURL := false
 		for _, c := range queryCodes {
 			if endpoint || isSpecificCodeParam(c.name) {
-				add(ex, host, template, VerdictCodeInURL, true, c.shape())
+				add(ex, host, template, VerdictCodeInURL, true, c.shape(), !countedURL)
+				countedURL = true
 			}
 		}
 		submitted := append(append([]codeParam{}, queryCodes...), bodyCodes...)
 		if endpoint && ex.Status == 429 {
-			add(ex, host, template, VerdictThrottled, false, "")
+			add(ex, host, template, VerdictThrottled, false, "", true)
 			// Throttling evidence counts even when the
 			// throttled request carries no recorded code.
 			method := normalizeMethod(ex.Method)
@@ -217,16 +234,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 		if ex.Status >= 200 && ex.Status < 300 {
+			counted := map[string]bool{}
 			for _, c := range submitted {
 				if !endpoint && !isSpecificCodeParam(c.name) {
 					continue
 				}
+				verdict := ""
 				switch {
 				case c.digits && c.length <= 4:
-					add(ex, host, template, VerdictShortCodeAccepted, true, c.shape())
+					verdict = VerdictShortCodeAccepted
 				case c.digits && c.length >= 6:
-					add(ex, host, template, VerdictCodeAccepted, false, c.shape())
+					verdict = VerdictCodeAccepted
 				}
+				if verdict == "" {
+					continue
+				}
+				add(ex, host, template, verdict,
+					verdict == VerdictShortCodeAccepted, c.shape(), !counted[verdict])
+				counted[verdict] = true
 			}
 		}
 	}
@@ -316,7 +341,7 @@ func normalizeCodeName(name string) (string, bool) {
 		name = name[:i] // otp[] / otp[code] bracket spellings
 	}
 	compact := perfReplacer1.
-		Replace(strings.ToLower(strings.TrimSpace(name)))
+		Replace(strings.ToLower(strings.TrimSpace(foldLookalikes(name))))
 	switch compact {
 	case "otp", "code", "totp", "pin":
 		return compact, true
@@ -420,50 +445,66 @@ func bodyCodeParams(requestBody string) []codeParam {
 
 // jsonCodeParams walks a decoded JSON value collecting
 // code-shaped members. ok is false when the body is not
-// well-formed JSON.
+// well-formed JSON. Duplicate keys are walked member by
+// member (2026-12-26): {"otp":"1234","otp":"123456"} must
+// not hide the short first code behind a map's last-wins.
 func jsonCodeParams(body string) ([]codeParam, bool) {
 	dec := json.NewDecoder(strings.NewReader(body))
-	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
 		return nil, false
 	}
 	out := []codeParam{}
-	var walk func(v any)
-	walk = func(v any) {
-		switch node := v.(type) {
-		case map[string]any:
-			keys := make([]string, 0, len(node))
-			for k := range node {
-				keys = append(keys, k)
+	walkJSONValue(raw, &out)
+	return out, true
+}
+
+func walkJSONValue(raw json.RawMessage, out *[]codeParam) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return
+	}
+	switch trimmed[0] {
+	case '{':
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		if _, err := dec.Token(); err != nil {
+			return
+		}
+		for dec.More() {
+			keyToken, err := dec.Token()
+			if err != nil {
+				return
 			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				if normalized, ok := normalizeCodeName(k); ok {
-					switch member := node[k].(type) {
-					case string:
-						if strings.TrimSpace(member) != "" {
-							out = append(out, shapeOf(normalized, member))
-						}
-						continue
-					case json.Number:
-						if isAllDigits(member.String()) {
-							out = append(out,
-								shapeOf(normalized, member.String()))
-						}
-						continue
+			key, _ := keyToken.(string)
+			var member json.RawMessage
+			if err := dec.Decode(&member); err != nil {
+				return
+			}
+			if normalized, ok := normalizeCodeName(key); ok {
+				var text string
+				if err := json.Unmarshal(member, &text); err == nil {
+					if strings.TrimSpace(text) != "" {
+						*out = append(*out, shapeOf(normalized, text))
 					}
+					continue
 				}
-				walk(node[k])
+				if isAllDigits(strings.TrimSpace(string(member))) {
+					*out = append(*out,
+						shapeOf(normalized, strings.TrimSpace(string(member))))
+					continue
+				}
 			}
-		case []any:
-			for _, item := range node {
-				walk(item)
-			}
+			walkJSONValue(member, out)
+		}
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return
+		}
+		for _, item := range items {
+			walkJSONValue(item, out)
 		}
 	}
-	walk(value)
-	return out, true
 }
 
 // isOTPEndpoint reports whether a path segment names a
@@ -481,12 +522,24 @@ func isOTPEndpoint(path string) bool {
 }
 
 func otpSegment(seg string) bool {
+	seg = foldLookalikes(seg)
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
-	if i := strings.LastIndex(seg, "."); i > 0 {
-		seg = seg[:i]
+	for {
+		i := strings.LastIndex(seg, ".")
+		if i <= 0 {
+			break
+		}
+		switch strings.ToLower(seg[i+1:]) {
+		case "php", "json", "html", "htm", "aspx", "asp",
+			"jsp", "do", "action", "cfm", "py", "rb", "":
+			seg = seg[:i]
+		default:
+			goto extensionsDone
+		}
 	}
+extensionsDone:
 	tokens := segmentTokens(seg)
 	joined := strings.Join(tokens, "")
 	switch joined {
@@ -584,6 +637,7 @@ func canonicalHost(scheme, host string) string {
 		name = host[1 : len(host)-1]
 	}
 	name = strings.TrimSuffix(name, ".")
+	name = atonHost(name)
 	if ip := net.ParseIP(name); ip != nil {
 		name = ip.String()
 	}
@@ -597,36 +651,16 @@ func canonicalHost(scheme, host string) string {
 	return name + ":" + port
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line (sibling pattern).
+// normalizeLabel renders an identity label safe to print
+// and aggregate (2026-12-26: secret-shaped labels redact).
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
+	return displayLabel(label)
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace (unicode included) and control characters.
+// normalizeMethod folds a method to its verb; secret-shaped
+// values render {redacted} (2026-12-26).
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return displayMethod(method)
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -693,6 +727,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = foldLookalikes(seg)
 		seg = strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
@@ -764,4 +799,4 @@ func sortedStatuses(m map[int]bool) []int {
 // profile): building a strings.Replacer per call
 // allocated ~2GB per 10k-exchange Collect roll-up;
 // a Replacer is safe for concurrent use, so build once.
-var perfReplacer1 = strings.NewReplacer("-", "", "_", "", " ", "")
+var perfReplacer1 = strings.NewReplacer("-", "", "_", "", " ", "", ".", "")

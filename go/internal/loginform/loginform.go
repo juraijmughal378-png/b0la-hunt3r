@@ -92,42 +92,66 @@ func (e Entry) Detail() string {
 	method := displayMethod(normalizeMethod(e.Method))
 	template := scrubTemplate(e.Template)
 	ids := make([]string, 0, len(e.Identities))
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		if d := displayLabel(id); d != "" {
+		if d := displayLabel(id); d != "" && !seenID[d] {
+			seenID[d] = true
 			ids = append(ids, d)
 		}
 	}
 	hosts := make([]string, 0, len(e.Hosts))
+	seenHost := map[string]bool{}
 	for _, h := range e.Hosts {
-		if d := displayHost(cleanHostField(h)); d != "" {
+		if d := displayHost(cleanHostField(h)); d != "" && !seenHost[d] {
+			seenHost[d] = true
 			hosts = append(hosts, d)
 		}
 	}
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	e.Statuses = cleanStatuses(e.Statuses)
 	idsJoined := strings.Join(ids, ", ")
 	hostsJoined := strings.Join(hosts, ", ")
 	switch e.Verdict {
 	case VerdictPasswordOverHTTP:
 		return fmt.Sprintf("%s %s carries a password form whose action resolves to http (%s) — credentials in cleartext; %d hit(s), identities %s, statuses %v — signal only: loopback labs are deliberate; fix if confirmed: serve and post the form over https only",
-			method, template, hostsJoined, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictPasswordViaGET:
 		return fmt.Sprintf("%s %s carries a password form submitted via GET — credentials land in URLs, logs and history; %d hit(s), identities %s, statuses %v — signal only: confirm the field is really a credential; fix if confirmed: POST over https",
 			method, template, e.Hits, idsJoined, e.Statuses)
 	case VerdictActionDowngrade:
 		return fmt.Sprintf("%s %s is https but a form action downgrades to http (%s); %d hit(s), identities %s, statuses %v — signal only: confirm production scheme; fix if confirmed: https form actions and upgrade-insecure-requests",
-			method, template, hostsJoined, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictCrossOriginAction:
 		return fmt.Sprintf("%s %s carries a password form posting cross-origin (%s) — credential-harvesting or misconfigured-SSO shape; %d hit(s), identities %s, statuses %v — signal only: federated login may be deliberate; fix if not: post credentials only to the page origin",
-			method, template, hostsJoined, e.Hits, ids, e.Statuses)
+			method, template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictScriptAction:
 		return fmt.Sprintf("%s %s carries a password form whose action is a non-http(s) URI — submission hands credentials to a handler or another protocol instead of posting to the page origin; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party; fix if confirmed: post to an https endpoint and bind handlers in script",
 			method, template, e.Hits, idsJoined, e.Statuses)
 	case VerdictAutocompleteOn:
 		return fmt.Sprintf("%s %s has a password field without autocomplete restrictions; %d hit(s), identities %s, statuses %v",
 			method, template, e.Hits, idsJoined, e.Statuses)
-	default:
+	case VerdictPasswordForm:
 		return fmt.Sprintf("%s %s carries a password form with no downgrade shapes observed; %d hit(s), identities %s, statuses %v",
 			method, template, e.Hits, idsJoined, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s credential-form inventory entry; %d hit(s), identities %s, statuses %v — signal only, verdict unrecognised, no claim made",
+			method, template, e.Hits, idsJoined, e.Statuses)
 	}
+}
+
+// cleanStatuses dedupes and drops out-of-range statuses.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, st := range statuses {
+		if st >= 100 && st <= 599 && !seen[st] {
+			seen[st] = true
+			out = append(out, st)
+		}
+	}
+	return out
 }
 
 // Analyze inventories credential-form shapes in served
@@ -136,6 +160,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		hosts      map[string]bool
@@ -143,11 +168,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, hosts ...string) {
 		method := displayMethod(normalizeMethod(ex.Method))
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		// Origin scopes grouping: same path on two hosts
+		// is different evidence and must not pool.
+		origin := ""
+		if page, err := parsePageURL(ex.URL); err == nil {
+			origin = strings.ToLower(page.Scheme) + "|" +
+				canonicalHostname(page.Hostname()) + "|" + effectivePort(page)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				hosts:      map[string]bool{},
@@ -307,25 +340,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := []ranked{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Hosts = sortedKeys(g.hosts)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i].entry, rankedOut[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rankedOut[i].origin < rankedOut[j].origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -691,7 +736,7 @@ func templateOf(raw string) string {
 }
 
 func isIDShaped(seg string) bool {
-	if isAllDigits(seg) {
+	if isAllDigits(seg) || prefixedIDSegment(seg) {
 		return true
 	}
 	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&
@@ -760,6 +805,7 @@ func displayLabel(label string) string {
 		return normalised
 	}
 	if containsSecretShape(normalised) ||
+		strings.ContainsAny(normalised, "@,;") ||
 		models.IsTokenPathSegment(normalised) ||
 		len([]rune(normalised)) > 128 {
 		return "{redacted}~" + shortHash(normalised)
@@ -809,7 +855,8 @@ func shortHash(s string) string {
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
-	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin", "whsec_",
+	"hf_", "npm_", "pypi-", "xoxe-", "glpat-",
 }
 
 func containsSecretShape(s string) bool {
@@ -906,7 +953,7 @@ func foldLookalikes(s string) string {
 			if folded, ok := homoglyphs[r]; ok {
 				return folded
 			}
-			return r
+			return foldExtraRune(r)
 		}
 	}, s)
 }
@@ -1080,3 +1127,37 @@ func parsePageURL(raw string) (*url.URL, error) {
 // allocated ~2GB per 10k-exchange Collect roll-up;
 // a Replacer is safe for concurrent use, so build once.
 var perfReplacer1 = strings.NewReplacer("-", "", "_", "")
+
+// prefixedIDSegment recognises usr_41 / doc-9 / 42.json /
+// -42 object-ID segments so they fold to {id} instead of
+// printing (wave-10 review).
+func prefixedIDSegment(seg string) bool {
+	if strings.HasPrefix(seg, "-") && isAllDigits(seg[1:]) {
+		return true
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 && isAllDigits(seg[:i]) {
+		return true
+	}
+	for _, sep := range []string{"_", "-"} {
+		i := strings.LastIndex(seg, sep)
+		if i <= 0 || !isAllDigits(seg[i+1:]) {
+			continue
+		}
+		head := seg[:i]
+		if !(head[0] >= 'a' && head[0] <= 'z' ||
+			head[0] >= 'A' && head[0] <= 'Z') {
+			continue
+		}
+		if strings.EqualFold(head, "page") ||
+			strings.EqualFold(head, "pagination") {
+			continue
+		}
+		if strings.IndexFunc(head, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-' || r == '_')
+		}) < 0 {
+			return true
+		}
+	}
+	return false
+}

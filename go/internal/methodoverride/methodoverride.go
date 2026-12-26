@@ -92,6 +92,12 @@ var overrideHeaders = []string{
 	// 2026-12-12): some stacks switch verbs on these.
 	"x-original-http-method",
 	"x-forwarded-method",
+	// Bare spellings (wave-7 review; replay already
+	// gates these in identity material).
+	"method-override",
+	"http-method-override",
+	"x-override-method",
+	"override-method",
 }
 
 var mutatingVerbs = map[string]bool{
@@ -124,24 +130,35 @@ func (e Entry) Detail() string {
 	// segment or identity (2026-12-19 hardening).
 	method := displayMethod(normalizeMethod(e.Method))
 	template := scrubTemplate(e.Template)
+	// Hand-built entries cannot inflate Detail with
+	// duplicates or negative hits (wave-7 review).
 	identities := make([]string, 0, len(e.Identities))
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		identities = append(identities, displayLabel(normalizeLabel(id)))
+		if d := displayLabel(normalizeLabel(id)); !seenID[d] {
+			seenID[d] = true
+			identities = append(identities, d)
+		}
 	}
 	carriers := make([]string, 0, len(e.Carriers))
 	for _, c := range e.Carriers {
-		if c == "_method" || containsString(overrideHeaders, c) {
+		if (c == "_method" || containsString(overrideHeaders, c)) &&
+			!containsString(carriers, c) {
 			carriers = append(carriers, c)
 		}
 	}
 	targets := make([]string, 0, len(e.Targets))
 	for _, target := range e.Targets {
-		if isVerb(target) {
+		if isVerb(target) && !containsString(targets, target) {
 			targets = append(targets, target)
 		}
 	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictMutatingTunnel:
 		return fmt.Sprintf("%s %s tunnelled a mutating verb (%s) through _method and was served (%s) — signal only: verb-keyed authorisation, WAF and CSRF controls may have judged the outer verb, not the tunnelled one; fix if confirmed: disable method override, or authorise on the effective verb after override resolution",
@@ -167,8 +184,13 @@ func (e Entry) Detail() string {
 }
 
 func joinStatuses(statuses []int) string {
+	seen := map[int]bool{}
 	parts := make([]string, 0, len(statuses))
 	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
 		parts = append(parts, fmt.Sprintf("%d", s))
 	}
 	return strings.Join(parts, ", ")
@@ -301,6 +323,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // identity or route word cannot split aggregation
 // (2026-12-19 hardening, shadow precedent).
 func foldLookalike(r rune) rune {
+	if folded, ok := foldExtraLetter(r); ok {
+		return folded
+	}
 	if r >= '！' && r <= '～' {
 		return r - 0xFEE0
 	}
@@ -336,7 +361,8 @@ func isFormatRune(r rune) bool {
 // identity and no label can inject report lines.
 func normalizeLabel(label string) string {
 	cleaned := strings.Map(func(r rune) rune {
-		if isFormatRune(r) || r == utf8.RuneError {
+		if isFormatRune(r) || r == utf8.RuneError ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return -1
 		}
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
@@ -354,7 +380,8 @@ func normalizeMethod(method string) string {
 	var b strings.Builder
 	for _, r := range method {
 		if r == utf8.RuneError || unicode.IsSpace(r) ||
-			unicode.IsControl(r) || isFormatRune(r) {
+			unicode.IsControl(r) || isFormatRune(r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
 		b.WriteRune(foldLookalike(r))
@@ -368,7 +395,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 	"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
-	"-----begin",
+	"-----begin", "whsec_", "hf_", "xoxe-",
 }
 
 // containsSecretShape reports whether a credential shape
@@ -426,7 +453,7 @@ func displayLabel(key string) string {
 	if key == "" {
 		return ""
 	}
-	if strings.Contains(key, "@") || containsSecretShape(key) ||
+	if strings.ContainsAny(key, "@,;=:") || containsSecretShape(key) ||
 		models.IsTokenPathSegment(key) {
 		return "{redacted}~" + shortHash(key)
 	}
@@ -488,13 +515,24 @@ func canonicalOrigin(rawURL string) string {
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.ToLower(parsed.Hostname())
+	// Fullwidth/format fold only (wave-7 review): a
+	// homoglyph host is a different origin and must not
+	// pool with the Latin host it imitates; punycode and
+	// inet_aton spellings of one host must pool.
 	host = strings.Map(func(r rune) rune {
 		if isFormatRune(r) {
 			return -1
 		}
-		return foldLookalike(r)
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return r
 	}, host)
 	host = strings.TrimRight(host, ".")
+	host = decodePunycodeHost(host)
+	if n, ok := parseAtonIPv4(host); ok {
+		host = net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)).String()
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -506,7 +544,9 @@ func canonicalOrigin(rawURL string) string {
 	if port != "" {
 		if n, err := strconv.Atoi(port); err == nil {
 			port = strconv.Itoa(n)
-			if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			if scheme == "https" && n == 443 || scheme == "http" && n == 80 ||
+				scheme == "wss" && n == 443 || scheme == "ws" && n == 80 ||
+				scheme == "ftp" && n == 21 {
 				port = ""
 			}
 		}
@@ -568,9 +608,43 @@ func methodParamTargets(ex models.Exchange) []string {
 		// ASCII whitespace only: a NBSP-padded verb
 		// ("\u00a0DELETE") is not a verb any framework
 		// honours, and TrimSpace would invent one
-		// (wave 29).
-		if verb := strings.ToUpper(strings.Trim(v, " \t\r\n\f\v")); isVerb(verb) {
+		// (wave 29). Lookalike/fullwidth spellings of
+		// the verb fold (wave-7 review).
+		folded := strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldLookalike(r)
+		}, v)
+		if verb := strings.ToUpper(strings.Trim(folded, " \t\r\n\f\v")); isVerb(verb) {
 			found[verb] = true
+		}
+	}
+	isCarrierField := func(name string) bool {
+		switch strings.ToLower(name) {
+		case "_method", "http_method_override",
+			"x_http_method_override", "x-http-method-override":
+			return true
+		}
+		return false
+	}
+	// Matrix parameters (wave-7 review): ;_method=DELETE
+	// glued to a path segment is read by the same
+	// frameworks that read the query spelling.
+	if parsed, err := url.Parse(ex.URL); err == nil {
+		for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+			for _, pair := range strings.Split(seg, ";")[1:] {
+				name, value, ok := strings.Cut(pair, "=")
+				if !ok {
+					continue
+				}
+				if decoded, err := url.PathUnescape(name); err == nil &&
+					isCarrierField(decoded) {
+					if v, err := url.QueryUnescape(value); err == nil {
+						add(v)
+					}
+				}
+			}
 		}
 	}
 	rawQuery := ""
@@ -595,7 +669,7 @@ func methodParamTargets(ex models.Exchange) []string {
 		}) {
 			name, value, _ := strings.Cut(pair, "=")
 			if decoded, err := url.QueryUnescape(name); err == nil &&
-				strings.EqualFold(decoded, "_method") {
+				isCarrierField(decoded) {
 				if v, err := url.QueryUnescape(value); err == nil {
 					add(v)
 				}
@@ -642,7 +716,7 @@ func methodParamTargets(ex models.Exchange) []string {
 				continue
 			}
 			decodedName, err := url.QueryUnescape(strings.TrimSpace(name))
-			if err != nil || !strings.EqualFold(decodedName, "_method") {
+			if err != nil || !isCarrierField(decodedName) {
 				continue
 			}
 			if v, err := url.QueryUnescape(value); err == nil {
@@ -714,7 +788,9 @@ func jsonMethodTargets(body string) []string {
 		if err := dec.Decode(&value); err != nil {
 			return nil
 		}
-		if strings.EqualFold(key, "_method") {
+		switch strings.ToLower(key) {
+		case "_method", "http_method_override",
+			"x_http_method_override", "x-http-method-override":
 			if text, ok := value.(string); ok {
 				out = append(out, text)
 			}
@@ -817,7 +893,8 @@ var credentialSegmentNames = map[string]bool{
 // {userId}) survives.
 func cleanSegment(seg string) string {
 	seg = strings.Map(func(r rune) rune {
-		if isFormatRune(r) || unicode.IsControl(r) || r == utf8.RuneError {
+		if isFormatRune(r) || unicode.IsControl(r) || r == utf8.RuneError ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return -1
 		}
 		return foldLookalike(r)
@@ -850,8 +927,18 @@ func cleanSegment(seg string) string {
 			return "{redacted}"
 		}
 	}
-	if containsSecretShape(seg) {
+	if strings.Contains(seg, "@") || containsSecretShape(seg) {
 		return "{redacted}"
+	}
+	// Percent-encoded spellings judge decoded
+	// (wave-7 review): %34%32 is the ID 42.
+	if decoded, err := url.PathUnescape(seg); err == nil && decoded != seg {
+		if isIDShaped(decoded) {
+			return "{id}"
+		}
+		if strings.Contains(decoded, "@") || containsSecretShape(decoded) {
+			return "{redacted}"
+		}
 	}
 	// Colon custom method / extension on an ID.
 	if i := strings.Index(seg, ":"); i > 0 && isIDShaped(seg[:i]) &&
@@ -898,4 +985,179 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// decodePunycodeHost decodes xn-- labels so punycode
+// and unicode spellings of one host pool (wave-7
+// review; decoder mirrors pathnorm's).
+func decodePunycodeHost(host string) string {
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if strings.HasPrefix(label, "xn--") {
+			if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+				labels[i] = decoded
+			}
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
+}
+
+// parseAtonIPv4 parses inet_aton IPv4 spellings (1-4
+// parts, decimal/octal/hex) to a 32-bit address.
+func parseAtonIPv4(s string) (uint32, bool) {
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			// ParseUint base 0 rejects leading-zero
+			// decimal with 8/9; aton reads it as octal
+			// only when valid, else decimal in some
+			// stacks — treat plain digits as decimal.
+			v, err = strconv.ParseUint(part, 10, 32)
+			if err != nil {
+				return 0, false
+			}
+		}
+		vals[i] = v
+	}
+	// Last part fills the remaining bytes.
+	last := vals[len(vals)-1]
+	remaining := 4 - (len(vals) - 1)
+	if last >= 1<<(8*remaining) {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
+}
+
+// foldExtraLetter folds math/circled/squared/small-cap
+// letter spellings to the ASCII letter they imitate
+// (wave-7 review): a destructive verb spelled with them
+// is the same verb to a normalising server.
+func foldExtraLetter(r rune) (rune, bool) {
+	for _, block := range []struct{ start, base rune }{
+		{0x1d400, 'A'}, {0x1d41a, 'a'}, {0x1d434, 'A'}, {0x1d44e, 'a'},
+		{0x1d468, 'A'}, {0x1d482, 'a'}, {0x1d504, 'A'}, {0x1d51e, 'a'},
+		{0x1d538, 'A'}, {0x1d552, 'a'}, {0x1d56c, 'A'}, {0x1d586, 'a'},
+		{0x1d5a0, 'A'}, {0x1d5ba, 'a'}, {0x1d5d4, 'A'}, {0x1d5ee, 'a'},
+		{0x1d608, 'A'}, {0x1d622, 'a'}, {0x1d63c, 'A'}, {0x1d656, 'a'},
+		{0x1d670, 'A'}, {0x1d68a, 'a'},
+		{0x24b6, 'A'}, {0x24d0, 'a'}, {0x249c, 'a'},
+		{0x1f130, 'A'}, {0x1f170, 'A'}, {0x1f1e6, 'A'},
+	} {
+		if r >= block.start && r < block.start+26 {
+			return block.base + (r - block.start), true
+		}
+	}
+	if r == 0x210e {
+		return 'h', true
+	}
+	if small, ok := smallCaps[r]; ok {
+		return small, true
+	}
+	return r, false
+}
+
+var smallCaps = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f',
+	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
+	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
+	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
+	'ᴢ': 'z',
 }

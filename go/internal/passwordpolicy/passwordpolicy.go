@@ -87,13 +87,14 @@ func foldControls(s string) string {
 }
 
 func (e Entry) Detail() string {
-	e.Template = foldControls(e.Template)
-	e.Method = foldControls(e.Method)
-	for i := range e.Identities {
-		e.Identities[i] = foldControls(e.Identities[i])
-	}
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrubbed at render too (2026-12-26): a hand-built
+	// entry cannot print a credential or inflate counts.
+	e.Template = scrubTemplate(foldControls(e.Template))
+	e.Method = displayMethod(e.Method)
+	e.Hits = clampCount(e.Hits)
+	e.Statuses = cleanStatuses(e.Statuses)
+	ids := strings.Join(displayLabels(e.Identities), ", ")
+	shapes := strings.Join(cleanShapes(e.Shapes), ", ")
 	switch e.Verdict {
 	case VerdictNoMinlength:
 		return fmt.Sprintf("%s %s carries a new-password form (%s) whose password input has no minlength and no pattern — 1-character passwords invited; %d hit(s), identities %s, statuses %v — signal only: policy may be enforced server-side; fix if confirmed: minlength of 12+ (8 absolute minimum) enforced on client and server",
@@ -116,25 +117,31 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		host       string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
+	// Origin is part of the group (2026-12-26): the same
+	// path on two hosts must not pool hits.
+	add := func(ex models.Exchange, host, template, verdict string, loud bool, shape string, countHit bool) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{host, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				host:       host,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
 			}
 			groups[key] = g
 		}
-		g.entry.Hits++
+		if countHit {
+			g.entry.Hits++
+		}
 		if label := normalizeLabel(ex.IdentityLabel); label != "" {
 			g.identities[label] = true
 		}
@@ -160,6 +167,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		host := canonicalHost(page.Scheme, page.Host)
+		// One hit per form+verdict+shape: a password and
+		// its confirm field in one form are one occurrence,
+		// distinct forms still count separately (pinned).
+		counted := map[string]bool{}
+		formIndex := -1
+		addCounted := func(verdict string, loud bool, shape string) {
+			key := verdict + "\x00" + shape + "\x00" + strconv.Itoa(formIndex)
+			add(ex, host, template, verdict, loud, shape, !counted[key])
+			counted[key] = true
+		}
 
 		// Real elements only: comments, template content and
 		// script/style raw text are inert (htmlscan.go);
@@ -231,7 +249,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Form ownership: an input belongs to its containing
 		// form, unless a form= attribute reassigns it to the
 		// form with that id (or to no form, if none matches).
-		for _, f := range forms {
+		for fi, f := range forms {
+			formIndex = fi
 			kind := formKind(page.Path, f.action, f.text.String())
 			for _, in := range inputs {
 				attrs := in.attrs
@@ -252,7 +271,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				// autocomplete is a token list:
 				// "section-blue new-password" declares it.
-				tokens := strings.Fields(strings.ToLower(attrs["autocomplete"]))
+				tokens := strings.Fields(strings.ToLower(foldLookalikes(attrs["autocomplete"])))
 				hasToken := func(want string) bool {
 					for _, tok := range tokens {
 						if tok == want {
@@ -282,39 +301,50 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				shape := shapeOf(formKindForInput, minlength, hasMinlength, hasPattern)
 				switch {
 				case !hasMinlength && !hasPattern:
-					add(ex, template, VerdictNoMinlength, true, shape)
+					addCounted(VerdictNoMinlength, true, shape)
 				case hasMinlength && minlength < 8:
-					add(ex, template, VerdictWeakMinlength, true, shape)
+					addCounted(VerdictWeakMinlength, true, shape)
 				}
 				if !hasToken("new-password") {
-					add(ex, template, VerdictNoNewPasswordAutocomplete, false, shape)
+					addCounted(VerdictNoNewPasswordAutocomplete, false, shape)
 				} else if (hasMinlength && minlength >= 12) ||
 					(hasPattern && !(hasMinlength && minlength < 8)) {
-					add(ex, template, VerdictStrongShape, false, shape)
+					addCounted(VerdictStrongShape, false, shape)
 				}
 			}
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry Entry
+		host  string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.host})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].entry.Loud != rows[j].entry.Loud {
+			return rows[i].entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if rows[i].entry.Method != rows[j].entry.Method {
+			return rows[i].entry.Method < rows[j].entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if rows[i].entry.Template != rows[j].entry.Template {
+			return rows[i].entry.Template < rows[j].entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if rows[i].entry.Verdict != rows[j].entry.Verdict {
+			return rows[i].entry.Verdict < rows[j].entry.Verdict
+		}
+		return rows[i].host < rows[j].host
 	})
+	out := []Entry{}
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -362,13 +392,13 @@ func formKind(pagePath, action, innerHTML string) string {
 	}
 	text := tagRe.ReplaceAllString(innerHTML, " ")
 	text = strings.ReplaceAll(html.UnescapeString(text), "\u00a0", " ")
-	haystack := strings.ToLower(pagePath + " " + actionPath + " " + text)
+	haystack := strings.ToLower(foldLookalikes(pagePath + " " + actionPath + " " + text))
 	normalized := perfReplacer1.Replace(haystack)
 	// Bare "reset" counts only in the path/action — a
 	// "Reset" link inside a login form must not turn it
 	// into a reset form.
 	pathOnly := perfReplacer1.
-		Replace(strings.ToLower(pagePath + " " + actionPath))
+		Replace(strings.ToLower(foldLookalikes(pagePath + " " + actionPath)))
 	if strings.Contains(" "+pathOnly+" ", " reset ") {
 		return "reset-password"
 	}
@@ -408,6 +438,7 @@ func templateOf(raw string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
+		seg = foldLookalikes(seg)
 		seg = strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
 				return -1
@@ -466,6 +497,22 @@ func validPattern(pattern string) bool {
 		return false
 	}
 	if _, err := regexp.Compile(pattern); err == nil {
+		// A pattern matching empty and every single
+		// character (.*, [\s\S]*, .{0,}) constrains
+		// nothing (2026-12-26): it must not suppress
+		// the no-minlength signal or pose as strong.
+		if anchored, err := regexp.Compile(`^(?:` + pattern + `)$`); err == nil {
+			trivial := true
+			for _, probe := range []string{"", "a", "Z", "0", "!", " "} {
+				if !anchored.MatchString(probe) {
+					trivial = false
+					break
+				}
+			}
+			if trivial {
+				return false
+			}
+		}
 		return true
 	}
 	for _, jsOnly := range []string{"(?=", "(?!", "(?<", `\1`, `\2`, `\k<`} {
@@ -476,36 +523,16 @@ func validPattern(pattern string) bool {
 	return false
 }
 
-// normalizeLabel folds identity padding: control and
-// zero-width characters drop, first field wins, so a
-// padded spelling aggregates with the clean one and can
-// never inject a detail line (sibling pattern).
+// normalizeLabel renders an identity label safe to print
+// and aggregate (2026-12-26: secret-shaped labels redact).
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
+	return displayLabel(label)
 }
 
-// normalizeMethod upper-cases a method and drops
-// whitespace (unicode included) and control characters.
+// normalizeMethod folds a method to its verb; secret-shaped
+// values render {redacted} (2026-12-26).
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0x00a0 {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return displayMethod(method)
 }
 
 // browserURLSpelling rewrites a recorded URL the way a

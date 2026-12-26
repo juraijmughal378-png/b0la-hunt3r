@@ -147,7 +147,7 @@ func (e Entry) Detail() string {
 	statuses := []int{}
 	seenStatus := map[int]bool{}
 	for _, st := range e.Statuses {
-		if seenStatus[st] {
+		if st < 100 || st > 599 || seenStatus[st] {
 			continue
 		}
 		seenStatus[st] = true
@@ -193,8 +193,11 @@ func (e Entry) Detail() string {
 	case VerdictCLTEBothRefused:
 		return fmt.Sprintf("%s %s carried both Content-Length and Transfer-Encoding and was refused — the good rejection; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictChunkedRequest:
 		return fmt.Sprintf("%s %s was served as a chunked (Transfer-Encoding only) request — inventoried; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s inventoried — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	}
 }
@@ -577,6 +580,9 @@ func duplicateFraming(headers []models.HeaderRecord) []string {
 // names are deliberately not folded: a homoglyph header
 // name is a valid distinct name no parser folds.
 func foldLookalike(r rune) rune {
+	if folded := reviewFoldRune(r); folded != r {
+		return folded
+	}
 	if r >= '！' && r <= '～' {
 		return r - 0xFEE0
 	}
@@ -646,6 +652,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 	"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+	"whsec_", "hf_", "xoxe-", "password=", "token=", "secret=",
 	"-----begin",
 }
 
@@ -705,7 +712,7 @@ func displayLabel(key string) string {
 	if key == "" {
 		return ""
 	}
-	if strings.Contains(key, "@") || containsSecretShape(key) ||
+	if strings.ContainsAny(key, "@,;") || containsSecretShape(key) ||
 		models.IsTokenPathSegment(key) {
 		return "{redacted}~" + shortHash(key)
 	}
@@ -1018,6 +1025,12 @@ func cleanSegment(seg string) string {
 	}
 	if isIDShaped(seg) {
 		return "{id}"
+	}
+	if strings.Contains(seg, "@") || containsSecretShape(seg) {
+		return "{redacted}"
+	}
+	if folded, ok := reviewIDSegment(seg); ok {
+		return folded
 	}
 	return models.FoldPathSegment(seg)
 }

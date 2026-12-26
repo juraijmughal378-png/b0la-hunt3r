@@ -79,10 +79,14 @@ func titleText(content string) string {
 // into word breaks so "Index\u200bof" reads as the
 // heading it renders as (wave 36).
 func stripFormatChars(text string) string {
+	text = foldDisguiseRunes(text)
 	return strings.Map(func(r rune) rune {
 		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
 			r == 0xfeff || r == 0x00ad {
 			return ' '
+		}
+		if folded, ok := homoglyphLetters[r]; ok {
+			return folded
 		}
 		return r
 	}, text)
@@ -257,19 +261,60 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+// Method, template, markers, identities and counts are
+// re-scrubbed so a hand-built entry cannot leak a
+// secret, duplicate an identity, inflate counts or
+// fabricate a verdict claim (2026-12-26 wave-7).
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	markers := strings.Join(e.Markers, ", ")
+	ids := []string{}
+	for _, id := range e.Identities {
+		if id = normalizeLabel(id); id != "" && !containsString(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	knownMarkers := map[string]bool{
+		"title-index-of": true, "h1-index-of": true,
+		"h2-index-of": true, "apache-footer": true,
+		"last-modified-table": true, "nginx-autoindex": true,
+		"parent-directory-link": true, "file-listing-links": true,
+		"index-of-in-403-body": true,
+	}
+	markers := []string{}
+	for _, m := range e.Markers {
+		if knownMarkers[m] && !containsString(markers, m) {
+			markers = append(markers, m)
+		}
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	statuses := []int{}
+	for _, s := range e.Statuses {
+		if s >= 100 && s <= 599 && !containsInt(statuses, s) {
+			statuses = append(statuses, s)
+		}
+	}
+	method := normalizeMethod(e.Method)
+	if secretShapedLabel(method) {
+		method = "{redacted}"
+	}
+	template := scrubTemplate(e.Template)
+	idText := strings.Join(ids, ", ")
+	markerText := strings.Join(markers, ", ")
 	switch e.Verdict {
 	case VerdictBlocked:
 		return fmt.Sprintf("%s %s refused the request but the body still carries directory-listing markers (%s) — autoindex is enabled behind the refusal and may answer on another path or vhost; %d hit(s), identities %s, statuses %v — signal only: confirm no sibling path serves the listing; fix: disable autoindex (Options -Indexes / autoindex off) rather than only blocking this path",
-			e.Method, e.Template, markers, e.Hits, ids, e.Statuses)
+			method, template, markerText, hits, idText, statuses)
 	case VerdictServed:
 		return fmt.Sprintf("%s %s serves a directory listing (%s) — file names, sizes and timestamps are enumerable; %d hit(s), identities %s, statuses %v — signal only: a public download directory may list deliberately; fix if not: disable autoindex (Options -Indexes / autoindex off) and remove backup or config files from the web root",
-			e.Method, e.Template, markers, e.Hits, ids, e.Statuses)
-	default:
+			method, template, markerText, hits, idText, statuses)
+	case VerdictParentLink:
 		return fmt.Sprintf("%s %s serves a Parent Directory link with a file-listing shape (%s) — probable themed directory listing; %d hit(s), identities %s, statuses %v — signal only: confirm it is a listing and not navigation; fix if confirmed: disable autoindex (Options -Indexes / autoindex off)",
-			e.Method, e.Template, markers, e.Hits, ids, e.Statuses)
+			method, template, markerText, hits, idText, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unrecognised directory-listing verdict — not judged here; %d hit(s), identities %s, statuses %v",
+			method, template, hits, idText, statuses)
 	}
 }
 
@@ -415,9 +460,12 @@ func templateOf(raw string) string {
 	}
 	parts := []string{}
 	for _, seg := range canonicalSegments(u) {
-		if isIDShaped(seg) {
+		switch {
+		case secretShapedLabel(seg):
+			parts = append(parts, "{redacted}")
+		case isIDShaped(seg) || shortIDSegment(seg):
 			parts = append(parts, "{id}")
-		} else {
+		default:
 			parts = append(parts, models.FoldPathSegment(seg))
 		}
 	}
@@ -472,6 +520,7 @@ func canonicalSegments(parsed *url.URL) []string {
 func isParentLabel(text string) bool {
 	// Themed listings decorate the label with arrows
 	// or brackets (wave 36).
+	text = foldDisguiseRunes(text)
 	text = strings.Trim(text, " \t[]()<>\u2190\u2191\u2192\u21a9\u00ab\u00bb")
 	return strings.EqualFold(text, "Parent Directory") ||
 		strings.EqualFold(text, "To Parent Directory")
@@ -490,6 +539,7 @@ func isPathHref(href string) bool {
 }
 
 func canonicalHref(href string) string {
+	href = foldDisguiseRunes(href)
 	href = strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\n' || r == '\r' {
 			return -1
@@ -510,7 +560,7 @@ func canonicalHref(href string) string {
 // content type recorded) a body that opens as a JSON
 // object/array (wave 36).
 func isNonHTMLBody(ex models.Exchange) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "Content-Type"); ok {
+	if ct, ok := contentTypeValue(ex.ResponseHeaders); ok {
 		essence := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
 		if strings.Contains(essence, "html") {
 			return false
@@ -575,6 +625,13 @@ func sortedStatuses(m map[int]bool) []int {
 // identity aggregate and a label cannot inject lines into
 // a rendered detail (wave-34 sibling pattern).
 func normalizeLabel(label string) string {
+	label = foldDisguiseRunes(label)
+	label = strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphLetters[r]; ok {
+			return folded
+		}
+		return r
+	}, label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 ||
 			r == 0x2028 || r == 0x2029 {
@@ -612,16 +669,16 @@ func normalizeLabel(label string) string {
 func secretShapedLabel(label string) bool {
 	lower := strings.ToLower(label)
 	for _, prefix := range []string{
-		"sk-", "sk_live", "ghp_", "gho_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "ghp_", "gho_",
+		"ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
-		"bearer", "basic",
+		"npm_", "hf_", "bearer", "basic",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
 		}
 	}
-	if strings.Contains(label, "@") &&
-		strings.Contains(label[strings.Index(label, "@"):], ".") {
+	if at := strings.LastIndex(label, "@"); at > 0 && at < len(label)-1 {
 		return true
 	}
 	return models.IsTokenPathSegment(label)
@@ -633,7 +690,7 @@ func secretShapedLabel(label string) bool {
 // spelling of it; joining across punctuation would forge
 // one ("GET,POST" becoming GETPOST) (wave 36).
 func normalizeMethod(method string) string {
-	fields := strings.Fields(method)
+	fields := strings.Fields(foldDisguiseRunes(method))
 	if len(fields) == 0 {
 		return ""
 	}
