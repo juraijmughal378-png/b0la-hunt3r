@@ -146,6 +146,9 @@ func isFormatRune(r rune) bool {
 }
 
 func foldRune(r rune) rune {
+	if folded := foldDisguisedRune(r); folded != r {
+		return folded
+	}
 	if r >= 0xff01 && r <= 0xff5e {
 		return r - 0xfee0
 	}
@@ -221,7 +224,7 @@ func stripFormat(s string) string {
 func normaliseField(name string) string {
 	var b strings.Builder
 	for _, r := range name {
-		if isFormatRune(r) {
+		if isFormatRune(r) || unicode.Is(unicode.Mn, r) {
 			continue
 		}
 		r = foldRune(r)
@@ -387,7 +390,7 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
-		if isFormatRune(r) {
+		if isFormatRune(r) || unicode.Is(unicode.Mn, r) {
 			return -1
 		}
 		return foldRune(r)
@@ -403,7 +406,7 @@ func normalizeLabel(label string) string {
 	// never prints (wave5A, sibling precedent): it
 	// redacts with a hash suffix so distinct labels
 	// stay distinct in Identities/DistinctByID.
-	if strings.Contains(label, "@") || containsSecretShape(label) ||
+	if strings.ContainsAny(label, "@,=") || containsSecretShape(label) ||
 		models.IsTokenPathSegment(label) ||
 		len([]rune(label)) > 64 {
 		sum := sha256.Sum256([]byte(label))
@@ -417,7 +420,8 @@ func containsSecretShape(s string) bool {
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
+		"whsec_", "npm_", "pypi-",
 		"-----begin",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -764,6 +768,17 @@ func (e Entry) Detail() string {
 	if e.MaxDistinct < 0 {
 		e.MaxDistinct = 0
 	}
+	// A hand-built MaxDistinct its own DistinctByID refutes
+	// asserts nothing (2026-12-26 review).
+	if len(e.DistinctByID) > 0 {
+		effective := 0
+		for _, n := range e.DistinctByID {
+			if n > effective {
+				effective = n
+			}
+		}
+		e.MaxDistinct = effective
+	}
 	// Evidence guards (lane AC): a verdict whose own counts
 	// do not support it, or an unknown verdict, asserts nothing.
 	switch {
@@ -1075,11 +1090,18 @@ func hostOfParsed(parsed *url.URL) string {
 	if parsed == nil || parsed.Hostname() == "" {
 		return ""
 	}
+	// Fullwidth/format spellings of one host pool; homoglyph
+	// letters do NOT fold here — a Cyrillic-lookalike host is
+	// a different origin, and pooling it fabricated a
+	// cross-origin varies verdict (2026-12-26 review).
 	host := strings.TrimRight(strings.ToLower(strings.Map(func(r rune) rune {
 		if isFormatRune(r) {
 			return -1
 		}
-		return foldRune(r)
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return r
 	}, parsed.Hostname())), ".")
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
@@ -1147,4 +1169,43 @@ func sortedKeys(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// foldDisguisedRune folds math-alphanumeric, circled,
+// parenthesised and small-cap letters to the Latin letter
+// they imitate (2026-12-26 review; sibling precedent).
+func foldDisguisedRune(r rune) rune {
+	for _, start := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= start && r < start+52 {
+			if off := r - start; off < 26 {
+				return 'A' + off
+			} else {
+				return 'a' + off - 26
+			}
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c
+	}
+	if folded, ok := smallCapLatin[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var smallCapLatin = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+	'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
 }

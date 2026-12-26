@@ -315,7 +315,7 @@ func foldLookalikeRune(r rune) rune {
 	if folded, ok := homoglyphs[r]; ok {
 		return folded
 	}
-	return r
+	return foldExtraLetter(r)
 }
 
 var homoglyphs = map[rune]rune{
@@ -339,7 +339,7 @@ func containsSecretShape(s string) bool {
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
-		"npm_", "pypi-", "dop_v1_", "hf_", "-----begin",
+		"xoxe-", "whsec_", "npm_", "pypi-", "dop_v1_", "hf_", "-----begin",
 		"akia", "asia", "aiza",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -352,8 +352,8 @@ func containsSecretShape(s string) bool {
 		if models.IsTokenPathSegment(field) {
 			return true
 		}
-		if at := strings.LastIndex(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
-			return true // email-shaped
+		if at := strings.LastIndex(field, "@"); at > 0 {
+			return true // email-shaped, dotless included
 		}
 	}
 	return false
@@ -720,11 +720,25 @@ func canonicalOrigin(rawURL string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	host := foldLookalikes(parsed.Hostname())
+	// Host spellings fold fullwidth/format only: a
+	// Cyrillic-homograph host is a different origin from
+	// the Latin host it imitates, and pooling them
+	// fabricated a cross-identity write; punycode and
+	// unicode spellings of one host are one origin
+	// (review 2026-12-26).
+	host := strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if r == 0x3000 {
+			return ' '
+		}
+		return r
+	}, parsed.Hostname())
 	if host == "" {
 		return "", true
 	}
-	host = strings.TrimRight(strings.ToLower(host), ".")
+	host = decodePunycodeHosts(strings.TrimRight(strings.ToLower(host), "."))
 	if ip := parseInetAton(host); ip != nil {
 		host = ip.String()
 	}
@@ -741,7 +755,7 @@ func canonicalOrigin(rawURL string) (string, bool) {
 	// honest "//host" origin: distinct from both http and
 	// https, never rendered as the malformed "://host".
 	origin := "//" + host
-	if scheme := strings.ToLower(foldLookalikes(parsed.Scheme)); scheme != "" {
+	if scheme := strings.ToLower(parsed.Scheme); scheme != "" {
 		origin = scheme + "://" + host
 	}
 	if port := parsed.Port(); port != "" {
@@ -1090,13 +1104,42 @@ func detailSafe(s string) string {
 // Detail explains the family in one sentence.
 func (f Family) Detail() string {
 	verbs := []string{}
+	seenVerbs := map[string]bool{}
 	for _, v := range f.Verbs {
-		// Only real verbs render; anything else in a
-		// hand-built VerbStat is not coverage evidence.
+		// Only real verbs render, once each; anything
+		// else in a hand-built VerbStat is not coverage
+		// evidence.
 		switch verb := normalizeMethod(v.Verb); verb {
 		case "PUT", "PATCH", "DELETE", "POST", "GET", "HEAD":
-			verbs = append(verbs, verb)
+			if !seenVerbs[verb] {
+				seenVerbs[verb] = true
+				verbs = append(verbs, verb)
+			}
 		}
+	}
+	// Counts that refute the verdict downgrade the claim
+	// to inconclusive; negative counts clamp at zero
+	// (review 2026-12-26).
+	verdict := f.Verdict
+	switch verdict {
+	case VerdictCrossWriteSucceeded:
+		if f.CrossWriteSuccesses <= 0 {
+			verdict = VerdictCrossWriteInconclusive
+		}
+	case VerdictCrossWriteRefused, VerdictCrossWriteInconclusive:
+		if f.CrossWrites <= 0 {
+			verdict = VerdictUnexercised
+		}
+	case VerdictOwnOnly:
+		if f.Writes <= 0 {
+			verdict = VerdictUnexercised
+		}
+	}
+	clamp := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		return n
 	}
 	template := detailSafe(f.Template)
 	if f.Origin != "" {
@@ -1106,21 +1149,21 @@ func (f Family) Detail() string {
 	if len(verbs) > 0 {
 		coverage = "state-changing verbs exercised: " + strings.Join(verbs, ", ")
 	}
-	switch f.Verdict {
+	switch verdict {
 	case VerdictCrossWriteSucceeded:
 		reread := "and no later re-read by another identity verified the change"
 		if f.RereadAfterCrossWrite {
 			reread = "and a later re-read by another identity followed it"
 		}
-		return fmt.Sprintf("%s: %d cross-identity write(s) returned 2xx on objects another identity also touched (%s); %s — ownership is not proven by recordings, the oracle must confirm the change from the owner's account", template, f.CrossWriteSuccesses, coverage, reread)
+		return fmt.Sprintf("%s: %d cross-identity write(s) returned 2xx on objects another identity also touched (%s); %s — ownership is not proven by recordings, the oracle must confirm the change from the owner's account", template, clamp(f.CrossWriteSuccesses), coverage, reread)
 	case VerdictCrossWriteRefused:
-		return fmt.Sprintf("%s: %d cross-identity write(s) attempted, every one refused (401/403/404) — evidence a check exists on the write path (%s)", template, f.CrossWrites, coverage)
+		return fmt.Sprintf("%s: %d cross-identity write(s) attempted, every one refused (401/403/404) — evidence a check exists on the write path (%s)", template, clamp(f.CrossWrites), coverage)
 	case VerdictCrossWriteInconclusive:
-		return fmt.Sprintf("%s: %d cross-identity write(s) attempted, none succeeded but not every one was refused — the non-refusal outcomes say nothing about the authorisation check (%s)", template, f.CrossWrites, coverage)
+		return fmt.Sprintf("%s: %d cross-identity write(s) attempted, none succeeded but not every one was refused — the non-refusal outcomes say nothing about the authorisation check (%s)", template, clamp(f.CrossWrites), coverage)
 	case VerdictOwnOnly:
-		return fmt.Sprintf("%s: %d write(s) observed, never on an object another identity also touched — the write path is untested cross-identity (%s)", template, f.Writes, coverage)
+		return fmt.Sprintf("%s: %d write(s) observed, never on an object another identity also touched — the write path is untested cross-identity (%s)", template, clamp(f.Writes), coverage)
 	default:
-		return fmt.Sprintf("%s: %d read(s) observed and %s — the severe half of this family is uninventoried", template, f.Reads, coverage)
+		return fmt.Sprintf("%s: %d read(s) observed and %s — the severe half of this family is uninventoried", template, clamp(f.Reads), coverage)
 	}
 }
 

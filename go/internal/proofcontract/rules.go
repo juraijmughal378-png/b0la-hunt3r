@@ -92,18 +92,32 @@ var (
 // and the fullwidth/Cyrillic spellings read as the
 // known refusal rule to a human reviewer but slipped
 // the binding, so a confirmed pack could carry a
-// refusal rule in disguise). Any other character
-// stays, so a free-text rule can never normalise into a
-// known rule name. Overlong input normalises to a
-// sentinel that matches nothing.
+// refusal rule in disguise). Review 2026-12-26 folded
+// the next ring: variation selectors, the combining
+// grapheme joiner and combining marks (invisible or
+// accent-only, and not unicode.Cf, so they survived),
+// enclosed/mathematical/small-cap letter spellings,
+// and Unicode hyphen/dot/underscore variants. The
+// length cap applies to the normalised form, never the
+// raw spelling: padding a known rule with 200
+// separators or format characters used to normalise to
+// the too-long sentinel and bind nothing, while the
+// collapsed name is exactly the known rule. Any other
+// character stays, so a free-text rule can never
+// normalise into a known rule name. A normalised form
+// still overlong matches nothing.
 func NormalizeRuleName(rule string) string {
-	if len(strings.TrimSpace(rule)) > 128 {
-		return "\x00too-long"
-	}
 	rule = strings.ToLower(strings.TrimSpace(rule))
 	var b strings.Builder
 	lastUnderscore := true // also trims leading separators
 	for _, r := range rule {
+		if isCombiningMark(r) {
+			// Accent/variation-selector only: the
+			// letter it rides on is the letter a
+			// reader sees ("access_refuse\u0301d",
+			// "access_refused\ufe0f").
+			continue
+		}
 		r = foldRuleRune(r)
 		switch {
 		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
@@ -120,7 +134,11 @@ func NormalizeRuleName(rule string) string {
 			lastUnderscore = false
 		}
 	}
-	return strings.TrimRight(b.String(), "_")
+	normalised := strings.TrimRight(b.String(), "_")
+	if len(normalised) > 128 {
+		return "\x00too-long"
+	}
+	return normalised
 }
 
 // foldRuleRune maps one rune of a rule spelling to the
@@ -130,9 +148,12 @@ func NormalizeRuleName(rule string) string {
 // only be disguising a separator or padding a word,
 // and separator folding binds both spellings —
 // "access\u200b_refused" and "shared\u00adbaseline"
-// alike), fullwidth ASCII to ASCII, and Cyrillic/Greek
-// lookalikes of the letters rule names use to those
-// letters. Everything else passes through unchanged.
+// alike), fullwidth ASCII to ASCII, enclosed and
+// mathematical letter spellings to the letter they
+// display, Unicode hyphen/dot/underscore variants to a
+// separator, and Cyrillic/Greek lookalikes of the
+// letters rule names use to those letters. Everything
+// else passes through unchanged.
 func foldRuleRune(r rune) rune {
 	if unicode.Is(unicode.Cf, r) {
 		return '_'
@@ -140,17 +161,132 @@ func foldRuleRune(r rune) rune {
 	switch {
 	case r >= 'ａ' && r <= 'ｚ': // fullwidth a-z (input already lower-cased)
 		return 'a' + (r - 'ａ')
+	case r >= 'Ａ' && r <= 'Ｚ': // fullwidth A-Z
+		return 'a' + (r - 'Ａ')
 	case r >= '０' && r <= '９': // fullwidth 0-9
 		return '0' + (r - '０')
-	case r == '＿' || r == '－' || r == '．' || r == '　':
-		// Fullwidth underscore/hyphen/dot/space are
-		// separator spellings.
+	case isSeparatorVariant(r):
 		return '_'
+	}
+	if latin, ok := foldDecoratedLetter(r); ok {
+		return latin
 	}
 	if latin, ok := ruleLookalikes[r]; ok {
 		return latin
 	}
 	return r
+}
+
+// isSeparatorVariant reports whether r is a Unicode
+// spelling of the hyphen/dot/underscore separators rule
+// names are written with (review 2026-12-26:
+// "access\u2010refused" read as the refusal rule but
+// bound nothing).
+func isSeparatorVariant(r rune) bool {
+	switch r {
+	case '＿', '－', '．', '　', // fullwidth _ - . space
+		'\u2010', '\u2011', '\u2012', '\u2013', '\u2014', '\u2015', // hyphens/dashes
+		'\u2212', '\ufe58', '\ufe63', // minus signs
+		'\u2024', '\u00b7', '\u30fb', '\ufe52', '\u2027', // dot variants
+		'\u02cd', '\u2017', '\u2054', '\ufe4d', '\ufe4e', '\ufe4f': // low lines
+		return true
+	}
+	return false
+}
+
+// isCombiningMark reports whether r only modifies the
+// letter before it (combining accents, variation
+// selectors, the combining grapheme joiner): dropping
+// it leaves the letter a reader sees.
+func isCombiningMark(r rune) bool {
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
+}
+
+// isIgnorableRune reports whether r is invisible in
+// rendered reports: format characters, variation
+// selectors and the other default-ignorable code
+// points. Two labels differing only by these are the
+// same label to every reader.
+func isIgnorableRune(r rune) bool {
+	switch {
+	case unicode.Is(unicode.Cf, r):
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f', // variation selectors
+		r >= '\U000e0100' && r <= '\U000e01ef',
+		r == '\u034f',                  // combining grapheme joiner
+		r == '\u17b4' || r == '\u17b5', // Khmer inherent aq/aa
+		r >= '\u180b' && r <= '\u180d', // Mongolian free variation selectors
+		r >= '\ufff0' && r <= '\ufff8': // specials (invisible)
+		return true
+	}
+	return false
+}
+
+// foldDecoratedLetter maps enclosed, mathematical and
+// small-cap letter spellings to the ASCII letter they
+// display ("ⓐccess_refused" and the mathematical
+// bold spelling read as access_refused). Digits fold
+// the same way. Holes in the mathematical blocks
+// (letters that live in Letterlike Symbols instead)
+// simply do not fold.
+func foldDecoratedLetter(r rune) (rune, bool) {
+	switch {
+	case r >= '\u24b6' && r <= '\u24cf': // circled A-Z
+		return 'a' + (r - '\u24b6'), true
+	case r >= '\u24d0' && r <= '\u24e9': // circled a-z
+		return 'a' + (r - '\u24d0'), true
+	case r >= '\u249c' && r <= '\u24b5': // parenthesised a-z
+		return 'a' + (r - '\u249c'), true
+	case r >= '\U0001f130' && r <= '\U0001f149': // squared A-Z
+		return 'a' + (r - '\U0001f130'), true
+	case r >= '\U0001f150' && r <= '\U0001f169': // negative circled A-Z
+		return 'a' + (r - '\U0001f150'), true
+	case r >= '\U0001f170' && r <= '\U0001f189': // negative squared A-Z
+		return 'a' + (r - '\U0001f170'), true
+	case r >= '\U0001f1e6' && r <= '\U0001f1ff': // regional indicators
+		return 'a' + (r - '\U0001f1e6'), true
+	}
+	// Mathematical alphanumeric blocks, as (A, a) starts.
+	for _, block := range [][2]rune{
+		{'\U0001d400', '\U0001d41a'}, {'\U0001d434', '\U0001d44e'},
+		{'\U0001d468', '\U0001d482'}, {'\U0001d49c', '\U0001d4b6'},
+		{'\U0001d4d0', '\U0001d4ea'}, {'\U0001d504', '\U0001d51e'},
+		{'\U0001d538', '\U0001d552'}, {'\U0001d56c', '\U0001d586'},
+		{'\U0001d5a0', '\U0001d5ba'}, {'\U0001d5d4', '\U0001d5ee'},
+		{'\U0001d608', '\U0001d622'}, {'\U0001d63c', '\U0001d656'},
+		{'\U0001d670', '\U0001d68a'},
+	} {
+		if r >= block[0] && r < block[0]+26 {
+			return 'a' + (r - block[0]), true
+		}
+		if r >= block[1] && r < block[1]+26 {
+			return 'a' + (r - block[1]), true
+		}
+	}
+	for _, start := range []rune{
+		'\U0001d7ce', '\U0001d7d8', '\U0001d7e2',
+		'\U0001d7ec', '\U0001d7f6',
+	} {
+		if r >= start && r < start+10 {
+			return '0' + (r - start), true
+		}
+	}
+	if latin, ok := smallCapLookalikes[r]; ok {
+		return latin, true
+	}
+	return r, false
+}
+
+// smallCapLookalikes are the IPA/small-cap letters that
+// display as a Latin capital.
+var smallCapLookalikes = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u017f': 's', '\u0131': 'i', '\u2113': 'l',
 }
 
 // ruleLookalikes are the Cyrillic and Greek letters
@@ -161,19 +297,58 @@ var ruleLookalikes = map[rune]rune{
 	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
 	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
 	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+	'є': 'e', 'ї': 'i', 'ѵ': 'v', 'ω': 'w',
 }
 
-// stripFormatChars removes unicode.Cf runes (zero-width,
-// soft hyphen, bidi controls, BOM): characters invisible
-// in rendered reports, so two labels differing only by
-// them are the same label to every reader.
+// stripFormatChars removes invisible runes (format
+// characters and the other default-ignorable code
+// points): characters invisible in rendered reports, so
+// two labels differing only by them are the same label
+// to every reader.
 func stripFormatChars(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
+		if isIgnorableRune(r) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// foldLabelText folds a label to what a reader sees:
+// lower-cased, invisible/combining runes dropped,
+// fullwidth/enclosed/mathematical spellings and
+// Cyrillic/Greek lookalikes folded to the Latin letter
+// they display. Punctuation and spacing stay, so class
+// prefixes and suffix words keep their shape.
+func foldLabelText(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if isIgnorableRune(r) || isCombiningMark(r) {
+			continue
+		}
+		b.WriteRune(foldRuleRune(r))
+	}
+	return b.String()
+}
+
+// FoldIdentityLabel folds an identity label for
+// distinctness checks: two labels that fold to the same
+// string read as one identity to every reviewer, so a
+// self-replay spelled with a lookalike, fullwidth or
+// invisible-padded variant of the owner label is the
+// owner identity (review 2026-12-26; lane M bound only
+// the format-character spelling). Consumers that render
+// or export a finding (SARIF) must use the same fold so
+// the distinctness bar cannot differ by surface.
+func FoldIdentityLabel(label string) string {
+	return strings.TrimSpace(foldLabelText(label))
+}
+
+// hasVisibleText reports whether s carries anything a
+// reader can see: an invisible-only title, identity,
+// rule or remediation names nothing.
+func hasVisibleText(s string) bool {
+	return FoldIdentityLabel(s) != ""
 }
 
 // IsConfirmingRule reports whether the normalised rule

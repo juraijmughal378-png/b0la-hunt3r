@@ -206,7 +206,7 @@ func normaliseField(name string) string {
 	// PHP array spelling filename[]=… is the same field
 	// (wave 6).
 	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
-	lowered := strings.ToLower(foldDisguised(name))
+	lowered := strings.ToLower(foldDisguisedLetters(foldDisguised(name)))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	return lowered
@@ -240,28 +240,55 @@ func (e Entry) Detail() string {
 	if e.Extension != "" {
 		ext = "." + displayExtension(e.Extension)
 	}
-	switch e.Verdict {
+	// A verdict the extension/statuses contradict is
+	// not repeated as fact (review 2026-12-26).
+	verdict := e.Verdict
+	extLower := strings.ToLower(strings.TrimSpace(e.Extension))
+	served := false
+	for _, status := range e.Statuses {
+		if status >= 200 && status <= 299 {
+			served = true
+		}
+	}
+	switch {
+	case verdict == VerdictExecutableUploadServed &&
+		!executableExtensions[extLower]:
+		verdict = VerdictUploadServed
+	case verdict == VerdictSVGUploadServed && extLower != "svg":
+		verdict = VerdictUploadServed
+	}
+	if len(e.Statuses) > 0 && !served {
+		switch verdict {
+		case VerdictExecutableUploadServed, VerdictSVGUploadServed,
+			VerdictTraversalFilenameServed, VerdictUploadServed:
+			verdict = VerdictUploadInconclusive
+		}
+	}
+	if verdict == VerdictUploadRefused && !onlyRefused(e.Statuses) {
+		verdict = VerdictUploadInconclusive
+	}
+	switch verdict {
 	case VerdictExecutableUploadServed:
 		return fmt.Sprintf("%s %s: executable-extension upload (%s) answered 2xx (%d hit(s), identities %s) — signal only: a 2xx does not prove the file was stored under that name, is retrievable or executes, so confirm live; fix if confirmed: allowlist extensions and content types, store outside the web root under a server-generated name, and disable script execution in the upload location",
-			method, endpoint, ext, e.Hits, identities)
+			method, endpoint, ext, clampHits(e.Hits), identities)
 	case VerdictSVGUploadServed:
 		return fmt.Sprintf("%s %s: .svg upload answered 2xx (%d hit(s), identities %s) — signal only: confirm whether it is served inline from the application origin, where script inside an SVG is stored XSS; fix if confirmed: sanitise SVGs, or serve them as attachments / with a sandboxing Content-Security-Policy from a separate origin",
-			method, endpoint, e.Hits, identities)
+			method, endpoint, clampHits(e.Hits), identities)
 	case VerdictTraversalFilenameServed:
 		return fmt.Sprintf("%s %s: upload whose filename contained a traversal or absolute path (%s) answered 2xx (%d hit(s), identities %s) — signal only: the server may have stripped the path, so confirm the stored location live; fix if confirmed: reduce every filename to its basename, allowlist the extension, and store under a server-generated name inside the upload directory",
-			method, endpoint, ext, e.Hits, identities)
+			method, endpoint, ext, clampHits(e.Hits), identities)
 	case VerdictUploadServed:
 		return fmt.Sprintf("%s %s: upload (%s) answered 2xx (%d hit(s), identities %s) — inventoried for coverage; check the extension/content-type allowlist and where the file is stored and served from",
-			method, endpoint, ext, e.Hits, identities)
+			method, endpoint, ext, clampHits(e.Hits), identities)
 	case VerdictUploadRefused:
 		return fmt.Sprintf("%s %s: every recorded upload attempt (%s) was refused (%s) — consistent with validation being present",
-			method, endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(dedupeStatuses(e.Statuses)))
 	case VerdictUploadInconclusive:
 		return fmt.Sprintf("%s %s: no 2xx serve and not only 4xx refusals for this upload (%s, statuses %s) — cannot be judged from the recording alone",
-			method, endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(dedupeStatuses(e.Statuses)))
 	default:
 		return fmt.Sprintf("%s %s: upload shape (%s, statuses %s) could not be judged from the recording",
-			method, endpoint, ext, joinStatuses(e.Statuses))
+			method, endpoint, ext, joinStatuses(dedupeStatuses(e.Statuses)))
 	}
 }
 
@@ -304,7 +331,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		method := strings.ToUpper(strings.TrimSpace(
+			foldDisguisedLetters(foldDisguised(ex.Method))))
 		endpoint := endpointTemplate(parsed)
 		for _, cand := range candidates {
 			key := method + "\x00" + endpoint + "\x00" + cand.extension
@@ -408,12 +436,13 @@ func onlyRefused(statuses []int) bool {
 // traffic with no filename and no upload-ish path — is
 // ignored.
 func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
-	switch strings.ToUpper(strings.TrimSpace(ex.Method)) {
+	switch strings.ToUpper(strings.TrimSpace(
+		foldDisguisedLetters(foldDisguised(ex.Method)))) {
 	case "POST", "PUT", "PATCH":
 	default:
 		return nil, nil, false
 	}
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := parseRecordedURL(ex.URL)
 	if err != nil || parsed.Host == "" {
 		return nil, nil, false
 	}
@@ -491,6 +520,10 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 // values are used only to derive extension and traversal
 // shape; they are never stored on an entry.
 func multipartFilenames(body string) []string {
+	// A disguised filename marker (fullwidth, math-bold,
+	// homoglyph) names the same multipart part (review
+	// 2026-12-26).
+	body = foldDisguisedLetters(foldDisguised(body))
 	var names []string
 	// RFC 2231 continuations (filename*0="shell.";
 	// filename*1="php") are one filename split across
@@ -837,6 +870,7 @@ func pathSuggestsUpload(path string) bool {
 // "file-upload" -> file, upload; "uploadFile" -> upload,
 // file; "important" stays one token and matches nothing.
 func segmentTokens(segment string) []string {
+	segment = foldDisguisedLetters(foldDisguised(segment))
 	var tokens []string
 	var current []rune
 	flush := func() {
@@ -947,6 +981,9 @@ func normaliseHost(scheme, host string) string {
 			host = "[" + ip.String() + "]"
 		}
 	} else {
+		// Punycode and unicode spellings of one host
+		// group together (review 2026-12-26).
+		host = decodePunycodeHosts(host)
 		labels := strings.Split(host, ".")
 		for i, label := range labels {
 			judged := label
@@ -1000,6 +1037,8 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "hf_", "glpat-", "pypi-",
+	"dop_v1_", "shpat_", "xoxe-",
 }
 
 func containsSecretShape(s string) bool {
@@ -1185,7 +1224,7 @@ func cleanIdentity(label string) string {
 		return ""
 	}
 	if containsSecretShape(cleaned) || utf8.RuneCountInString(cleaned) > 64 ||
-		isEmailShaped(cleaned) {
+		identityLeakShaped(cleaned) || isEmailShaped(cleaned) {
 		return redactedWithHash(cleaned)
 	}
 	return cleaned

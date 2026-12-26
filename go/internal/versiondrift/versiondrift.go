@@ -375,7 +375,7 @@ func parseVersionSegment(segment string) (canonical, display string, ok bool) {
 	if len(segment) > 32 {
 		return "", "", false
 	}
-	lowered := strings.ToLower(segment)
+	lowered := strings.ToLower(foldExtraLetters(segment))
 	if lowered == "beta" || lowered == "legacy" {
 		return lowered, lowered, true
 	}
@@ -423,6 +423,9 @@ func isFormatRune(r rune) bool {
 // method cannot split aggregation. Only letters that
 // imitate ASCII fold.
 func foldLookalike(r rune) rune {
+	if folded := foldExtraLetter(r); folded != r {
+		return folded
+	}
 	if r >= '！' && r <= '～' {
 		return r - 0xFEE0
 	}
@@ -457,6 +460,9 @@ var secretPrefixes = []string{
 // carries a credential shape, bare or glued to other
 // text ("alice:sk-live-…").
 func containsSecretShape(s string) bool {
+	if reviewSecretShaped(s) || reviewCredentialPair(s) {
+		return true
+	}
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
@@ -756,10 +762,20 @@ type Family struct {
 
 // Detail explains the family in one sentence.
 func (f Family) Detail() string {
+	f.Template = cleanTemplateReview(f.Template)
 	names := []string{}
+	seenName := map[string]bool{}
+	variants := []Variant{}
 	for _, v := range f.Variants {
+		v.Name = cleanTemplateReview(v.Name)
+		if seenName[v.Name] {
+			continue
+		}
+		seenName[v.Name] = true
+		variants = append(variants, v)
 		names = append(names, v.Name)
 	}
+	f.Variants = variants
 	if f.Verdict == VerdictAsymmetry {
 		open, refusing := []string{}, []string{}
 		for _, v := range f.Variants {
@@ -769,6 +785,12 @@ func (f Family) Detail() string {
 			if v.Refusals > 0 {
 				refusing = append(refusing, v.Name)
 			}
+		}
+		if len(refusing) == 0 {
+			// No variant refused: the asymmetry claim
+			// has no evidence in this entry (review
+			// 2026-12-26 hand-built guard).
+			return fmt.Sprintf("%s is served under %s with no refusal asymmetry between variants", f.Template, strings.Join(names, ", "))
 		}
 		if len(open) == 0 {
 			// Asymmetry held for one method while the
@@ -1002,8 +1024,7 @@ func normalizeLabel(label string) string {
 	}
 	// An email-shaped label is an identifier, not a
 	// name (wave 6A, zombieapi rule).
-	if i := strings.Index(fields[0], "@"); i > 0 &&
-		strings.Contains(fields[0][i:], ".") {
+	if strings.Contains(fields[0], "@") {
 		return "{redacted}"
 	}
 	if len(fields[0]) > 64 || containsSecretShape(fields[0]) {

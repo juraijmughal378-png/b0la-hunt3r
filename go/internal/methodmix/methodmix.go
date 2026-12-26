@@ -109,7 +109,7 @@ func templateOf(rawURL string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = stripControl(seg)
+		seg = stripControl(reviewFoldString(seg))
 		if seg == "" {
 			continue
 		}
@@ -327,6 +327,12 @@ func secretShapedVerb(method string) bool {
 // anything, including newlines) redacts instead of
 // printing. Real custom verbs (PROPFIND, M-SEARCH) pass.
 func displayMethod(method string) string {
+	if strings.ContainsFunc(method, func(r rune) bool {
+		return r >= 0xff01 && r <= 0xff5e
+	}) {
+		return "{redacted}"
+	}
+	method = strings.ToUpper(reviewFoldString(method))
 	if !validMethodToken(method) || secretShapedVerb(method) {
 		return "{redacted}"
 	}
@@ -343,7 +349,7 @@ func scrubTemplate(template string) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		seg = stripControl(seg)
+		seg = stripControl(reviewFoldString(seg))
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -418,7 +424,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(fields) == 0 {
 			continue
 		}
-		method := strings.ToUpper(fields[0])
+		if strings.ContainsFunc(fields[0], func(r rune) bool {
+			return r >= 0xff01 && r <= 0xff5e
+		}) {
+			continue // fullwidth verb stays malformed (wave 28 pin)
+		}
+		method := strings.ToUpper(reviewFoldString(fields[0]))
 		if !validMethodToken(method) || secretShapedVerb(method) {
 			// Not an HTTP method token (or absurdly long,
 			// or a credential stuffed into the field):
@@ -433,7 +444,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		origin := ""
 		if parsed, err := url.Parse(ex.URL); err == nil {
 			origin = strings.ToLower(parsed.Scheme) + "://" +
-				strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".") +
+				reviewHost(parsed.Hostname()) +
 				":" + effectivePort(parsed)
 		}
 		groupKey := origin + "\x00" + template

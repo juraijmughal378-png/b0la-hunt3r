@@ -130,7 +130,7 @@ var (
 )
 
 func normaliseName(name string) string {
-	lowered := strings.ToLower(strings.TrimSpace(name))
+	lowered := strings.ToLower(strings.TrimSpace(reviewFoldString(name)))
 	lowered = strings.ReplaceAll(lowered, "_", "")
 	lowered = strings.ReplaceAll(lowered, "-", "")
 	return lowered
@@ -238,7 +238,7 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 	segments := make([]string, 0, len(raw))
 	seenRecovery := false
 	for i, seg := range raw {
-		lowered := strings.ToLower(seg)
+		lowered := strings.ToLower(reviewFoldString(seg))
 		switch {
 		case recoverySegments[normaliseName(seg)]:
 			isRecovery = true
@@ -426,18 +426,24 @@ func statusList(statuses []int) string {
 // Detail explains the entry in one sentence, value-free:
 // parameter and field names only, never token values.
 func (e Entry) Detail() string {
-	switch e.Verdict {
-	case VerdictResetTokenInResponse:
+	e.Method = reviewMethod(e.Method)
+	e.Endpoint = reviewScrubEndpoint(e.Endpoint)
+	e.ServedTo = reviewDedupeLabels(e.ServedTo)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	e.TokenParams = reviewCleanNames(e.TokenParams)
+	e.ResponseTokenFields = reviewCleanNames(e.ResponseTokenFields)
+	switch {
+	case e.Verdict == VerdictResetTokenInResponse && len(e.ResponseTokenFields) > 0:
 		return fmt.Sprintf("%s returned reset-token field(s) %s in a 2xx response body (served to %s) — the token should travel out-of-band to the account owner, not in an API response; field names only are recorded here", e.subject(), strings.Join(e.ResponseTokenFields, ", "), strings.Join(e.ServedTo, ", "))
-	case VerdictResetTokenInURL:
+	case e.Verdict == VerdictResetTokenInURL && len(e.TokenParams) > 0:
 		return fmt.Sprintf("%s carries token parameter(s) %s in the URL — URLs land in logs, browser history and Referer headers (Referrer-Policy is not judged by this module); prefer a POST body and short-lived single-use tokens", e.subject(), strings.Join(e.TokenParams, ", "))
-	case VerdictEnumerationSplit:
+	case e.Verdict == VerdictEnumerationSplit && len(e.ServedTo) > 0 && hasStatus(e.Statuses, 404):
 		return fmt.Sprintf("%s was served 2xx to %s but answered 404 to other identities (statuses %s) — an account-existence oracle shape; recovery responses should be uniform whether or not the account exists", e.subject(), strings.Join(e.ServedTo, ", "), statusList(e.Statuses))
-	case VerdictServedCrossIdentity:
+	case e.Verdict == VerdictServedCrossIdentity && len(e.ServedTo) >= 2:
 		return fmt.Sprintf("%s was served 2xx to %d identities (%s) — normal for a public recovery form; listed so token-to-account binding can be checked live", e.subject(), len(e.ServedTo), strings.Join(e.ServedTo, ", "))
-	case VerdictServed:
+	case e.Verdict == VerdictServed && len(e.ServedTo) == 1:
 		return fmt.Sprintf("%s was served 2xx to %s, single identity — the quiet shape", e.subject(), strings.Join(e.ServedTo, ", "))
-	case VerdictRefused:
+	case e.Verdict == VerdictRefused && len(e.ServedTo) == 0:
 		only4xx := len(e.Statuses) > 0
 		for _, status := range e.Statuses {
 			if status < 400 || status >= 500 {
@@ -600,6 +606,15 @@ func normaliseHostScheme(host, scheme string) string {
 		}
 	}
 	host = strings.TrimSuffix(host, ".")
+	if !strings.Contains(host, ":") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if reviewContainsSecret(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	if isLoopbackHost(host) {
 		host = "localhost"
 	} else if ip, ok := parseWHATWGIPv4(host); ok {
@@ -648,4 +663,55 @@ func shortIDSegment(seg string) bool {
 		return true
 	}
 	return hasLetter && len(seg) >= 5
+}
+
+func hasStatus(statuses []int, want int) bool {
+	for _, s := range statuses {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// reviewCleanNames keeps only canonical token names.
+func reviewCleanNames(in []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, name := range in {
+		canonical := tokenParamNames[normaliseName(name)]
+		if name == "path_token" {
+			canonical = "path_token"
+		}
+		if canonical == "" || seen[canonical] {
+			continue
+		}
+		seen[canonical] = true
+		out = append(out, canonical)
+	}
+	return out
+}
+
+// reviewScrubEndpoint scrubs host labels and path
+// segments of a possibly hand-built endpoint.
+func reviewScrubEndpoint(endpoint string) string {
+	host, path := endpoint, ""
+	if i := strings.Index(endpoint, "/"); i >= 0 {
+		host, path = endpoint[:i], endpoint[i:]
+	} else {
+		path = ""
+	}
+	if host != "" && !strings.Contains(host, ":") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if reviewContainsSecret(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	if path == "" {
+		return host
+	}
+	return host + reviewScrubTemplate(path)
 }

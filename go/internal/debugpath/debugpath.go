@@ -154,17 +154,27 @@ func (e Entry) Detail() string {
 		kind = "{redacted}"
 	}
 	identities := make([]string, 0, len(e.Identities))
+	seenID := map[string]bool{}
 	for _, id := range e.Identities {
-		if label := normalizeLabel(id); label != "" {
+		if label := normalizeLabel(id); label != "" && !seenID[label] {
+			seenID[label] = true
 			identities = append(identities, label)
 		}
 	}
 	subject := strings.TrimSpace(method + " " + scrubEndpoint(e.Endpoint))
-	switch e.Verdict {
-	case VerdictServed:
+	// Evidence guards (2026-12-26): a hand-built verdict its own
+	// statuses refute must not assert the signal.
+	served := false
+	for _, status := range e.Statuses {
+		if status >= 200 && status < 300 {
+			served = true
+		}
+	}
+	switch {
+	case e.Verdict == VerdictServed && served:
 		return fmt.Sprintf("%s: debug/info surface (%s) served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module and bodies are not inspected, so confirm what it discloses and who may reach it live; fix if confirmed: disable it outside development or gate it behind an operator role and network controls",
-			subject, kind, e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
-	case VerdictRefused:
+			subject, kind, max(e.Hits, 0), strings.Join(identities, ", "), joinStatuses(e.Statuses))
+	case e.Verdict == VerdictRefused && onlyRefused(e.Statuses):
 		return fmt.Sprintf("%s: debug/info surface (%s) refused every recorded attempt (%s) — consistent with an authentication/authorisation check being present",
 			subject, kind, joinStatuses(e.Statuses))
 	default:
@@ -230,6 +240,7 @@ func hasControlOrInvalid(s string) bool {
 // spoof a report behind a swapped code point (wave 9,
 // mirroring adminpath).
 func foldLookalikes(s string) string {
+	s = foldExtraLetters(s)
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == 0x2044 || r == 0x2215 || r == 0x29f8:
@@ -291,7 +302,8 @@ var credentialNames = []string{
 func secretSegment(seg string) bool {
 	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
 	} {
 		if strings.HasPrefix(lower, prefix) {
@@ -349,6 +361,12 @@ func isAlnumRun(s string) bool {
 // segment: secret-shaped segments redact, the rest go
 // through the shared token/ID folding.
 func foldSegment(seg string) string {
+	if strings.Contains(seg, "@") {
+		return "{redacted}"
+	}
+	if idLikeSegment(seg) {
+		return "{id}"
+	}
 	if secretSegment(seg) {
 		return "{redacted}"
 	}
@@ -372,7 +390,8 @@ func containsSecretShape(s string) bool {
 		}
 	}
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -408,7 +427,7 @@ func containsSecretShape(s string) bool {
 				return true
 			}
 		}
-		if at := strings.Index(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
+		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
 	}
@@ -416,8 +435,17 @@ func containsSecretShape(s string) bool {
 }
 
 func joinStatuses(statuses []int) string {
-	parts := make([]string, 0, len(statuses))
+	seen := map[int]bool{}
+	distinct := []int{}
 	for _, status := range statuses {
+		if !seen[status] {
+			seen[status] = true
+			distinct = append(distinct, status)
+		}
+	}
+	sort.Ints(distinct)
+	parts := make([]string, 0, len(distinct))
+	for _, status := range distinct {
 		parts = append(parts, strconv.Itoa(status))
 	}
 	return strings.Join(parts, ", ")
@@ -707,7 +735,7 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = fields[0]
-	if containsSecretShape(label) {
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
@@ -756,12 +784,12 @@ func normalizeMethod(method string) string {
 // rejects escapes in the host). The decoded host must be
 // plain host characters.
 func parseBrowserURL(raw string) (*url.URL, error) {
-	clean := foldLookalikes(strings.Map(func(r rune) rune {
+	clean := foldHostName(foldExtraLetters(strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\n' || r == '\r' {
 			return -1
 		}
 		return r
-	}, strings.TrimSpace(raw)))
+	}, strings.TrimSpace(raw))))
 	if i := strings.Index(clean, ":"); i > 0 {
 		scheme := strings.ToLower(clean[:i])
 		if scheme == "http" || scheme == "https" {
@@ -812,7 +840,7 @@ func canonicalHostPort(scheme, hostport string) string {
 	} else {
 		host = strings.Trim(hostport, "[]")
 	}
-	host = strings.ToLower(strings.TrimRight(foldLookalikes(host), "."))
+	host = strings.ToLower(strings.TrimRight(foldHostName(host), "."))
 	if containsSecretShape(host) {
 		// A secret-shaped hostname must not print in the
 		// Endpoint itself (Detail already redacted it);

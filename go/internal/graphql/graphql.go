@@ -287,11 +287,22 @@ func summarise(ops []operation) Entry {
 					// Cross is keyed by the object-ID
 					// value itself: userId=42 and id=42
 					// name the same object; UUID case
-					// does not change identity.
-					k := value
-					if uuidLike(value) {
-						k = strings.ToLower(value)
-					} else if canon, ok := canonicalNumericID(value); ok {
+					// does not change identity. Spelling
+					// variants a resolver accepts as the
+					// same object — whitespace padding,
+					// braced UUID, ObjectId case — key
+					// together too (2026-12-26).
+					k := strings.TrimSpace(value)
+					if k == "" {
+						continue // an empty ID binds no object
+					}
+					if len(k) == 38 && k[0] == '{' && k[37] == '}' &&
+						uuidLike(k[1:37]) {
+						k = strings.ToLower(k[1:37])
+					} else if uuidLike(k) ||
+						len(k) == 24 && isHex(k) {
+						k = strings.ToLower(k)
+					} else if canon, ok := canonicalNumericID(k); ok {
 						// 42, "42" and 42.0 are one object;
 						// exact integer arithmetic, so
 						// distinct large IDs never collide.
@@ -492,8 +503,44 @@ func parseExchange(ex models.Exchange) []operation {
 			})
 			continue
 		}
-		typ, roots, selected, aliases, rootVars, segments := parseDocumentSegments(env.Query, env.OperationName)
+		// Directive conditions resolve against supplied
+		// variables, then Boolean defaults: a root the
+		// operation skips never executes and must not be
+		// judged served or refused (2026-12-26).
+		boolVars := boolVariableDefaults(env.Query, env.OperationName)
+		for name, v := range env.Variables {
+			if b, ok := v.(bool); ok {
+				boolVars[name] = b
+			}
+		}
+		skippedByDirective := func(dirs []directiveUse) bool {
+			for _, d := range dirs {
+				cond, known := d.cond, d.condKnown
+				if d.condVar != "" {
+					cond, known = boolVars[d.condVar]
+				}
+				if !known {
+					continue
+				}
+				if d.name == "skip" && cond ||
+					d.name == "include" && !cond {
+					return true
+				}
+			}
+			return false
+		}
+		typ, roots, selected, aliases, rootVars, segments := parseDocumentSegments(env.Query, env.OperationName, skippedByDirective)
 		if typ == "" || len(roots) == 0 {
+			continue
+		}
+		keptRoots := roots[:0:0]
+		for _, root := range roots {
+			if !skippedByDirective(root.directives) {
+				keptRoots = append(keptRoots, root)
+			}
+		}
+		roots = keptRoots
+		if len(roots) == 0 {
 			continue
 		}
 		// Variable IDs carry their top-level variable
@@ -512,13 +559,21 @@ func parseExchange(ex models.Exchange) []operation {
 			if _, present := env.Variables[name]; present {
 				continue // explicit variable wins over default
 			}
-			for _, v := range values {
+			for _, dv := range values {
 				// A default global ID counts whatever the
 				// variable is named, exactly like an
-				// explicit variable value (lane N).
-				g, isGlobal := globalid.Decode(v)
-				if idNameRe.MatchString(name) || idListNameRe.MatchString(name) || isGlobal {
-					varIDs = append(varIDs, idRef{leaf: name, top: name, value: v})
+				// explicit variable value (lane N). An
+				// input-object default's ID leaves count
+				// whatever the variable is named too
+				// (2026-12-26).
+				g, isGlobal := decodeGlobalLoose(dv.value)
+				if dv.fromObject || idNameRe.MatchString(name) ||
+					idListNameRe.MatchString(name) || isGlobal {
+					leaf := dv.leaf
+					if leaf == "" {
+						leaf = name
+					}
+					varIDs = append(varIDs, idRef{leaf: leaf, top: name, value: dv.value})
 				}
 				if isGlobal {
 					defaultGlobals = append(defaultGlobals, defaultGlobal{name, g})
@@ -557,6 +612,54 @@ func parseExchange(ex models.Exchange) []operation {
 		for _, dg := range defaultGlobals {
 			varGlobals = append(varGlobals, varGlobal{dg.top, dg.g})
 		}
+		// A whitespace-padded global ID in an ID variable
+		// resolves on lax resolvers exactly like the clean
+		// spelling; decode the trimmed value too.
+		for _, r := range varIDs {
+			if g, ok := decodeGlobalLoose(r.value); ok {
+				varGlobals = append(varGlobals, varGlobal{r.top, g})
+			}
+		}
+		// A variable the operation defines but never
+		// references cannot bind a served object: an
+		// unused defined $id riding in the envelope
+		// fabricated a cross-identity serve for two
+		// own-object literal reads (2026-12-26).
+		// Undeclared variables keep the inventory
+		// convention (recordings whose query text does
+		// not carry the definitions still surface their
+		// ID variables). Segment text is masked, so a
+		// $name in a string or comment does not count
+		// as a use.
+		usedVars := map[string]bool{}
+		for _, seg := range segments {
+			for _, m := range varUseRe.FindAllStringSubmatch(seg.masked, -1) {
+				usedVars[m[1]] = true
+			}
+		}
+		definedVars := map[string]bool{}
+		if maskedHeader, _ := operationHeader(env.Query, env.OperationName); maskedHeader != "" {
+			for _, m := range varDefNameRe.FindAllStringSubmatch(maskedHeader, -1) {
+				definedVars[m[1]] = true
+			}
+		}
+		binds := func(top string) bool {
+			return !definedVars[top] || usedVars[top]
+		}
+		keptIDs := varIDs[:0:0]
+		for _, r := range varIDs {
+			if binds(r.top) {
+				keptIDs = append(keptIDs, r)
+			}
+		}
+		varIDs = keptIDs
+		keptGlobals := varGlobals[:0:0]
+		for _, vg := range varGlobals {
+			if binds(vg.top) {
+				keptGlobals = append(keptGlobals, vg)
+			}
+		}
+		varGlobals = keptGlobals
 		// Inline IDs are harvested only from the chosen
 		// operation and the fragments it spreads, keyed by
 		// root response key: an unselected operation, an
@@ -565,21 +668,28 @@ func parseExchange(ex models.Exchange) []operation {
 		// each fabricated a cross-identity serve).
 		inlineIDs, inlineGlobals := harvestInlineIDs(segments)
 		sensitive := sensitiveSelected(selected)
-		// Sensitive verdict requires presence in data,
-		// under the field name or its response alias,
-		// with a non-null value.
-		present := []string{}
-		for _, f := range sensitive {
-			if dataHasField(response, f) {
-				present = append(present, f)
-				continue
-			}
-			for _, alias := range aliases[f] {
-				if dataHasField(response, alias) {
+		// Sensitive verdict requires presence under this
+		// root's own data subtree (field name or response
+		// alias, real leaf value): a password served
+		// under a sibling root must not flag this root,
+		// and an empty value is not an exposure
+		// (2026-12-26).
+		presentFor := func(root rootField) []string {
+			subtree := rootSubtree(response, root.key, len(roots) == 1)
+			present := []string{}
+			for _, f := range sensitive {
+				if dataHasFieldIn(subtree, f) {
 					present = append(present, f)
-					break
+					continue
+				}
+				for _, alias := range aliases[f] {
+					if dataHasFieldIn(subtree, alias) {
+						present = append(present, f)
+						break
+					}
 				}
 			}
+			return present
 		}
 		for _, root := range roots {
 			ids := map[string][]string{}
@@ -604,7 +714,7 @@ func parseExchange(ex models.Exchange) []operation {
 				origin: origin, identity: displayID, identityK: keyID, ids: ids,
 				globals:   globals,
 				node:      root.field == "node" || root.field == "nodes",
-				sensitive: present,
+				sensitive: presentFor(root),
 				introspec: root.field == "__schema" || root.field == "__type",
 				outcome:   judgeRoot(ex.Status, response, root.key, len(roots) == 1),
 			})
@@ -729,6 +839,20 @@ func dedupeGlobals(in []globalid.GlobalID) []globalid.GlobalID {
 		}
 	}
 	return out
+}
+
+// decodeGlobalLoose decodes a global ID allowing the
+// whitespace spellings lax base64 resolvers accept
+// (padding, embedded newlines): the clean and padded
+// spellings are one object (2026-12-26).
+func decodeGlobalLoose(value string) (globalid.GlobalID, bool) {
+	stripped := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, value)
+	return globalid.Decode(stripped)
 }
 
 // topVariableName recovers the top-level variable name
@@ -960,20 +1084,12 @@ func canonicalOrigin(raw string) string {
 	return origin
 }
 
-var varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:\[[^\]]*\]!?|[A-Za-z_][A-Za-z0-9_]*!?)\s*=\s*("(?:\\.|[^"\\])*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|\[[^\]]*\])`)
-
-// variableDefaults harvests ID-shaped variable default
-// values from the chosen operation's variable
-// definitions: query($id: ID = "42") sends 42 when no
-// variables override it.
-func variableDefaults(query, opName string) map[string][]string {
-	// Masked text aligns byte-for-byte with the original,
-	// so structure is read from the mask and values from
-	// the original at the same offsets.
+// operationHeader returns the chosen operation's
+// definition header (masked and original, byte-aligned)
+// so variable definitions are read from the operation
+// that executes, never a sibling definition.
+func operationHeader(query, opName string) (string, string) {
 	masked := maskStringsAndComments(query)
-	header := query
-	// Restrict to the chosen operation definition header
-	// when several operations share the document.
 	for _, m := range opDefRe.FindAllStringSubmatchIndex(masked, -1) {
 		if braceDepth(masked[:m[0]]) != 0 {
 			continue
@@ -987,32 +1103,245 @@ func variableDefaults(query, opName string) map[string][]string {
 		}
 		open := selectionBrace(masked[m[1]:])
 		if open < 0 {
-			return nil
+			return "", ""
 		}
-		header = query[m[0] : m[1]+open]
-		break
+		return masked[m[0] : m[1]+open], query[m[0] : m[1]+open]
 	}
-	out := map[string][]string{}
-	for _, m := range varDefaultRe.FindAllStringSubmatch(header, -1) {
-		name, raw := m[1], m[2]
-		if strings.HasPrefix(raw, "[") {
-			for _, v := range inlineStringRe.FindAllStringSubmatch(raw, -1) {
-				value := v[0]
-				if strings.HasPrefix(value, `"`) {
-					value = unquoteGraphQLString(v[1])
-				}
-				if value != "" {
-					out[name] = append(out[name], value)
-				}
-			}
+	return masked, query
+}
+
+// defaultValue is one ID leaf from a variable default:
+// fromObject marks leaves harvested inside an input
+// object default, which count whatever the variable is
+// named (2026-12-26).
+type defaultValue struct {
+	leaf       string
+	value      string
+	fromObject bool
+}
+
+var varDefNameRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:`)
+
+// variableDefaults harvests ID-shaped variable default
+// values from the chosen operation's variable
+// definitions: query($id: ID = "42") sends 42 when no
+// variables override it. String, block-string, numeric,
+// list and input-object defaults all execute on a real
+// server, so all are read; empty values bind nothing
+// and are dropped (an empty block-string default once
+// fabricated a cross-serve on "").
+func variableDefaults(query, opName string) map[string][]defaultValue {
+	masked, header := operationHeader(query, opName)
+	out := map[string][]defaultValue{}
+	for _, m := range varDefNameRe.FindAllStringSubmatchIndex(masked, -1) {
+		name := masked[m[2]:m[3]]
+		rest := masked[m[1]:]
+		// Skip the type: name / [type], optional ! each level.
+		i := 0
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t' ||
+			rest[i] == '\n' || rest[i] == '\r') {
+			i++
+		}
+		for i < len(rest) && (rest[i] == '[' || rest[i] == ']' ||
+			rest[i] == '!' || isIdentStart(rest[i]) ||
+			rest[i] >= '0' && rest[i] <= '9' ||
+			rest[i] == ' ' || rest[i] == '\t' ||
+			rest[i] == '\n' || rest[i] == '\r') {
+			i++
+		}
+		if i >= len(rest) || rest[i] != '=' {
 			continue
 		}
-		if strings.HasPrefix(raw, `"`) && len(raw) >= 2 {
-			raw = unquoteGraphQLString(raw[1 : len(raw)-1])
+		// Value start is read from the original: the
+		// mask blanks string literals (quotes included)
+		// to spaces, so a string default is invisible
+		// in masked text.
+		start := m[1] + i + 1
+		for start < len(header) && (header[start] == ' ' ||
+			header[start] == '\t' || header[start] == '\n' ||
+			header[start] == '\r') {
+			start++
 		}
-		out[name] = append(out[name], raw)
+		if start >= len(header) {
+			continue
+		}
+		span := valueSpan(masked, header, start)
+		if span <= start {
+			continue
+		}
+		raw := header[start:span]
+		out[name] = append(out[name], defaultLeaves(raw)...)
 	}
 	return out
+}
+
+// valueSpan returns the end offset of the constant value
+// starting at start in masked text (strings blanked, so
+// brackets inside strings never unbalance it).
+func valueSpan(masked, orig string, start int) int {
+	if start >= len(masked) {
+		return start
+	}
+	if orig[start] == '"' {
+		if strings.HasPrefix(orig[start:], `"""`) {
+			if end := strings.Index(orig[start+3:], `"""`); end >= 0 {
+				return start + 3 + end + 3
+			}
+			return len(orig)
+		}
+		for i := start + 1; i < len(orig); i++ {
+			if orig[i] == '\\' {
+				i++
+				continue
+			}
+			if orig[i] == '"' {
+				return i + 1
+			}
+		}
+		return len(orig)
+	}
+	switch masked[start] {
+	case '[', '{':
+		open, closeCh := masked[start], byte(']')
+		if open == '{' {
+			closeCh = '}'
+		}
+		depth := 0
+		for i := start; i < len(masked); i++ {
+			switch masked[i] {
+			case open:
+				depth++
+			case closeCh:
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(masked)
+	default:
+		i := start
+		for i < len(masked) && masked[i] != ',' && masked[i] != ')' &&
+			masked[i] != '@' && masked[i] != '\n' {
+			i++
+		}
+		for i > start && (masked[i-1] == ' ' || masked[i-1] == '\t' ||
+			masked[i-1] == '\r') {
+			i--
+		}
+		return i
+	}
+}
+
+// defaultLeaves extracts ID leaves from one default
+// value's original text.
+func defaultLeaves(raw string) []defaultValue {
+	raw = strings.TrimSpace(raw)
+	switch {
+	case strings.HasPrefix(raw, "{"):
+		var out []defaultValue
+		for _, a := range inlineIDRe.FindAllStringSubmatchIndex(raw, -1) {
+			name := raw[a[2]:a[3]]
+			value := ""
+			switch {
+			case a[4] >= 0:
+				value = unquoteBlockString(raw[a[4]:a[5]])
+			case a[6] >= 0:
+				value = unquoteGraphQLString(raw[a[6]:a[7]])
+			case a[8] >= 0:
+				value = raw[a[8]:a[9]]
+			}
+			if value == "" {
+				continue
+			}
+			if idNameRe.MatchString(name) ||
+				idListNameRe.MatchString(name) {
+				out = append(out, defaultValue{name, value, true})
+			} else if _, ok := decodeGlobalLoose(value); ok {
+				out = append(out, defaultValue{name, value, true})
+			}
+		}
+		return out
+	case strings.HasPrefix(raw, "["):
+		var out []defaultValue
+		for _, v := range inlineStringRe.FindAllStringSubmatch(raw, -1) {
+			if value := inlineStringValue(v); value != "" {
+				out = append(out, defaultValue{value: value})
+			}
+		}
+		// A list of input objects carries its ID leaves
+		// under their field names, like a bare object.
+		if strings.Contains(raw, "{") {
+			for _, dv := range defaultLeaves(raw[strings.Index(raw, "{"):]) {
+				out = append(out, dv)
+			}
+		}
+		return out
+	case strings.HasPrefix(raw, `"""`):
+		if v := unquoteBlockString(strings.TrimSuffix(
+			strings.TrimPrefix(raw, `"""`), `"""`)); v != "" {
+			return []defaultValue{{value: v}}
+		}
+	case strings.HasPrefix(raw, `"`):
+		if len(raw) >= 2 {
+			if v := unquoteGraphQLString(raw[1 : len(raw)-1]); v != "" {
+				return []defaultValue{{value: v}}
+			}
+		}
+	default:
+		if raw != "" && raw != "null" && raw != "true" && raw != "false" {
+			return []defaultValue{{value: raw}}
+		}
+	}
+	return nil
+}
+
+var boolDefaultRe = regexp.MustCompile(
+	`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Boolean!?\s*=\s*(true|false)\b`)
+
+// boolVariableDefaults reads Boolean variable defaults
+// for directive-condition resolution.
+func boolVariableDefaults(query, opName string) map[string]bool {
+	masked, _ := operationHeader(query, opName)
+	out := map[string]bool{}
+	for _, m := range boolDefaultRe.FindAllStringSubmatch(masked, -1) {
+		out[m[1]] = m[2] == "true"
+	}
+	return out
+}
+
+// unquoteBlockString applies GraphQL block-string
+// semantics: common indentation removed, leading and
+// trailing blank lines dropped, \"\"\" unescaped.
+func unquoteBlockString(inner string) string {
+	inner = strings.ReplaceAll(inner, `\"""`, `"""`)
+	lines := strings.Split(strings.ReplaceAll(inner, "\r\n", "\n"), "\n")
+	common := -1
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if common < 0 || indent < common {
+			common = indent
+		}
+	}
+	if common > 0 {
+		for i := 1; i < len(lines); i++ {
+			if len(lines[i]) >= common {
+				lines[i] = lines[i][common:]
+			} else {
+				lines[i] = strings.TrimLeft(lines[i], " \t")
+			}
+		}
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // unquoteGraphQLString decodes the escapes inside a
@@ -1179,7 +1508,7 @@ var (
 // response key to the top-level variables used in that
 // root's subtree (wave 18B attribution).
 func parseDocumentNamed(query, opName string) (string, []rootField, []string, map[string][]string, map[string]map[string]bool) {
-	typ, roots, selected, aliases, rootVars, _ := parseDocumentSegments(query, opName)
+	typ, roots, selected, aliases, rootVars, _ := parseDocumentSegments(query, opName, nil)
 	return typ, roots, selected, aliases, rootVars
 }
 
@@ -1201,7 +1530,7 @@ type docSegment struct {
 // executing selection sets, so inline argument harvesting
 // can be confined to what runs and attributed per root
 // response key (lane N).
-func parseDocumentSegments(query, opName string) (string, []rootField, []string, map[string][]string, map[string]map[string]bool, []docSegment) {
+func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool) (string, []rootField, []string, map[string][]string, map[string]map[string]bool, []docSegment) {
 	masked := maskStringsAndComments(query)
 	type def struct {
 		typ, name  string
@@ -1312,6 +1641,9 @@ func parseDocumentSegments(query, opName string) (string, []rootField, []string,
 		item := queue[0]
 		queue = queue[1:]
 		sp := item.sp
+		if skip != nil && skip(sp.directives) {
+			continue // a skipped spread never executes
+		}
 		fd, ok := fragDefs[sp.name]
 		if !ok {
 			continue
@@ -1497,10 +1829,14 @@ func selectionBrace(rest string) int {
 }
 
 type spreadRef struct {
-	name    string
-	depth   int    // selection depth at the spread (1 = root)
-	rootKey string // enclosing root response key when nested
+	name       string
+	depth      int    // selection depth at the spread (1 = root)
+	rootKey    string // enclosing root response key when nested
+	directives []directiveUse
 }
+
+var directiveIfRe = regexp.MustCompile(
+	`\bif\s*:\s*(?:\$([A-Za-z_][A-Za-z0-9_]*)|(true|false)\b)`)
 
 var varUseRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
 
@@ -1532,27 +1868,45 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 			rootVars[currentRoot][m[1]] = true
 		}
 	}
-	// Brace stack: true = counted selection brace,
-	// false = inline-fragment brace (same depth).
-	var stack []bool
+	// Brace stack: counted selection braces carry no
+	// directives; inline-fragment braces (same depth)
+	// carry the directives gating their fields.
+	type frame struct {
+		counted    bool
+		directives []directiveUse
+	}
+	var stack []frame
 	depth := 0
 	pendingInline := false
+	var pendingInlineDirs []directiveUse
+	lastSpread := -1
+	currentRootDup := false
+	frameDirs := func() []directiveUse {
+		var dirs []directiveUse
+		for _, fr := range stack {
+			dirs = append(dirs, fr.directives...)
+		}
+		return dirs
+	}
 	i := 0
 	for i < len(body) {
 		c := body[i]
 		switch {
 		case c == '{':
+			lastSpread = -1
 			if pendingInline {
-				stack = append(stack, false)
+				stack = append(stack, frame{directives: pendingInlineDirs})
 				pendingInline = false
+				pendingInlineDirs = nil
 			} else {
-				stack = append(stack, true)
+				stack = append(stack, frame{counted: true})
 				depth++
 			}
 			i++
 		case c == '}':
+			lastSpread = -1
 			if len(stack) > 0 {
-				if stack[len(stack)-1] {
+				if stack[len(stack)-1].counted {
 					depth--
 				}
 				stack = stack[:len(stack)-1]
@@ -1579,10 +1933,62 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 			// Variables in this argument list belong to
 			// the enclosing root's subtree.
 			noteVars(body[start:i])
-		case c == '@' || c == '$':
+		case c == '$':
 			i++
 			if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
 				i += loc[1]
+			}
+		case c == '@':
+			i++
+			dir := directiveUse{}
+			if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
+				dir.name = body[i : i+loc[1]]
+				i += loc[1]
+			}
+			j := i
+			for j < len(body) && (body[j] == ' ' || body[j] == '\t' ||
+				body[j] == '\n' || body[j] == '\r') {
+				j++
+			}
+			if j < len(body) && body[j] == '(' {
+				start := j
+				level := 0
+				for j < len(body) {
+					if body[j] == '(' {
+						level++
+					} else if body[j] == ')' {
+						level--
+						if level == 0 {
+							j++
+							break
+						}
+					}
+					j++
+				}
+				args := body[start:j]
+				noteVars(args)
+				if m := directiveIfRe.FindStringSubmatch(args); m != nil {
+					if m[1] != "" {
+						dir.condVar = m[1]
+					} else {
+						dir.cond, dir.condKnown = m[2] == "true", true
+					}
+				}
+				i = j
+			}
+			switch {
+			case pendingInline:
+				pendingInlineDirs = append(pendingInlineDirs, dir)
+			case lastSpread >= 0:
+				spreads[lastSpread].directives = append(
+					spreads[lastSpread].directives, dir)
+			case depth == 1 && currentRoot != "" && !currentRootDup:
+				for k := range roots {
+					if roots[k].key == currentRoot {
+						roots[k].directives = append(
+							roots[k].directives, dir)
+					}
+				}
 			}
 		case c == '.':
 			for i < len(body) && body[i] == '.' {
@@ -1611,12 +2017,16 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 				}
 				pendingInline = true
 			} else {
-				spreads = append(spreads, spreadRef{name: name, depth: depth, rootKey: currentRoot})
+				spreads = append(spreads, spreadRef{name: name,
+					depth: depth, rootKey: currentRoot,
+					directives: frameDirs()})
+				lastSpread = len(spreads) - 1
 				if depth == 1 {
 					currentRoot = ""
 				}
 			}
 		case isIdentStart(c):
+			lastSpread = -1
 			loc := identRe.FindStringIndex(body[i:])
 			name := body[i : i+loc[1]]
 			key := name
@@ -1644,9 +2054,11 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 			}
 			if depth == 1 {
 				currentRoot = key
+				currentRootDup = seenRoot[key]
 				if !seenRoot[key] {
 					seenRoot[key] = true
-					roots = append(roots, rootField{field: name, key: key})
+					roots = append(roots, rootField{field: name,
+						key: key, directives: frameDirs()})
 				}
 			}
 		default:
@@ -1754,9 +2166,23 @@ func scalarID(v any) (string, bool) {
 	return "", false
 }
 
-var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"((?:\\.|[^"\\])+)"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?))`)
+// Block-string IDs (id: """2""") execute on a real
+// server exactly like quoted ones (2026-12-26).
+var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?))`)
 var inlineIDListRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[([^\]]*)\]`)
-var inlineStringRe = regexp.MustCompile(`"((?:\\.|[^"\\])*)"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`)
+var inlineStringRe = regexp.MustCompile(`"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`)
+
+// inlineStringValue decodes one inlineStringRe match.
+func inlineStringValue(m []string) string {
+	switch {
+	case strings.HasPrefix(m[0], `"""`):
+		return unquoteBlockString(m[1])
+	case strings.HasPrefix(m[0], `"`):
+		return unquoteGraphQLString(m[2])
+	default:
+		return m[0]
+	}
+}
 
 // stripComments removes # comments outside string
 // literals, preserving string contents.
@@ -1773,6 +2199,16 @@ func stripComments(query string) string {
 			} else if c == '"' {
 				inString = false
 			}
+			continue
+		}
+		if c == '"' && strings.HasPrefix(query[i:], `"""`) {
+			end := strings.Index(query[i+3:], `"""`)
+			if end < 0 {
+				b.WriteString(query[i:])
+				break
+			}
+			b.WriteString(query[i : i+3+end+3])
+			i += 3 + end + 2
 			continue
 		}
 		if c == '"' {
@@ -1826,7 +2262,7 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 		if named {
 			addID(root, name, value)
 		}
-		if g, ok := globalid.Decode(value); ok {
+		if g, ok := decodeGlobalLoose(value); ok {
 			addID(root, name, value)
 			globals[root] = append(globals[root], g)
 		}
@@ -1849,11 +2285,7 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 			}
 			named := idListNameRe.MatchString(name) || idNameRe.MatchString(name)
 			for _, v := range inlineStringRe.FindAllStringSubmatch(args[a[4]:a[5]], -1) {
-				value := v[0]
-				if strings.HasPrefix(value, `"`) {
-					value = unquoteGraphQLString(v[1])
-				}
-				addValue(root, name, value, named)
+				addValue(root, name, inlineStringValue(v), named)
 			}
 		}
 		for _, a := range inlineIDRe.FindAllStringSubmatchIndex(args, -1) {
@@ -1863,9 +2295,11 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 			}
 			value := ""
 			if a[4] >= 0 {
-				value = unquoteGraphQLString(args[a[4]:a[5]])
+				value = unquoteBlockString(args[a[4]:a[5]])
 			} else if a[6] >= 0 {
-				value = args[a[6]:a[7]]
+				value = unquoteGraphQLString(args[a[6]:a[7]])
+			} else if a[8] >= 0 {
+				value = args[a[8]:a[9]]
 			}
 			addValue(root, name, value, idNameRe.MatchString(name))
 		}
@@ -2061,8 +2495,20 @@ var uuidLikeRe = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 func uuidLike(v string) bool { return uuidLikeRe.MatchString(v) }
 
 type rootField struct {
-	field string
-	key   string // response key: alias when aliased
+	field      string
+	key        string // response key: alias when aliased
+	directives []directiveUse
+}
+
+// directiveUse is one @skip/@include occurrence with
+// its if: condition (literal or $variable), recorded
+// so a skipped root/spread is never judged executed
+// (2026-12-26).
+type directiveUse struct {
+	name      string
+	condVar   string
+	cond      bool
+	condKnown bool
 }
 
 type envelope struct {
@@ -2081,19 +2527,42 @@ func anyGraphQL(batch []envelope) bool {
 	return false
 }
 
-// dataHasField reports whether field appears as a key
-// anywhere in the response data.
-func dataHasField(response any, field string) bool {
+// rootSubtree returns the data subtree bound to one
+// root response key. A sole root whose key is absent
+// but which is the lone data key binds to that subtree
+// (the alias-fallback shape judgeRoot already accepts);
+// multi-root documents never borrow a sibling subtree.
+func rootSubtree(response any, root string, sole bool) any {
 	obj, ok := response.(map[string]any)
 	if !ok {
-		return false
+		return nil
 	}
+	data, ok := obj["data"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if v, present := data[root]; present {
+		return v
+	}
+	if sole && len(data) == 1 {
+		for _, v := range data {
+			return v
+		}
+	}
+	return nil
+}
+
+// dataHasFieldIn reports whether field appears as a key
+// with a real leaf value anywhere in the subtree: an
+// empty string / false / null password is not a served
+// secret (2026-12-26).
+func dataHasFieldIn(subtree any, field string) bool {
 	var walk func(v any) bool
 	walk = func(v any) bool {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, val := range t {
-				if k == field && val != nil || walk(val) {
+				if k == field && hasRealLeaf(val) || walk(val) {
 					return true
 				}
 			}
@@ -2106,7 +2575,7 @@ func dataHasField(response any, field string) bool {
 		}
 		return false
 	}
-	return walk(obj["data"])
+	return walk(subtree)
 }
 
 var numericIDRe = regexp.MustCompile(`^[+-]?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)

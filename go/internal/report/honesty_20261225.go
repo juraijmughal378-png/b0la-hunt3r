@@ -21,14 +21,24 @@ import "strings"
 // unverified_BOLA_unverified, never a finding claim.
 // Ordinary verdicts carry none of these segments.
 func neutraliseClaimLabel(s string) string {
-	parts := strings.FieldsFunc(s, func(r rune) bool {
-		return r == '_' || r == '-' || r == '.' || r == ' '
-	})
+	// Judge the lookalike-folded spelling, but only
+	// replace the label when a claim segment is present:
+	// ordinary non-Latin labels are never mangled.
+	folded := foldClaimLabel(s)
+	parts := claimSegments(folded)
+	hasClaim := false
+	for _, part := range parts {
+		if isClaimSegment(part) {
+			hasClaim = true
+		}
+	}
+	if !hasClaim {
+		return s
+	}
+	s = folded
 	changed := false
 	for i, part := range parts {
-		switch strings.ToLower(part) {
-		case "confirmed", "finding", "findings",
-			"authenticated", "verified":
+		if isClaimSegment(part) {
 			parts[i] = "unverified"
 			changed = true
 		}
@@ -64,32 +74,50 @@ func neutraliseClaims(s string) string {
 		switch folded {
 		case "isfinding", "authenticatedfinding", "confirmed",
 			"isconfirmed", "authenticated", "isauthenticated",
-			"verified", "isverified":
+			"verified", "isverified", "finding", "reportable",
+			"oracleconfirmed", "severity":
 			return true
 		}
 		return false
 	}
+	// claimValue is a value that asserts the claim:
+	// true/yes/1, or a severity grade.
+	claimValue := func(value string) (string, bool) {
+		lower := strings.ToLower(value)
+		for _, v := range []string{"true", "yes", "critical", "high"} {
+			if strings.HasPrefix(lower, v) {
+				return v, true
+			}
+		}
+		if strings.HasPrefix(lower, "1") &&
+			(len(lower) == 1 || !isWordRune(rune(lower[1]))) {
+			return "1", true
+		}
+		return "", false
+	}
 	for i, w := range words {
-		if w == "CONFIRMED" || strings.HasPrefix(w, "CONFIRMED.") ||
-			strings.HasPrefix(w, "CONFIRMED,") ||
-			strings.HasPrefix(w, "CONFIRMED:") {
-			words[i] = "UNVERIFIED" + w[len("CONFIRMED"):]
+		// Standalone all-caps claim, punct-wrapped or not:
+		// (CONFIRMED), CONFIRMED!, **CONFIRMED**.
+		core := strings.Trim(foldClaimLabel(w), "()[]{}<>\"'.,:;!*")
+		if core == "CONFIRMED" || core == "CRITICAL" {
+			words[i] = strings.Replace(w, core, "UNVERIFIED", 1)
 			changed = true
 			continue
 		}
-		if key, value, ok := strings.Cut(w, "="); ok &&
-			claimKey(key) &&
-			strings.HasPrefix(strings.ToLower(value), "true") {
-			words[i] = key + "=false" + value[len("true"):]
-			changed = true
+		if key, value, ok := strings.Cut(w, "="); ok && claimKey(key) {
+			if v, yes := claimValue(value); yes {
+				words[i] = key + "=false" + value[len(v):]
+				changed = true
+			}
 		}
 	}
 	for i := 0; i+1 < len(words); i++ {
 		if strings.HasSuffix(words[i], ":") &&
-			claimKey(strings.TrimSuffix(words[i], ":")) &&
-			strings.HasPrefix(strings.ToLower(words[i+1]), "true") {
-			words[i+1] = "false" + words[i+1][len("true"):]
-			changed = true
+			claimKey(strings.TrimSuffix(words[i], ":")) {
+			if v, yes := claimValue(words[i+1]); yes {
+				words[i+1] = "false" + words[i+1][len(v):]
+				changed = true
+			}
 		}
 	}
 	if !changed {

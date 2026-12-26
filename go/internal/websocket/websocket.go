@@ -224,9 +224,31 @@ func (e Entry) Detail() string {
 	// gives a recorded one: no control/format characters
 	// and no secret-shaped token reaches the sentence.
 	e.Endpoint = scrubDetailText(e.Endpoint)
-	e.Identities = scrubDetailList(e.Identities)
-	e.ServedTo = scrubDetailList(e.ServedTo)
-	e.TokenParams = scrubDetailList(e.TokenParams)
+	e.Identities = reviewDedupeStrings(scrubDetailList(e.Identities))
+	e.ServedTo = reviewDedupeStrings(scrubDetailList(e.ServedTo))
+	e.TokenParams = reviewDedupeStrings(scrubDetailList(e.TokenParams))
+	e.Statuses = reviewDedupeInts(e.Statuses)
+	e.Hits = reviewClampHits(e.Hits)
+	// A hand-built verdict its own fields refute claims
+	// nothing (2026-12-26).
+	switch e.Verdict {
+	case VerdictCrossIdentityServed:
+		if len(e.ServedTo) < 2 {
+			e.Verdict = VerdictServed
+		}
+	case VerdictRefused:
+		if !onlyRefused(e.Statuses) {
+			e.Verdict = VerdictInconclusive
+		}
+	case VerdictTokenInURL:
+		if len(e.TokenParams) == 0 {
+			e.Verdict = VerdictInconclusive
+		}
+	case VerdictPlaintextWS:
+		if !strings.HasPrefix(e.Endpoint, "ws://") {
+			e.Verdict = VerdictInconclusive
+		}
+	}
 	switch e.Verdict {
 	case VerdictPlaintextWS:
 		detail := fmt.Sprintf("%s: plaintext ws:// to a non-loopback host (%d hit(s), identities %s) — the channel and anything in it are readable on path; serve it over wss://",
@@ -490,7 +512,7 @@ func parseWebSocketExchange(ex models.Exchange) (*url.URL, bool) {
 				}
 			}
 		}
-		if strings.EqualFold(strings.TrimSpace(ex.Method), "GET") && pathSuggestsSocket(parsed.Path) {
+		if strings.EqualFold(foldExtraLetters(strings.TrimSpace(ex.Method)), "GET") && pathSuggestsSocket(parsed.Path) {
 			return parsed, true
 		}
 	}
@@ -580,7 +602,8 @@ func endpointTemplate(parsed *url.URL) string {
 			// cross-identity serve.
 			segments = append(segments, "{id}")
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
-			objectIDRe.MatchString(seg) || shortIDSegment(seg):
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) ||
+			reviewIDSegment(seg):
 			segments = append(segments, "{id}")
 		default:
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -663,7 +686,7 @@ func topicObjectSegment(prev, seg string) bool {
 // scheme's default port (only that scheme's), including
 // bracketed IPv6 spellings.
 func normaliseHost(scheme, host string) string {
-	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	host = decodePunycodeHosts(strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), "."))
 	host = perfReplacer2.Replace(host)
 	host = strings.TrimRight(host, ".")
 	defaultPort := ""
@@ -852,7 +875,8 @@ func normalizeLabel(label string) string {
 		if isFormatRune(r) {
 			return -1
 		}
-		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' ||
+			r == ',' || r == ';' || r == '|' {
 			return ' '
 		}
 		return r
@@ -862,7 +886,7 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	id := strings.ToLower(fields[0])
-	if containsSecretShape(id) || len([]rune(id)) > 64 {
+	if containsSecretShape(id) || reviewCredentialPair(id) || len([]rune(id)) > 64 {
 		sum := sha256.Sum256([]byte(id))
 		return fmt.Sprintf("{redacted}~%x", sum[:4])
 	}
@@ -896,12 +920,17 @@ var homoglyphs = map[rune]rune{
 	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
 }
 
-// foldLookalikes folds fullwidth and homoglyph spellings
-// to the plain form and drops format/bidi characters.
+// foldLookalikes folds fullwidth, homoglyph and
+// mathematical/circled/small-cap spellings to the plain
+// form and drops format/bidi/combining characters
+// (extra-letter fold added 2026-12-26).
 func foldLookalikes(s string) string {
 	return strings.Map(func(r rune) rune {
 		if isFormatRune(r) {
 			return -1
+		}
+		if folded := foldExtraLetter(r); folded != r {
+			return folded
 		}
 		if r >= '\uff01' && r <= '\uff5e' {
 			return r - 0xfee0
@@ -924,6 +953,9 @@ var secretPrefixes = []string{
 }
 
 func containsSecretShape(s string) bool {
+	if reviewSecretShaped(s) {
+		return true
+	}
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
@@ -992,7 +1024,31 @@ func scrubDetailList(list []string) []string {
 func cleanRawURL(raw string) string {
 	raw = wsStripReplacer.Replace(raw)
 	raw = strings.TrimLeftFunc(raw, func(r rune) bool { return r <= 0x20 })
-	raw = foldLookalikes(raw)
+	// Homoglyphs fold in scheme/path/query only: folding
+	// them in the authority would pool a homograph host
+	// with the Latin host it imitates (2026-12-26).
+	if i := strings.Index(raw, "://"); i >= 0 {
+		rest := raw[i+3:]
+		end := len(rest)
+		for j := 0; j < len(rest); j++ {
+			if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' || rest[j] == '\\' {
+				end = j
+				break
+			}
+		}
+		authority := strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			if r >= '\uff01' && r <= '\uff5e' {
+				return r - 0xfee0
+			}
+			return foldExtraLetter(r)
+		}, rest[:end])
+		raw = foldLookalikes(raw[:i+3]) + authority + foldLookalikes(rest[end:])
+	} else {
+		raw = foldLookalikes(raw)
+	}
 	if i := strings.Index(raw, ":"); i > 0 {
 		switch strings.ToLower(raw[:i]) {
 		case "ws", "wss", "http", "https":

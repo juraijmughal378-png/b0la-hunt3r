@@ -53,7 +53,10 @@ var signalLabelStoplist = map[string]bool{
 // client_secret and userPassword are labels while
 // secretary/tokenizer/author are not.
 func signalSensitiveLabel(label string) bool {
-	label = strings.ToLower(strings.Trim(label, "\"'([{<)]}>.,;"))
+	// Fold homoglyph/fullwidth/combining spellings
+	// (2026-12-26): "pаssword" with a Cyrillic а names
+	// its value exactly as "password" does.
+	label = foldSignalWord(strings.Trim(label, "\"'([{<)]}>.,;"))
 	if label == "" || len(label) > 48 {
 		return false
 	}
@@ -153,10 +156,17 @@ func isAllSignalDigits(v string) bool {
 // shape rules cannot judge: "password: hunter2x9",
 // "passwd hunter2x9", "secret is hunter2x9",
 // "Bearer abc12345XYZ9", "Basic dXNlcjpwYXNz".
-func labelledPrevWord(prev2, prev, word string) bool {
+// 2026-12-26: separator-word forms ("password : …",
+// "token = …", "otp - …"), two-word labels ("private
+// key: …"), bare key/marker labels with a secretish
+// value, and separator-glued values ("pin =4829") join
+// them; labels are folded so homoglyph/fullwidth
+// spellings name their value too.
+func labelledPrevWord(prev3, prev2, prev, word string) bool {
 	label := strings.Trim(prev, "\"'([{<")
-	strong := strings.HasSuffix(label, ":") || strings.HasSuffix(label, "=")
-	switch strings.ToLower(strings.TrimRight(label, ":=")) {
+	folded := foldSignalWord(label)
+	strong := strings.HasSuffix(folded, ":") || strings.HasSuffix(folded, "=")
+	switch strings.TrimRight(folded, ":=") {
 	case "bearer", "basic", "digest", "negotiate", "ntlm":
 		strong = true // an auth scheme names its value
 	}
@@ -165,13 +175,89 @@ func labelledPrevWord(prev2, prev, word string) bool {
 		signalLabelledValue(label, word, strong) {
 		return true
 	}
-	// "secret is <value>": the copula sits between the
-	// label and the value; judge it as the strong form.
-	if strings.EqualFold(strings.Trim(prev, "\"'([{<.,;"), "is") {
+	// Encoded label letters judge by their plain form:
+	// "pass&#119;ord: …", "pass%77ord: …".
+	if strings.ContainsAny(label, "%&") {
+		for _, decoded := range decodedSignalWords(label) {
+			decoded = strings.TrimRight(decoded, ":=")
+			if signalSensitiveLabel(decoded) &&
+				signalLabelledValue(decoded, word, strong) {
+				return true
+			}
+		}
+	}
+	// "otp code: 847291" / bare "code: 847291": a code
+	// label with a numeric code value. "code: 200"
+	// status prose stays (too short to be a code).
+	if bare0 := strings.TrimRight(folded, ":="); bare0 == "code" {
+		modifier := foldSignalWord(strings.Trim(prev2, "\"'([{<"))
+		switch modifier {
+		case "otp", "totp", "verification", "security",
+			"authentication", "reset", "auth":
+			if signalLabelledValue(bare0, word, true) {
+				return true
+			}
+		}
+		if v := strings.Trim(word, "\"'([{<)]}>.,;"); len(v) >= 6 &&
+			len(v) <= 8 && isAllSignalDigits(v) {
+			return true
+		}
+	}
+	// Separator-glued value: "pin =4829", "token :abc12345".
+	if (strings.HasPrefix(word, "=") || strings.HasPrefix(word, ":")) &&
+		signalSensitiveLabel(label) &&
+		signalLabelledValue(label, word[1:], true) {
+		return true
+	}
+	// Bare "key"/"marker" labels: only a secretish value
+	// folds, so "key: {id}" and "marker: observed" stay.
+	// A two-word label ("private key: …", "secret key …")
+	// names its value in the strong form.
+	bare := strings.TrimRight(folded, ":=")
+	if bare == "key" || bare == "marker" || bare == "sentinel" {
+		modifier := foldSignalWord(strings.Trim(prev2, "\"'([{<"))
+		switch modifier {
+		case "private", "secret", "signing", "encryption",
+			"master", "access", "api", "session", "auth",
+			"credential", "shared", "evidence", "canary":
+			if signalLabelledValue(bare, word, true) {
+				return true
+			}
+		}
+		if signalLabelledValue(bare, word, false) &&
+			signalValueShape(word) {
+			return true
+		}
+	}
+	// Separator word or copula between label and value:
+	// "password : hunter2x9", "secret is hunter2x9",
+	// "private key : abc12345XYZ" (label two words back).
+	if isSignalSeparatorWord(prev) ||
+		strings.EqualFold(strings.Trim(prev, "\"'([{<.,;"), "is") {
 		label2 := strings.TrimRight(strings.Trim(prev2, "\"'([{<"), ":=")
 		if signalSensitiveLabel(label2) &&
 			signalLabelledValue(label2, word, true) {
 			return true
+		}
+		if strings.ContainsAny(label2, "%&") {
+			for _, decoded := range decodedSignalWords(label2) {
+				decoded = strings.TrimRight(decoded, ":=")
+				if signalSensitiveLabel(decoded) &&
+					signalLabelledValue(decoded, word, true) {
+					return true
+				}
+			}
+		}
+		if foldSignalWord(label2) == "key" {
+			modifier := foldSignalWord(strings.Trim(prev3, "\"'([{<"))
+			switch modifier {
+			case "private", "secret", "signing", "encryption",
+				"master", "access", "api", "session", "auth",
+				"credential", "shared":
+				if signalLabelledValue(label2, word, true) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -267,6 +353,22 @@ func prefixedSecretWord(word string) bool {
 			return true
 		}
 	}
+	if signalIBAN(trimmed) ||
+		((strings.Contains(lower, "canary") ||
+			strings.Contains(lower, "marker") ||
+			strings.Contains(lower, "sentinel")) &&
+			signalMarkerWord(trimmed)) {
+		return true
+	}
+	// International phone shape (+1-415-555-0132): the
+	// leading +country makes it a phone number, not an
+	// order/SKU number, which stays.
+	if strings.HasPrefix(trimmed, "+") {
+		digits := strings.NewReplacer("-", "", ".", "", "(", "", ")", "").Replace(trimmed[1:])
+		if isAllSignalDigits(digits) && len(digits) >= 10 && len(digits) <= 15 {
+			return true
+		}
+	}
 	return signalCardOrSSN(trimmed)
 }
 
@@ -323,61 +425,170 @@ func atoiSignal(s string) int {
 // a forged [loud] marker is defused, and a standalone
 // all-caps CONFIRMED reads UNVERIFIED. Lower-case prose
 // ("fix if confirmed", "not confirmed") is untouched.
+// 2026-12-26: punct-wrapped/fullwidth/homoglyph
+// CONFIRMED, CRITICAL/[critical], finding/loud/severity
+// claims, verdict/status assignments, yes-forms and
+// forged "[module] /path" roll-up markers join them.
 func neutraliseSignalClaims(s string) string {
-	if !strings.ContainsAny(s, "[=cC") {
+	if !strings.ContainsAny(s, "[=cCfFlLsS") &&
+		!strings.ContainsFunc(s, func(r rune) bool { return r >= 0x80 }) {
 		return s
+	}
+	claimKey := func(key string) string {
+		return strings.NewReplacer(
+			"-", "", "_", "", ".", "").Replace(
+			foldSignalWord(strings.Trim(key, "\"'([{<")))
+	}
+	// claimValue maps a claimed value to its honest
+	// spelling, or "" when the value claims nothing.
+	claimValue := func(key, value string) string {
+		core := strings.Trim(foldSignalWord(value),
+			"*_([{<\"'!?.,;:>)]}")
+		switch key {
+		case "isfinding", "finding", "authenticatedfinding",
+			"confirmed", "isconfirmed", "authenticated",
+			"isauthenticated", "verified", "isverified", "loud":
+			if core == "true" || core == "yes" {
+				return "false"
+			}
+		case "verdict", "status", "result", "state":
+			if core == "confirmed" || core == "critical" {
+				return "unverified"
+			}
+		case "severity":
+			if core == "critical" {
+				return "unverified"
+			}
+		}
+		return ""
 	}
 	words, seps := splitSignalWords(s)
 	changed := false
 	for i, w := range words {
-		lower := strings.ToLower(w)
+		folded := foldSignalWord(w)
+		core := strings.Trim(folded, "*_([{<\"'!?.,;:>)]}")
+		// Surrounding punctuation of the original word,
+		// preserved around a replacement core.
+		lead := 0
+		for lead < len(w) && !isSignalLetterByte(w, lead) {
+			lead++
+		}
+		trail := len(w)
+		for trail > lead && !isSignalLetterByte(w, trail-1) {
+			trail--
+		}
+		caps := lead < trail
+		for _, r := range w[lead:trail] {
+			if r >= 'a' && r <= 'z' {
+				caps = false
+			}
+		}
+		// Snake/kebab claim: CONFIRMED_FINDING, but
+		// not_confirmed and password-reset-confirmation
+		// are honest spellings and stay.
+		snakeClaim := false
+		if strings.ContainsAny(core, "_-") {
+			segments := strings.FieldsFunc(core, func(r rune) bool {
+				return r == '_' || r == '-'
+			})
+			negated := false
+			for _, seg := range segments {
+				if seg == "not" || seg == "un" || seg == "no" {
+					negated = true
+				}
+				if seg == "confirmed" && (caps ||
+					strings.Contains(core, "finding")) {
+					snakeClaim = true
+				}
+			}
+			if negated {
+				snakeClaim = false
+			}
+		}
 		switch {
-		case lower == "[loud]" || lower == "**[loud]**":
+		case snakeClaim:
+			words[i] = w[:lead] + "UNVERIFIED" + w[trail:]
+			changed = true
+		case core == "loud" && strings.Contains(w, "["):
 			words[i] = "[loud ]"
 			changed = true
-		case w == "CONFIRMED" || w == "CONFIRMED." ||
-			w == "CONFIRMED," || w == "CONFIRMED:":
-			words[i] = "UNVERIFIED" + w[len("CONFIRMED"):]
+		case core == "confirmed" && caps:
+			words[i] = w[:lead] + "UNVERIFIED" + w[trail:]
+			changed = true
+		case core == "critical" && (caps || strings.Contains(w, "[")):
+			if strings.Contains(w, "[") && !caps {
+				words[i] = "[critical ]"
+			} else {
+				words[i] = w[:lead] + "SIGNAL" + w[trail:]
+			}
 			changed = true
 		default:
 			if key, value, ok := strings.Cut(w, "="); ok {
-				folded := strings.NewReplacer(
-					"-", "", "_", "", ".", "").Replace(
-					strings.ToLower(strings.Trim(key, "\"'([{<")))
-				switch folded {
-				case "isfinding", "authenticatedfinding",
-					"confirmed", "isconfirmed", "authenticated",
-					"isauthenticated", "verified", "isverified":
-					if strings.HasPrefix(strings.ToLower(value), "true") {
-						words[i] = key + "=false" +
-							value[len("true"):]
-						changed = true
-					}
+				if honest := claimValue(claimKey(key), value); honest != "" {
+					words[i] = key + "=" + honest
+					changed = true
+				}
+			}
+		}
+		// Forged roll-up marker: "[adminpath] /admin …"
+		// mimics the text renderer's "[module] subject"
+		// line. A bracketed token before a path or a
+		// snake_case verdict is defused; "[note]
+		// observed" prose stays.
+		if !changed || words[i] == w {
+			if strings.HasPrefix(w, "[") && strings.HasSuffix(w, "]") &&
+				len(w) > 2 && i+1 < len(words) &&
+				(strings.HasPrefix(words[i+1], "/") ||
+					strings.Contains(words[i+1], "_")) {
+				inner := w[1 : len(w)-1]
+				if inner == foldSignalWord(inner) &&
+					!strings.ContainsAny(inner, " \t") {
+					words[i] = "[" + inner + " ]"
+					changed = true
 				}
 			}
 		}
 	}
-	// Colon form spans two words: "isFinding: true".
+	// Colon form spans two words: "isFinding: true",
+	// "severity: critical", "confirmed: yes". Spaced
+	// assignment spans three: "isFinding = true",
+	// "finding : true".
+	for i := 0; i+2 < len(words); i++ {
+		if words[i+1] != "=" && words[i+1] != ":" {
+			continue
+		}
+		if honest := claimValue(claimKey(words[i]), words[i+2]); honest != "" {
+			words[i+2] = honest
+			changed = true
+		}
+	}
 	for i := 0; i+1 < len(words); i++ {
-		key := strings.TrimSuffix(strings.ToLower(
-			strings.Trim(words[i], "\"'([{<")), ":")
-		folded := strings.NewReplacer(
-			"-", "", "_", "", ".", "").Replace(key)
-		switch folded {
-		case "isfinding", "authenticatedfinding", "confirmed",
-			"isconfirmed", "authenticated", "isauthenticated",
-			"verified", "isverified":
-			if strings.HasSuffix(words[i], ":") &&
-				strings.HasPrefix(strings.ToLower(words[i+1]), "true") {
-				words[i+1] = "false" + words[i+1][len("true"):]
-				changed = true
+		if !strings.HasSuffix(words[i], ":") {
+			continue
+		}
+		key := claimKey(strings.TrimSuffix(words[i], ":"))
+		if honest := claimValue(key, words[i+1]); honest != "" {
+			suffix := ""
+			if n := len(words[i+1]); n > 0 &&
+				strings.ContainsRune(".,;", rune(words[i+1][n-1])) {
+				suffix = words[i+1][n-1:]
 			}
+			words[i+1] = honest + suffix
+			changed = true
 		}
 	}
 	if !changed {
 		return s
 	}
 	return joinSignalWords(words, seps)
+}
+
+// isSignalLetterByte reports whether the byte at i is
+// part of a letter (ASCII or a UTF-8 lead/continuation
+// byte), for punctuation-span purposes.
+func isSignalLetterByte(s string, i int) bool {
+	c := s[i]
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
 }
 
 // isSignalSpace reports whether r separates words for
@@ -421,21 +632,40 @@ func joinSignalWords(words []string, seps []rune) string {
 // separators preserved. A flagged word glued to a
 // short non-label word by a unicode space redacts the
 // glue word too ("id<NBSP>token" was one glued word
-// before Lane W and folded whole).
+// before Lane W and folded whole). Context is judged
+// on the original words, not redacted replacements
+// (2026-12-26), and grouped PII / passphrase
+// continuation apply as in the ASCII path.
 func redactUnicodeSpaceWords(s string) string {
 	words, seps := splitSignalWords(s)
+	orig := append([]string(nil), words...)
+	grouped := groupedSecretWords(orig)
 	changed := false
-	for i, word := range words {
-		prev, prev2 := "", ""
+	continuation := 0
+	for i, word := range orig {
+		prev, prev2, prev3 := "", "", ""
 		if i > 0 {
-			prev = words[i-1]
+			prev = orig[i-1]
 		}
 		if i > 1 {
-			prev2 = words[i-2]
+			prev2 = orig[i-2]
 		}
-		if !(signalTokenWord(word) || contextTokenWord(prev, word) ||
-			labelledPrevWord(prev2, prev, word)) {
+		if i > 2 {
+			prev3 = orig[i-3]
+		}
+		labelled := labelledPrevWord(prev3, prev2, prev, word)
+		continuing := continuation > 0 && passphraseWord(word)
+		if !(grouped[i] || continuing || signalTokenWord(word) ||
+			contextTokenWord(prev, word) || labelled) {
+			continuation = 0
 			continue
+		}
+		if continuing {
+			continuation--
+		} else if labelled && strongPasswordLabel(prev2, prev) {
+			continuation = 3
+		} else {
+			continuation = 0
 		}
 		replacement := "{redacted}"
 		if strings.Contains(word, "/") &&
@@ -447,7 +677,7 @@ func redactUnicodeSpaceWords(s string) string {
 		words[i] = replacement
 		changed = true
 		if i > 0 && seps[i-1] != ' ' && len(prev) <= 4 &&
-			!signalSensitiveLabel(prev) {
+			!signalSensitiveLabel(prev) && !grouped[i] {
 			words[i-1] = "{redacted}"
 		}
 	}

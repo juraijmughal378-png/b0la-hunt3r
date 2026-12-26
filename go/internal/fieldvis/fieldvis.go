@@ -210,10 +210,11 @@ func foldLookalikes(s string) string {
 			}
 			return r
 		}
-	}, s)
+	}, foldExtraLetters(s))
 }
 
 func normalizeFieldNameMode(name string, foldLeet bool) string {
+	name = foldExtraLetters(name)
 	for pass := 0; pass < 3; pass++ {
 		decoded, changed := percentDecodeOnce(name)
 		name = decoded
@@ -576,11 +577,11 @@ func parseTemplateOrigin(rawURL string) (string, string, bool) {
 
 func originOfParsed(parsed *url.URL) string {
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
+	host := strings.TrimRight(strings.ToLower(foldHostName(parsed.Hostname())), ".")
 	if host == "" {
 		return ""
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || atonLoopback(host) {
 		host = "localhost"
 	} else if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
@@ -664,6 +665,12 @@ func appendSegment(segments []string, seg string, depth int) []string {
 			return append(segments, "{id}."+strings.ToLower(ext))
 		}
 	}
+	if strings.Contains(seg, "@") {
+		return append(segments, "{redacted}")
+	}
+	if idSuffixSegment(seg) {
+		return append(segments, "{id}")
+	}
 	return append(segments, capDisplay(escapeControls(models.FoldPathSegment(seg))))
 }
 
@@ -710,6 +717,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "pypi-", "xoxe-", "hf_", "glpat-",
 }
 
 // containsSecretShape reports whether a credential shape
@@ -965,6 +973,10 @@ func (t Template) Detail() string {
 			segments = append(segments, "{redacted}")
 			continue
 		}
+		if idSuffixSegment(seg) {
+			segments = append(segments, "{id}")
+			continue
+		}
 		segments = append(segments, detailSafe(capDisplay(seg), false))
 	}
 	template := "/" + strings.Join(segments, "/")
@@ -1023,7 +1035,7 @@ func normalizeIdentity(identity string) string {
 		return r
 	}, identity)
 	identity = strings.TrimSpace(foldLookalikes(identity))
-	if containsSecretShape(identity) {
+	if containsSecretShape(identity) || strings.ContainsAny(identity, ",;@=") {
 		return redactedLabel(identity)
 	}
 	return capDisplay(identity)

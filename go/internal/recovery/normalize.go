@@ -11,28 +11,14 @@ import (
 // field, dropping format characters and blanking
 // controls, so padded spellings aggregate and a label
 // cannot inject Detail lines.
-func normalizeLabel(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(cleaned); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace/controls anywhere in it; digits and hyphens
 // survive so GET2 never merges into GET.
 func normalizeMethod(method string) string {
 	var b strings.Builder
-	for _, r := range method {
+	for _, r := range reviewFoldString(method) {
 		switch {
 		case r >= 'a' && r <= 'z':
 			b.WriteRune(r - ('a' - 'A'))

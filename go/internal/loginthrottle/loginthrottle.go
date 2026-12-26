@@ -173,7 +173,9 @@ type Entry struct {
 func (e Entry) TotalFailures() int {
 	total := 0
 	for _, count := range e.Failures {
-		total += count
+		if count > 0 {
+			total += count
+		}
 	}
 	return total
 }
@@ -214,6 +216,9 @@ func displayMethod(method string) string {
 			return -1
 		}
 		if folded, ok := methodHomoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := foldExtraLetter(r); ok {
 			return folded
 		}
 		return r
@@ -326,6 +331,9 @@ func (e Entry) failureBreakdown() string {
 	// entry cannot print a secret-shaped label either.
 	counts := map[string]int{}
 	for identity, count := range e.Failures {
+		if count < 0 {
+			count = 0
+		}
 		counts[normalizeLabel(identity)] += count
 	}
 	identities := make([]string, 0, len(counts))
@@ -361,16 +369,18 @@ func (e Entry) Detail() string {
 			e.subject(), e.TotalFailures(), e.failureBreakdown(), FailureThreshold)
 	case VerdictThrottleObserved:
 		return fmt.Sprintf("%s: %d throttled response(s) (429 or lockout-shaped body) among %d hit(s) with %d failed attempt(s) (401/403) — throttling/lockout was observed in the recordings",
-			e.subject(), e.Throttled, e.Hits, e.TotalFailures())
+			e.subject(), clampCount(e.Throttled), clampCount(e.Hits), e.TotalFailures())
 	case VerdictLoginServed:
-		ids := make([]string, 0, len(e.Identities))
+		ids := []string{}
+		seenIDs := map[string]bool{}
 		for _, id := range e.Identities {
-			if label := normalizeLabel(id); label != "" {
+			if label := normalizeLabel(id); label != "" && !seenIDs[label] {
+				seenIDs[label] = true
 				ids = append(ids, label)
 			}
 		}
 		return fmt.Sprintf("%s: served only 2xx (%s) to %s across %d hit(s) — no failed attempt recorded, so throttling cannot be judged",
-			e.subject(), joinStatuses(e.Statuses), strings.Join(ids, ", "), e.Hits)
+			e.subject(), joinStatuses(e.Statuses), strings.Join(ids, ", "), clampCount(e.Hits))
 	case VerdictInconclusive:
 		return fmt.Sprintf("%s: no failed attempt (401/403), no throttled response and not only 2xx in the recordings (statuses %s) — cannot be judged from the recording alone",
 			e.subject(), joinStatuses(e.Statuses))
@@ -380,11 +390,24 @@ func (e Entry) Detail() string {
 	}
 }
 
+func clampCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
 func joinStatuses(statuses []int) string {
-	parts := make([]string, 0, len(statuses))
+	seen := map[int]bool{}
+	parts := []string{}
 	for _, status := range statuses {
+		if status < 100 || status > 999 || seen[status] {
+			continue
+		}
+		seen[status] = true
 		parts = append(parts, strconv.Itoa(status))
 	}
+	sort.Strings(parts)
 	return strings.Join(parts, ", ")
 }
 
@@ -528,6 +551,7 @@ func boundedBody(body string) string {
 // spellings match the plain phrases (2026-12-23).
 // The body itself is never recorded.
 func normalizeBody(body string) string {
+	body = foldLookalikes(boundedBody(body))
 	body = strings.Map(func(r rune) rune {
 		switch {
 		case r >= 0xff01 && r <= 0xff5e:
@@ -543,7 +567,7 @@ func normalizeBody(body string) string {
 			return ' '
 		}
 		return r
-	}, boundedBody(body))
+	}, body)
 	return strings.Join(strings.Fields(strings.ToLower(body)), " ")
 }
 
@@ -568,23 +592,23 @@ func isFailure(ex models.Exchange) bool {
 	return false
 }
 
-// hasRetryAfter reports a present Retry-After header,
-// underscore and fullwidth spellings included (the
-// ratelimit sibling rule); values are never read.
-func hasRetryAfter(headers []models.HeaderRecord) bool {
+// hasThrottleHeader reports a present Retry-After or
+// RateLimit-family header, disguised spellings included
+// (the ratelimit sibling rule, 2026-12-26: a RateLimit-*
+// header on a refusal is throttle evidence too); values
+// are never read.
+func hasThrottleHeader(headers []models.HeaderRecord) bool {
 	for _, h := range headers {
 		if !h.Present {
 			continue
 		}
-		name := strings.Map(func(r rune) rune {
-			if r >= 0xff01 && r <= 0xff5e {
-				return r - 0xfee0
-			}
-			return r
-		}, h.Name)
-		name = strings.ReplaceAll(
-			strings.ToLower(strings.TrimSpace(name)), "_", "-")
-		if name == "retry-after" {
+		name := strings.ToLower(strings.TrimSpace(foldLookalikes(h.Name)))
+		name = strings.NewReplacer("_", "-", ".", "-").Replace(name)
+		if name == "retry-after" || name == "ratelimit" ||
+			name == "x-ratelimit" || name == "x-rate-limit" ||
+			strings.HasPrefix(name, "ratelimit-") ||
+			strings.HasPrefix(name, "x-ratelimit-") ||
+			strings.HasPrefix(name, "x-rate-limit-") {
 			return true
 		}
 	}
@@ -597,7 +621,7 @@ func isThrottled(ex models.Exchange) bool {
 	if ex.Status >= 200 && ex.Status < 300 {
 		return false
 	}
-	if ex.Status == 429 || hasRetryAfter(ex.ResponseHeaders) {
+	if ex.Status == 429 || hasThrottleHeader(ex.ResponseHeaders) {
 		return true
 	}
 	body := normalizeBody(ex.ResponseBody)
@@ -707,7 +731,7 @@ func endpointTemplate(parsed *url.URL) string {
 		if seg == "" {
 			continue
 		}
-		seg = strings.ToLower(seg)
+		seg = strings.ToLower(foldLookalikes(seg))
 		if seg == "oauth2" || seg == "v1" || seg == "v2" {
 			segments = append(segments, seg)
 		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
@@ -731,7 +755,7 @@ func endpointTemplate(parsed *url.URL) string {
 }
 
 func authSegmentName(seg string) string {
-	seg = strings.ToLower(seg)
+	seg = strings.ToLower(foldLookalikes(seg))
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
@@ -767,6 +791,7 @@ func normaliseHost(scheme, host string) string {
 		name = host[1 : len(host)-1]
 	}
 	name = strings.TrimSuffix(name, ".")
+	name = atonHost(name)
 	if ip := net.ParseIP(name); ip != nil {
 		name = ip.String()
 	}
@@ -790,6 +815,7 @@ func normaliseHost(scheme, host string) string {
 // (2026-12-23, sibling rule ratelimit/sessionfix
 // already applied).
 func normalizeLabel(label string) string {
+	label = foldLookalikes(label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -813,6 +839,7 @@ func normalizeLabel(label string) string {
 		return label
 	}
 	if containsSecretShape(label) || strings.Contains(label, "@") ||
+		strings.ContainsAny(label, ",;") ||
 		len([]rune(label)) > 64 {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
@@ -830,6 +857,7 @@ func containsSecretShape(s string) bool {
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
 		"xoxr-", "xoxs-", "xoxe-", "dop_v1_", "npm_",
 		"pypi-", "shpat_", "akia", "asia", "aiza",
+		"whsec_", "rk_live_", "hf_", "ghu_", "ghs_", "ghr_",
 		"-----begin",
 	} {
 		if strings.Contains(lower, prefix) {

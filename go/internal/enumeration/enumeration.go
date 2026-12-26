@@ -45,6 +45,8 @@
 package enumeration
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -126,13 +128,18 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 	// non-final one (a tenant/version/date number must
 	// not mask the varying object ID); a final path ID
 	// is the object and wins over the query.
-	if qv, ok := queryID(parsed); ok &&
+	if qname, qv, ok := queryID(parsed); ok &&
 		(lastNumeric < 0 || lastNumeric != len(segments)-1) {
 		parts := []string{}
 		for _, seg := range segments {
 			parts = append(parts, foldSegment(seg))
 		}
-		return "/" + strings.Join(parts, "/") + "?id={id}", qv, true
+		// The parameter name is the ID's type: ?user_id=
+		// and ?order_id= on one path are different object
+		// families and must never pool into one walk
+		// (review 2026-12-26).
+		return "/" + strings.Join(parts, "/") + "?" +
+			renderQueryParam(qname) + "={id}", qv, true
 	}
 	if lastNumeric < 0 {
 		return "", 0, false
@@ -191,7 +198,46 @@ func segmentID(seg string) (int64, string, bool) {
 // varying object ID beside it (the grants principal rule).
 // A lone principal ID still counts: walking user IDs is
 // enumeration too. Lookalikes (valid, grid) never count.
-func queryID(parsed *url.URL) (int64, bool) {
+// renderQueryParam renders a query parameter name for the
+// family string. Ordinary ID names print (they are the type);
+// a secret-shaped or otherwise unsafe name folds to a short
+// hash so distinct names still never pool and the name itself
+// never prints.
+func renderQueryParam(name string) string {
+	safe := len(name) <= 64 && !containsSecretShape(name)
+	if safe {
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '_' || c == '-') {
+				safe = false
+				break
+			}
+		}
+	}
+	if safe && name != "" {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "{redacted}-" + hex.EncodeToString(sum[:4])
+}
+
+// foldDigits folds Arabic-Indic and Extended Arabic-Indic
+// digits to ASCII (idanalysis parity); fullwidth digits fold
+// through foldLookalike.
+func foldDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case '٠' <= r && r <= '٩':
+			return '0' + (r - '٠')
+		case '۰' <= r && r <= '۹':
+			return '0' + (r - '۰')
+		}
+		return r
+	}, s)
+}
+
+func queryID(parsed *url.URL) (string, int64, bool) {
 	query := parsed.Query()
 	contextNames := map[string]bool{
 		"user_id": true, "userid": true, "owner_id": true,
@@ -207,15 +253,26 @@ func queryID(parsed *url.URL) (int64, bool) {
 		"account_id": true, "accountid": true,
 		"workspace_id": true, "workspaceid": true,
 	}
-	names := []string{}
+	// Disguised spellings of a parameter name (fullwidth,
+	// Cyrillic/Greek lookalikes, format characters) are the
+	// same parameter a server stack resolves; match on the
+	// folded name, fetch by the raw one (review 2026-12-26).
+	type qname struct{ raw, folded string }
+	names := []qname{}
 	for name := range query {
-		lower := strings.ToLower(name)
+		folded := strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldLookalike(r)
+		}, name)
+		lower := strings.ToLower(folded)
 		if lower == "id" || contextNames[lower] ||
 			strings.HasSuffix(lower, "_id") ||
 			strings.HasSuffix(lower, "-id") ||
-			(len(name) > 2 && (strings.HasSuffix(name, "Id") ||
-				strings.HasSuffix(name, "ID"))) {
-			names = append(names, name)
+			(len(folded) > 2 && (strings.HasSuffix(folded, "Id") ||
+				strings.HasSuffix(folded, "ID"))) {
+			names = append(names, qname{name, folded})
 		}
 	}
 	rank := func(name string) int {
@@ -231,20 +288,23 @@ func queryID(parsed *url.URL) (int64, bool) {
 		}
 	}
 	sort.Slice(names, func(i, j int) bool {
-		if rank(names[i]) != rank(names[j]) {
-			return rank(names[i]) < rank(names[j])
+		if rank(names[i].folded) != rank(names[j].folded) {
+			return rank(names[i].folded) < rank(names[j].folded)
 		}
-		return names[i] < names[j]
+		if names[i].folded != names[j].folded {
+			return names[i].folded < names[j].folded
+		}
+		return names[i].raw < names[j].raw
 	})
 	for _, name := range names {
-		raw := query.Get(name)
+		raw := foldDigits(strings.Map(foldLookalike, query.Get(name.raw)))
 		if numericRe.MatchString(raw) {
 			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				return v, true
+				return name.folded, v, true
 			}
 		}
 	}
-	return 0, false
+	return "", 0, false
 }
 
 func foldSegment(seg string) string {
@@ -282,11 +342,17 @@ func credentialPair(seg string) bool {
 	if i <= 0 {
 		return false
 	}
-	switch strings.ToLower(seg[:i]) {
+	name := strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r == '.' {
+			return -1
+		}
+		return r
+	}, strings.ToLower(seg[:i]))
+	switch name {
 	case "password", "passwd", "pwd", "token", "secret",
-		"api_key", "apikey", "api-key", "auth", "session",
-		"jsessionid", "access_token", "auth_token",
-		"client_secret", "private_key":
+		"apikey", "auth", "session", "cookie", "bearer",
+		"credential", "jsessionid", "accesstoken", "authtoken",
+		"clientsecret", "privatekey", "refreshtoken", "otp":
 		return true
 	}
 	return false
@@ -421,7 +487,7 @@ func cleanSegment(seg string) string {
 		}
 		return foldLookalike(r)
 	}, seg)
-	return strings.ToLower(seg)
+	return strings.ToLower(foldDigits(seg))
 }
 
 // normalizeLabel canonicalises an identity label for
@@ -452,6 +518,8 @@ func normalizeLabel(raw string) string {
 // key, so redaction cannot merge distinct identities.
 func displayLabel(key string) string {
 	if strings.Contains(key, "@") || containsSecretShape(key) ||
+		credentialPair(key) ||
+		strings.ContainsAny(key, "=:") && models.FoldPathSegment(key) != key ||
 		models.IsTokenPathSegment(key) {
 		return "{redacted}"
 	}
@@ -675,8 +743,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 func originOf(parsed *url.URL) string {
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.TrimRight(strings.ToLower(decoded), ".")
+	}
 	// Loopback spellings are one origin, and IP hosts
-	// canonicalise (expanded/compressed IPv6 unify).
+	// canonicalise (expanded/compressed IPv6 unify, and
+	// inet_aton spellings — 2130706433, 0x7f.1, 0177.0.0.1 —
+	// resolve to the dotted quad a browser reaches;
+	// review 2026-12-26).
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		host = "localhost"
 	} else if ip := net.ParseIP(host); ip != nil {
@@ -684,6 +758,13 @@ func originOf(parsed *url.URL) string {
 			host = "localhost"
 		} else {
 			host = ip.String()
+		}
+	} else if addr, ok := parseAtonHost(host); ok {
+		if addr>>24 == 127 {
+			host = "localhost"
+		} else {
+			host = fmt.Sprintf("%d.%d.%d.%d", addr>>24,
+				addr>>16&0xff, addr>>8&0xff, addr&0xff)
 		}
 	}
 	port := parsed.Port()
@@ -697,6 +778,65 @@ func originOf(parsed *url.URL) string {
 		return scheme + "://" + host
 	}
 	return scheme + "://" + host + ":" + port
+}
+
+// parseAtonHost resolves an inet_aton host spelling
+// (1-4 decimal/octal/hex parts) to its IPv4 address.
+func parseAtonHost(host string) (uint32, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		base, digits := 10, part
+		switch {
+		case strings.HasPrefix(part, "0x"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		if digits == "" {
+			vals[i] = 0
+			continue
+		}
+		var v uint64
+		for _, r := range digits {
+			var d uint64
+			switch {
+			case r >= '0' && r <= '9':
+				d = uint64(r - '0')
+			case r >= 'a' && r <= 'f':
+				d = uint64(r-'a') + 10
+			default:
+				return 0, false
+			}
+			if d >= uint64(base) {
+				return 0, false
+			}
+			v = v*uint64(base) + d
+			if v > 0xffffffff {
+				return 0, false
+			}
+		}
+		vals[i] = v
+	}
+	remaining := 4 - (len(vals) - 1)
+	if vals[len(vals)-1] >= 1<<(8*remaining) {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(vals[len(vals)-1])
+	return addr, true
 }
 
 // parsePage parses a recorded URL, percent-decoding a

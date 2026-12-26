@@ -185,16 +185,16 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	label = fields[0]
+	label = reviewFoldString(fields[0])
 	lower := strings.ToLower(label)
 	secret := strings.Contains(label, "@") ||
-		models.IsTokenPathSegment(label) ||
+		models.IsTokenPathSegment(label) || reviewContainsSecret(label) ||
 		len([]rune(label)) > 64
 	if !secret {
 		for _, prefix := range []string{
 			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "npm_", "pypi-", "whsec_", "hf_",
 			"-----begin",
 		} {
 			if strings.Contains(lower, prefix) {
@@ -227,7 +227,7 @@ func isSecretShapedValue(v string) bool {
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "npm_", "pypi-", "whsec_", "hf_",
 		"dop_v1_", "hf_", "-----begin", "akia", "asia", "aiza",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -270,7 +270,7 @@ func foldRouteWord(s string) string {
 			return 'j'
 		}
 		return r
-	}, strings.ToLower(stripFormat(s)))
+	}, strings.ToLower(stripFormat(reviewFoldString(s))))
 }
 
 // normalizeMethod upper-cases a method and drops all
@@ -1352,9 +1352,14 @@ func (f Family) Detail() string {
 	f.Primary = scrubMethodTemplate(f.Primary)
 	switch f.Verdict {
 	case VerdictChecked:
+		if len(f.Paths) == 0 {
+			return fmt.Sprintf("object %s is named on %d routes (primary %s); no second path recorded, so no checked claim", f.ObjectID, len(f.Paths)+1, f.Primary)
+		}
 		return fmt.Sprintf("object %s is named on %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
-	default:
+	case VerdictUnchecked:
 		return fmt.Sprintf("object %s is named on %d routes (primary %s); at least one second path never showed a 401/403/404 in the recordings — no evidence its ownership check matches the primary route", f.ObjectID, len(f.Paths)+1, f.Primary)
+	default:
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); unjudged second-path signal, no verdict claim", f.ObjectID, len(f.Paths)+1, f.Primary)
 	}
 }
 

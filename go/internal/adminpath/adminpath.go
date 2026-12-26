@@ -252,6 +252,7 @@ func hasControlOrInvalid(seg string) bool {
 // identity or method cannot dodge aggregation or spoof a
 // report behind a swapped code point (2026-12-19).
 func foldLookalikes(s string) string {
+	s = foldExtraLetters(s)
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r == 0x2044 || r == 0x2215 || r == 0x29f8:
@@ -313,7 +314,8 @@ var credentialNames = []string{
 func secretSegment(seg string) bool {
 	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
 	} {
 		if strings.HasPrefix(lower, prefix) {
@@ -371,6 +373,12 @@ func isAlnumRun(s string) bool {
 // segment: secret-shaped segments redact, the rest go
 // through the shared token/ID folding.
 func foldSegment(seg string) string {
+	if strings.Contains(seg, "@") {
+		return "{redacted}"
+	}
+	if idLikeSegment(seg) {
+		return "{id}"
+	}
 	if secretSegment(seg) {
 		return "{redacted}"
 	}
@@ -404,7 +412,8 @@ func containsSecretShape(s string) bool {
 		}
 	}
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
 	} {
 		if strings.Contains(lower, prefix) {
@@ -440,7 +449,7 @@ func containsSecretShape(s string) bool {
 				return true
 			}
 		}
-		if at := strings.Index(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
+		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
 	}
@@ -467,7 +476,7 @@ func normalizeLabel(label string) string {
 	// Judge before case folding: AKIA/ASIA/AIza prefixes
 	// are case-shaped and a lowercased label would dodge
 	// them and print the key (wave 37).
-	secret := containsSecretShape(fields[0])
+	secret := containsSecretShape(fields[0]) || strings.ContainsAny(fields[0], ",;")
 	label = strings.ToLower(fields[0])
 	if secret {
 		sum := sha256.Sum256([]byte(label))
@@ -606,11 +615,13 @@ func originOf(rawURL string) string {
 		}
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
+	host := strings.TrimRight(strings.ToLower(foldHostName(parsed.Hostname())), ".")
 	if host == "" {
 		return ""
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+	if atonLoopback(host) {
+		host = "localhost"
+	} else if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		host = "localhost"
 	} else if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
@@ -676,8 +687,10 @@ func (r Route) Detail() string {
 		segment = "{redacted}"
 	}
 	identities := make([]string, 0, len(r.Identities))
+	seenID := map[string]bool{}
 	for _, id := range r.Identities {
-		if label := normalizeLabel(id); label != "" {
+		if label := normalizeLabel(id); label != "" && !seenID[label] {
+			seenID[label] = true
 			identities = append(identities, label)
 		}
 	}

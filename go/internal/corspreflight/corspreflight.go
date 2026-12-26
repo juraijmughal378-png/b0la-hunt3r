@@ -392,9 +392,9 @@ func originValues(parsed *url.URL, requestBody string) []string {
 }
 
 var (
-	xmlOriginElementRe = regexp.MustCompile(`(?is)<(?:[a-z_][\w.-]*:)?origin(?:\s[^>]*)?>([^<]+)</(?:[a-z_][\w.-]*:)?origin\s*>`)
-	xmlOriginAttrRe    = regexp.MustCompile(`(?i)\borigin\s*=\s*(?:"([^"]+)"|'([^']+)')`)
-	multipartNameRe    = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
+	xmlElementRe    = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>([^<]+)</[^\s>/]+\s*>`)
+	xmlAttrRe       = regexp.MustCompile(`([^\s=/>]+)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	multipartNameRe = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
 )
 
 // xmlOriginValues extracts origin element text and
@@ -408,13 +408,27 @@ func xmlOriginValues(body string) []string {
 		s = decodeNumericEntities(s)
 		return perfReplacer2.Replace(s)
 	}
-	for _, m := range xmlOriginElementRe.FindAllStringSubmatch(body, -1) {
-		values = append(values, unescape(strings.TrimSpace(m[1])))
+	// Element/attribute names judge through isOriginParam
+	// so a disguised spelling (small caps, separators)
+	// counts like the query/JSON spellings (2026-12-26).
+	originName := func(name string) bool {
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			name = name[i+1:]
+		}
+		return isOriginParam(name)
 	}
-	for _, m := range xmlOriginAttrRe.FindAllStringSubmatch(body, -1) {
-		v := m[1]
+	for _, m := range xmlElementRe.FindAllStringSubmatch(body, -1) {
+		if originName(m[1]) {
+			values = append(values, unescape(strings.TrimSpace(m[2])))
+		}
+	}
+	for _, m := range xmlAttrRe.FindAllStringSubmatch(body, -1) {
+		if !originName(m[1]) {
+			continue
+		}
+		v := m[2]
 		if v == "" {
-			v = m[2]
+			v = m[3]
 		}
 		values = append(values, unescape(v))
 	}
@@ -517,6 +531,8 @@ func endpointTemplate(parsed *url.URL) string {
 			segments = append(segments, "{redacted}")
 		case isEmailShaped(seg):
 			segments = append(segments, "{redacted}")
+		case containsSecretShape(seg) || credentialPrefixedValue(seg):
+			segments = append(segments, "{redacted}")
 		case isCredentialPairSegment(seg):
 			// api_key=huntersecret must not print; the
 			// digit-bearing spelling already folded as
@@ -549,17 +565,19 @@ func endpointTemplate(parsed *url.URL) string {
 // scheme's default port (only that scheme's), including
 // bracketed IPv6 spellings.
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(foldLookalikes(strings.TrimSpace(host)))
+	host = strings.ToLower(foldHostIDNA(strings.TrimSpace(host)))
 	hostname, port := host, ""
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		hostname, port = h, p
 	} else {
 		hostname = strings.Trim(host, "[]")
 	}
-	hostname = strings.TrimRight(hostname, ".")
+	hostname = canonicalOriginHost(strings.TrimRight(hostname, "."))
 	if ip := net.ParseIP(hostname); ip != nil {
 		if ip.IsLoopback() {
 			hostname = "localhost"
+		} else if ip4 := ip.To4(); ip4 != nil {
+			hostname = ip4.String()
 		} else {
 			hostname = ip.String()
 		}
@@ -1095,6 +1113,9 @@ func foldLookalikes(s string) string {
 // verdict, a math-bold credential label printed readable,
 // and a math-bold method/header evaded judgement.
 func foldMathCircled(r rune) (rune, bool) {
+	if folded, ok := foldExtraDisguise(r); ok {
+		return folded, true
+	}
 	for _, base := range []rune{
 		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
 		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
@@ -1151,6 +1172,8 @@ var credentialPrefixes = []string{
 	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_", "ghs_",
 	"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
 	"akia", "asia", "aiza", "bearer ", "basic ",
+	"whsec_", "rk_live_", "sk_live_", "npm_", "hf_",
+	"pypi-", "xoxe-", "xoxr-", "xoxs-", "ghp-", "gho-",
 }
 
 // containsSecretShape: credential prefixes count as

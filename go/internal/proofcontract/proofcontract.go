@@ -76,8 +76,11 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
@@ -283,6 +286,16 @@ func Parse(data []byte) (Pack, error) {
 	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
 		return Pack{}, fmt.Errorf("proof contract: pack must be a JSON object")
 	}
+	if !utf8.Valid(data) {
+		// Go's decoder silently replaces invalid UTF-8
+		// with U+FFFD while strict readers reject the
+		// bytes: the same pack would mean different
+		// text (or nothing) to different readers.
+		return Pack{}, fmt.Errorf("proof contract: pack is not valid UTF-8")
+	}
+	if err := rejectUnpairedSurrogates(data); err != nil {
+		return Pack{}, fmt.Errorf("proof contract: %w", err)
+	}
 	if err := rejectDuplicateKeys(data); err != nil {
 		return Pack{}, fmt.Errorf("proof contract: %w", err)
 	}
@@ -303,6 +316,55 @@ func Parse(data []byte) (Pack, error) {
 		return Pack{}, fmt.Errorf("proof contract: %w", err)
 	}
 	return pack, nil
+}
+
+// rejectUnpairedSurrogates fails if any JSON string
+// carries a \u escape for a lone surrogate: Go replaces
+// it with U+FFFD while JS/Python keep the lone
+// surrogate, so the same bytes name different text to
+// different readers (review 2026-12-26). A properly
+// paired escape is one rune everywhere and stays valid.
+func rejectUnpairedSurrogates(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+		case '\\':
+			if i+1 < len(data) && data[i+1] == 'u' && i+5 < len(data) {
+				if v, err := strconv.ParseUint(
+					string(data[i+2:i+6]), 16, 32); err == nil {
+					switch {
+					case v >= 0xd800 && v <= 0xdbff:
+						// High surrogate: only valid
+						// immediately paired.
+						if i+11 >= len(data) ||
+							data[i+6] != '\\' || data[i+7] != 'u' {
+							return fmt.Errorf("unpaired surrogate escape in pack JSON")
+						}
+						lo, err := strconv.ParseUint(
+							string(data[i+8:i+12]), 16, 32)
+						if err != nil || lo < 0xdc00 || lo > 0xdfff {
+							return fmt.Errorf("unpaired surrogate escape in pack JSON")
+						}
+						i += 11
+						continue
+					case v >= 0xdc00 && v <= 0xdfff:
+						return fmt.Errorf("unpaired surrogate escape in pack JSON")
+					}
+				}
+			}
+			i++ // skip the escaped byte
+		}
+	}
+	return nil
 }
 
 // rejectDuplicateKeys token-scans one JSON document and
@@ -413,28 +475,42 @@ func checkKeys(in, canon any) error {
 
 // redactMarkers replaces any raw canary marker in s with
 // its hash form, so validation problems never echo the
-// secret they are complaining about.
+// secret they are complaining about. It uses the same
+// masking as the redaction side (canary.MaskMarkers),
+// so every spelling that side masks — case,
+// percent/HTML-entity/\u escapes, fullwidth,
+// zero-width/variation-selector splits, base64/hex
+// echoes — is scrubbed here too.
 func redactMarkers(s string) string {
-	for _, m := range canary.FindMarkers(s) {
-		s = strings.ReplaceAll(s, m, "canary-sha256:"+canary.Hash(m))
-	}
+	s = canary.MaskMarkers(s)
 	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
 		return "canary-sha256:" + canary.Hash(strings.ToLower(m))
 	})
 	if containsRawMarker(s) {
-		// Percent-encoded marker inside a quoted value:
-		// scrub the quoted segments rather than echo a
-		// trivially decodable secret.
+		// A spelling the masker recognises but could
+		// not rewrite in place: scrub the quoted
+		// segments rather than echo a decodable secret.
 		s = quotedRe.ReplaceAllString(s, `"[redacted]"`)
 	}
 	return s
 }
 
-// containsRawMarker reports whether s carries a raw canary
-// marker under the trivial transforms a leak can wear:
-// case changes and (repeated) percent-encoding. The marker
-// is the secret however it is spelled.
+// containsRawMarker reports whether s carries a raw
+// canary marker in any spelling the redaction side
+// masks. Review 2026-12-26: this scan knew only case
+// changes and percent-encoding, so a marker split by a
+// zero-width space, spelled fullwidth, or echoed as
+// base64/hex/an HTML entity validated inside a pack
+// field while every rendered artefact masked it — the
+// pack JSON itself was the leak. The marker is the
+// secret however it is spelled, so detection is exactly
+// "the masker would change this string" (plus the
+// percent-decoding walk, kept for spellings nested
+// deeper than the masker's own decoding).
 func containsRawMarker(s string) bool {
+	if canary.MaskMarkers(s) != s {
+		return true
+	}
 	cur := s
 	for i := 0; i < 4; i++ {
 		if len(canary.FindMarkers(strings.ToLower(cur))) > 0 {
@@ -445,6 +521,9 @@ func containsRawMarker(s string) bool {
 			return false
 		}
 		cur = decoded
+		if canary.MaskMarkers(cur) != cur {
+			return true
+		}
 	}
 	return len(canary.FindMarkers(strings.ToLower(cur))) > 0
 }
@@ -485,16 +564,21 @@ func fromHex(c byte) (byte, bool) {
 }
 
 // credentialParam returns the normalised name of the first
-// credential-bearing query/fragment parameter in raw (a
-// raw query or fragment string), or "". A redacted
-// placeholder value is not a leak.
+// credential-bearing query/fragment/matrix parameter in
+// raw (a raw query, fragment or matrix-parameter string),
+// or "". A redacted placeholder value is not a leak.
+// Review 2026-12-26: bare key/jwt/sig/pass/pin/authcode
+// names, bracketed/nested names (token[],
+// user[password]) and names disguised with format
+// characters or fullwidth letters all carried live
+// secrets past this check, so the name is folded to
+// what a reader sees and judged word by word.
 func credentialParam(raw string) string {
 	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
 		name, value, _ := strings.Cut(pair, "=")
-		name = strings.ToLower(pctDecode(strings.ReplaceAll(name, "+", " ")))
-		name = strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(name)
+		name = pctDecode(strings.ReplaceAll(name, "+", " "))
 		if !isCredentialName(name) {
 			continue
 		}
@@ -503,24 +587,107 @@ func credentialParam(raw string) string {
 		case "", "redacted", "<redacted>", "[redacted]", "***":
 			continue
 		}
-		return name
+		return foldLabelText(name)
 	}
 	return ""
 }
 
+// isCredentialName judges a parameter name after folding
+// it to what a reader sees (fullwidth/lookalike/invisible
+// spellings included) and splitting it into words on
+// separators, brackets and camelCase humps, so
+// accessToken, token[], user[password] and tok\u200ben
+// all name the credential they carry, while "monkey"
+// and "author" stay ordinary parameters.
 func isCredentialName(name string) bool {
-	switch name {
-	case "token", "password", "passwd", "pwd", "secret",
-		"session", "session_id", "sessionid", "sid",
+	folded := foldLabelText(name)
+	normalised := strings.NewReplacer(
+		"-", "_", ".", "_", " ", "_").Replace(folded)
+	switch normalised {
+	case "token", "password", "passwd", "pwd", "pass",
+		"secret", "session", "session_id", "sessionid", "sid",
 		"phpsessid", "jsessionid", "auth", "authorization",
 		"cookie", "credential", "credentials", "signature",
-		"apikey", "x_amz_signature", "x_amz_credential":
+		"apikey", "x_amz_signature", "x_amz_credential",
+		"key", "jwt", "sig", "bearer", "otp", "pin",
+		"csrf", "xsrf", "authcode", "passcode",
+		"accesskey", "secretkey", "privatekey", "sessionkey",
+		"clientsecret", "refreshtoken", "accesstoken",
+		"idtoken", "authtoken", "bearertoken":
 		return true
 	}
-	return strings.HasSuffix(name, "_token") ||
-		strings.HasSuffix(name, "_key") ||
-		strings.HasSuffix(name, "_secret") ||
-		strings.HasSuffix(name, "_password")
+	if strings.HasSuffix(normalised, "_token") ||
+		strings.HasSuffix(normalised, "_key") ||
+		strings.HasSuffix(normalised, "_secret") ||
+		strings.HasSuffix(normalised, "_password") ||
+		strings.HasSuffix(normalised, "_code") &&
+			strings.Contains(normalised, "auth") ||
+		strings.HasSuffix(normalised, "_value") &&
+			(strings.Contains(normalised, "token") ||
+				strings.Contains(normalised, "password") ||
+				strings.Contains(normalised, "secret")) {
+		return true
+	}
+	// Bracketed/nested segments name the field itself
+	// (token[], user[password]); a camelCase compound
+	// names it in its last word (accessToken,
+	// userPassword). Metadata compounds whose last word
+	// is not the credential (token_type, tokenType,
+	// password_hint) stay ordinary parameters.
+	for _, segment := range strings.FieldsFunc(name, func(r rune) bool {
+		return r == '[' || r == ']'
+	}) {
+		if segment != name && isCredentialName(segment) {
+			return true
+		}
+		words := paramNameWords(segment)
+		if len(words) > 1 {
+			switch words[len(words)-1] {
+			case "token", "password", "passwd", "pwd", "pass",
+				"secret", "session", "auth", "authorization",
+				"cookie", "credential", "credentials",
+				"signature", "key", "jwt", "sig", "bearer",
+				"otp", "pin", "csrf", "xsrf":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// paramNameWords splits a parameter name into lowercase
+// words on non-alphanumeric separators and camelCase
+// humps, folding each word to what a reader sees.
+func paramNameWords(name string) []string {
+	runes := []rune(name)
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, foldLabelText(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range runes {
+		if isIgnorableRune(r) || isCombiningMark(r) {
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && unicode.IsUpper(r) {
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+				(unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
 }
 
 // scopeContains reports whether the exchange URL's host is
@@ -569,13 +736,13 @@ func Validate(pack Pack) Result {
 	if pack.GeneratedAt != "" && !validGeneratedAt(pack.GeneratedAt) {
 		add("generated_at must be a UTC RFC 3339 timestamp (e.g. 2026-12-23T10:00:00Z), got %q", pack.GeneratedAt)
 	}
-	if strings.TrimSpace(pack.Tool.Name) == "" {
+	if !hasVisibleText(pack.Tool.Name) {
 		add("tool.name is required")
 	}
-	if strings.TrimSpace(pack.Tool.Version) == "" {
+	if !hasVisibleText(pack.Tool.Version) {
 		add("tool.version is required")
 	}
-	if strings.TrimSpace(pack.Finding.Title) == "" {
+	if !hasVisibleText(pack.Finding.Title) {
 		add("finding.title is required")
 	}
 	if !severities[strings.ToLower(strings.TrimSpace(pack.Finding.Severity))] {
@@ -599,7 +766,11 @@ func Validate(pack Pack) Result {
 	// free-text OWASP suffix naming the other class
 	// ("API1:2023 Broken Function Level Authorization")
 	// contradicts its own code.
-	title := strings.ToLower(strings.TrimSpace(stripFormatChars(pack.Finding.Title)))
+	// Folded to what a reader sees (review 2026-12-26):
+	// a fullwidth/Cyrillic "BFLA" title and a
+	// zero-width-split "function" in the OWASP suffix
+	// claim the class exactly as the plain spellings do.
+	title := foldLabelText(pack.Finding.Title)
 	titleClass := ""
 	for _, class := range []string{"bfla", "bola"} {
 		if strings.HasPrefix(title, class) &&
@@ -607,7 +778,7 @@ func Validate(pack Pack) Result {
 			titleClass = class
 		}
 	}
-	owaspLower := strings.ToLower(owasp)
+	owaspLower := foldLabelText(pack.Finding.OWASP)
 	switch {
 	case (titleClass == "bfla" || strings.Contains(owaspLower, "function")) &&
 		!strings.HasPrefix(owasp, "API5:2023"):
@@ -618,18 +789,19 @@ func Validate(pack Pack) Result {
 	}
 	owner := strings.TrimSpace(pack.Identities.Owner)
 	accessed := strings.TrimSpace(pack.Identities.AccessedAs)
-	if owner == "" {
+	if !hasVisibleText(owner) {
 		add("identities.owner is required")
 	}
-	if accessed == "" {
+	if !hasVisibleText(accessed) {
 		add("identities.accessed_as is required")
 	}
-	// Labels differing only by invisible format
-	// characters are one identity to every reader: a
-	// self-replay must not confirm by spelling the
-	// accessed-as label "alice\u200b" (lane M).
-	if owner != "" && strings.EqualFold(
-		stripFormatChars(owner), stripFormatChars(accessed)) {
+	// Labels that read as one identity are one identity:
+	// differing only by invisible characters (lane M),
+	// or spelled with a Cyrillic/fullwidth/mathematical
+	// lookalike of the owner's label (review
+	// 2026-12-26), a self-replay must not confirm.
+	if owner != "" &&
+		FoldIdentityLabel(owner) == FoldIdentityLabel(accessed) {
 		add("identities.owner and identities.accessed_as must differ")
 	}
 	if !hashRe.MatchString(pack.Canary.MarkerSHA256) {
@@ -641,6 +813,14 @@ func Validate(pack Pack) Result {
 
 	scopeHosts := map[string]bool{}
 	for _, h := range pack.Safety.ScopeHosts {
+		if strings.TrimSpace(h) != "" && !validScopeHost(h) {
+			// A host carrying invisible format
+			// characters, whitespace or a bogus port
+			// is not the host it reads as (review
+			// 2026-12-26); scope must name a real host.
+			add("safety.scope_hosts entries must be plain hosts (no invisible characters, whitespace or invalid ports)")
+			continue
+		}
 		h = canonicalScopeHost(h)
 		if h == "" {
 			add("safety.scope_hosts must not contain blank entries")
@@ -656,6 +836,16 @@ func Validate(pack Pack) Result {
 		m = strings.ToUpper(strings.TrimSpace(m))
 		if m == "" {
 			add("safety.methods must not contain blank entries")
+			continue
+		}
+		if !validMethodToken(m) {
+			// A method spelled with invisible or
+			// fullwidth characters reads as the plain
+			// method but matches no write-method set:
+			// "DE\u200bLETE" in both lists carried a
+			// delete under writes_excluded (review
+			// 2026-12-26). Methods are ASCII tokens.
+			add("safety.methods entries must be plain ASCII method tokens")
 			continue
 		}
 		allowedMethods[m] = true
@@ -686,7 +876,10 @@ func Validate(pack Pack) Result {
 		if wantIdentity != "" && ex.Identity != wantIdentity {
 			add("%s.identity must be %q for role %s, got %q", where, wantIdentity, ex.Role, ex.Identity)
 		}
-		method := strings.ToUpper(ex.Method)
+		method := strings.ToUpper(strings.TrimSpace(ex.Method))
+		if !validMethodToken(method) {
+			add("%s.method must be a plain ASCII method token", where)
+		}
 		if len(allowedMethods) > 0 && !allowedMethods[method] {
 			add("%s.method %q is not in safety.methods", where, ex.Method)
 		}
@@ -711,6 +904,24 @@ func Validate(pack Pack) Result {
 			}
 			if name := credentialParam(u.EscapedFragment()); name != "" {
 				add("%s.url fragment must not contain credential parameter %q (redact it)", where, name)
+			}
+			// Matrix parameters ride in the path
+			// ("/notes/1;token=..."): same credential,
+			// same leak (review 2026-12-26).
+			for _, seg := range strings.Split(u.EscapedPath(), "/") {
+				if i := strings.IndexByte(seg, ';'); i >= 0 {
+					if name := credentialParam(seg[i+1:]); name != "" {
+						add("%s.url must not contain credential parameter %q (redact it)", where, name)
+					}
+				}
+			}
+			if containsIgnorable(u.Host) {
+				add("%s.url host must not contain invisible characters", where)
+			}
+			if port := u.Port(); port != "" {
+				if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+					add("%s.url port %q is not a valid TCP port", where, port)
+				}
 			}
 			if len(scopeHosts) > 0 && !scopeContains(scopeHosts, u) {
 				add("%s.url host %q is outside safety.scope_hosts", where, u.Host)
@@ -740,7 +951,7 @@ func Validate(pack Pack) Result {
 	default:
 		add("oracle.verdict must be confirmed|refused|inconclusive, got %q", pack.Oracle.Verdict)
 	}
-	if strings.TrimSpace(pack.Oracle.Rule) == "" {
+	if !hasVisibleText(pack.Oracle.Rule) {
 		add("oracle.rule is required (the deterministic rule that decided the verdict)")
 	}
 	// Verdict/rule binding for known rules (see the rule
@@ -788,7 +999,7 @@ func Validate(pack Pack) Result {
 	}
 	namedFields := 0
 	for _, f := range pack.Redaction.Fields {
-		if strings.TrimSpace(f) == "" {
+		if !hasVisibleText(f) {
 			add("redaction.fields must not contain blank entries")
 		} else {
 			namedFields++
@@ -797,7 +1008,7 @@ func Validate(pack Pack) Result {
 	if namedFields == 0 {
 		add("redaction.fields must name the redacted fields (e.g. authorization, cookie)")
 	}
-	if strings.TrimSpace(pack.Remediation) == "" {
+	if !hasVisibleText(pack.Remediation) {
 		add("remediation is required: findings carry fix recommendations")
 	}
 
@@ -856,7 +1067,7 @@ func validateProof(pack Pack, add func(string, ...any)) {
 		add("proof.value_sha256 must equal canary.marker_sha256 (one proof binding, labelled by proof.kind)")
 	}
 	field := strings.TrimSpace(proof.Field)
-	if proof.Field != "" && field == "" {
+	if proof.Field != "" && !hasVisibleText(proof.Field) {
 		add("proof.field must not be blank")
 	}
 	if proof.Field != field {
@@ -982,6 +1193,69 @@ func packTextFields(pack Pack) map[string]string {
 		fields[where+".url"] = ex.URL
 	}
 	return fields
+}
+
+// validMethodToken reports whether m is spelled in
+// plain visible ASCII. A hostile recorded method is
+// data (renderers quote/escape it), so visible
+// punctuation and spacing stay valid; what must not
+// validate is a disguise — invisible or non-ASCII
+// characters that read as the plain method to a
+// reviewer but match no safety/write set
+// ("DE\u200bLETE", fullwidth "ＧＥＴ").
+func validMethodToken(m string) bool {
+	if m == "" {
+		return false
+	}
+	for _, r := range m {
+		if r > 0x7e && r != 0x7f {
+			return false
+		}
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') ||
+			r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// containsIgnorable reports whether s carries an
+// invisible/default-ignorable rune.
+func containsIgnorable(s string) bool {
+	for _, r := range s {
+		if isIgnorableRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// validScopeHost reports whether a declared scope entry
+// names a plain host: no invisible characters, no
+// whitespace or URL punctuation, and a real TCP port
+// when one is declared. (Canonicalisation for matching
+// stays in canonicalScopeHost.)
+func validScopeHost(h string) bool {
+	h = strings.TrimSpace(h)
+	if h == "" || containsIgnorable(h) {
+		return false
+	}
+	if strings.ContainsAny(h, " \t\r\n/?#@\\") {
+		return false
+	}
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if host == "" {
+			return false
+		}
+		n, err := strconv.Atoi(port)
+		return err == nil && n >= 1 && n <= 65535
+	}
+	// A colon that is not a bracketed IPv6 literal is a
+	// malformed host:port spelling.
+	if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+		return false
+	}
+	return true
 }
 
 // canonicalScopeHost normalises a declared scope host:

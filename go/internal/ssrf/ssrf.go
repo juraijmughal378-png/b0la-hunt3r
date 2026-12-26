@@ -153,7 +153,7 @@ func normaliseParam(name string) string {
 			return -1
 		}
 		return r
-	}, strings.ToLower(strings.TrimSpace(name)))
+	}, strings.ToLower(foldDisguisedLetters(strings.TrimSpace(name))))
 	// Bracket spellings (url[], config[callback]) name
 	// the same destination field (wave 8).
 	for _, sep := range []string{"_", "-", ".", "[", "]", " "} {
@@ -224,9 +224,27 @@ func (e Entry) Detail() string {
 	}
 	where := fmt.Sprintf("%s %s parameter %q",
 		displayMethod(e.Method), endpoint, canonicalParam(e.Param))
+	statuses := dedupeStatuses(e.Statuses)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(displayIdentities(e.Identities), ", "), joinStatuses(e.Statuses))
-	switch e.Verdict {
+		clampHits(e.Hits), strings.Join(displayIdentities(e.Identities), ", "), joinStatuses(statuses))
+	// A hand-built verdict the statuses contradict is
+	// not repeated as fact (review 2026-12-26).
+	verdict := e.Verdict
+	if verdict == VerdictURLParamRefused && !onlyRefused(statuses) {
+		verdict = VerdictURLParamInconclusive
+	}
+	if verdict == VerdictURLParamServed && len(statuses) > 0 {
+		served := false
+		for _, status := range statuses {
+			if status >= 200 && status < 300 {
+				served = true
+			}
+		}
+		if !served {
+			verdict = VerdictURLParamInconclusive
+		}
+	}
+	switch verdict {
 	case VerdictMetadataEndpointReferenced:
 		return fmt.Sprintf("%s referenced a cloud metadata endpoint category destination (%s; value not recorded) — signal only: confirm live whether the server fetches it; fix if confirmed: block metadata and link-local egress and allowlist fetch destinations", where, seen)
 	case VerdictInternalHostReferenced:
@@ -942,23 +960,76 @@ func sortedStatuses(set map[int]bool) []int {
 // (wave 41).
 func normaliseHost(scheme, host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
-	if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-		port := host[i+1:]
+	// Split a numeric port (leading zeros normalised,
+	// scheme-default dropped) so :080 and no port are
+	// one origin (review 2026-12-26).
+	port := ""
+	if strings.HasPrefix(host, "[") {
+		if i := strings.Index(host, "]"); i >= 0 {
+			if rest := host[i+1:]; strings.HasPrefix(rest, ":") {
+				port = rest[1:]
+			}
+			host = host[1:i]
+		}
+	} else if i := strings.LastIndex(host, ":"); i >= 0 {
+		if candidate := host[i+1:]; candidate != "" &&
+			strings.IndexFunc(candidate, func(r rune) bool {
+				return r < '0' || r > '9'
+			}) < 0 {
+			host, port = host[:i], candidate
+		}
+	}
+	if port != "" {
+		port = strings.TrimLeft(port, "0")
 		if (strings.EqualFold(scheme, "http") && port == "80") ||
 			(strings.EqualFold(scheme, "https") && port == "443") {
-			host = host[:i]
+			port = ""
 		}
 	}
-	host = strings.TrimSuffix(host, ".")
-	// A credential-prefixed label riding in a subdomain
-	// never prints verbatim (2026-12-23).
-	labels := strings.Split(host, ".")
-	for i, label := range labels {
-		if containsSecretPrefix(label) {
-			labels[i] = "{redacted}"
+	host = strings.TrimRight(host, ".")
+	// inet_aton and IPv6 spellings canonicalise, and
+	// punycode labels decode, so one origin spelled
+	// several ways groups as one entry (review
+	// 2026-12-26).
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+	} else if ip, ok := parseLooseIP(host); ok {
+		host = ip.String()
+	} else {
+		host = decodePunycodeHosts(host)
+		// A credential-prefixed label riding in a
+		// subdomain never prints verbatim (2026-12-23).
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if containsSecretPrefix(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	if port != "" {
+		return host + ":" + port
+	}
+	return host
+}
+
+// normalisedSecretPrefix judges a parameter name after
+// normalisation dropped its separators: whsec_… arrives
+// as whsec… and must still redact (review 2026-12-26).
+func normalisedSecretPrefix(normalised string) bool {
+	for _, prefix := range []string{
+		"whsec", "npm", "glpat", "pypi", "dopv1", "shpat",
+		"githubpat", "sklive", "rklive",
+	} {
+		if strings.HasPrefix(normalised, prefix) &&
+			len(normalised) > len(prefix)+4 {
+			return true
 		}
 	}
-	return strings.Join(labels, ".")
+	return false
 }
 
 // secretPrefixes are credential shapes that must never
@@ -967,6 +1038,8 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "hf_", "glpat-", "pypi-",
+	"dop_v1_", "shpat_", "xoxe-",
 }
 
 func containsSecretPrefix(s string) bool {
@@ -1063,10 +1136,7 @@ func cleanIdentity(label string) string {
 		// An email address or credential-shaped label
 		// is a value, not a name (2026-12-23).
 		if containsSecretPrefix(name) || len(name) > 64 ||
-			(func() bool {
-				i := strings.Index(name, "@")
-				return i > 0 && strings.Contains(name[i:], ".")
-			})() {
+			identityLeakShaped(name) {
 			return "{redacted}"
 		}
 		return name
@@ -1099,6 +1169,7 @@ func canonicalParam(name string) string {
 	// long and compound, are recorded normalised.
 	normalised := normaliseParam(name)
 	if len(normalised) > 48 || containsSecretPrefix(name) ||
+		identityLeakShaped(name) || normalisedSecretPrefix(normalised) ||
 		models.IsTokenPathSegment(strings.TrimSpace(name)) ||
 		models.IsTokenPathSegment(normalised) {
 		return "{redacted}"
@@ -1127,7 +1198,7 @@ func canonicalParam(name string) string {
 // forge a method the recording never sent ("GET POST"
 // becoming GETPOST, "G ET" becoming GET) (wave 36).
 func normaliseMethod(method string) string {
-	fields := strings.Fields(method)
+	fields := strings.Fields(foldDisguisedLetters(method))
 	if len(fields) == 0 {
 		return ""
 	}

@@ -1567,8 +1567,8 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	slots := make([][]Signal, len(tasks))
 	run := func(i int) {
 		add := func(module, verdict, subject, detail string, loud bool) {
-			slots[i] = append(slots[i], Signal{Module: module, Verdict: verdict,
-				Subject: cleanSignalField(subject), Detail: cleanSignalField(detail), Loud: loud})
+			slots[i] = append(slots[i],
+				makeSignal(module, verdict, subject, detail, loud))
 		}
 		tasks[i](add)
 	}
@@ -1615,13 +1615,11 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 	// deduping once in Collect keeps text, JSON, SARIF
 	// and the reports in agreement. Signals differing
 	// in any field, Detail included, are all kept.
-	deduped := out[:0]
-	for _, s := range out {
-		if len(deduped) == 0 || deduped[len(deduped)-1] != s {
-			deduped = append(deduped, s)
-		}
-	}
-	return deduped
+	// 2026-12-26: whitespace-variant and loudness-only
+	// duplicates are the same signal too — counting
+	// both inflates the roll-up (and Summary). The
+	// louder spelling sorts first and is kept.
+	return dedupeSignals(out)
 }
 
 // cleanSignalField is the roll-up boundary guard for
@@ -1705,9 +1703,18 @@ func redactTokenWords(s string) string {
 		// "Bearer<NBSP>token" leaked as one word.
 		return redactUnicodeSpaceWords(s)
 	}
+	// Grouped PII across spaces (2026-12-26): judged
+	// as a sequence, pre-scanned so ordinary fields
+	// allocate nothing.
+	var grouped []bool
+	if hasGroupedSecret(s) {
+		words, _ := splitSignalWords(s)
+		grouped = groupedSecretWords(words)
+	}
 	var b strings.Builder
 	changed := false
-	prev, prev2 := "", ""
+	prev, prev2, prev3 := "", "", ""
+	wordIdx, continuation := 0, 0
 	for i := 0; i < len(s); {
 		j := strings.IndexByte(s[i:], ' ')
 		var word string
@@ -1719,8 +1726,11 @@ func redactTokenWords(s string) string {
 			j = i + j
 		}
 		replacement := word
-		if signalTokenWord(word) || contextTokenWord(prev, word) ||
-			labelledPrevWord(prev2, prev, word) {
+		labelled := labelledPrevWord(prev3, prev2, prev, word)
+		continuing := continuation > 0 && passphraseWord(word)
+		if (grouped != nil && wordIdx < len(grouped) && grouped[wordIdx]) ||
+			continuing || signalTokenWord(word) ||
+			contextTokenWord(prev, word) || labelled {
 			if strings.Contains(word, "/") &&
 				!strings.ContainsAny(word, "<>") {
 				replacement = models.RedactPath(word)
@@ -1731,7 +1741,19 @@ func redactTokenWords(s string) string {
 				replacement = "{redacted}"
 			}
 		}
-		prev2, prev = prev, word
+		if replacement != word {
+			if continuing {
+				continuation--
+			} else if labelled && strongPasswordLabel(prev2, prev) {
+				continuation = 3
+			} else {
+				continuation = 0
+			}
+		} else {
+			continuation = 0
+		}
+		prev3, prev2, prev = prev2, prev, word
+		wordIdx++
 		if replacement != word && !changed {
 			changed = true
 			b.Grow(len(s))
@@ -1844,8 +1866,15 @@ func signalTokenWord(word string) bool {
 	out := models.IsTokenPathSegment(word) || opaqueSignalWord(word)
 	if !out {
 		for _, decoded := range decodedSignalWords(word) {
+			// Encoded label separators judge by their
+			// plain form too (2026-12-26):
+			// "password%3Ahunter2x9" and
+			// "token&#61;abc12345xyz" are labelled
+			// values once decoded.
 			if models.IsTokenPathSegment(decoded) ||
-				opaqueSignalWord(decoded) {
+				opaqueSignalWord(decoded) ||
+				gluedLabelWord(decoded) ||
+				prefixedSecretWord(decoded) {
 				out = true
 				break
 			}

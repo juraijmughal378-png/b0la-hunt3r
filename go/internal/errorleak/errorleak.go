@@ -134,16 +134,16 @@ var categoryPatterns = []struct {
 	{CategoryFilePath, []*regexp.Regexp{
 		regexp.MustCompile(`(?i)/(var/www|opt|home|srv|usr/local|app|root|tmp)/[\w./-]+:\d+`),
 		regexp.MustCompile(`(?i)[a-z]:\\(inetpub|www|users|program files)\\`),
-		regexp.MustCompile(`(?i)in /[\w./-]+\.(php|py|rb|js|java) on line \d+`),
+		regexp.MustCompile(`(?i)in /[\w./-]+\.(php|py|rb|js|java|ini|conf|env|json|ya?ml) on line \d+`),
 		regexp.MustCompile(`(?i)\\\\[\w.-]+\\[\w\\.-]+`),
 		regexp.MustCompile(`(?i)\b[a-z]:\\[\w .\\-]+:\d+\b`),
 		// A server path with a code/config extension
 		// discloses layout even with no line number
 		// (Warning: include(/var/www/.../config.php)).
-		regexp.MustCompile(`(?i)/(var/www|srv|home|opt|app|root|usr/local)/[\w./-]+\.(php|py|rb|js|ts|java|json|ya?ml|env|ini|conf)\b`),
+		regexp.MustCompile(`(?i)/(var/www|srv|home|opt|app|root|usr/local|etc)/[\w./-]+\.(php|py|rb|js|ts|java|json|ya?ml|env|ini|conf)\b`),
 	}},
 	{CategoryInternalHost, []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED|dial tcp|upstream)[^\n]{0,60}\b(10\.` + octet + `\.` + octet + `\.` + octet + `|172\.(1[6-9]|2\d|3[01])\.` + octet + `\.` + octet + `|192\.168\.` + octet + `\.` + octet + `|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.` + octet + `\.` + octet + `|169\.254\.` + octet + `\.` + octet + `|127\.` + octet + `\.` + octet + `\.` + octet + `|localhost(?::` + validPort + `)?)\b`),
+		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED|dial tcp|upstream)[^\n]{0,60}\b(10\.` + octet + `\.` + octet + `\.` + octet + `|172\.(1[6-9]|2\d|3[01])\.` + octet + `\.` + octet + `|192\.168\.` + octet + `\.` + octet + `|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.` + octet + `\.` + octet + `|169\.254\.` + octet + `\.` + octet + `|127\.` + octet + `\.` + octet + `\.` + octet + `|127\.\d{1,3}(?:\.\d{1,3})?|2130706433|0x7f[0-9a-f]{6}|0177\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost(?::` + validPort + `)?)\b`),
 		regexp.MustCompile(`(?i)(could not connect|connection refused|connect ECONNREFUSED|dial tcp|upstream)[^\n]{0,60}\[::1\](?::` + validPort + `)?\b`),
 		regexp.MustCompile(`(?i)\b[\w-]+\.(internal|local|corp|lan|intranet|home\.arpa)\b:` + validPort + `\b`),
 		regexp.MustCompile(`(?i)\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*\]:` + validPort + `\b`),
@@ -201,8 +201,14 @@ func isFormatRune(r rune) bool {
 // keepWhitespace is set (error-body scanning).
 func foldLookalikes(s string, keepWhitespace bool) string {
 	return strings.Map(func(r rune) rune {
-		if isFormatRune(r) {
+		if isFormatRune(r) || isCombiningMark(r) {
 			return -1
+		}
+		if folded, ok := foldExtraLetter(r); ok {
+			return folded
+		}
+		if folded, ok := foldExtraDigit(r); ok {
+			return folded
 		}
 		if r < 0x20 || r == 0x7f {
 			if keepWhitespace && (r == '\n' || r == '\t') {
@@ -246,8 +252,18 @@ func displaySegment(seg string) string {
 	if seg == "" {
 		return ""
 	}
-	if isIDShaped(seg) {
+	if models.IsTokenPathSegment(seg) {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) || shortIDSegment(seg) {
 		return "{id}"
+	}
+	if at := strings.LastIndex(seg, "@"); at > 0 && at < len(seg)-1 &&
+		!strings.ContainsAny(seg, " /") {
+		return "{redacted}"
+	}
+	if name, ok := credentialPairName(seg); ok {
+		return name + "={redacted}"
 	}
 	if credentialPrefixRe.MatchString(seg) {
 		return "{redacted}"
@@ -347,11 +363,23 @@ func categoriesIn(body string) []string {
 	// form alongside the raw form. A stray invalid %
 	// elsewhere in the body must not poison the decode:
 	// fall back to decoding each valid %XX on its own.
-	if decoded, err := url.PathUnescape(body); err == nil && decoded != body {
-		body = body + "\n" + decoded
-	} else if decoded := percentDecodeLoose(body); decoded != body {
-		body = body + "\n" + decoded
+	// Two passes: double-encoded signatures
+	// (%2520, &amp;#84;) decode just as trivially
+	// (2026-12-26 wave-7).
+	forms := []string{body}
+	for pass := 0; pass < 2; pass++ {
+		for _, form := range append([]string{}, forms...) {
+			if decoded, err := url.PathUnescape(form); err == nil && decoded != form {
+				forms = append(forms, decoded)
+			} else if decoded := percentDecodeLoose(form); decoded != form {
+				forms = append(forms, decoded)
+			}
+			if decoded := html.UnescapeString(form); decoded != form {
+				forms = append(forms, decoded)
+			}
+		}
 	}
+	body = strings.Join(forms, "\n")
 	// JSON string escaping doubles backslashes: the
 	// client reading the body sees Symfony\Component
 	// and C:\inetpub, so scan the collapsed form too
@@ -415,6 +443,16 @@ func (e Entry) Detail() string {
 	// category name carrying a secret or bidi character
 	// must not ride into a report through Detail.
 	template := scrubTemplate(e.Template)
+	errorHits, leakHits := e.ErrorHits, e.LeakHits
+	if errorHits < 0 {
+		errorHits = 0
+	}
+	if leakHits < 0 {
+		leakHits = 0
+	}
+	if leakHits > errorHits {
+		leakHits = errorHits
+	}
 	if e.Verdict == VerdictLeak {
 		known := map[string]bool{
 			CategoryStackTrace: true, CategorySQLError: true,
@@ -432,9 +470,12 @@ func (e Entry) Detail() string {
 		if shown == "" {
 			shown = "unrecognised categories"
 		}
-		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", template, shown, e.LeakHits, e.ErrorHits)
+		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", template, shown, leakHits, errorHits)
 	}
-	return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", template, e.ErrorHits)
+	if len(e.Categories) > 0 || leakHits > 0 {
+		return fmt.Sprintf("%s returned %d error response(s) with leak categories recorded — see the category counts", template, errorHits)
+	}
+	return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", template, errorHits)
 }
 
 // Analyze inventories verbose-error disclosure per template

@@ -150,7 +150,7 @@ func foldRune(r rune) rune {
 	if h, ok := homoglyphs[r]; ok {
 		return h
 	}
-	return r
+	return reviewFoldRune(r)
 }
 
 func normalise(name string) string {
@@ -597,10 +597,25 @@ func foldControls(s string) string {
 }
 
 func (e Entry) Detail() string {
-	e.UsingIdentity = foldControls(e.UsingIdentity)
-	e.SourceIdentity = foldControls(e.SourceIdentity)
-	e.Field = foldControls(e.Field)
-	e.Template = foldControls(e.Template)
+	if e.UsingIdentity != "(unlabelled)" {
+		e.UsingIdentity = reviewLabel(e.UsingIdentity)
+	}
+	if e.SourceIdentity != "(unlabelled)" && e.SourceIdentity != "" {
+		e.SourceIdentity = reviewLabel(e.SourceIdentity)
+	}
+	e.Field = sanitizeField(foldControls(e.Field))
+	e.Template = reviewScrubTemplate(foldControls(e.Template))
+	e.Method = reviewMethod(e.Method)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Served = reviewClampNonNeg(e.Served)
+	e.Refused = reviewClampNonNeg(e.Refused)
+	if e.Served > e.Hits {
+		e.Served = e.Hits
+	}
+	if e.Refused > e.Hits {
+		e.Refused = e.Hits
+	}
+	e.DistinctValues = reviewClampNonNeg(e.DistinctValues)
 	if e.SourceIdentity != "" && e.SourceIdentity != "(unlabelled)" &&
 		e.UsingIdentity != "(unlabelled)" {
 		return fmt.Sprintf("%s bound %s (%s) on %s %s to %d value(s) first disclosed to %s and never to the caller: %d hit(s), %d served, %d refused — a shared object looks identical, so ownership decides",
@@ -642,7 +657,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if stateChanging[method] {
 			template := templateOf(ex.URL)
 			for _, ref := range referencesIn(ex) {
-				d, known := disclosed[ref.value]
+				d, known := disclosed[originOf(ex.URL)+"\x00"+ref.value]
 				if known && identity != "" && d.seenBy[identity] {
 					continue
 				}
@@ -653,7 +668,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						source = "(unlabelled)"
 					}
 				}
-				key := strings.Join([]string{method, template, normalise(ref.field), ref.location, source, displayIdentity}, "\x00")
+				key := strings.Join([]string{originOf(ex.URL), method, template, normalise(ref.field), ref.location, source, displayIdentity}, "\x00")
 				a, exists := entries[key]
 				if !exists {
 					a = &agg{
@@ -686,10 +701,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			sort.Strings(names)
 			for _, field := range names {
 				for _, value := range fields[field] {
-					d, exists := disclosed[value]
+					d, exists := disclosed[originOf(ex.URL)+"\x00"+value]
 					if !exists {
 						d = &disclosure{firstSource: identity, seenBy: map[string]bool{}}
-						disclosed[value] = d
+						disclosed[originOf(ex.URL)+"\x00"+value] = d
 					}
 					if identity != "" {
 						d.seenBy[identity] = true
@@ -806,26 +821,7 @@ func overrideInBody(body string) string {
 // field, dropping format characters and blanking
 // controls, so padded spellings aggregate and a label
 // cannot inject Detail lines. Case is preserved.
-func normalizeLabel(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	fields := strings.Fields(cleaned)
-	if len(fields) == 0 {
-		return ""
-	}
-	label = fields[0]
-	if utf8.RuneCountInString(label) > 128 {
-		label = string([]rune(label)[:128])
-	}
-	return label
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
@@ -851,6 +847,9 @@ func sanitizeField(field string) string {
 	if utf8.RuneCountInString(field) > 128 {
 		return "{redacted}"
 	}
+	if reviewContainsSecret(field) {
+		return "{redacted}"
+	}
 	if folded := models.FoldPathSegment(field); folded != field {
 		return folded
 	}
@@ -865,4 +864,24 @@ func sanitizeField(field string) string {
 		}
 	}
 	return field
+}
+
+// originOf canonicalises scheme://host for provenance
+// scoping only (never rendered): disclosure on one
+// origin does not prove provenance on another.
+func originOf(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	scheme := strings.ToLower(parsed.Scheme)
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host
 }

@@ -115,6 +115,7 @@ type Entry struct {
 
 // Detail explains the hazard and the safe handling.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	switch e.Verdict {
 	case VerdictCredentialHeader:
 		return fmt.Sprintf("%s — credential presence moved to a host it was not first seen on (%s); presence alone cannot prove the same value travelled, so confirm the identity holds separate credentials per host and never forward auth headers during replay", e.Subject, strings.Join(e.Hosts, ", "))
@@ -128,8 +129,10 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s succeeded and is destructive/financial — exclude it from any replay set; prove access control with canary objects, not recorded destruction", e.Subject)
 	case VerdictScopeEscape:
 		return fmt.Sprintf("traffic to %s is outside the allowed host set — confirm it is in scope before any replay, or exclude it", e.Subject)
-	default:
+	case VerdictUnsafeWrite:
 		return fmt.Sprintf("%s succeeded with no idempotency key observed — a replay would look like a second real operation; require idempotency keys or exclude writes from replay", e.Subject)
+	default:
+		return fmt.Sprintf("%s — unjudged safety-policy signal; no verdict claim", e.Subject)
 	}
 }
 
@@ -176,7 +179,7 @@ var sensitiveNames = map[string]bool{
 }
 
 func normalise(name string) string {
-	name = strings.TrimSpace(name)
+	name = strings.TrimSpace(reviewFoldString(name))
 	if i := strings.Index(name, "["); i >= 0 {
 		name = name[:i]
 	}
@@ -253,6 +256,7 @@ func canonicalHost(host, scheme string) string {
 			port = ""
 		}
 	}
+	host = reviewHost(host)
 	if port != "" {
 		return host + ":" + port
 	}
@@ -349,7 +353,7 @@ func templateOf(u *url.URL) string {
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, reviewSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -538,7 +542,7 @@ func isDestructive(method, path string) bool {
 	if decoded, err := url.PathUnescape(path); err == nil {
 		path = decoded
 	}
-	path = cleanSegment(path)
+	path = cleanSegment(reviewFoldString(path))
 	// Split camel humps too: deleteUser is a delete.
 	var spaced strings.Builder
 	runes := []rune(path)
@@ -904,7 +908,7 @@ func displayParam(name string) string {
 	if i := strings.Index(name, "["); i >= 0 {
 		name = name[:i]
 	}
-	name = cleanSegment(strings.TrimSpace(name))
+	name = cleanSegment(strings.TrimSpace(reviewFoldString(name)))
 	if len(name) > 64 {
 		name = name[:64]
 	}

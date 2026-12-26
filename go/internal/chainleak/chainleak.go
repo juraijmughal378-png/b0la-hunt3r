@@ -367,7 +367,9 @@ func foldLookalikeRune(r rune) rune {
 		if mapped, ok := confusableLatin[r]; ok {
 			return mapped
 		}
-		return r
+		// Math/circled/small-cap/combining spellings are
+		// the same identity/field (2026-12-26).
+		return foldExtraLetter(r)
 	}
 }
 
@@ -592,12 +594,16 @@ func secretShapedField(field string) bool {
 		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
 		"xoxr-", "xoxs-", "akia", "asia", "aiza",
+		"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "sk_live", "rk_live",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
 		}
 	}
-	if at := strings.Index(field, "@"); at > 0 && strings.Contains(field[at:], ".") {
+	if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
+		return true
+	}
+	if reviewCredentialPair(field) || strings.ContainsAny(field, ",;") {
 		return true
 	}
 	return false
@@ -616,7 +622,7 @@ func normalizeLabel(label string) string {
 		if unicode.IsControl(r) || r == utf8.RuneError {
 			return ' '
 		}
-		return r
+		return foldLookalikeRune(r)
 	}, label)
 	label = strings.Join(strings.Fields(label), " ")
 	if label == "" {
@@ -1110,7 +1116,8 @@ func foldSegment(seg, value string) string {
 	if models.IsTokenPathSegment(seg) {
 		return "{redacted}"
 	}
-	if idShapedSegment(seg) || net.ParseIP(seg) != nil {
+	if idShapedSegment(seg) || net.ParseIP(seg) != nil ||
+		reviewIDSuffixSegment(seg) {
 		return "{id}"
 	}
 	if len(seg) > 64 || !utf8.ValidString(seg) {
@@ -1374,13 +1381,17 @@ type Entry struct {
 func (e Entry) Detail() string {
 	// Sanitise every rendered component, not only entries
 	// Analyze built: a hand-built Entry must not print a
-	// token-shaped identity, field or template segment.
+	// token-shaped identity, field or template segment,
+	// nor counts its own Uses refutes (2026-12-26).
+	uses := max(e.Uses, 0)
+	served := min(max(e.Served, 0), uses)
+	refused := min(max(e.Refused, 0), uses-served)
 	return fmt.Sprintf("%s used a %s value first disclosed to %s (never in its own responses) on %s: %d use(s), %d served, %d refused — public objects disclose IDs legitimately, so ownership decides",
 		cleanDisplay(normalizeLabel(e.UsingIdentity), 64),
 		cleanDisplay(sanitizeField(e.Field, ""), 64),
 		cleanDisplay(normalizeLabel(e.SourceIdentity), 64),
 		cleanDisplay(templateOf(e.Template), 256),
-		max(e.Uses, 0), max(e.Served, 0), max(e.Refused, 0))
+		uses, served, refused)
 }
 
 // Analyze inventories chained disclosures in recording order.

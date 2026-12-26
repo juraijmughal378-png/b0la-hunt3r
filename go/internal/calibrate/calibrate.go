@@ -35,6 +35,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 const SchemaVersion = 1
@@ -141,6 +143,80 @@ type Report struct {
 type key struct {
 	module  string
 	subject string
+}
+
+// foldKey matches module+subject under the shared
+// lookalike fold (2026-12-26): a Cyrillic/math-bold twin
+// of a labelled subject is the same subject to every
+// reviewer, so it must not split into a false negative
+// plus an excluded unlabelled signal, nor dodge the
+// conflicting-truth check. Rendered entries keep the
+// original spelling (scrubbed, see scrubEntry).
+func foldKey(module, subject string) key {
+	// Case stays significant (pinned): the fold lowercases,
+	// so the per-letter case pattern rides along — a
+	// lookalike twin in the same case matches, a case
+	// near-miss still does not.
+	casePattern := func(s string) string {
+		var b strings.Builder
+		for _, r := range s {
+			switch {
+			case unicode.IsUpper(r):
+				b.WriteByte('U')
+			case unicode.IsLower(r):
+				b.WriteByte('l')
+			default:
+				b.WriteByte('.')
+			}
+		}
+		return b.String()
+	}
+	return key{proofcontract.FoldIdentityLabel(module) + "|" + casePattern(module),
+		proofcontract.FoldIdentityLabel(subject) + "|" + casePattern(subject)}
+}
+
+// scrubEntryText redacts secret-shaped report text:
+// known token prefixes, credential key=value pairs and
+// email addresses never reach a calibration report.
+func scrubEntryText(s string) string {
+	lower := strings.ToLower(s)
+	for _, marker := range []string{"whsec_", "sk_live_", "rk_live_",
+		"ghp_", "github_pat_", "xoxb-", "xoxp-", "npm_", "hf_",
+		"glpat-", "password=", "password:", "token=", "token:",
+		"secret=", "api_key=", "apikey=", "authorization:"} {
+		if strings.Contains(lower, marker) {
+			return "{redacted}"
+		}
+	}
+	if at := strings.Index(s, "@"); at > 0 && strings.Contains(s[at:], ".") {
+		return "{redacted}"
+	}
+	return s
+}
+
+// scrubEntryVerdict neutralises claim words in an
+// observed/expected verdict: a signal verdict is data,
+// never a confirmed finding.
+func scrubEntryVerdict(s string) string {
+	folded := proofcontract.FoldIdentityLabel(s)
+	if strings.Contains(folded, "confirmed") ||
+		strings.Contains(folded, "finding") {
+		return "{claim}"
+	}
+	return scrubEntryText(s)
+}
+
+func scrubEntry(e Entry) Entry {
+	e.CaseID = scrubEntryText(e.CaseID)
+	e.Module = scrubEntryText(e.Module)
+	e.Subject = scrubEntryText(e.Subject)
+	e.Verdict = scrubEntryVerdict(e.Verdict)
+	e.Detail = scrubEntryText(e.Detail)
+	if strings.HasPrefix(e.Detail, "expected verdict ") {
+		e.Detail = "expected verdict " +
+			scrubEntryVerdict(strings.TrimPrefix(e.Detail, "expected verdict "))
+	}
+	return e
 }
 
 // sanitiseJSONError strips operator text from decoder
@@ -492,7 +568,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 			}
 			return Report{}, fmt.Errorf("ground-truth id is reused with different content")
 		}
-		k := key{c.Module, c.Subject}
+		k := foldKey(c.Module, c.Subject)
 		if previous, ok := truthByKey[k]; ok {
 			if previous.Expected != c.Expected || previous.ExpectedVerdict != c.ExpectedVerdict {
 				// Name no operator text (see above).
@@ -538,7 +614,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		if err != nil {
 			return Report{}, err
 		}
-		k := key{s.Module, s.Subject}
+		k := foldKey(s.Module, s.Subject)
 		sk := signalKey{k, s.Verdict, *s.Loud}
 		if _, duplicate := seenSignals[sk]; duplicate {
 			report.DuplicateSignals++
@@ -592,7 +668,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 					if len(verdicts) == 0 || verdicts[len(verdicts)-1] != o.Verdict {
 						verdicts = append(verdicts, o.Verdict)
 					}
-					if o.Verdict == c.ExpectedVerdict {
+					if proofcontract.FoldIdentityLabel(o.Verdict) == proofcontract.FoldIdentityLabel(c.ExpectedVerdict) {
 						matched = true
 					}
 				}
@@ -651,6 +727,13 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		metrics := metricsByModule[module]
 		finishMetrics(metrics)
 		report.Modules = append(report.Modules, ModuleReport{Module: module, Metrics: *metrics})
+	}
+	for _, entries := range [][]Entry{report.FalsePositives,
+		report.FalseNegatives, report.VerdictMismatches,
+		report.Unlabelled} {
+		for i := range entries {
+			entries[i] = scrubEntry(entries[i])
+		}
 	}
 	sortEntries(report.FalsePositives)
 	sortEntries(report.FalseNegatives)

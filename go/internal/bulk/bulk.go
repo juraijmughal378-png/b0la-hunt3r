@@ -155,7 +155,8 @@ func secretSegment(seg string) bool {
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
+		"whsec_", "npm_", "pypi-", "-----begin",
 	} {
 		if strings.HasPrefix(lowered, prefix) {
 			return true
@@ -248,7 +249,17 @@ func (b BulkOp) Detail() string {
 		}
 	}
 	visibility := ""
-	switch b.Visibility {
+	// Evidence guards (2026-12-26 review): a hand-built entry
+	// whose own counts refute its visibility asserts nothing.
+	effectiveVisibility := b.Visibility
+	switch {
+	case effectiveVisibility == VisibilityVisible &&
+		!b.Declared207 && !b.Observed207 && !b.MixedStatuses:
+		effectiveVisibility = VisibilityUnexercised
+	case effectiveVisibility == VisibilityUnverifiable && b.Hits <= 0:
+		effectiveVisibility = VisibilityUnexercised
+	}
+	switch effectiveVisibility {
 	case VisibilityVisible:
 		visibility = "per-item outcomes are visible (a 207 multi-status is declared or was observed, or the recordings show mixed success and per-item failure statuses)"
 	case VisibilityUnverifiable:
@@ -1183,7 +1194,7 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 				authRefused: map[string]bool{}}
 			byOp[key] = t
 		}
-		identity := strings.ToLower(strings.TrimSpace(ex.IdentityLabel))
+		identity := normalizeIdentityLabel(ex.IdentityLabel)
 		t.hits++
 		if n := batchSize(ex.RequestBody); n > t.maxBatch {
 			t.maxBatch = n
@@ -1312,4 +1323,80 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		return out[i].Operation.Method < out[j].Operation.Method
 	})
 	return out
+}
+
+// normalizeIdentityLabel folds disguised spellings of one
+// identity together (first field wins): fullwidth, format
+// characters, math/circled/small-cap letters and common
+// homoglyphs. Without it a lookalike twin of a succeeding
+// identity, refused, fabricated per-item visibility
+// (2026-12-26 review).
+func normalizeIdentityLabel(label string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) {
+			if unicode.IsSpace(r) {
+				return ' '
+			}
+			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if folded, ok := identityHomoglyphs[r]; ok {
+			return folded
+		}
+		return foldDisguisedRune(r)
+	}, label)
+	if fields := strings.Fields(cleaned); len(fields) > 0 {
+		return strings.ToLower(fields[0])
+	}
+	return ""
+}
+
+var identityHomoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+}
+
+// foldDisguisedRune folds math-alphanumeric, circled,
+// parenthesised and small-cap letters to the Latin letter
+// they imitate (2026-12-26 review; sibling precedent).
+func foldDisguisedRune(r rune) rune {
+	for _, start := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= start && r < start+52 {
+			if off := r - start; off < 26 {
+				return 'A' + off
+			} else {
+				return 'a' + off - 26
+			}
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c
+	}
+	if folded, ok := smallCapLatin[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var smallCapLatin = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+	'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
 }

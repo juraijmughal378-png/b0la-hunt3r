@@ -159,7 +159,7 @@ func cleanParam(name string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
-		return foldFullwidth(r)
+		return foldDisguisedRune(foldFullwidth(r))
 	}, name)
 	return strings.TrimSpace(name)
 }
@@ -232,7 +232,11 @@ func templateOf(rawURL string) string {
 			}
 			continue
 		}
-		if isIDShaped(seg) {
+		if strings.Contains(seg, "@") {
+			// An email-shaped segment is PII, not a
+			// route name (review 2026-12-26).
+			segments = append(segments, "{redacted}")
+		} else if isIDShaped(seg) || shortIDSegment(seg) {
 			segments = append(segments, "{id}")
 		} else if len([]rune(seg)) > 128 {
 			segments = append(segments, "{redacted}")
@@ -568,17 +572,47 @@ func scrubDetail(s string, maxRunes int) string {
 // Detail explains the entry in one sentence.
 func (e Entry) Detail() string {
 	hosts := make([]string, 0, len(e.ExternalHosts))
+	seenHost := map[string]bool{}
 	for _, host := range e.ExternalHosts {
-		hosts = append(hosts, scrubDetail(host, 128))
+		// Hand-built hosts scrub like recorded ones:
+		// secret labels redact, duplicates and
+		// comma-forged lists never print (review
+		// 2026-12-26).
+		host = foldHostLabels(canonicalHostname(
+			strings.TrimSpace(scrubDetail(host, 128))))
+		if host == "" || seenHost[host] {
+			continue
+		}
+		seenHost[host] = true
+		hosts = append(hosts, host)
 	}
 	joined := strings.Join(hosts, ", ")
 	if joined == "" {
 		joined = "an unnamed external host"
 	}
 	template := scrubDetail(e.Template, 256)
+	if strings.Contains(template, "://") {
+		// Re-template a hand-built origin so secret
+		// labels/segments scrub as Analyze scrubs them.
+		template = templateWithOrigin(template)
+	}
 	param := scrubDetail(e.Param, 64)
+	if secretShapedLabel(param) {
+		param = "{redacted}"
+	}
 	location := scrubDetail(e.Location, 16)
-	switch e.Verdict {
+	// A verdict the counts contradict is not repeated
+	// as fact (review 2026-12-26).
+	verdict := e.Verdict
+	if verdict == VerdictExternalObserved && e.ExternalRedirs <= 0 {
+		verdict = VerdictExternalSent
+	}
+	if verdict == VerdictRelativeOnly &&
+		e.Shapes[ShapeAbsoluteExternal]+e.Shapes[ShapeProtocolRelative]+
+			e.Shapes[ShapeBackslash]+e.Shapes[ShapeScriptScheme] > 0 {
+		verdict = VerdictExternalSent
+	}
+	switch verdict {
 	case VerdictExternalObserved:
 		return fmt.Sprintf("%s takes %s from the client (%s); external-shaped value(s) to %s were sent and a 3xx followed — the Recorder export has no Location header, so a live probe must confirm the redirect target", template, param, location, joined)
 	case VerdictExternalSent:
@@ -740,6 +774,11 @@ func normalizeLabel(label string) string {
 }
 
 func secretShapedLabel(label string) bool {
+	if net.ParseIP(label) != nil {
+		// An IPv6 host's colons are address syntax,
+		// not a credential pair (review 2026-12-26).
+		return false
+	}
 	lower := strings.ToLower(label)
 	for _, prefix := range []string{
 		"sk-", "sk_live", "ghp_", "gho_", "github_pat_",
@@ -750,8 +789,7 @@ func secretShapedLabel(label string) bool {
 			return true
 		}
 	}
-	if strings.Contains(label, "@") &&
-		strings.Contains(label[strings.Index(label, "@"):], ".") {
+	if identityLeakShaped(label) {
 		return true
 	}
 	return models.IsTokenPathSegment(label)

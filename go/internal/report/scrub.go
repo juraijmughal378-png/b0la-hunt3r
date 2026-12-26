@@ -198,7 +198,9 @@ func prepareCalibration(calibration []Calibration) ([]cleanCalibration, int) {
 			break
 		}
 		rows = append(rows, cleanCalibration{
-			label:     cached(c.Label, "(no label)"),
+			// A calibration label is not a finding claim
+			// either (wave-7 2026-12-26).
+			label:     neutraliseClaims(neutraliseClaimLabel(cached(c.Label, "(no label)"))),
 			precision: cached(c.Precision, "—"),
 			recall:    cached(c.Recall, "—"),
 			f1:        cached(c.F1, "—"),
@@ -534,7 +536,8 @@ var (
 			`|(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{10,}` +
 			`|AGE-SECRET-KEY-1[0-9A-Z]{20,}|shpat_[A-Za-z0-9]{8,}` +
 			`|sq0atp-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9]{8,}` +
-			`|lin_api_[A-Za-z0-9]{8,}|pplx-[A-Za-z0-9]{8,}|tvly-[A-Za-z0-9]{8,})`)
+			`|lin_api_[A-Za-z0-9]{8,}|pplx-[A-Za-z0-9]{8,}|tvly-[A-Za-z0-9]{8,}` +
+			`|whsec_[A-Za-z0-9]{8,})`)
 	// RE2 has no backreferences or lookbehind, so the
 	// non-word prefix before the label is captured and
 	// re-emitted. Wave4: compound keys (aws_secret_access_key,
@@ -659,7 +662,7 @@ func scrubSecrets(s string) string {
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
 		"xox", "xapp-", "hf_", "npm_", "pypi-", "dop_v1_", "gsk_",
 		"sg.", "ya29.", "gocspx-", "akia", "asia", "abia", "acca", "aiza",
-		"age-secret-key-", "shpat_", "sq0atp-", "xai-", "lin_api_", "pplx-", "tvly-") {
+		"age-secret-key-", "shpat_", "sq0atp-", "xai-", "lin_api_", "pplx-", "tvly-", "whsec_") {
 		s = prefixRe.ReplaceAllString(s, "[redacted]")
 	}
 	if containsAny(lower, "authorization", "authenticate", "cookie", "api", "access",
