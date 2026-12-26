@@ -223,7 +223,8 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "with crossorigin") ||
+	// 2026-12-26: a zero/unknown verdict claims nothing.
+	if d := (Entry{}).Detail(); !strings.Contains(d, "no claim made") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

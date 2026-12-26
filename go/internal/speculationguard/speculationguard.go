@@ -81,27 +81,38 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	method := reviewMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapeList := []string{}
+	for _, s := range e.Shapes {
+		shapeList = append(shapeList, reviewScrubShape(s))
+	}
+	shapes := strings.Join(shapeList, ", ")
+	hits := reviewClampNonNeg(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictHTTPTarget:
 		return fmt.Sprintf("%s %s carries speculation rules (%s) targeting plain http — the browser loads attacker-controllable bytes before any click; %d hit(s), identities %s, statuses %v — signal only: the browser may decline; fix if confirmed: speculate only over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictCrossOriginPrerender:
 		return fmt.Sprintf("%s %s carries speculation rules (%s) prerendering a cross-origin page — another origin's scripts execute in the background; %d hit(s), identities %s, statuses %v — signal only: cross-origin prerender needs that origin's opt-in; fix if confirmed: prerender same-origin pages only",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictCrossOriginPrefetch:
 		return fmt.Sprintf("%s %s carries speculation rules (%s) prefetching cross-origin targets — request and timing leak to another origin; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictDocumentRules:
 		return fmt.Sprintf("%s %s carries document-source speculation rules (%s) — targets are picked by selector at runtime and cannot be inventoried offline; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictMalformed:
 		return fmt.Sprintf("%s %s carries malformed speculation rules (%s) — browsers ignore them; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapes, hits, ids, statuses)
+	case VerdictSameOriginTarget:
 		return fmt.Sprintf("%s %s carries speculation rules (%s) with same-origin targets — the expected shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries speculation rules (%s) with an unrecognised verdict — not judged; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, ids, statuses)
 	}
 }
 
@@ -130,7 +141,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		pageURL, _ := url.Parse(ex.URL)
+		origin := ""
+		if pageURL != nil {
+			origin = reviewOrigin(pageURL)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -142,7 +158,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeIdentity(ex.IdentityLabel)] = true
+		if id := normalizeIdentity(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -234,30 +252,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // padded or control-split spellings (" get ", "GE\nT")
 // aggregate with the plain form instead of splitting
 // entries or injecting Detail lines.
-func normalizeMethod(method string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(strings.TrimSpace(cleaned))
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // normalizeIdentity canonicalises an identity label the
 // same way: padding and internal whitespace runs
 // (including line breaks) collapse, so " alice " and
 // "alice" are one identity and no label can forge a
 // report line.
-func normalizeIdentity(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(cleaned), " ")
-}
+func normalizeIdentity(label string) string { return reviewLabel(label) }
 
 // judgeRules parses one speculation-rules JSON document
 // the way the HTML Standard does (7.6.1.2): parsing is
@@ -856,8 +858,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, sanitizeTemplateSegment(
-				models.FoldPathSegment(seg)))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

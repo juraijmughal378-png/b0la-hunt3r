@@ -747,27 +747,11 @@ func isDressing(r rune) bool {
 // from an identity label and collapses whitespace, so
 // padded spellings aggregate together and a label
 // cannot inject lines into a rendered detail.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || isDressing(r) {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(label), " ")
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace, control and dressing characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0x85 || isDressing(r) {
-			return -1
-		}
-		return r
-	}, method)
-	return asciiUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // parsePage parses a recorded page or reference URL.
 // Browsers percent-decode the host before resolving it;

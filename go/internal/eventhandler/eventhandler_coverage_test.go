@@ -213,7 +213,9 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "unsafe-inline") ||
+	// Zero verdict is unrecognised: neutral wording, no
+	// unsafe-inline claim (2026-12-26 honesty).
+	if d := (Entry{}).Detail(); !strings.Contains(d, "verdict not recognised") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

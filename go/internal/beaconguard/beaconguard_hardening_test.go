@@ -66,12 +66,17 @@ func TestHardeningURLBoundaries(t *testing.T) {
 		page("https://app.example.test/a", `<script>navigator.sendBeacon("https://app.example.test@tracker.other.example.test/p", d)</script>`),
 		page("https://app.example.test/a", `<script>navigator.sendBeacon("https://app.example.test/" + path, d)</script>`),
 	})
-	by := verdicts(entries)
-	if e := by[VerdictCrossOrigin]; e.Hits != 4 {
-		t.Fatalf("cross = %+v entries=%+v", e, entries)
+	// Aggregation is origin-scoped (2026-12-26), so sum
+	// hits per verdict across entries.
+	hits := map[string]int{}
+	for _, e := range entries {
+		hits[e.Verdict] += e.Hits
 	}
-	if e := by[VerdictSameOrigin]; e.Hits != 2 {
-		t.Fatalf("same = %+v entries=%+v", e, entries)
+	if hits[VerdictCrossOrigin] != 4 {
+		t.Fatalf("cross hits = %d entries=%+v", hits[VerdictCrossOrigin], entries)
+	}
+	if hits[VerdictSameOrigin] != 2 {
+		t.Fatalf("same hits = %d entries=%+v", hits[VerdictSameOrigin], entries)
 	}
 }
 

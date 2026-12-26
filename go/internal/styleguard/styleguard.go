@@ -94,24 +94,35 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	method := reviewMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapeList := []string{}
+	for _, s := range e.Shapes {
+		shapeList = append(shapeList, reviewScrubShape(s))
+	}
+	shapes := strings.Join(shapeList, ", ")
+	hits := reviewClampNonNeg(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictHTTPImport:
 		return fmt.Sprintf("%s %s imports a stylesheet (%s) over http — a network attacker can rewrite the page's presentation; %d hit(s), identities %s, statuses %v — signal only: confirm the import is intended; fix if confirmed: import over https same-origin",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictDangerousCSS:
 		return fmt.Sprintf("%s %s carries CSS (%s) with expression() or a javascript: url() — legacy script-execution shapes inside a stylesheet; %d hit(s), identities %s, statuses %v — signal only: confirm the CSS is first-party; fix if confirmed: remove the expression/javascript: shape",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictCrossOriginImport:
 		return fmt.Sprintf("%s %s imports a stylesheet (%s) cross-origin over https — a third party controls part of the page's presentation; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictHTTPURLInHTTPS:
 		return fmt.Sprintf("%s %s references url(http://) (%s) from an https page — mixed content the browser blocks or upgrades; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapes, hits, ids, statuses)
+	case VerdictSameOriginImport:
 		return fmt.Sprintf("%s %s imports a same-origin stylesheet (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries CSS (%s) with an unrecognised verdict — not judged; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, ids, statuses)
 	}
 }
 
@@ -128,7 +139,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		pageURL, _ := parsePage(ex.URL)
+		origin := ""
+		if pageURL != nil {
+			origin = reviewOrigin(pageURL)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -140,7 +156,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if id := normalizeLabel(ex.IdentityLabel); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -451,8 +469,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts,
-				cleanSegment(models.FoldPathSegment(seg)))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

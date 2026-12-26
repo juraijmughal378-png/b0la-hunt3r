@@ -174,7 +174,7 @@ func TestCoverageRootTemplateAndDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "shows a notification") {
+	if d := (Entry{}).Detail(); !strings.Contains(d, "could not be judged") {
 		t.Fatalf("zero detail = %q", d)
 	}
 }

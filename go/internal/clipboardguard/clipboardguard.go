@@ -74,21 +74,35 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		ids = append(ids, normalizeLabel(id))
+	}
+	ids = dedupeReview(ids)
+	shapes := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		shapes = append(shapes, scrubShapeReview(shape))
+	}
+	shapes = dedupeReview(shapes)
+	method, template := normalizeMethod(e.Method), scrubTemplateReview(e.Template)
+	hits, statuses := clampHitsReview(e.Hits), cleanStatusesReview(e.Statuses)
+	idsJoined, shapesJoined := strings.Join(ids, ", "), strings.Join(shapes, ", ")
 	switch e.Verdict {
 	case VerdictWriteSensitiveSource:
 		return fmt.Sprintf("%s %s writes a cookie/location-sourced value to the clipboard (%s) — the user's next paste anywhere can leak it; signal only: it may be a user-clicked copy button; fix if confirmed: never place cookie strings or token-bearing URLs on the clipboard; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	case VerdictRead:
 		return fmt.Sprintf("%s %s reads the clipboard (%s) — whatever the user copied elsewhere becomes visible to the page; signal only: a paste button may be the legitimate reason; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	case VerdictWrite:
 		return fmt.Sprintf("%s %s writes to the clipboard (%s) with no cookie/location source in the same call — inventoried beside the sensitive-source shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapesJoined, hits, idsJoined, statuses)
+	case VerdictExecCommandCopy:
 		return fmt.Sprintf("%s %s uses the legacy execCommand copy path (%s) — inventoried beside the async clipboard shapes; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged clipboard signal (%s); %d hit(s), identities %s, statuses %v",
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	}
 }
 
@@ -97,6 +111,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -121,7 +136,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// rebuild the group key per hit.
 		method := normalizeMethod(ex.Method)
 		label := normalizeLabel(ex.IdentityLabel)
-		keyPrefix := method + "\x00" + template + "\x00"
+		origin := originKeyReview(ex.URL)
+		keyPrefix := origin + "\x00" + method + "\x00" + template + "\x00"
 		byVerdict := map[string]*agg{}
 		add := func(verdict string, loud bool, shape string) {
 			g, ok := byVerdict[verdict]
@@ -135,6 +151,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     origin,
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -143,7 +160,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				byVerdict[verdict] = g
 			}
 			g.entry.Hits++
-			g.identities[label] = true
+			if label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -152,25 +171,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		scan(body, page, add)
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -1310,11 +1341,10 @@ func literalConcat(literals []string, capture string) string {
 	return value.String()
 }
 
-// normalizeLabel folds an identity label so padded or
-// unicode-spaced spellings of one identity aggregate
-// together and a label cannot inject lines into a
-// rendered detail: control/format characters drop,
-// every unicode space folds to one ASCII space.
+// normalizeLabel folds an identity label so padded,
+// unicode-spaced or disguised spellings of one identity
+// aggregate together; secret/comma/email labels redact
+// as a stable hash and cannot inject lines.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
@@ -1325,12 +1355,14 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	label = strings.Join(strings.Fields(label), " ")
+	return scrubLabelReview(label)
 }
 
-// normalizeMethod upper-cases a method and drops every
-// whitespace/control/format character inside it, so
-// padded spellings aggregate together.
+// normalizeMethod folds disguised spellings and drops
+// whitespace/control/format characters inside it, so
+// padded spellings aggregate together; a secret-shaped
+// or non-method shape redacts.
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
@@ -1339,7 +1371,7 @@ func normalizeMethod(method string) string {
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	return normalizeMethodReview(method)
 }
 
 // parsePage parses a recorded page URL. Browsers
@@ -1416,7 +1448,7 @@ func templateOfURL(u *url.URL) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {

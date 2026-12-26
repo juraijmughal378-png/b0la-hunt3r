@@ -90,9 +90,17 @@ func (e Entry) Detail() string {
 		}
 	}
 	shapes := strings.Join(capDedup(shapeList), ", ")
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
+	seenStatus := map[int]bool{}
+	statuses := []int{}
+	for _, st := range e.Statuses {
+		if st < 100 || st > 599 || seenStatus[st] {
+			continue
+		}
+		seenStatus[st] = true
+		statuses = append(statuses, st)
+		if len(statuses) == 64 {
+			break
+		}
 	}
 	hits := e.Hits
 	if hits < 0 {
@@ -108,8 +116,11 @@ func (e Entry) Detail() string {
 	case VerdictSessionSensitiveKey:
 		return fmt.Sprintf("%s %s writes a sensitive-shaped key to sessionStorage (%s) — readable by any script on the origin while the tab lives; signal only: the value may be harmless; %d hit(s), identities %s, statuses %v",
 			method, template, shapes, hits, ids, statuses)
-	default:
+	case VerdictStorageUse:
 		return fmt.Sprintf("%s %s uses Web Storage (%s) — inventoried so storage surface is visible beside the sensitive-key shapes; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries Web Storage shapes (%s) with an unrecognised verdict — not judged; %d hit(s), identities %s, statuses %v",
 			method, template, shapes, hits, ids, statuses)
 	}
 }
@@ -1728,7 +1739,7 @@ func normalizeLabel(label string) string {
 	if label == "" {
 		return ""
 	}
-	if containsSecretShape(label) || strings.Contains(label, "@") ||
+	if containsSecretShape(label) || strings.ContainsAny(label, "@,;") ||
 		isCredentialPairLabel(label) ||
 		utf8.RuneCountInString(label) > 64 {
 		sum := sha256.Sum256([]byte(label))
@@ -1874,7 +1885,8 @@ var homoglyphs = map[rune]rune{
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
+		"sk-live-", "sk_live_", "rk_live", "whsec_", "npm_", "hf_",
+		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
 		"akia", "asia", "aiza", "-----begin",
 	} {
@@ -2064,6 +2076,12 @@ func scrubSegment(seg string) string {
 		return "{redacted}"
 	case isIDShaped(seg):
 		return "{id}"
+	}
+	if strings.Contains(seg, "@") {
+		return "{redacted}"
+	}
+	if folded, ok := reviewIDSegment(seg); ok {
+		return folded
 	}
 	if name, _, ok := strings.Cut(seg, ":"); ok &&
 		(isSensitiveNameValue(name+"=x") ||

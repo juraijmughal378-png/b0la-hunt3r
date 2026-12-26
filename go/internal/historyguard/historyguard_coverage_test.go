@@ -256,7 +256,7 @@ func TestCoverageRootTemplateAndDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "without a URL argument") {
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unjudged") {
 		t.Fatalf("zero detail = %q", d)
 	}
 }

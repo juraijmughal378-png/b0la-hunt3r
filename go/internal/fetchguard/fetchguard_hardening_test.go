@@ -92,8 +92,16 @@ func TestHardeningURLBoundariesHugeConcurrent(t *testing.T) {
 	if e := by[VerdictCredentialedCrossOrigin]; e.Hits != 1 {
 		t.Fatalf("credentialed = %+v entries=%+v", e, entries)
 	}
-	if e := by[VerdictSameOrigin]; e.Hits != 2 {
-		t.Fatalf("same = %+v entries=%+v", e, entries)
+	// Origin-scoped aggregation (review 2026-12-26):
+	// app.example.test and 127.0.0.1 are separate entries.
+	sameHits := 0
+	for _, e := range entries {
+		if e.Verdict == VerdictSameOrigin {
+			sameHits += e.Hits
+		}
+	}
+	if sameHits != 2 {
+		t.Fatalf("same hits = %d entries=%+v", sameHits, entries)
 	}
 	body := "<script>" + strings.Repeat("var x=1;", 20000) + `fetch("/api/me")</script>`
 	exchanges := []models.Exchange{page("https://app.example.test/a", body)}
@@ -153,7 +161,13 @@ func TestHardeningLexingCorpus(t *testing.T) {
 		page("https://[::1]/a", `<script>fetch("https://[0:0::1]/x", {credentials: "include"})</script>`),
 		page("https://127.0.0.1/a", `<script>fetch("https://0177.0.0.1/x", {credentials: "include"})</script>`),
 	})
-	if e := verdicts(entries)[VerdictSameOrigin]; e.Hits != 2 {
+	ipHits := 0
+	for _, e := range entries {
+		if e.Verdict == VerdictSameOrigin {
+			ipHits += e.Hits
+		}
+	}
+	if ipHits != 2 {
 		t.Fatalf("ip spellings = %+v", entries)
 	}
 }

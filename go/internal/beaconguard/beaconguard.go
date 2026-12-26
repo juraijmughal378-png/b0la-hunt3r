@@ -67,8 +67,12 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewShapes(e.Shapes, "sendBeacon:http-downgrade", "sendBeacon:cross-origin", "sendBeacon:same-origin"), ", ")
 	switch e.Verdict {
 	case VerdictHTTPDowngrade:
 		return fmt.Sprintf("%s %s is an https page beaconing to a literal http target (%s) — the payload downgrades to cleartext; fix if confirmed: beacon to the https target; %d hit(s), identities %s, statuses %v",
@@ -76,8 +80,11 @@ func (e Entry) Detail() string {
 	case VerdictCrossOrigin:
 		return fmt.Sprintf("%s %s beacons to a literal cross-origin target (%s) — the tracker shape; signal only: legitimate analytics look like this, a human confirms the destination is expected; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOrigin:
 		return fmt.Sprintf("%s %s beacons to a literal same-origin target (%s) — the ordinary shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s beacon shape (%s) — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -86,33 +93,11 @@ func (e Entry) Detail() string {
 // field, dropping zero-width/format characters and
 // blanking controls, so padded spellings aggregate and
 // no label can inject Detail lines.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops all
 // whitespace/control characters inside it.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // Analyze inventories navigator.sendBeacon in served HTML/JS
 // responses, loud first, then method, template and
@@ -140,7 +125,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -525,7 +510,7 @@ func decodePercentHost(raw string) string {
 }
 
 func originHost(u *url.URL) string {
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(foldHostName(u.Hostname()))
 	host = strings.Map(func(r rune) rune {
 		switch {
 		case r >= 0xff01 && r <= 0xff5e:
@@ -1205,7 +1190,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

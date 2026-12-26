@@ -214,7 +214,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "legacy execCommand copy path") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unjudged clipboard signal") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

@@ -192,7 +192,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "same-origin targets") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unrecognised verdict") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}
@@ -300,7 +300,11 @@ func TestCoverageClassifyTargetDirect(t *testing.T) {
 		{"https://cdn.example.test/x.js", "https", "https", "cross-origin"},
 		{"https://app.example.test:8443/x.js", "https", "https", "cross-origin"},
 		{"http://app.example.test/x.js", "http", "http", "cross-origin"},
-		{"http:///no-host", "malformed", "http", "malformed"},
+		// Wave 60 pin change (strengthening, not weakening):
+		// browsers ignore extra slashes in a special-scheme
+		// authority, so http:///no-host names host no-host
+		// and is a loud http target, not malformed.
+		{"http:///no-host", "http", "http", "cross-origin"},
 		{"https://exa mple.test/x.js", "malformed", "https", "malformed"},
 		{"//cdn.example.test/x.js", "protocol-relative", "https", "cross-origin"},
 		{"//app.example.test/x.js", "protocol-relative", "https", "same-origin"},

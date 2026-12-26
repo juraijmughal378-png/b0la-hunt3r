@@ -89,6 +89,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -110,8 +111,11 @@ func (e Entry) Detail() string {
 	case VerdictSensitiveStateKey:
 		return fmt.Sprintf("%s %s parks a sensitive-category key in history state (%s) — state persists in session history and is readable by any script on the page; signal only: the value may be a harmless flag; fix if confirmed: keep secrets out of history state; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictNoURL:
 		return fmt.Sprintf("%s %s updates history state without a URL argument (%s) — inventoried beside the URL shapes; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged historyguard verdict (%s) — no history shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -122,6 +126,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -151,11 +156,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -174,25 +180,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		scan(body, page, add)
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -450,7 +468,7 @@ func sameOrigin(u, page *url.URL) bool {
 }
 
 func canonicalHost(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	host = reviewHost(strings.Trim(host, "[]"))
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			return "localhost"
@@ -708,36 +726,15 @@ func stringLiteral(raw string) (string, bool) {
 	return inner, true
 }
 
-// normalizeLabel folds an identity label for aggregation:
-// controls break fields (first field wins), zero-width
-// and bidi format characters drop, empty stays empty.
+// normalizeLabel folds an identity label for aggregation
+// (review 2026-12-26).
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
-			r >= 0x202a && r <= 0x202e {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
+	return reviewLabel(label)
 }
 
-// normalizeMethod upper-cases a method and drops all
-// whitespace/control characters inside it.
+// normalizeMethod folds a method (review 2026-12-26).
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 func templateOf(raw string) string {
@@ -765,7 +762,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

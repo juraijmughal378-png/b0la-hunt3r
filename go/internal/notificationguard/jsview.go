@@ -109,7 +109,7 @@ func parseIPv4Part(part string) (uint64, bool) {
 // loopback browsers treat as a secure context: localhost and
 // its subdomains, the whole 127/8 range, and ::1.
 func isLoopbackCanonical(host string) bool {
-	host = canonicalHost(host)
+	host = canonicalHost(reviewHost(host))
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}

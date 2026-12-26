@@ -352,7 +352,7 @@ func urlSchemeOf(raw string) string {
 // trailing dot dropped, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(host)
+	host = foldHostIDNA(strings.ToLower(host))
 	if strings.HasSuffix(host, "..") {
 		// A double trailing dot is a distinct domain,
 		// not the IPv4 or single-dot origin.

@@ -114,6 +114,7 @@ type Entry struct {
 // shape cannot inject report lines or terminal escapes
 // even in a hand-built entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := make([]string, len(e.Identities))
 	for i, id := range e.Identities {
 		ids[i] = cleanDetail(id)
@@ -142,9 +143,12 @@ func (e Entry) Detail() string {
 	case VerdictCapabilityCheck:
 		return fmt.Sprintf("%s %s probes payment capability (%s) — inventoried beside the construction shapes; %d hit(s), identities %s, statuses %v",
 			method, template, joinedShapes, e.Hits, joinedIDs, e.Statuses)
-	default:
+	case VerdictConstruct:
 		return fmt.Sprintf("%s %s constructs a PaymentRequest (%s) whose method data this offline scan cannot classify — a reviewer traces which handlers it can hand checkout to; %d hit(s), identities %s, statuses %v",
 			method, template, joinedShapes, e.Hits, joinedIDs, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s payment shape could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			method, template, e.Hits, joinedIDs, e.Statuses)
 	}
 }
 
@@ -235,7 +239,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
 		}
-		method := normalizeMethod(ex.Method)
+		method := reviewMethod(ex.Method)
 		if method == "" {
 			// A recording with no method has no endpoint
 			// to inventory; grouping it at "" would
@@ -273,9 +277,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(rawURL)
-		identity := normalizeIdentity(ex.IdentityLabel)
+		identity := reviewLabel(ex.IdentityLabel)
 		add := func(verdict string, loud bool, shape string) {
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(rawURL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -287,7 +291,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[identity] = true
+			if identity != "" {
+				g.identities[identity] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -313,7 +319,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		return fmt.Sprintf("%v/%d/%v", out[i].Identities, out[i].Hits, out[i].Shapes) <
+			fmt.Sprintf("%v/%d/%v", out[j].Identities, out[j].Hits, out[j].Shapes)
 	})
 	return out
 }
@@ -535,14 +545,7 @@ func effectivePort(u *url.URL) string {
 // loud, but browsers treat 127/8 as loopback, so that
 // loud verdict was a false positive.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimRight(strings.ToLower(host), ".")
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
+	return reviewLoopbackHost(host)
 }
 
 // supportedMethodLiterals returns the string literals in
@@ -1232,8 +1235,7 @@ func templateOf(raw string) string {
 		case isIDShaped(seg) || isPaymentIdentifierSegment(seg):
 			parts = append(parts, "{id}")
 		default:
-			parts = append(parts,
-				capDisplay(models.FoldPathSegment(seg), 128))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

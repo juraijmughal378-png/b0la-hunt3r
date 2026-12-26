@@ -77,6 +77,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -92,8 +93,11 @@ func (e Entry) Detail() string {
 	case VerdictCrossOrigin:
 		return fmt.Sprintf("%s %s fetches a literal cross-origin target (%s) — inventoried beside the same-origin shapes; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOrigin:
 		return fmt.Sprintf("%s %s fetches a literal same-origin target (%s) — the ordinary shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged fetchguard verdict (%s) — no fetch shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -104,6 +108,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -131,7 +136,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// rebuild the group key per hit.
 		method := normalizeMethod(ex.Method)
 		label := normalizeLabel(ex.IdentityLabel)
-		keyPrefix := method + "\x00" + template + "\x00"
+		keyPrefix := reviewOriginKey(ex.URL) + "\x00" + method + "\x00" + template + "\x00"
 		byVerdict := map[string]*agg{}
 		add := func(verdict string, loud bool, shape string) {
 			g, ok := byVerdict[verdict]
@@ -144,6 +149,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -165,25 +171,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -637,7 +655,7 @@ func hasPrefixFoldASCII(s, prefix string) bool {
 // 127.0.0.1 to a browser), default port stripped even
 // with leading zeros (:0443), other ports normalised.
 func originHost(u *url.URL) string {
-	host := strings.ToLower(u.Hostname())
+	host := reviewHost(u.Hostname())
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i] // IPv6 zone is not part of the origin
 	}
@@ -708,7 +726,7 @@ func decodeAuthorityHost(raw string) string {
 }
 
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = reviewHost(host)
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -724,30 +742,11 @@ func isLoopbackHost(host string) bool {
 }
 
 func normalizeLabel(label string) string {
-	fields := strings.Fields(label)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, fields[0])
+	return reviewLabel(label)
 }
 
 func normalizeMethod(method string) string {
-	fields := strings.Fields(method)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.ToUpper(strings.Map(func(r rune) rune {
-		if r < 0x21 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, fields[0]))
+	return reviewMethod(method)
 }
 
 // canonicalIPv4 parses WHATWG IPv4 spellings (1-4 parts,
@@ -1666,7 +1665,7 @@ func templateOfURL(u *url.URL) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

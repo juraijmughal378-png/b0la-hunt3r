@@ -71,28 +71,36 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := make([]string, 0, len(e.Identities))
-	for _, id := range e.Identities {
-		if id = normalizeIdentity(id); id != "" {
-			ids = append(ids, id)
+	ids := reviewDedupeLabels(e.Identities)
+	method := normalizeMethod(e.Method)
+	template := reviewScrubTemplate(cleanDetailField(e.Template))
+	shapeList := make([]string, 0, len(e.Shapes))
+	for _, sh := range e.Shapes {
+		if strings.HasPrefix(sh, "open:") && !reviewContainsSecret(sh) && len(sh) <= 80 {
+			shapeList = append(shapeList, sh)
+		} else {
+			shapeList = append(shapeList, "{redacted}")
 		}
 	}
-	method := normalizeMethod(e.Method)
-	template := cleanDetailField(e.Template)
-	shapes := cleanDetailField(strings.Join(e.Shapes, ", "))
+	shapes := strings.Join(shapeList, ", ")
+	hits := reviewClampNonNeg(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictCredentialedCrossOrigin:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal cross-origin target with withCredentials=true (%s) — the request fires with the user's cookies to another host; signal only: a first-party API subdomain looks like this; fix if confirmed: scope credentials to origins that need them and require CSRF tokens on state-changing calls; %d hit(s), identities %s, statuses %v",
-			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
+			method, template, shapes, hits, strings.Join(ids, ", "), statuses)
 	case VerdictHTTPDowngrade:
 		return fmt.Sprintf("%s %s is an https page opening an XMLHttpRequest to a literal http target (%s) — the exchange downgrades to cleartext; fix if confirmed: open the https target; %d hit(s), identities %s, statuses %v",
-			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
+			method, template, shapes, hits, strings.Join(ids, ", "), statuses)
 	case VerdictCrossOrigin:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal cross-origin target (%s) — inventoried beside the same-origin shapes; %d hit(s), identities %s, statuses %v",
-			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
-	default:
+			method, template, shapes, hits, strings.Join(ids, ", "), statuses)
+	case VerdictSameOrigin:
 		return fmt.Sprintf("%s %s opens an XMLHttpRequest to a literal same-origin target (%s) — the ordinary shape; %d hit(s), identities %s, statuses %v",
-			method, template, shapes, e.Hits, strings.Join(ids, ", "), e.Statuses)
+			method, template, shapes, hits, strings.Join(ids, ", "), statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged XMLHttpRequest signal (%s) — no verdict is claimed; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, strings.Join(ids, ", "), statuses)
 	}
 }
 
@@ -137,7 +145,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		method := normalizeMethod(ex.Method)
 		identity := normalizeIdentity(ex.IdentityLabel)
 		add := func(verdict string, loud bool, shape string) {
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -841,7 +849,7 @@ func templateOf(raw string) string {
 			if runes := []rune(seg); len(runes) > 64 {
 				seg = string(runes[:64])
 			}
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -884,45 +892,17 @@ func isAllDigits(s string) bool {
 // empty label lists nothing, and a newline/comma in a
 // label cannot inject a Detail line or a fake identity.
 func normalizeIdentity(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if r == ',' || r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, label)
-	joined := strings.Join(strings.Fields(cleaned), " ")
-	if runes := []rune(joined); len(runes) > 128 {
-		joined = strings.TrimSpace(string(runes[:128]))
-	}
-	return joined
+	return reviewLabel(label)
 }
 
 // normalizeMethod folds an exchange method to one token:
 // upper-cased, padding and any non-token character (a
 // newline above all) read as '-', empty as "-".
 func normalizeMethod(method string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z':
-			return r - 'a' + 'A'
-		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			strings.ContainsRune("!#$%&'*+-.^_`|~", r):
-			return r
-		default:
-			return '-'
-		}
-	}, strings.TrimSpace(method))
-	cleaned = strings.Trim(cleaned, "-")
-	for strings.Contains(cleaned, "--") {
-		cleaned = strings.ReplaceAll(cleaned, "--", "-")
+	if m := reviewMethod(method); m != "" {
+		return m
 	}
-	if cleaned == "" {
-		return "-"
-	}
-	if len(cleaned) > 32 {
-		cleaned = cleaned[:32]
-	}
-	return cleaned
+	return "-"
 }
 
 // cleanDetailField collapses control characters and

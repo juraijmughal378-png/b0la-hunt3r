@@ -254,7 +254,7 @@ func TestCoverageRootTemplateAndDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "constructs a PaymentRequest") {
+	if d := (Entry{}).Detail(); !strings.Contains(d, "could not be judged") {
 		t.Fatalf("zero detail = %q", d)
 	}
 }

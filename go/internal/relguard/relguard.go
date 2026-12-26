@@ -87,8 +87,22 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Hand-built entries get the same hygiene Analyze
+	// applies (2026-12-26).
+	idItems := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		idItems = append(idItems, reviewDisplayLabel(id))
+	}
+	ids := strings.Join(dedupeReviewStrings(idItems), ", ")
+	shapeItems := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		shapeItems = append(shapeItems, scrubReviewField(shape))
+	}
+	shapes := strings.Join(dedupeReviewStrings(shapeItems), ", ")
+	e.Method = scrubReviewField(e.Method)
+	e.Template = scrubReviewField(e.Template)
+	e.Hits = clampReviewHits(e.Hits)
+	e.Statuses = cleanReviewStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictHTTPCodePreload:
 		return fmt.Sprintf("%s %s preloads code over plain http (%s) — a network attacker can substitute the script or stylesheet; %d hit(s), identities %s, statuses %v — signal only: a CSP may block it; fix if confirmed: preload code over https only",
@@ -105,8 +119,11 @@ func (e Entry) Detail() string {
 	case VerdictAlternateHreflangHTTP:
 		return fmt.Sprintf("%s %s declares an hreflang alternate over plain http (%s) — that language version downgrades its visitors; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictCrossOriginPreload:
 		return fmt.Sprintf("%s %s preloads cross-origin resources with crossorigin (%s) — reusable supply-chain inventory; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s inventoried link shape (%s) — unrecognised verdict, no claim made; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -153,7 +170,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := normalizeMethod(ex.Method)
+		method := reviewDisplayMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -166,7 +183,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+		if label := reviewDisplayLabel(ex.IdentityLabel); label != "" {
 			g.identities[label] = true
 		}
 		g.statuses[ex.Status] = true
@@ -568,7 +585,9 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if folded, ok := reviewTemplateSegment(seg); ok {
+			parts = append(parts, folded)
+		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))

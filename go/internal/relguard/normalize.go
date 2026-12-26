@@ -60,7 +60,12 @@ func cleanSegment(seg string) string {
 // subdomains, 127/8 in any WHATWG spelling, ::1 and
 // IPv4-mapped loopback.
 func isLoopbackHost(host string) bool {
-	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	// t.Host carries any port; loopback judgement is on
+	// the hostname alone (2026-12-26).
+	if h, _, err := net.SplitHostPort(strings.TrimSpace(host)); err == nil {
+		host = h
+	}
+	host = strings.Trim(foldHostIDNA(strings.ToLower(strings.TrimSpace(host))), "[]")
 	host = strings.TrimSuffix(host, ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true

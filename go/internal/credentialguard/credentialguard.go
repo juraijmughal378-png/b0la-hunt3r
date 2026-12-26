@@ -105,14 +105,23 @@ func carriesKeyShape(s string) bool { return keyShapeRe.MatchString(s) }
 // package emits; anything else in a hand-built entry is
 // redacted rather than printed.
 func knownShape(shape string) bool {
-	for _, prefix := range []string{
-		"credentials.get:", "credentials.store:", "construct:",
-	} {
-		if strings.HasPrefix(shape, prefix) &&
-			!strings.ContainsAny(shape, " \t") &&
-			!carriesKeyShape(shape) {
-			return true
-		}
+	// Exact allowlist: a known prefix with an arbitrary
+	// suffix could carry secret material into Detail
+	// (2026-12-26).
+	switch shape {
+	case "credentials.get:federated-cross-origin",
+		"credentials.get:federated",
+		"credentials.get:public-key",
+		"credentials.get:password",
+		"credentials.get:generic",
+		"credentials.store:password-credential",
+		"credentials.store:federated-cross-origin",
+		"credentials.store:federated-credential",
+		"credentials.store:generic",
+		"construct:password-credential",
+		"construct:federated-cross-origin",
+		"construct:federated-credential":
+		return true
 	}
 	return false
 }
@@ -212,7 +221,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			// The template is path-only, so the origin
+			// must join the group key or the same path
+			// on different origins pools into one entry
+			// (2026-12-26). Same-origin spellings fold
+			// via canonicalHost/effectivePort.
+			origin := strings.ToLower(page.Scheme) + "://" +
+				canonicalHost(page.Hostname()) + ":" + effectivePort(page)
+			key := strings.Join([]string{method, origin, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -276,14 +292,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // const {credentials} = navigator, const PC =
 // PasswordCredential) names the same object until the
 // alias is reassigned.
-const globalPrefix = `(?:^|[^\w$.\p{L}])\(?\s*(?:(?:window|globalThis|self)\s*(?:\)\s*)?\.\s*)?`
+const globalPrefix = `(?:^|[^\w$.\p{L}])\(?\s*(?:(?:window|globalThis|self|top|parent|opener|document\s*\.\s*defaultView)\s*(?:\)\s*)?\.\s*)*`
 
-const qualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const qualifier = `(?:(?:window|globalThis|self|top|parent|opener|document\s*\.\s*defaultView)\s*\.\s*)*`
 const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
 
 var (
 	credentialsCallRe = regexp.MustCompile(globalPrefix + `navigator\s*\)?\s*\.\s*credentials\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\)?\s*\(`)
-	constructRe       = regexp.MustCompile(`(?:^|[^\w$.\p{L}])new(?:\s+|\s*\(\s*)(?:(?:window|globalThis|self)\s*\.\s*)?(PasswordCredential|FederatedCredential)(?:\s*\))?\s*(\()?`)
+	constructRe       = regexp.MustCompile(`(?:^|[^\w$.\p{L}])new(?:\s+|\s*\(\s*)` + qualifier + `(PasswordCredential|FederatedCredential)(?:\s*\))?\s*(\()?`)
 	literalRe         = regexp.MustCompile(`["']([^"']*)["']|` + "`([^`]*)`")
 	placeholderRe     = regexp.MustCompile("\x01([0-9]+)\x02")
 	methodKeyRe       = regexp.MustCompile(`^(?:async\s+)?(?:get\s+|set\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\(`)
@@ -321,11 +337,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
-		scanCode(code, literals, page, emit)
+		scanCodeDepth(code, literals, page, emit, 0)
 	}
 }
 
-func scanCode(code string, literals []string, page *url.URL, emit func(verdict, shape string)) {
+func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verdict, shape string), depth int) {
+	scanStringEval(code, literals, page, emit, depth)
 	type span struct{ start, end int }
 	var callSpans []span
 	aliases := findAliases(code)
@@ -485,6 +502,46 @@ func scanCode(code string, literals []string, page *url.URL, emit func(verdict, 
 			}
 			args, _ := callArgs(code, m[3])
 			emitConstruct(alias.kind, args)
+		}
+	}
+}
+
+var (
+	stringEvalRe = regexp.MustCompile(`(?:^|[^\w$.])` + qualifier +
+		`(?:eval|setTimeout|setInterval)\s*\)?\s*\(\s*` + literalExpr)
+	functionCtorRe = regexp.MustCompile(`(?:^|[^\w$.])new\s+` + qualifier +
+		`Function\s*\(`)
+)
+
+// scanStringEval inventories code a page executes from
+// a string literal — eval("..."), setTimeout("...", n)
+// and new Function("...") — which the lexer otherwise
+// treats as inert quoted text (2026-12-26). Depth is
+// capped; a plain string naming the API stays inert.
+func scanStringEval(code string, literals []string, page *url.URL,
+	emit func(verdict, shape string), depth int) {
+	if depth >= 3 {
+		return
+	}
+	scanInner := func(inner string) {
+		if !snippetMayMatch(inner, "redential", "avigator") {
+			return
+		}
+		innerCode, innerLiterals := lexJS(inner)
+		scanCodeDepth(innerCode, innerLiterals, page, emit, depth+1)
+	}
+	for _, m := range stringEvalRe.FindAllStringSubmatchIndex(code, -1) {
+		scanInner(literalExprValue(code[m[2]:m[3]], literals))
+	}
+	for _, m := range functionCtorRe.FindAllStringSubmatchIndex(code, -1) {
+		args, _ := callArgs(code, m[1])
+		parts := splitTopLevel(args)
+		if len(parts) == 0 {
+			continue
+		}
+		// The last argument is the function body.
+		if body, ok := literalConcatValue(parts[len(parts)-1], literals); ok {
+			scanInner(body)
 		}
 	}
 }
@@ -1428,7 +1485,41 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	label = strings.Join(strings.Fields(label), " ")
+	// A token-shaped or overlong label is credential
+	// material, not an identity name (2026-12-26).
+	if len(label) > 64 {
+		return "{redacted}"
+	}
+	for _, field := range strings.Fields(label) {
+		if tokenShapedLabel(field) {
+			return "{redacted}"
+		}
+	}
+	return label
+}
+
+// tokenShapedLabel reports whether a label field is a
+// long mixed-case alphanumeric token wearing a name's
+// clothes (sibling jwtclaims rule).
+func tokenShapedLabel(field string) bool {
+	if len(field) < 20 {
+		return false
+	}
+	var upper, lower, digit bool
+	for _, r := range field {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= '0' && r <= '9':
+			digit = true
+		default:
+			return false
+		}
+	}
+	return upper && lower && digit
 }
 
 // normalizeMethod upper-cases a method and drops every
@@ -1442,7 +1533,19 @@ func normalizeMethod(method string) string {
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	// Real methods are short letter/hyphen tokens; a
+	// token-shaped value parked here must not print
+	// (2026-12-26, sibling jwtalg rule).
+	if len(method) > 16 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // parsePage parses a recorded page URL. Browsers

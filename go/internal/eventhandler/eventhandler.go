@@ -68,14 +68,22 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := reviewDetailIDs(e.Identities)
+	shapes := strings.Join(reviewScrubNames(e.Shapes), ", ")
+	method := normalizeMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	hits := reviewClampHits(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	if e.Verdict == VerdictDangerousHandler {
 		return fmt.Sprintf("%s %s carries inline event handlers (%s) reaching eval/document.write/location — any injection reaching the attribute becomes script execution or navigation; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party and no user data is interpolated into it; fix if confirmed: move the handler to an external script and drop the sink",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	}
-	return fmt.Sprintf("%s %s carries inline event handlers (%s) — CSP 'unsafe-inline' debt inventoried by kind; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	if e.Verdict == VerdictInlineHandlers {
+		return fmt.Sprintf("%s %s carries inline event handlers (%s) — CSP 'unsafe-inline' debt inventoried by kind; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, ids, statuses)
+	}
+	return fmt.Sprintf("%s %s carries inline event handlers (%s); %d hit(s), identities %s, statuses %v — verdict not recognised, cannot be judged from the recording alone",
+		method, template, shapes, hits, ids, statuses)
 }
 
 // Analyze inventories inline event-handler shapes in
@@ -91,7 +99,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{method, reviewOriginKey(ex.URL), template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -529,13 +537,22 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
+	// Controls drop (pinned: " alice\nFAKE" aggregates
+	// with "aliceFAKE"); padding trims.
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, label)
-	return strings.TrimSpace(label)
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return ""
+	}
+	if reviewLabelShaped(label) {
+		return "{redacted}~" + reviewHashSuffix(label)
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops
@@ -545,9 +562,21 @@ func normalizeMethod(method string) string {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // templateOf collapses ID-like path segments so the same
@@ -577,8 +606,10 @@ func templateOf(raw string) string {
 		}
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
+		} else if folded, ok := reviewSegment(seg); ok {
+			parts = append(parts, folded)
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, models.FoldPathSegment(folded))
 		}
 	}
 	if len(parts) == 0 {

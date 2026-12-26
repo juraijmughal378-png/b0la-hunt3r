@@ -73,6 +73,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -82,9 +83,12 @@ func (e Entry) Detail() string {
 	case VerdictRequestPermission:
 		return fmt.Sprintf("%s %s asks for notification permission (%s) — a prompt fired without a user gesture is the notification-spam pattern; signal only: it may sit behind a click exactly as designed; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictShow:
 		return fmt.Sprintf("%s %s shows a notification (%s) — titles and bodies surface on the lock screen, so a reviewer confirms nothing sensitive is carried there; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s notification shape could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -114,8 +118,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := reviewMethod(ex.Method)
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -127,7 +131,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			if label := reviewLabel(ex.IdentityLabel); label != "" {
 				g.identities[label] = true
 			}
 			g.statuses[ex.Status] = true
@@ -155,7 +159,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		return fmt.Sprintf("%v/%d/%v", out[i].Identities, out[i].Hits, out[i].Shapes) <
+			fmt.Sprintf("%v/%d/%v", out[j].Identities, out[j].Hits, out[j].Shapes)
 	})
 	return out
 }
@@ -371,11 +379,7 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, reviewSegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"

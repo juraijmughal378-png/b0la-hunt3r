@@ -90,6 +90,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -108,8 +109,11 @@ func (e Entry) Detail() string {
 	case VerdictAbsentOnHTML:
 		return fmt.Sprintf("%s %s serves HTML with no Trusted Types enforcement recorded (%s) — DOM sinks accept plain strings; %d hit(s), identities %s, statuses %v — signal only: enforcement is a migration; start report-only if adopting",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictUnjudgeable:
 		return fmt.Sprintf("%s %s Trusted Types unjudgeable (%s) — headers were not captured and no meta policy is present; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s Trusted Types verdict unjudgeable (unjudged) (%s) — signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -126,8 +130,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := cleanMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		method := reviewMethod(ex.Method)
+		key := strings.Join([]string{method, template, verdict, reviewOriginKey(ex.URL)}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -139,7 +143,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		if id := cleanIdentity(ex.IdentityLabel); id != "" {
+		if id := reviewLabel(ex.IdentityLabel); id != "" {
 			g.identities[id] = true
 		}
 		g.statuses[ex.Status] = true
@@ -194,7 +198,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !h.Present {
 				continue
 			}
-			name := strings.ToLower(strings.TrimSpace(h.Name))
+			name := strings.ToLower(strings.TrimSpace(reviewFoldString(h.Name)))
 			if name != "content-security-policy" &&
 				name != "content-security-policy-report-only" {
 				continue
@@ -513,7 +517,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, cleanSegment(models.FoldPathSegment(seg)))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
