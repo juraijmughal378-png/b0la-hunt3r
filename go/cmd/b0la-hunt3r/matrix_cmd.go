@@ -85,8 +85,17 @@ type matrixPlan struct {
 }
 
 type matrixRow struct {
-	Name            string `json:"name"`
-	Kind            string `json:"kind,omitempty"` // read|write|function
+	Name string `json:"name"`
+	Kind string `json:"kind,omitempty"` // read|write|function
+	// Owner/AccessedAs/Path (2026-12-26) let a matrix
+	// --json-out record feed perm-coverage directly:
+	// the tuple matches a permplan row (concrete path
+	// against the plan template). Path is the URL path
+	// only — no host, no query. Field order mirrors
+	// matrixreport.Row (direct conversion).
+	Owner           string `json:"owner,omitempty"`
+	AccessedAs      string `json:"accessed_as,omitempty"`
+	Path            string `json:"path,omitempty"`
 	Method          string `json:"method"`
 	Verdict         string `json:"verdict"`
 	Class           string `json:"class,omitempty"`
@@ -441,7 +450,8 @@ func runMatrixCheck(engine *replay.Engine, owner, as models.Identity, ownerLabel
 	if kind == "" {
 		kind = "write"
 	}
-	row := matrixRow{Name: check.Name, Kind: kind, Method: strings.ToUpper(check.WriteMethod)}
+	row := matrixRow{Name: check.Name, Kind: kind, Method: strings.ToUpper(check.WriteMethod),
+		Owner: ownerLabel, AccessedAs: as.Label, Path: matrixCheckPath(check, kind)}
 	if sharedRow, shared := matrixSharedRow(check, kind, as, row, start); shared {
 		return sharedRow
 	}
@@ -984,4 +994,24 @@ func runMatrixMarkerlessCheck(engine *replay.Engine, owner, as models.Identity, 
 	row.CleanupVerified = first.CleanupVerified && second.CleanupVerified
 	row.Detail = combined.Reason
 	return row
+}
+
+// matrixCheckPath is the URL path a check exercises, for
+// perm-coverage tuple matching. Function checks carry
+// their own URL; read/write/markerless checks exercise
+// the write URL (the cross-identity attempt), falling
+// back to the read URL.
+func matrixCheckPath(check matrixCheck, kind string) string {
+	raw := check.WriteURL
+	if kind == "function" {
+		raw = check.URL
+	}
+	if raw == "" {
+		raw = check.ReadURL
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Path == "" {
+		return ""
+	}
+	return u.Path
 }

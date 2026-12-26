@@ -70,6 +70,11 @@ type reportLintFindingJSON struct {
 	SharedByDesign       bool     `json:"shared_by_design"`
 	AnalystDowngradeNote string   `json:"analyst_downgrade_note"`
 	Description          string   `json:"description"`
+	// CleanupVerified / IntegrityLabel (2026-12-26):
+	// pointers so absent (not supplied to the gate)
+	// stays distinct from supplied false/empty.
+	CleanupVerified *bool   `json:"cleanup_verified"`
+	IntegrityLabel  *string `json:"integrity_label"`
 }
 
 func (d reportLintDocumentJSON) toDocument() reportlint.Document {
@@ -105,6 +110,8 @@ func (d reportLintDocumentJSON) toDocument() reportlint.Document {
 			SharedByDesign:       f.SharedByDesign,
 			AnalystDowngradeNote: f.AnalystDowngradeNote,
 			Description:          f.Description,
+			CleanupVerified:      f.CleanupVerified,
+			IntegrityLabel:       f.IntegrityLabel,
 		})
 	}
 	return doc

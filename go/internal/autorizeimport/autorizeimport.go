@@ -29,8 +29,8 @@
 //     "unknown" is refused too; only an explicit
 //     indeterminate verdict counts as indeterminate.
 //   - Duplicates are refused even when they agree, and
-//     case IDs differing only by letter case are
-//     refused as ambiguous. The no-error accessors
+//     case IDs differing only by letter case or
+//     separator are refused as ambiguous. The no-error accessors
 //     (Map/CanonicalMap) poison such hand-built rows
 //     to "" instead of letting row order pick a
 //     verdict, and Counts/Summary tally unknown
@@ -178,7 +178,7 @@ func (r Result) Summary() string {
 // invalid hand-built row poisons its own entry to
 // "" — a value downstream scoring refuses — instead
 // of passing as a usable verdict: duplicate case
-// IDs (even agreeing ones, and case-fold clashes,
+// IDs (even agreeing ones, and case/separator-fold clashes,
 // which poison both spellings), an invalid case ID,
 // a label outside the vocabulary, or a Source that
 // disagrees with its label. Last-row-wins would let
@@ -190,7 +190,7 @@ func (r Result) labelMap(canon bool) map[string]string {
 	fold := map[string]map[string]bool{}
 	for _, v := range r.Verdicts {
 		exact[v.CaseID]++
-		key := strings.ToLower(v.CaseID)
+		key := foldCaseID(v.CaseID)
 		if fold[key] == nil {
 			fold[key] = map[string]bool{}
 		}
@@ -202,7 +202,7 @@ func (r Result) labelMap(canon bool) map[string]string {
 		if canon {
 			value = canonical(v.Label)
 		}
-		if exact[v.CaseID] > 1 || len(fold[strings.ToLower(v.CaseID)]) > 1 ||
+		if exact[v.CaseID] > 1 || len(fold[foldCaseID(v.CaseID)]) > 1 ||
 			!validCaseID(v.CaseID) || canonical(v.Label) == "" {
 			value = ""
 		} else if strings.TrimSpace(v.Source) != "" {
@@ -525,7 +525,7 @@ func validCaseID(id string) bool {
 // ambiguity checks shared by the CSV and JSON paths.
 type collector struct {
 	byID   map[string]string // exact ID -> where first seen
-	byFold map[string]string // lower-cased ID -> exact ID
+	byFold map[string]string // foldCaseID -> exact ID
 	out    []Verdict
 }
 
@@ -545,8 +545,8 @@ func (c *collector) add(where, caseID, rawVerdict string) error {
 		return fmt.Errorf("autorizeimport: %s: %w %q (first seen at %s); duplicates are refused even when they agree",
 			where, ErrDuplicate, caseID, prev)
 	}
-	if prev, clash := c.byFold[strings.ToLower(caseID)]; clash {
-		return fmt.Errorf("autorizeimport: %s: %w: case IDs %q and %q differ only by letter case",
+	if prev, clash := c.byFold[foldCaseID(caseID)]; clash {
+		return fmt.Errorf("autorizeimport: %s: %w: case IDs %q and %q differ only by letter case/separator",
 			where, ErrAmbiguous, prev, caseID)
 	}
 	if len(c.out) >= MaxVerdicts {
@@ -557,7 +557,7 @@ func (c *collector) add(where, caseID, rawVerdict string) error {
 		return fmt.Errorf("autorizeimport: %s, case %q: %w", where, caseID, err)
 	}
 	c.byID[caseID] = where
-	c.byFold[strings.ToLower(caseID)] = caseID
+	c.byFold[foldCaseID(caseID)] = caseID
 	c.out = append(c.out, Verdict{
 		CaseID: caseID,
 		Label:  label,
@@ -704,9 +704,12 @@ const (
 // controls, soft hyphen — "tok\u200ben" is a token
 // column, not an extra column), combining marks
 // ("toke\u0301n"), any Unicode space ("case\u00a0id"),
-// and long s ("paſſword", which Go's JSON decoder
-// itself folds onto s). Look-alike letters from other
-// scripts are not folded, as in normaliseText.
+// long s ("paſſword", which Go's JSON decoder
+// itself folds onto s), and Cyrillic/Greek
+// homoglyphs ("tоken" with a Cyrillic о is a token
+// column, and "vеrdict" a second verdict column,
+// not droppable extras). Verdict labels are never
+// folded this way: a disguised label refuses.
 func normaliseFieldName(name string) string {
 	var b strings.Builder
 	for _, r := range name {
@@ -724,11 +727,44 @@ func normaliseFieldName(name string) string {
 			// combining mark: dropped
 		case r == 'ſ':
 			b.WriteByte('s')
+		case confusableFold[r] != 0:
+			b.WriteRune(confusableFold[r])
 		default:
 			b.WriteRune(unicode.ToLower(r))
 		}
 	}
 	return b.String()
+}
+
+// confusableFold maps Cyrillic/Greek look-alike
+// letters onto the Latin letter they impersonate,
+// for field-name classification only.
+var confusableFold = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k',
+	'ν': 'v', 'ω': 'w', 'А': 'a', 'В': 'b', 'Е': 'e',
+	'К': 'k', 'М': 'm', 'Н': 'h', 'О': 'o', 'Р': 'p',
+	'С': 'c', 'Т': 't', 'Х': 'x', 'І': 'i', 'Ј': 'j',
+	'Ѕ': 's', 'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h',
+	'Ι': 'i', 'Κ': 'k', 'Μ': 'm', 'Ν': 'n', 'Ο': 'o',
+	'Ρ': 'p', 'Τ': 't', 'Χ': 'x', 'Ζ': 'z',
+}
+
+// foldCaseID is the ambiguity fold for case IDs:
+// letter case and separators ("case-1" / "case_1" /
+// "case1" are one ID, as the JSON-map importer
+// already refuses them), so no import or scoring
+// shape treats them as two cases.
+func foldCaseID(id string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r == '.' {
+			return -1
+		}
+		return r
+	}, strings.ToLower(id))
 }
 
 func classifyField(name string) fieldKind {

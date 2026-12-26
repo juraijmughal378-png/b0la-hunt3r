@@ -907,6 +907,16 @@ func validName(name string) error {
 		return fmt.Errorf("file name is %d bytes, over the 255-byte filesystem limit", len(name))
 	case strings.HasSuffix(name, ".") || strings.HasSuffix(name, " "):
 		return fmt.Errorf("file name %q must not end in a dot or space", truncateEcho(name))
+	case strings.HasPrefix(name, " ") || strings.HasPrefix(name, ".") ||
+		strings.HasPrefix(name, "-"):
+		// Review 2026-12-26: a leading space trims away
+		// in most listings/tools (spoofing the trimmed
+		// name), a leading dot hides the file from
+		// ordinary listings (a sealed extra artefact
+		// nobody sees), and a leading dash is parsed as
+		// an option by shell tooling handed the name.
+		// No pack artefact starts with any of them.
+		return fmt.Errorf("file name %q must not start with a space, dot or dash", truncateEcho(name))
 	case reservedStem(name):
 		return fmt.Errorf("file name %q is a reserved device name", truncateEcho(name))
 	}
@@ -920,6 +930,20 @@ func validName(name string) error {
 		}
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return fmt.Errorf("file name %q contains combining marks (use the composed spelling)", truncateEcho(name))
+		}
+		// Blank-rendering fillers and non-ASCII space
+		// separators (review 2026-12-26): Hangul/Braille
+		// fillers are Lo/So, NBSP/em/ideographic spaces
+		// are Zs — none is control/format, so
+		// "report<U+3164>.md" and "report<U+00A0>.md"
+		// sealed and verified while rendering as
+		// report.md / "report .md" in listings, a second
+		// artefact spoofing the real one. A plain ASCII
+		// space inside a name stays allowed.
+		if (unicode.Is(unicode.Zs, r) && r != ' ') ||
+			r == 0x115f || r == 0x1160 || r == 0x2800 ||
+			r == 0x3164 || r == 0xffa0 {
+			return fmt.Errorf("file name %q contains invisible or space-like characters", truncateEcho(name))
 		}
 	}
 	return nil
@@ -961,9 +985,9 @@ func reservedStem(name string) bool {
 	}
 	switch strings.ToUpper(stem) {
 	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5",
 		"COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
 		"LPT6", "LPT7", "LPT8", "LPT9",
 		// Superscript spellings and the console device
 		// names are reserved on Windows too (lane H
@@ -1032,10 +1056,15 @@ var (
 	// Separator class shared by the marker spellings:
 	// every punctuation a file name can carry between
 	// the marker parts, not just -_ .:/\|.
+	// Confusable classes widened (review 2026-12-26):
+	// capital I / digit 1 for l, Greek lunate sigma
+	// for c, Cyrillic soft sign for b, Armenian ո for
+	// n, Cyrillic г for r, ү for y — each rendered
+	// the marker with its hex body readable.
 	echoMarkerRe = regexp.MustCompile(
-		`(?i)b[0o\x{043e}\x{03bf}]l[a\x{0430}\x{03b1}]` +
+		`(?i)[b\x{042c}][0o\x{043e}\x{03bf}][lI1|][a\x{0430}\x{03b1}\x{0251}]` +
 			`[-_ .:/\\|+#@%=;~]+` +
-			`c[a\x{0430}\x{03b1}]n[a\x{0430}\x{03b1}]r[y\x{0443}\x{03b3}]` +
+			`[c\x{03f2}][a\x{0430}\x{03b1}\x{0251}][n\x{0578}][a\x{0430}\x{03b1}\x{0251}][r\x{0433}][y\x{0443}\x{03b3}\x{04af}]` +
 			`[-_ .:/\\|+#@%=;~]+` +
 			`(?:[0-9a-f][-_ .:/\\|+#@%=;~]?){31}[0-9a-f]`)
 	echoEncodedMarkerRe = regexp.MustCompile(echoEncodedMarkerPattern())
@@ -1043,12 +1072,22 @@ var (
 		`(?i)\b(set-cookie|cookie)(\s*:\s*)[^\s;]+(?:\s*;\s*[^\s;=]+=[^;\s]*)*`)
 	echoAuthHeaderRe = regexp.MustCompile(
 		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|token|apikey|api-key|digest|hmac|negotiate|ntlm|aws4-hmac-sha256)\s+)?[^\s,;]+(?:\s*,\s*[a-z][a-z0-9_-]*=(?:"[^"]*"|[^\s,;]+))*`)
+	// Review 2026-12-26: a digit suffix (password2=,
+	// token_2=) and a camelCase prefix (myPassword=,
+	// oauthToken= — no word boundary or separator for
+	// the older alternatives to anchor on) are the same
+	// credential assignment; both echoed raw. The
+	// camelCase alternative requires the credential
+	// word capitalised, so monkey=/keyboard= stay prose.
 	echoAssignRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
 			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
 			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
+			`(?:[_-]?[0-9]+)?` +
+			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
+			`|(?-i:(\b[a-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac)(?:[_-]?[0-9]+)?))` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	echoQuerySecretRe = regexp.MustCompile(
 		`(?i)((?:[?&#;]|%26|%3f|%23)(?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
@@ -1059,17 +1098,34 @@ var (
 			`(?:=|%3d))[^&\s#;]*`)
 	echoUserinfoRe = regexp.MustCompile(
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	// Separator class widened (review 2026-12-26):
+	// password.<value> and password+<value> names
+	// echoed raw; prose compounds are excluded in
+	// sanitizeEcho as before.
 	echoDashSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_])([A-Za-z0-9][^\s,;]{3,})`)
+		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_+.~])([A-Za-z0-9][^\s,;]{3,})`)
+	echoPasswordIsRe = regexp.MustCompile(
+		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
+	echoPEMRe = regexp.MustCompile(
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----` +
+			`(?:(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][A-Za-z-]*:\s*[^\s]+))+` +
+			`(?:\s+[A-Za-z0-9+/=]{4,})?` +
+			`(?:\s+-----END [A-Z ]*PRIVATE KEY-----)?` +
+			`|\s+-----END [A-Z ]*PRIVATE KEY-----)?`)
+	echoWebhookRe = regexp.MustCompile(
+		`(?i)(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|discord(?:app)?\.com/api/webhooks/[0-9]+/)[A-Za-z0-9_-]+`)
 	echoBearerRe = regexp.MustCompile(
 		`(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=:-]{4,}`)
 	echoKnownTokenRe = regexp.MustCompile(
 		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
 			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
-			`AKIA[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
+			`(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
 			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
 			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
-			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})\b`)
+			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|` +
+			`hf_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}|` +
+			`xai-[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|dop_v1_[a-f0-9]{32,}|` +
+			`shpat_[a-f0-9]{32}|sq0(?:atp|csp)-[A-Za-z0-9_-]{16,})\b`)
 	echoJWTRe = regexp.MustCompile(
 		`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}`)
 	echoTokenRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]{40,}`)
@@ -1147,7 +1203,14 @@ func sanitizeEcho(s string) string {
 	s = echoAuthHeaderRe.ReplaceAllString(s, "$1$2$3 [redacted]")
 	s = echoUserinfoRe.ReplaceAllString(s, "$1[redacted]@")
 	s = echoQuerySecretRe.ReplaceAllString(s, "$1[redacted]")
-	s = echoAssignRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = echoAssignRe.ReplaceAllStringFunc(s, func(m string) string {
+		parts := echoAssignRe.FindStringSubmatch(m)
+		if parts[1] != "" {
+			return parts[1] + parts[2] + "[redacted]"
+		}
+		// CamelCase alternative: groups 3/4.
+		return parts[3] + parts[4] + "[redacted]"
+	})
 	s = echoDashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
 		parts := echoDashSecretRe.FindStringSubmatch(m)
 		// Prose compounds (password-reset, token-count,
@@ -1160,7 +1223,8 @@ func sanitizeEcho(s string) string {
 			"count", "key", "token", "secret", "auth",
 			"header", "based", "file", "name", "value",
 			"rotation", "verification", "verify", "check",
-			"signature", "sig", "policy",
+			"signature", "sig", "policy", "login",
+			"refresh", "endpoint", "flow", "grant",
 		} {
 			if value == word || strings.HasPrefix(value, word+"-") ||
 				strings.HasPrefix(value, word+"_") ||
@@ -1171,6 +1235,9 @@ func sanitizeEcho(s string) string {
 		}
 		return parts[1] + parts[2] + "[redacted]"
 	})
+	s = echoPasswordIsRe.ReplaceAllString(s, "$1$2[redacted]")
+	s = echoPEMRe.ReplaceAllString(s, "[redacted]")
+	s = echoWebhookRe.ReplaceAllString(s, "[redacted]")
 	s = echoBearerRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = echoKnownTokenRe.ReplaceAllString(s, "[redacted]")
 	s = echoJWTRe.ReplaceAllString(s, "[redacted]")

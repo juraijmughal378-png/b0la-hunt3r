@@ -85,6 +85,16 @@ func foldIdentity(s string) string {
 // delete finding, and a read-ownership sentence shipped
 // clean on a function-level (BFLA) finding. Warning only —
 // analyst wording varies — but the gate now looks.
+//
+// Review 2026-12-26: an ownership word with no action
+// ("The owner should really fix this properly soon
+// please"), a negated fix ("Do not add authorization
+// checks; leave owner access as it is") and read-scope
+// text on a delete finding all shipped clean. A fix must
+// now name an action (scope/enforce/check/require/…)
+// and the class's own check: delete/write fixes name
+// the state-changing operation, function fixes the
+// role/privilege gate, read fixes the ownership scope.
 func classAwareWeakFix(f Finding) bool {
 	fix := strings.ToLower(normalizeForScan(f.FixRecommendation))
 	containsAny := func(terms ...string) bool {
@@ -94,6 +104,24 @@ func classAwareWeakFix(f Finding) bool {
 			}
 		}
 		return false
+	}
+	// A negated fix is worse than a generic one: it
+	// instructs the client to leave the hole open.
+	if containsAny("do not add", "do not enforce", "do not check",
+		"do not require", "don't add", "don't enforce",
+		"don't check", "don't require", "no need to",
+		"not required", "leave it open", "leave the function open",
+		"leave access as", "leave owner access") ||
+		(strings.Contains(fix, "leave") &&
+			containsAny("as is", "unchanged", "open to everyone")) {
+		return true
+	}
+	action := containsAny("scope", "enforce", "check", "verify",
+		"require", "restrict", "deny", "return 404", "return 403",
+		"return 401", "validate", "apply", "implement", "add ",
+		"mark ", "purge", "authoriz", "authoris")
+	if !action {
+		return true
 	}
 	ownership := []string{
 		"owner", "tenant", "authoriz", "authoris",
@@ -105,8 +133,29 @@ func classAwareWeakFix(f Finding) bool {
 		return !containsAny("role", "privileg", "admin",
 			"permission", "authoriz", "authoris",
 			"access control", "deny by default")
-	case "delete", "write", "read":
-		return !containsAny(ownership...)
+	case "delete":
+		if !containsAny(ownership...) {
+			return true
+		}
+		// Explicit read-only framing with no delete
+		// operation named does not fix a delete; a
+		// generic scope-by-owner sentence does.
+		return containsAny("read", "reads") &&
+			!containsAny("delete", "deletion", "remove", "destroy")
+	case "write":
+		if !containsAny(ownership...) {
+			return true
+		}
+		return containsAny("read", "reads") &&
+			!containsAny("update", "write", "modify", "create",
+				"transition", "mutation", "change")
+	case "read":
+		if !containsAny(ownership...) {
+			return true
+		}
+		// Delete/write-only text does not fix a read.
+		return containsAny("delete", "deletion") &&
+			!containsAny("read", "lookup", "access", "object")
 	default:
 		return !containsAny(append(ownership,
 			"role", "privileg")...)

@@ -154,3 +154,28 @@ func TestReportLintMalformedAndFlagHandling(t *testing.T) {
 		}
 	}
 }
+
+// CleanupVerified / IntegrityLabel wiring (2026-12-26):
+// supplied false/empty reach the gate; absent stays nil
+// and invents nothing; an authenticity overclaim errors.
+func TestReportLintCleanupAndIntegrityWiring(t *testing.T) {
+	doc := strings.Replace(reportLintPassDoc, `"taxonomy_family": "OWASP API1:2023 BOLA"`,
+		`"taxonomy_family": "OWASP API1:2023 BOLA", "cleanup_verified": false, "integrity_label": ""`, 1)
+	code, out, _ := runReportLintCmd(t, doc)
+	if code != 0 || !strings.Contains(out, "cleanup_not_verified") ||
+		!strings.Contains(out, "missing_integrity_label") {
+		t.Fatalf("wiring exit=%d out=%s", code, out)
+	}
+	doc = strings.Replace(reportLintPassDoc, `"taxonomy_family": "OWASP API1:2023 BOLA"`,
+		`"taxonomy_family": "OWASP API1:2023 BOLA", "cleanup_verified": true, "integrity_label": "signature verified"`, 1)
+	code, out, _ = runReportLintCmd(t, doc)
+	if code != 1 || !strings.Contains(out, "authenticity_overclaim") {
+		t.Fatalf("overclaim exit=%d out=%s", code, out)
+	}
+	// Absent fields: clean pass, nothing invented.
+	code, out, _ = runReportLintCmd(t, reportLintPassDoc)
+	if code != 0 || strings.Contains(out, "cleanup_not_verified") ||
+		strings.Contains(out, "missing_integrity_label") {
+		t.Fatalf("absent exit=%d out=%s", code, out)
+	}
+}

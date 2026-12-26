@@ -406,6 +406,15 @@ func shapeOf(body string) bodyShape {
 		if plainTextRefusal(trimmed) {
 			return shapeError
 		}
+		// HTML refusal pages served with a 200 (login
+		// wall, WAF/captcha block, maintenance, meta
+		// refresh to login) and empty SPA shells
+		// (2026-12-26), each guarded by low
+		// non-boilerplate visible content so a data
+		// page with a header login form stays data.
+		if shape, isRefusal := htmlRefusalShape(trimmed); isRefusal {
+			return shape
+		}
 		return shapeData
 	}
 	// Duplicate object keys make the body ambiguous across
@@ -486,7 +495,7 @@ var metaKeys = map[string]bool{
 	"total":    true, "count": true,
 	"timestamp": true, "path": true, "traceid": true,
 	"requestid": true, "correlationid": true, "instance": true,
-	"errorscode": true, "errorcode": true,
+	"errorscode": true, "errorcode": true, "errordescription": true,
 	// Pagination / structured bookkeeping (wave 12C): Spring
 	// Page, OData and JSON:API/HAL-style envelopes. The
 	// structured values are content-checked in
@@ -788,7 +797,7 @@ func hasErrorIndicator(folded map[string]any) bool {
 	if strongErrorIndicator(folded) {
 		return true
 	}
-	for _, k := range []string{"message", "msg", "detail", "details", "title"} {
+	for _, k := range []string{"message", "msg", "detail", "details", "title", "errordescription"} {
 		if s, isStr := folded[k].(string); isStr && authzOrErrorPhrase(s) {
 			return true
 		}
@@ -903,6 +912,12 @@ var genericEnvelopeWords = map[string]bool{
 	// so error-field prose checks below do not turn clean
 	// refusals into partial data.
 	"be": true, "cannot": true, "could": true,
+	// Framework refusal boilerplate (2026-12-26):
+	// Laravel "Unauthenticated.", Rails "You need to
+	// sign in or sign up before continuing."
+	"unauthenticated": true, "need": true, "sign": true,
+	"in": true, "or": true, "up": true, "before": true,
+	"continuing": true, "continue": true,
 	"requested": true, "query": true, "field": true,
 	"fields": true, "validation": true, "submitted": true,
 	"credentials": true, "provided": true,
@@ -956,7 +971,7 @@ func nonGenericWordCount(s string) int {
 // ({"success":true}, {"status":"ok"}, {"code":200},
 // {"items":[],"total":0}) are not content.
 func metaContentPresent(folded map[string]any) bool {
-	for _, k := range []string{"message", "msg", "detail", "details", "title"} {
+	for _, k := range []string{"message", "msg", "detail", "details", "title", "errordescription"} {
 		v, present := folded[k]
 		if !present {
 			continue
@@ -1265,7 +1280,7 @@ func errorMessageExtraContent(folded map[string]any) bool {
 	if strongErrorIndicator(folded) {
 		return false
 	}
-	for _, k := range []string{"message", "msg", "detail", "details", "title"} {
+	for _, k := range []string{"message", "msg", "detail", "details", "title", "errordescription"} {
 		s, isStr := folded[k].(string)
 		if isStr && authzOrErrorPhrase(s) &&
 			utf8.RuneCountInString(strings.TrimSpace(s)) >= 32 &&
@@ -1359,10 +1374,18 @@ var refusalPhrases = []string{
 	"does not belong to you", "belongs to another",
 	"something went wrong", "internal error", "server error",
 	"request failed", "operation failed",
+	// Framework spellings (2026-12-26).
+	"unauthenticated", "credentials were not provided",
+	"need to sign in", "sign in or sign up",
+	"please sign in", "please log in", "sign in to continue",
+	"log in to continue", "token has expired",
+	"access token expired", "invalid token",
 }
 
 func authzOrErrorPhrase(s string) bool {
-	lower := strings.ToLower(s)
+	// "invalid_token" is the OAuth spelling of the
+	// "invalid token" phrase (2026-12-26).
+	lower := strings.ReplaceAll(strings.ToLower(s), "_", " ")
 	for _, p := range refusalPhrases {
 		if strings.Contains(lower, p) {
 			return true
@@ -1414,7 +1437,8 @@ func collectAuthzStrings(v any, depth int, out *[]string) {
 			switch foldKey(k) {
 			case "error", "errors", "err", "message", "msg",
 				"detail", "details", "title", "code", "status",
-				"errorcode", "statuscode", "errorscode":
+				"errorcode", "statuscode", "errorscode",
+				"errordescription":
 				collectStringValues(val, depth+1, out)
 			default:
 				collectAuthzStrings(val, depth+1, out)
@@ -2189,13 +2213,20 @@ func unwrapVariants(v any) []any {
 // Builder; the emitted bytes are exactly the old ones.
 func canonical(v any, depth int) (string, bool) {
 	var b strings.Builder
-	if !writeCanonical(&b, v, depth) {
+	if !writeCanonical(&b, v, depth, "", false) {
 		return "", false
 	}
 	return b.String(), true
 }
 
-func writeCanonical(b *strings.Builder, v any, depth int) bool {
+// writeCanonical renders v with the enclosing folded field
+// name and array position as context (2026-12-26): set-like
+// string arrays sort, stringly-typed scalars canonicalise,
+// cursor/deploy/rate-limit/timing/viewer/label rotation
+// masks under shape guards, and a financial record's
+// timestamp in a list stays content.
+func writeCanonical(b *strings.Builder, v any, depth int,
+	parentFolded string, inArray bool) bool {
 	if depth > maxDepth {
 		return false
 	}
@@ -2208,14 +2239,30 @@ func writeCanonical(b *strings.Builder, v any, depth int) bool {
 		b.WriteString("num:")
 		b.WriteString(canonicalNumber(t.String()))
 	case string:
-		writeQuoted(b, t)
+		b.WriteString(canonicalStringValue(parentFolded, t))
 	case []any:
+		if setLikeFoldedKey(parentFolded) && allStrings(t) {
+			parts := make([]string, len(t))
+			for i, el := range t {
+				var eb strings.Builder
+				if !writeCanonical(&eb, el, depth+1,
+					parentFolded, true) {
+					return false
+				}
+				parts[i] = eb.String()
+			}
+			sort.Strings(parts)
+			b.WriteByte('[')
+			b.WriteString(strings.Join(parts, ","))
+			b.WriteByte(']')
+			return true
+		}
 		b.WriteByte('[')
 		for i, el := range t {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			if !writeCanonical(b, el, depth+1) {
+			if !writeCanonical(b, el, depth+1, parentFolded, true) {
 				return false
 			}
 		}
@@ -2226,6 +2273,7 @@ func writeCanonical(b *strings.Builder, v any, depth int) bool {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		moneySibling := hasMoneySiblingFolded(keys)
 		b.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -2233,8 +2281,10 @@ func writeCanonical(b *strings.Builder, v any, depth int) bool {
 			}
 			writeQuoted(b, k)
 			b.WriteByte(':')
-			if fk := foldKey(k); volatileKeys[fk] &&
-				volatileValueMasks(fk, t[k]) {
+			fk := foldKey(k)
+			if volatileKeys[fk] && volatileValueMasks(fk, t[k]) &&
+				!recordTimeRefused(fk, inArray, moneySibling) ||
+				rotationMaskFor(fk, t[k]) {
 				// Mask the rotating value, keep presence:
 				// absent vs present stays different. Only a
 				// value shaped like the rotation masks
@@ -2245,13 +2295,22 @@ func writeCanonical(b *strings.Builder, v any, depth int) bool {
 				b.WriteString("<volatile>")
 				continue
 			}
-			if !writeCanonical(b, t[k], depth+1) {
+			if !writeCanonical(b, t[k], depth+1, fk, false) {
 				return false
 			}
 		}
 		b.WriteByte('}')
 	default:
 		return false
+	}
+	return true
+}
+
+func allStrings(items []any) bool {
+	for _, item := range items {
+		if _, ok := item.(string); !ok {
+			return false
+		}
 	}
 	return true
 }

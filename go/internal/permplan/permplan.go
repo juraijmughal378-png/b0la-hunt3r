@@ -45,6 +45,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -125,9 +126,12 @@ const (
 	maxPathBytes   = 8192
 	maxNameRunes   = 128
 	maxPrivilege   = 10000
-	privAnonymous  = 0
-	privUser       = 10
-	privAdmin      = 100
+	// maxInferredNameRunes bounds a path-template
+	// parameter name copied into every row as a ref.
+	maxInferredNameRunes = 1024
+	privAnonymous        = 0
+	privUser             = 10
+	privAdmin            = 100
 )
 
 // Level returns a known privilege level for Identity.
@@ -195,7 +199,8 @@ type ObjectRef struct {
 // read may not write or delete, so an unscoped declaration
 // never skips a mutating pair — scope the declaration to
 // the operation to skip those. A scoped declaration that
-// matches no operation is stated in Skipped, not silent.
+// matches no testable operation is stated in Skipped,
+// not silent. Duplicate declarations collapse to one.
 type Sharing struct {
 	Method     string   `json:"method,omitempty"`
 	Path       string   `json:"path,omitempty"`
@@ -356,6 +361,7 @@ type resolvedIdentity struct {
 type resolvedOp struct {
 	method      string // normalised upper-case
 	path        string // normalised template
+	signature   string // routeSignature(path), cached
 	operationID string
 	class       string
 	classReason string
@@ -420,7 +426,11 @@ func BuildRequest(req Request) (Plan, error) {
 	// Explicit refs, keyed by normalised operation route.
 	// A ref whose operation never appears is an orphan:
 	// spec drift, stated in the accounting.
-	explicit := map[string][]Ref{}
+	type explicitRef struct {
+		ref        Ref
+		sourcePath string
+	}
+	explicit := map[string][]explicitRef{}
 	var explicitOrder []ObjectRef // normalised, for orphans
 	seenRef := map[string]bool{}
 	var normalised []ObjectRef
@@ -458,7 +468,7 @@ func BuildRequest(req Request) (Plan, error) {
 		seenRef[key] = true
 		explicitOrder = append(explicitOrder, norm)
 		rk := routeKey(norm.Method, norm.Path)
-		explicit[rk] = append(explicit[rk], Ref{Location: norm.Location, Name: norm.Name})
+		explicit[rk] = append(explicit[rk], explicitRef{ref: Ref{Location: norm.Location, Name: norm.Name}, sourcePath: norm.Path})
 	}
 
 	plan := Plan{
@@ -543,7 +553,7 @@ func BuildRequest(req Request) (Plan, error) {
 			continue
 		}
 		byRoute[rk] = len(ops)
-		ops = append(ops, resolvedOp{method: cand.method, path: cand.path, operationID: cand.op.OperationID})
+		ops = append(ops, resolvedOp{method: cand.method, path: cand.path, signature: cand.signature, operationID: cand.op.OperationID})
 	}
 	// Duplicate details are written only now, so they name
 	// the FINAL canonical spelling (a later duplicate may
@@ -563,7 +573,35 @@ func BuildRequest(req Request) (Plan, error) {
 	var testable []resolvedOp
 	for _, op := range ops {
 		rk := routeKey(op.method, op.path)
-		refs := append([]Ref{}, explicit[rk]...)
+		var refs []Ref
+		for _, er := range explicit[rk] {
+			ref := er.ref
+			if ref.Location == LocationPath {
+				// A path ref attaching to a supported
+				// operation must name a parameter its own
+				// template carries; anything else plans a
+				// swap with nowhere to swap. (An orphan
+				// ref is stated as accounting instead.)
+				if _, _, supported := classify(op.method, op.path); supported {
+					found := false
+					for _, param := range pathParams(er.sourcePath) {
+						if strings.EqualFold(param, ref.Name) {
+							found = true
+						}
+					}
+					if !found {
+						return Plan{}, fmt.Errorf("permplan: an object_ref path-location name is not a parameter of its path template")
+					}
+				}
+				// The row's template may use a renamed
+				// parameter spelling; the ref must name
+				// the parameter as the row's path does.
+				ref.Name = canonicalParamName(er.sourcePath, ref.Name, op.path)
+			}
+			if !hasRef(refs, ref.Location, ref.Name) {
+				refs = append(refs, ref)
+			}
+		}
 		if !req.Options.NoPathInference {
 			for _, param := range pathParams(op.path) {
 				// A credential-carrier parameter (e.g.
@@ -637,50 +675,76 @@ func BuildRequest(req Request) (Plan, error) {
 	// Scoped sharing declarations matching no operation
 	// (a typo'd path would otherwise silently skip
 	// nothing): stated in the accounting.
+	testableRoutes := map[string]bool{}
+	for _, op := range testable {
+		testableRoutes[op.method+"\x00"+op.signature] = true
+	}
 	for _, rule := range shared {
 		if rule.path == "" {
 			continue
 		}
-		matched := false
-		for _, op := range ops {
-			if rule.method == op.method && routeSignature(rule.path) == routeSignature(op.path) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !testableRoutes[rule.method+"\x00"+rule.signature] {
 			plan.Skipped = append(plan.Skipped, Skipped{
 				Method: rule.method, Path: rule.path, Owner: rule.owner,
 				Reason: ReasonSharedNoMatch,
-				Detail: "sharing declaration matches no operation in the spec inventory; it skips no pair — check the method/path spelling",
+				Detail: "sharing declaration matches no testable operation; it skips no pair — check the method/path spelling, or the operation may be untestable by swap",
 			})
 		}
 	}
 	sort.Slice(plan.OrphanObjectRefs, func(i, j int) bool {
-		a, b := plan.OrphanObjectRefs[i], plan.OrphanObjectRefs[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Method != b.Method {
-			return a.Method < b.Method
-		}
-		if a.Location != b.Location {
-			return a.Location < b.Location
-		}
-		return a.Name < b.Name
+		return orphanLess(plan.OrphanObjectRefs[i], plan.OrphanObjectRefs[j])
 	})
 	summary.OrphanObjectRefs = len(plan.OrphanObjectRefs)
 	summary.TestableOperations = len(testable)
 	summary.Untestable = len(plan.Untestable)
 
 	// Row-count bound, checked before generating anything:
-	// the would-be count is stated, never truncated to fit.
+	// the exact would-be count (anonymous-owner and shared
+	// skips already deducted) is stated, never truncated.
 	n := len(identities)
 	if n >= 2 && len(testable) > 0 {
-		// Upper bound before shared/anonymous skips.
-		wouldBe := len(testable) * n * (n - 1)
+		nonAnonymousOwners := 0
+		anonymousByLabel := map[string]bool{}
+		for _, id := range identities {
+			anonymousByLabel[id.label] = id.anonymous
+			if !id.anonymous {
+				nonAnonymousOwners++
+			}
+		}
+		wouldBe := len(testable) * nonAnonymousOwners * (n - 1)
+		if len(shared) > 0 {
+			// Deduct shared skips without scanning every
+			// pair: scoped rules resolve through the route
+			// index, unscoped rules cover read-class ops.
+			routeIndex := map[string]int{}
+			var readOps []int
+			for i, op := range testable {
+				routeIndex[op.method+"\x00"+op.signature] = i
+				if op.class == ClassRead {
+					readOps = append(readOps, i)
+				}
+			}
+			sharedSkips := map[string]bool{}
+			for _, rule := range shared {
+				if anonymousByLabel[rule.owner] {
+					continue // already excluded from wouldBe
+				}
+				var matching []int
+				if rule.path == "" {
+					matching = readOps
+				} else if idx, ok := routeIndex[rule.method+"\x00"+rule.signature]; ok {
+					matching = []int{idx}
+				}
+				for _, idx := range matching {
+					for who := range rule.sharedWith {
+						sharedSkips[fmt.Sprintf("%d\x00%s\x00%s", idx, rule.owner, who)] = true
+					}
+				}
+			}
+			wouldBe -= len(sharedSkips)
+		}
 		if wouldBe > maxRows {
-			return Plan{}, fmt.Errorf("permplan: %d testable operations x %d identities would plan up to %d cross-identity rows, over the %d bound; raise options.max_rows deliberately or narrow the spec/identity set", len(testable), n, wouldBe, maxRows)
+			return Plan{}, fmt.Errorf("permplan: %d testable operations x %d identities would plan %d cross-identity rows, over the %d bound; raise options.max_rows deliberately or narrow the spec/identity set", len(testable), n, wouldBe, maxRows)
 		}
 	}
 
@@ -728,32 +792,8 @@ func BuildRequest(req Request) (Plan, error) {
 	}
 
 	sort.Slice(plan.Rows, func(i, j int) bool { return rowLess(plan.Rows[i], plan.Rows[j]) })
-	sort.Slice(plan.Untestable, func(i, j int) bool {
-		a, b := plan.Untestable[i], plan.Untestable[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Method != b.Method {
-			return a.Method < b.Method
-		}
-		return a.Reason < b.Reason
-	})
-	sort.Slice(plan.Skipped, func(i, j int) bool {
-		a, b := plan.Skipped[i], plan.Skipped[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Method != b.Method {
-			return a.Method < b.Method
-		}
-		if a.Owner != b.Owner {
-			return a.Owner < b.Owner
-		}
-		if a.AccessedAs != b.AccessedAs {
-			return a.AccessedAs < b.AccessedAs
-		}
-		return a.Reason < b.Reason
-	})
+	sort.Slice(plan.Untestable, func(i, j int) bool { return untestableLess(plan.Untestable[i], plan.Untestable[j]) })
+	sort.Slice(plan.Skipped, func(i, j int) bool { return skippedLess(plan.Skipped[i], plan.Skipped[j]) })
 
 	summary.Rows = len(plan.Rows)
 	for _, row := range plan.Rows {
@@ -842,7 +882,14 @@ func priorityOf(class, relation string, anonymousAs bool, refCount int) (int, st
 	case RelationEqual:
 		score += 25
 	case RelationUnknown:
-		score += 15
+		// Anonymous accessed-as with an unknown-privilege
+		// owner is expected-denied like any unauthenticated
+		// attempt; score it as lower-privilege, not unknown.
+		if anonymousAs {
+			score += 30
+		} else {
+			score += 15
+		}
 	case RelationHigher:
 		score += 5
 	}
@@ -852,15 +899,19 @@ func priorityOf(class, relation string, anonymousAs bool, refCount int) (int, st
 	if refCount > 1 {
 		score += 2
 	}
+	return score, tierOf(score)
+}
+
+func tierOf(score int) string {
 	switch {
 	case score >= 65:
-		return score, "P1"
+		return "P1"
 	case score >= 50:
-		return score, "P2"
+		return "P2"
 	case score >= 35:
-		return score, "P3"
+		return "P3"
 	default:
-		return score, "P4"
+		return "P4"
 	}
 }
 
@@ -876,6 +927,45 @@ func ByPriority(rows []Row) []Row {
 		return rowLess(out[i], out[j])
 	})
 	return out
+}
+
+func untestableLess(a, b Untestable) bool {
+	if a.Path != b.Path {
+		return a.Path < b.Path
+	}
+	if a.Method != b.Method {
+		return a.Method < b.Method
+	}
+	return a.Reason < b.Reason
+}
+
+func skippedLess(a, b Skipped) bool {
+	if a.Path != b.Path {
+		return a.Path < b.Path
+	}
+	if a.Method != b.Method {
+		return a.Method < b.Method
+	}
+	if a.Owner != b.Owner {
+		return a.Owner < b.Owner
+	}
+	if a.AccessedAs != b.AccessedAs {
+		return a.AccessedAs < b.AccessedAs
+	}
+	return a.Reason < b.Reason
+}
+
+func orphanLess(a, b ObjectRef) bool {
+	if a.Path != b.Path {
+		return a.Path < b.Path
+	}
+	if a.Method != b.Method {
+		return a.Method < b.Method
+	}
+	if a.Location != b.Location {
+		return a.Location < b.Location
+	}
+	return a.Name < b.Name
 }
 
 func rowLess(a, b Row) bool {
@@ -901,11 +991,33 @@ func rowID(row Row) string {
 	return "perm-" + hex.EncodeToString(sum[:6])
 }
 
-// Verify checks the plan's accounting invariant and row
-// ordering. Build runs it before returning; callers who
-// filter or merge plans can re-check.
+// Verify checks the plan's accounting invariant, row
+// ordering, and that every row's derived fields (ID,
+// class, relation, expectation, kind, restore flag, tier)
+// agree with its own method, path and privilege levels.
+// Build runs it before returning; callers who filter or
+// merge plans can re-check.
 func (p Plan) Verify() error {
 	s := p.Summary
+	if p.Notice != Notice {
+		return fmt.Errorf("permplan: plan notice is not the canonical planning-only notice")
+	}
+	for _, count := range []int{
+		s.Operations, s.TestableOperations, s.Untestable, s.DuplicateRoutes,
+		s.InvalidOperations, s.Identities, s.UnknownPrivilege, s.Rows,
+		s.Baselines, s.SkippedPairs, s.OrphanObjectRefs,
+	} {
+		if count < 0 {
+			return fmt.Errorf("permplan: summary carries a negative count")
+		}
+	}
+	for _, counts := range []map[string]int{s.ByClass, s.ByRelation, s.ByTier} {
+		for _, count := range counts {
+			if count < 0 {
+				return fmt.Errorf("permplan: summary carries a negative count")
+			}
+		}
+	}
 	if s.Rows != len(p.Rows) {
 		return fmt.Errorf("permplan: summary rows %d != %d rows present", s.Rows, len(p.Rows))
 	}
@@ -917,6 +1029,54 @@ func (p Plan) Verify() error {
 	}
 	if s.OrphanObjectRefs != len(p.OrphanObjectRefs) {
 		return fmt.Errorf("permplan: summary orphan object refs %d != %d present", s.OrphanObjectRefs, len(p.OrphanObjectRefs))
+	}
+	// Sub-counts recount from the lists they summarise.
+	invalid, duplicates := 0, 0
+	for _, u := range p.Untestable {
+		if u.Reason == ReasonInvalidOperation {
+			invalid++
+		}
+	}
+	for _, sk := range p.Skipped {
+		if sk.Reason == ReasonDuplicateRoute {
+			duplicates++
+		}
+	}
+	if s.InvalidOperations != invalid {
+		return fmt.Errorf("permplan: summary invalid operations %d != %d present", s.InvalidOperations, invalid)
+	}
+	if s.DuplicateRoutes != duplicates {
+		return fmt.Errorf("permplan: summary duplicate routes %d != %d present", s.DuplicateRoutes, duplicates)
+	}
+	// Accounting lists are canonically sorted, with no
+	// duplicate unknown-privilege labels or orphan refs.
+	for i := 1; i < len(p.UnknownPrivilege); i++ {
+		if p.UnknownPrivilege[i-1] >= p.UnknownPrivilege[i] {
+			return fmt.Errorf("permplan: unknown-privilege list is unsorted or duplicated at index %d", i)
+		}
+	}
+	for i := 1; i < len(p.Untestable); i++ {
+		if untestableLess(p.Untestable[i], p.Untestable[i-1]) {
+			return fmt.Errorf("permplan: untestable list out of canonical order at index %d", i)
+		}
+	}
+	for i := 1; i < len(p.Skipped); i++ {
+		if skippedLess(p.Skipped[i], p.Skipped[i-1]) {
+			return fmt.Errorf("permplan: skipped list out of canonical order at index %d", i)
+		}
+	}
+	for i := 1; i < len(p.OrphanObjectRefs); i++ {
+		if orphanLess(p.OrphanObjectRefs[i], p.OrphanObjectRefs[i-1]) {
+			return fmt.Errorf("permplan: orphan object refs out of canonical order at index %d", i)
+		}
+	}
+	seenOrphan := map[string]bool{}
+	for _, ref := range p.OrphanObjectRefs {
+		key := ref.Method + "\x00" + routeSignature(ref.Path) + "\x00" + ref.Location + "\x00" + strings.ToLower(ref.Name)
+		if seenOrphan[key] {
+			return fmt.Errorf("permplan: duplicate orphan object ref")
+		}
+		seenOrphan[key] = true
 	}
 	// Every input operation is accounted exactly once:
 	// testable, untestable (invalid included), or a
@@ -960,6 +1120,12 @@ func (p Plan) Verify() error {
 		if row.Owner == row.AccessedAs {
 			return fmt.Errorf("permplan: row %s is a self-pair", row.ID)
 		}
+		if !validLabel(row.Owner) || !validLabel(row.AccessedAs) {
+			return fmt.Errorf("permplan: row %s carries an invalid identity label", row.ID)
+		}
+		if row.ID != rowID(row) {
+			return fmt.Errorf("permplan: row id %s does not recompute from its canonical tuple", row.ID)
+		}
 		if seen[row.ID] {
 			return fmt.Errorf("permplan: duplicate row id %s", row.ID)
 		}
@@ -972,15 +1138,70 @@ func (p Plan) Verify() error {
 		if len(row.ObjectRefs) == 0 {
 			return fmt.Errorf("permplan: row %s carries no object reference", row.ID)
 		}
-		switch row.Class {
-		case ClassRead, ClassWrite, ClassDelete:
-		default:
-			return fmt.Errorf("permplan: row %s has unknown class", row.ID)
+		seenRef := map[string]bool{}
+		for _, ref := range row.ObjectRefs {
+			switch ref.Location {
+			case LocationPath, LocationQuery, LocationHeader, LocationBody, LocationGraphQLVariable, LocationCookie:
+			default:
+				return fmt.Errorf("permplan: row %s carries a ref with unknown location", row.ID)
+			}
+			if !validRefNameMax(ref.Name, maxInferredNameRunes) || isCredentialName(ref.Name) {
+				return fmt.Errorf("permplan: row %s carries an invalid or credential-shaped ref name", row.ID)
+			}
+			key := ref.Location + "\x00" + strings.ToLower(ref.Name)
+			if seenRef[key] {
+				return fmt.Errorf("permplan: row %s carries a duplicate object reference", row.ID)
+			}
+			seenRef[key] = true
 		}
-		switch row.Relation {
-		case RelationEqual, RelationLower, RelationHigher, RelationUnknown:
-		default:
-			return fmt.Errorf("permplan: row %s has unknown relation", row.ID)
+		// Derived fields must agree with the row itself: a
+		// merged or hand-edited plan must not be able to
+		// relabel a delete as a read, or a horizontal pair
+		// as higher-privilege, and still verify.
+		if normalizeMethod(row.Method) != row.Method {
+			return fmt.Errorf("permplan: row %s method is not normalised", row.ID)
+		}
+		if path, ok := normalizePath(row.Path); !ok || path != row.Path {
+			return fmt.Errorf("permplan: row %s path is not a normalised template", row.ID)
+		}
+		class, classReason, supported := classify(row.Method, row.Path)
+		if !supported || row.Class != class || row.ClassReason != classReason {
+			return fmt.Errorf("permplan: row %s class does not recompute from its method and path", row.ID)
+		}
+		wantKind := "write"
+		if row.Class == ClassRead {
+			wantKind = "read"
+		}
+		if row.AuthzMatrixKind != wantKind || row.RequiresRestore != (row.Class != ClassRead) {
+			return fmt.Errorf("permplan: row %s kind/restore flag inconsistent with its class", row.ID)
+		}
+		for _, level := range []*int{row.OwnerLevel, row.AccessedLevel} {
+			if level != nil && (*level < 0 || *level > maxPrivilege) {
+				return fmt.Errorf("permplan: row %s privilege level out of range", row.ID)
+			}
+		}
+		wantRelation, wantExpectation := RelationUnknown, ""
+		if row.OwnerLevel != nil && row.AccessedLevel != nil {
+			switch {
+			case *row.AccessedLevel < *row.OwnerLevel:
+				wantRelation, wantExpectation = RelationLower, ExpectDenied
+			case *row.AccessedLevel > *row.OwnerLevel:
+				wantRelation, wantExpectation = RelationHigher, ExpectAllowed
+			default:
+				wantRelation, wantExpectation = RelationEqual, ExpectDenied
+			}
+		}
+		if row.Relation != wantRelation {
+			return fmt.Errorf("permplan: row %s relation does not recompute from its privilege levels", row.ID)
+		}
+		if wantExpectation != "" && row.Expectation != wantExpectation {
+			return fmt.Errorf("permplan: row %s expectation inconsistent with its relation", row.ID)
+		}
+		if wantExpectation == "" && row.Expectation != ExpectDenied && row.Expectation != ExpectUnknown {
+			return fmt.Errorf("permplan: row %s expectation inconsistent with its relation", row.ID)
+		}
+		if row.Tier != tierOf(row.Priority) {
+			return fmt.Errorf("permplan: row %s tier inconsistent with its priority", row.ID)
 		}
 		byClass[row.Class]++
 		byRelation[row.Relation]++
@@ -1011,6 +1232,7 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 		return nil, nil, fmt.Errorf("permplan: at least one identity is required (two or more for cross-identity pairs)")
 	}
 	seen := map[string]int{}
+	anonymousCount := 0
 	var out []resolvedIdentity
 	var unknown []string
 	for i, id := range in {
@@ -1018,12 +1240,16 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 		if !validLabel(label) || label != id.Label {
 			return nil, nil, fmt.Errorf("permplan: identities[%d] label is empty, padded, oversized, or carries whitespace/control/format characters (labels only — never credential material)", i)
 		}
-		if first, dup := seen[label]; dup {
-			// No label echo: a duplicated bare token pasted
-			// as a label must not be repeated into logs.
+		if first, dup := seen[foldKey(label)]; dup {
+			// Case-variant labels are the same account
+			// spelled twice; planning them as two
+			// identities would plan a self-pair as a
+			// cross-identity row. No label echo: a
+			// duplicated bare token pasted as a label must
+			// not be repeated into logs.
 			return nil, nil, fmt.Errorf("permplan: identities[%d] duplicates identities[%d] label; pairs would be ambiguous", i, first)
 		}
-		seen[label] = i
+		seen[foldKey(label)] = i
 		role := strings.ToLower(strings.TrimSpace(id.Role))
 		if role != "" && !models.ValidRole(role) {
 			return nil, nil, fmt.Errorf("permplan: identities[%d] role is not admin, user or anonymous", i)
@@ -1032,12 +1258,25 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 			return nil, nil, fmt.Errorf("permplan: identities[%d] declares both anonymous and an authenticated role; declare one", i)
 		}
 		anonymous := id.Anonymous || role == models.RoleAnonymous
-		// An identity merely labelled anonymous is the
-		// unauthenticated identity however it was declared;
-		// it must never be planned as a canary owner.
+		// An identity merely labelled anonymous/anon/guest
+		// is the unauthenticated identity however it was
+		// declared; it must never be planned as a canary
+		// owner, and an authenticated role contradicts it.
 		switch strings.ToLower(label) {
-		case "anonymous", "unauthenticated":
+		case "anonymous", "unauthenticated", "anon", "guest":
+			if role != "" && role != models.RoleAnonymous {
+				return nil, nil, fmt.Errorf("permplan: identities[%d] is labelled as the anonymous identity but declares an authenticated role; declare one", i)
+			}
 			anonymous = true
+		}
+		if anonymous {
+			anonymousCount++
+			if anonymousCount > 1 {
+				// Two unauthenticated identities are the
+				// same principal; every unauthenticated
+				// row would be duplicated under two labels.
+				return nil, nil, fmt.Errorf("permplan: identities[%d] is a second anonymous identity; declare the unauthenticated identity once", i)
+			}
 		}
 		level := copyLevel(id.Privilege)
 		if level != nil && (*level < 0 || *level > maxPrivilege) {
@@ -1076,7 +1315,10 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 // A pasted "Bearer <token>" or cookie string fails here
 // instead of being stored in a plan.
 func validLabel(label string) bool {
-	if label == "" || len([]rune(label)) > maxLabelRunes {
+	if label == "" || len([]rune(label)) > maxLabelRunes || !utf8.ValidString(label) {
+		return false
+	}
+	if credentialShape(label) {
 		return false
 	}
 	for _, r := range label {
@@ -1090,7 +1332,9 @@ func validLabel(label string) bool {
 	// indistinguishable from a label by shape; the real
 	// guard is that no credential field exists to fill.)
 	switch strings.ToLower(label) {
-	case "bearer", "authorization", "password", "secret", "cookie":
+	case "bearer", "authorization", "password", "secret", "cookie",
+		"token", "apikey", "api-key", "jwt", "credential", "credentials",
+		"private-key", "session":
 		return false
 	}
 	// "=" is an assignment shape and ":" a user:password
@@ -1098,8 +1342,60 @@ func validLabel(label string) bool {
 	return !strings.ContainsAny(label, "=:")
 }
 
+// credentialShape reports whether a single token carries a
+// known credential shape: a provider token prefix or a
+// JWT's three base64url parts. A bare opaque token is
+// indistinguishable from a label, but these shapes are
+// not labels, operation IDs or path segments, and must
+// never be copied into a plan.
+func credentialShape(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	for _, prefix := range []string{
+		"bearer-", "bearer_", "basic-", "basic_",
+		"sk-", "sk_live", "sk_test",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+		"-----begin",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	if len(s) == 20 && strings.HasPrefix(s, "AKIA") {
+		awsKey := true
+		for _, r := range s {
+			if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+				awsKey = false
+			}
+		}
+		if awsKey {
+			return true
+		}
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) == 3 && strings.HasPrefix(parts[0], "eyJ") {
+		jwt := true
+		for _, part := range parts {
+			if len(part) < 4 {
+				jwt = false
+			}
+			for _, r := range part {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+					r >= '0' && r <= '9' || r == '-' || r == '_') {
+					jwt = false
+				}
+			}
+		}
+		if jwt {
+			return true
+		}
+	}
+	return false
+}
+
 type sharingRule struct {
 	method, path, owner string // method/path empty = all operations
+	signature           string // routeSignature(path), cached
 	sharedWith          map[string]bool
 }
 
@@ -1121,6 +1417,7 @@ func resolveSharing(in []Sharing, identities []resolvedIdentity) ([]sharingRule,
 				return nil, fmt.Errorf("permplan: shared[%d] needs both a valid method and path, or neither (all operations)", i)
 			}
 			rule.method, rule.path = normalizeMethod(sh.Method), path
+			rule.signature = routeSignature(path)
 		}
 		if len(sh.SharedWith) == 0 {
 			return nil, fmt.Errorf("permplan: shared[%d] lists nobody in shared_with", i)
@@ -1140,7 +1437,42 @@ func resolveSharing(in []Sharing, identities []resolvedIdentity) ([]sharingRule,
 		}
 		out = append(out, rule)
 	}
-	return out, nil
+	// Canonical order, then dedupe: the same declaration
+	// twice (or under renamed-parameter spellings) is one
+	// declaration, not two skipped entries, and the kept
+	// spelling is input-order independent.
+	sharedWithKey := func(rule sharingRule) string {
+		who := make([]string, 0, len(rule.sharedWith))
+		for label := range rule.sharedWith {
+			who = append(who, label)
+		}
+		sort.Strings(who)
+		return strings.Join(who, "\x00")
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		if a.path != b.path {
+			return a.path < b.path
+		}
+		if a.owner != b.owner {
+			return a.owner < b.owner
+		}
+		return sharedWithKey(a) < sharedWithKey(b)
+	})
+	deduped := out[:0]
+	seenRule := map[string]bool{}
+	for _, rule := range out {
+		key := rule.method + "\x00" + rule.signature + "\x00" + rule.owner + "\x00" + sharedWithKey(rule)
+		if seenRule[key] {
+			continue
+		}
+		seenRule[key] = true
+		deduped = append(deduped, rule)
+	}
+	return deduped, nil
 }
 
 func isShared(index map[string][]sharingRule, op resolvedOp, owner, as string) bool {
@@ -1153,7 +1485,7 @@ func isShared(index map[string][]sharingRule, op resolvedOp, owner, as string) b
 			}
 			continue
 		}
-		if rule.method == op.method && routeSignature(rule.path) == routeSignature(op.path) {
+		if rule.method == op.method && rule.signature == op.signature {
 			return true
 		}
 	}
@@ -1181,12 +1513,15 @@ var credentialNames = map[string]bool{
 	"session": true, "sessionid": true, "sessiontoken": true,
 	"securitytoken": true, "xamzsecuritytoken": true,
 	"credential": true, "credentials": true, "auth": true,
+	"bearer": true, "otp": true, "totp": true,
+	"authcode": true, "sessionkey": true, "passcode": true,
 }
 
 var credentialSuffixes = []string{
 	"password", "passwd", "secret", "apikey", "accesstoken",
 	"refreshtoken", "authtoken", "sessiontoken", "privatekey",
-	"authorization",
+	"authorization", "token", "secretkey", "sessionkey",
+	"authcode", "passcode",
 }
 
 func isCredentialName(name string) bool {
@@ -1240,17 +1575,47 @@ func normalizeObjectRef(ref ObjectRef) (ObjectRef, error) {
 }
 
 func validRefName(name string) bool {
-	if name == "" || len([]rune(name)) > maxNameRunes {
+	return validRefNameMax(name, maxNameRunes)
+}
+
+// validRefNameMax: a parameter/field name — letters,
+// digits, "_", "-", dot-separated field paths and
+// [index]/[] suffixes. Malformed shapes (leading/trailing
+// or doubled dots, unbalanced or non-numeric brackets)
+// are not names a runner could resolve.
+func validRefNameMax(name string, maxRunes int) bool {
+	runes := []rune(name)
+	if len(runes) == 0 || len(runes) > maxRunes || !utf8.ValidString(name) {
 		return false
 	}
-	for _, r := range name {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
-			r == '_' || r == '-' || r == '.' || r == '[' || r == ']' {
-			continue
+	inBracket := false
+	for i, r := range runes {
+		if inBracket {
+			if r == ']' {
+				inBracket = false
+				continue
+			}
+			if r >= '0' && r <= '9' {
+				continue
+			}
+			return false
 		}
-		return false
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-':
+		case r == '.':
+			if i == 0 || i == len(runes)-1 || runes[i-1] == '.' || runes[i-1] == '[' {
+				return false
+			}
+		case r == '[':
+			if i == 0 || runes[i-1] == '.' {
+				return false
+			}
+			inBracket = true
+		default:
+			return false
+		}
 	}
-	return true
+	return !inBracket
 }
 
 func normalizeMethod(method string) string {
@@ -1279,10 +1644,16 @@ func normalizePath(raw string) (string, bool) {
 	// (;jsessionid=<value>): a spec template does not carry
 	// them, a pasted concrete URL with credential material
 	// does. Format characters (bidi, zero-width, tags) are
-	// spoofing shapes, rejected wholesale.
-	if path == "" || len(path) > maxPathBytes || strings.ContainsAny(path, "?#\\=;") ||
+	// spoofing shapes, rejected wholesale. Interior
+	// whitespace (including unicode line separators) is
+	// not a template; a "?" is only an optional-parameter
+	// marker, never a query.
+	if path == "" || len(path) > maxPathBytes || !utf8.ValidString(path) ||
+		strings.ContainsAny(path, "#\\=;") ||
 		strings.ContainsFunc(path, unicode.IsControl) ||
-		strings.ContainsFunc(path, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) {
+		strings.ContainsFunc(path, unicode.IsSpace) ||
+		strings.ContainsFunc(path, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) ||
+		!validQuestionMarks(path) || !validTemplateBraces(path) {
 		return "", false
 	}
 	if !strings.HasPrefix(path, "/") {
@@ -1297,12 +1668,73 @@ func normalizePath(raw string) (string, bool) {
 		path = strings.TrimSuffix(path, "/")
 	}
 	for _, segment := range strings.Split(path, "/") {
-		if decoded, err := url.PathUnescape(segment); err == nil &&
-			(decoded == "." || decoded == "..") {
+		decoded, err := url.PathUnescape(segment)
+		if err == nil && (decoded == "." || decoded == "..") {
+			return "", false
+		}
+		// A credential-shaped static segment (a pasted
+		// token or JWT in a concrete URL) is not a route.
+		if err == nil && (credentialShape(decoded) ||
+			strings.Contains(strings.ToLower(decoded), "bearer ") ||
+			strings.Contains(strings.ToLower(decoded), "basic ")) {
 			return "", false
 		}
 	}
 	return path, true
+}
+
+// validQuestionMarks: "?" only as an optional-parameter
+// marker — before a closing brace ({id?}, {id:int?}) or
+// ending a colon parameter (:id?).
+func validQuestionMarks(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		for i := 0; i < len(segment); i++ {
+			if segment[i] != '?' {
+				continue
+			}
+			if i+1 < len(segment) && segment[i+1] == '}' {
+				continue
+			}
+			allowed := false
+			for _, param := range segmentParams(segment) {
+				if param.end == i+1 && segment[param.end-1] == '?' {
+					allowed = true
+				}
+			}
+			if !allowed {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validTemplateBraces: braces balance, and every segment
+// carrying braces carries at least one real parameter —
+// {id, id}, {}, {{id}} and {.id} are malformed templates,
+// stated invalid rather than planned around.
+func validTemplateBraces(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if !strings.ContainsAny(segment, "{}") {
+			continue
+		}
+		depth := 0
+		for i := 0; i < len(segment); i++ {
+			switch segment[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+		if depth != 0 || len(segmentParams(segment)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sanitizeID cleans an operation_id for the plan. An ID
@@ -1311,12 +1743,15 @@ func normalizePath(raw string) (string, bool) {
 // "password: <value>") — is dropped entirely rather than
 // copied: operation IDs are identifiers, never values.
 func sanitizeID(s string) string {
-	if strings.Contains(s, "=") {
+	if strings.Contains(s, "=") || credentialShape(s) {
 		return ""
 	}
 	for _, word := range strings.FieldsFunc(s, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r) || r == ':' || r == ';' || r == ','
 	}) {
+		if credentialShape(word) {
+			return ""
+		}
 		switch strings.ToLower(word) {
 		case "bearer", "basic", "authorization", "password", "passwd",
 			"secret", "cookie", "token", "api-key", "apikey":
@@ -1376,8 +1811,26 @@ func segmentParams(segment string) []segmentParam {
 			if k := strings.IndexByte(inner, ':'); k >= 0 {
 				name, constraint = inner[:k], inner[k+1:]
 			}
+			// Catch-all and optional spellings: {*id},
+			// {id*}, {id+}, {id?}, {id...}. The marker is
+			// kept as the constraint so optional and
+			// required spellings stay distinct routes.
+			if strings.HasPrefix(name, "*") {
+				name = strings.TrimPrefix(name, "*")
+				if constraint == "" {
+					constraint = "*"
+				}
+			}
 			if strings.HasSuffix(name, "...") {
 				name, constraint = strings.TrimSuffix(name, "..."), "..."
+			}
+			for _, marker := range []string{"?", "*", "+"} {
+				if strings.HasSuffix(name, marker) {
+					name = strings.TrimSuffix(name, marker)
+					if constraint == "" {
+						constraint = marker
+					}
+				}
 			}
 			name = strings.TrimSpace(name)
 			if validParamName(name) {
@@ -1386,8 +1839,12 @@ func segmentParams(segment string) []segmentParam {
 			i = j + 1
 		case segment[i] == ':' && i == 0:
 			j := i + 1
-			for j < len(segment) && isParamNameByte(segment[j]) {
-				j++
+			for j < len(segment) {
+				r, size := utf8.DecodeRuneInString(segment[j:])
+				if !isParamNameRune(r) {
+					break
+				}
+				j += size
 			}
 			name := segment[i+1 : j]
 			constraint := ""
@@ -1400,11 +1857,34 @@ func segmentParams(segment string) []segmentParam {
 			}
 			if end < len(segment) && segment[end] == '?' {
 				end++
+				if constraint == "" {
+					constraint = "?"
+				} else {
+					constraint += "?"
+				}
 			}
 			if validParamName(name) {
 				out = append(out, segmentParam{name: name, constraint: constraint, start: i, end: end})
 			}
 			i = end
+			if i == 0 {
+				i = 1
+			}
+		case segment[i] == '*' && i == 0:
+			// Catch-all wildcard segment: *id, *filepath.
+			j := i + 1
+			for j < len(segment) {
+				r, size := utf8.DecodeRuneInString(segment[j:])
+				if !isParamNameRune(r) {
+					break
+				}
+				j += size
+			}
+			name := segment[i+1 : j]
+			if validParamName(name) {
+				out = append(out, segmentParam{name: name, constraint: "*", start: i, end: j})
+			}
+			i = j
 			if i == 0 {
 				i = 1
 			}
@@ -1415,16 +1895,16 @@ func segmentParams(segment string) []segmentParam {
 	return out
 }
 
-func isParamNameByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+func isParamNameRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
 func validParamName(name string) bool {
-	if name == "" {
+	if name == "" || !utf8.ValidString(name) {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		if !isParamNameByte(name[i]) && name[i] != '-' {
+	for _, r := range name {
+		if !isParamNameRune(r) && r != '-' {
 			return false
 		}
 	}
@@ -1459,7 +1939,7 @@ func pathParams(path string) []string {
 	seen := map[string]bool{}
 	for _, segment := range strings.Split(path, "/") {
 		for _, param := range segmentParams(segment) {
-			if seen[strings.ToLower(param.name)] || !validRefName(param.name) {
+			if seen[strings.ToLower(param.name)] || len([]rune(param.name)) > maxInferredNameRunes {
 				continue
 			}
 			seen[strings.ToLower(param.name)] = true
@@ -1566,6 +2046,21 @@ func hasRef(refs []Ref, location, name string) bool {
 	return false
 }
 
+// canonicalParamName maps a declared path-parameter name
+// onto the canonical route spelling at the same parameter
+// position, so a ref declared against /notes/{noteId}
+// names the parameter of the planned /notes/{n} row.
+func canonicalParamName(sourcePath, name, canonicalPath string) string {
+	source := pathParams(sourcePath)
+	canonical := pathParams(canonicalPath)
+	for i, param := range source {
+		if strings.EqualFold(param, name) && i < len(canonical) {
+			return canonical[i]
+		}
+	}
+	return name
+}
+
 func sortRefs(refs []Ref) {
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].Location != refs[j].Location {
@@ -1641,19 +2136,22 @@ var mutatingWords = map[string]bool{
 	"resume": true, "complete": true,
 }
 
-// destructiveSegment returns the destructive action word
-// in the action zone:
+// destructiveSegment returns the most destructive action
+// word in the action zone (a delete word anywhere beats a
+// mutating word: /{id}/approve/delete is a delete):
 //   - segments from the first parameter segment onward,
 //     placeholders stripped (so {id}:delete counts), but
 //     a multi-word segment immediately followed by another
 //     parameter is a subcollection name, not an action
 //     (/{id}/delete-requests/{rid} reads a delete-request);
-//   - a segment that is exactly one action word
-//     immediately BEFORE the first parameter
-//     (/notes/delete/{id}, /archive/{id}): the legacy
-//     destructive-GET shape. A multi-word collection
-//     there (/delete-requests/{id}) is not an action.
-//   - with no parameter, the last segment.
+//   - a segment that is exactly one action word, or a
+//     custom-method suffix (notes:delete), anywhere
+//     BEFORE the first parameter (/admin/delete/notes/{id},
+//     /archive/{id}): the legacy destructive-GET shape. A
+//     multi-word collection there (/delete-requests/{id})
+//     is not an action.
+//   - with no parameter, exact action segments anywhere
+//     plus the last segment's action words.
 func destructiveSegment(path string) string {
 	var segments []string
 	for _, s := range strings.Split(path, "/") {
@@ -1671,24 +2169,68 @@ func destructiveSegment(path string) string {
 			break
 		}
 	}
-	if firstParam < 0 {
-		return actionWordIn(segments[len(segments)-1])
+	// Collect every action candidate, then let the most
+	// destructive win: /{id}/approve/delete and
+	// /archive/{id}/delete are deletes, not writes.
+	var candidates []string
+	collect := func(word string) {
+		if word != "" {
+			candidates = append(candidates, word)
+		}
 	}
-	if firstParam > 0 {
-		if word := exactActionWord(segments[firstParam-1]); word != "" {
+	if firstParam < 0 {
+		for i, segment := range segments {
+			if i == len(segments)-1 {
+				collect(actionWordIn(segment))
+			} else {
+				collect(exactActionWord(segment))
+				collect(colonActionWord(segment))
+			}
+		}
+	} else {
+		// Exact action segments anywhere before the first
+		// parameter are the legacy destructive-GET shape
+		// (/admin/delete/notes/{id}); a multi-word
+		// collection there (/delete-requests/{id}) is not.
+		// A custom-method suffix counts too
+		// (/notes:delete/{id}).
+		for i := 0; i < firstParam; i++ {
+			collect(exactActionWord(segments[i]))
+			collect(colonActionWord(segments[i]))
+		}
+		for i := firstParam; i < len(segments); i++ {
+			words := actionWords(decodeSegment(stripParams(segments[i])))
+			if len(words) > 1 && i+1 < len(segments) && segmentHasParam(segments[i+1]) {
+				continue // subcollection name, not an action
+			}
+			for _, word := range words {
+				if deleteWords[word] || mutatingWords[word] {
+					candidates = append(candidates, word)
+				}
+			}
+		}
+	}
+	for _, word := range candidates {
+		if deleteWords[word] {
 			return word
 		}
 	}
-	for i := firstParam; i < len(segments); i++ {
-		words := actionWords(decodeSegment(stripParams(segments[i])))
-		if len(words) > 1 && i+1 < len(segments) && segmentHasParam(segments[i+1]) {
-			continue // subcollection name, not an action
-		}
-		for _, word := range words {
-			if deleteWords[word] || mutatingWords[word] {
-				return word
-			}
-		}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
+}
+
+// colonActionWord returns the action word of a
+// custom-method suffix (notes:delete), if any.
+func colonActionWord(segment string) string {
+	i := strings.LastIndex(segment, ":")
+	if i <= 0 || i == len(segment)-1 {
+		return ""
+	}
+	suffix := strings.ToLower(decodeSegment(segment[i+1:]))
+	if deleteWords[suffix] || mutatingWords[suffix] {
+		return suffix
 	}
 	return ""
 }

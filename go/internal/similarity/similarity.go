@@ -47,6 +47,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Verdict is one baseline flag, spelled as Autorize
@@ -155,7 +156,17 @@ type Result struct {
 // "Bypassed!" and "Is enforced??" both cost operator
 // time, so both count as flags.
 func (r Result) Flagged() bool {
-	return r.Verdict == Bypassed || r.Verdict == EnforcedUnknown
+	// Hand-built/disguised spellings of the two triage
+	// verdicts ("Bypassed", math-bold) still need triage;
+	// empty/garbage verdicts stay unflagged (pinned).
+	folded := proofcontract.FoldIdentityLabel(string(r.Verdict))
+	folded = strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return -1
+	}, folded)
+	return folded == "bypassed" || folded == "isenforced"
 }
 
 // Flagger is a validated baseline configuration.

@@ -113,6 +113,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidence"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/negtest"
@@ -334,6 +335,15 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 				f.invalid = "inconsistent pack: the reproduction exchange is a different request from the accessed exchange, so the finding was not reproduced"
 				return f
 			}
+			// Same request, different outcome is not a
+			// reproduction either (review 2026-12-26):
+			// an accessed 200 beside a reproduction 403
+			// converted on the counters' claim alone,
+			// though the second run was refused.
+			if rep.Status != ex.Status {
+				f.invalid = "inconsistent pack: the reproduction exchange answered a different status than the accessed exchange, so the finding was not reproduced"
+				return f
+			}
 		}
 	}
 
@@ -487,9 +497,18 @@ func Convert(inputs []PackFinding) Result {
 	envIdentity := map[string]string{}
 	for _, c := range candidates {
 		f := c.finding
+		// The request body is part of case identity
+		// (review 2026-12-26): two GraphQL operations
+		// on POST /graphql differing only in body are
+		// distinct proven findings negtest accepts
+		// (lane G), not duplicates. Status sets and
+		// canary env stay out: those are operator
+		// expectations for the same hole, and two
+		// records of it resolve to one deterministic
+		// kept copy (wave13C).
 		caseKey := strings.Join([]string{
 			strings.ToUpper(f.Method), f.URLTemplate, f.ObjectID,
-			f.Owner, f.Attacker,
+			f.Owner, f.Attacker, f.RequestBody,
 		}, "\x00")
 		if seenCase[caseKey] {
 			skip(c.index, c.input, fmt.Sprintf(
@@ -784,9 +803,54 @@ func normalizeVerdict(v string) string {
 // hand copy had drifted again, missing the format-char/
 // fullwidth/lookalike folding, so a disguised
 // shared_baseline converted here while the contract
-// rejected it).
+// rejected it) — after the same punctuation fold
+// bolataxonomy and negtest apply (review 2026-12-26:
+// NormalizeRuleName alone folds only - . space tab, so
+// "shared/baseline" and "access+refused" converted here
+// while both sibling surfaces refused them, and the
+// trial negtest.Generate could not catch it because the
+// converted finding does not carry the rule).
 func normalizeRule(rule string) string {
-	return proofcontract.NormalizeRuleName(rule)
+	return proofcontract.NormalizeRuleName(foldRuleDisguise(rule))
+}
+
+// foldRuleDisguise canonicalises separator spellings of
+// an oracle rule name before normalizeRule: every rune
+// that is not a letter or digit becomes a plain
+// separator, so punctuation, Unicode spaces/dashes and
+// zero-width / bidi format characters between the words
+// cannot disguise a known name. Combining marks are
+// dropped and enclosed letters pass through, so
+// proofcontract's own folding of those spellings still
+// applies; free-text prose keeps its extra words and
+// binds nothing. Mirrors negtest/bolataxonomy.
+func foldRuleDisguise(rule string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			isEnclosedLetter(r) {
+			return r
+		}
+		return ' '
+	}, rule)
+}
+
+// isEnclosedLetter reports whether r is an enclosed or
+// decorated letter spelling proofcontract folds to the
+// ASCII letter it displays (circled, parenthesised,
+// squared, regional-indicator forms).
+func isEnclosedLetter(r rune) bool {
+	switch {
+	case r >= '\u249c' && r <= '\u24e9':
+		return true
+	case r >= '\U0001f130' && r <= '\U0001f189':
+		return true
+	case r >= '\U0001f1e6' && r <= '\U0001f1ff':
+		return true
+	}
+	return false
 }
 
 // skipReason names the rule only when it is a known rule

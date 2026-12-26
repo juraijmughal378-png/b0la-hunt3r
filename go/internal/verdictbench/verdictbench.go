@@ -259,8 +259,21 @@ func score(outcomes []outcome, treat treatment) Metrics {
 	m.PrecisionWilson95 = wilson95(m.TruePositives, m.TruePositives+m.FalsePositives)
 	m.RecallWilson95 = wilson95(m.TruePositives, vulnerableScored)
 	if m.TruePositives > 0 {
-		flags := float64(m.TruePositives+m.FalsePositives) / float64(m.TruePositives)
-		m.FlagsPerTP = &flags
+		// Flags are the triage queue: positive claims
+		// plus indeterminates a human must review, as
+		// benchmanifest/autorizeimport count them. The
+		// similarity primary already folds indeterminate
+		// into TP/FP, and the excluded/as-negative
+		// sensitivity rows carry no indeterminate queue;
+		// only the oracle's separate bucket adds here,
+		// or its flags/TP would print 1.000 beside a
+		// queue of indeterminate verdicts.
+		flags := m.TruePositives + m.FalsePositives
+		if treat == treatIndeterminateSeparate {
+			flags += m.Indeterminate
+		}
+		f := float64(flags) / float64(m.TruePositives)
+		m.FlagsPerTP = &f
 	}
 	return m
 }
@@ -337,13 +350,15 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 			strings.ContainsFunc(c.ID, reportUnsafe) {
 			return Report{}, fmt.Errorf("case ID %q is empty, over %d runes, carries whitespace/control characters, or is not valid UTF-8", c.ID, MaxCaseIDRunes)
 		}
-		// Exact duplicates only: offline corpus IDs are
-		// exact strings, never spreadsheet-folded, so
-		// case-differing IDs stay distinct (wave 28).
-		if seen[c.ID] {
+		// Exact duplicates, plus homoglyph spellings of
+		// the same ID ("cаse-1" with a Cyrillic а is
+		// visually the same report row, so counting both
+		// double-counts one displayed unit). Case-
+		// differing IDs stay distinct (wave 28).
+		if seen[foldConfusable(c.ID)] {
 			return Report{}, fmt.Errorf("duplicate case ID %q", c.ID)
 		}
-		seen[c.ID] = true
+		seen[foldConfusable(c.ID)] = true
 	}
 	if now == nil {
 		now = time.Now
@@ -439,6 +454,33 @@ func clampElapsed(d time.Duration) time.Duration {
 		return 0
 	}
 	return d
+}
+
+// confusableFold maps Cyrillic/Greek look-alike
+// letters onto the Latin letter they impersonate,
+// preserving case so case-differing IDs stay
+// distinct while homoglyph duplicates collide.
+var confusableFold = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k',
+	'ν': 'v', 'ω': 'w', 'А': 'A', 'В': 'B', 'Е': 'E',
+	'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P',
+	'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ј': 'J',
+	'Ѕ': 'S', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O',
+	'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+}
+
+func foldConfusable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if folded, ok := confusableFold[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
 }
 
 // reportUnsafe reports whether r can forge or reorder

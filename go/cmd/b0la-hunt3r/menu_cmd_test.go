@@ -92,12 +92,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"10\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"11\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 9 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 10 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -284,5 +284,32 @@ func TestMenuExtraArgsUsageError(t *testing.T) {
 		if strings.Contains(out, "Select an option:") {
 			t.Errorf("%v: menu started despite extra args:\n%s", args, out)
 		}
+	}
+}
+
+// [10] routes to perm-coverage (CLI 200) with plan +
+// executed-record prompts; offline accounting, so the
+// authenticity notice must survive the menu route.
+func TestMenuPermCoverage(t *testing.T) {
+	code, out, errOut := runMenu("10\n../../../examples/perm-coverage-plan.json\n../../../examples/perm-coverage-executed.json\n")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr: %s)", code, errOut)
+	}
+	for _, want := range []string{
+		"[10] Permutation coverage (perm-coverage)",
+		"Plan file (permplan --json output): ",
+		"Executed record file: ",
+		"B0LA-HUNT3R permutation coverage",
+		"authenticity is not verified",
+		"UNTESTED ROWS (32)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+	// EOF at the prompts fails cleanly, never hangs.
+	code, _, _ = runMenuTimeout(t, "10\n")
+	if code != 2 {
+		t.Fatalf("[10] then EOF exit = %d, want 2", code)
 	}
 }

@@ -22,6 +22,7 @@ package gqllab
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 )
 
@@ -359,11 +360,15 @@ func tokeniseGraphQL(doc string) ([]gqlToken, error) {
 			}
 		case c == '"':
 			if strings.HasPrefix(doc[i:], `"""`) {
-				end := strings.Index(doc[i+3:], `"""`)
+				end := blockStringEnd(doc[i+3:])
 				if end < 0 {
 					return nil, fmt.Errorf("gqllab: unterminated block string")
 				}
-				toks = append(toks, gqlToken{"string", doc[i+3 : i+3+end]})
+				// Block strings carry dedent semantics:
+				// an indented block-string ID is the ID,
+				// not whitespace around it (2026-12-26).
+				toks = append(toks, gqlToken{"string",
+					blockStringValue(doc[i+3 : i+3+end])})
 				i += 3 + end + 3
 				continue
 			}
@@ -674,6 +679,113 @@ func (p *gqlParser) parseArgs() (map[string]any, error) {
 	}
 }
 
+// blockStringEnd finds the closing triple quote,
+// honouring the \""" escape.
+func blockStringEnd(s string) int {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == '\\' && strings.HasPrefix(s[i:], `\"""`) {
+			i += 3
+			continue
+		}
+		if strings.HasPrefix(s[i:], `"""`) {
+			return i
+		}
+	}
+	return -1
+}
+
+// blockStringValue applies GraphQL block-string
+// semantics: common indentation removed, leading and
+// trailing blank lines dropped, \""" unescaped.
+func blockStringValue(inner string) string {
+	inner = strings.ReplaceAll(inner, `\"""`, `"""`)
+	lines := strings.Split(strings.ReplaceAll(inner, "\r\n", "\n"), "\n")
+	common := -1
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if common < 0 || indent < common {
+			common = indent
+		}
+	}
+	if common > 0 {
+		for i := 1; i < len(lines); i++ {
+			if len(lines[i]) >= common {
+				lines[i] = lines[i][common:]
+			} else {
+				lines[i] = strings.TrimLeft(lines[i], " \t")
+			}
+		}
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// mergeSelFields applies GraphQL field merging to one
+// selection set: identical fields (same response key,
+// field, arguments and directives) merge their child
+// selections; conflicting duplicates stay, for
+// validation to refuse whole (2026-12-26).
+func mergeSelFields(in []selField) []selField {
+	var out []selField
+	for _, f := range in {
+		merged := false
+		if f.Spread == "" && f.TypeCond == "" && f.Name != "" {
+			for i := range out {
+				o := &out[i]
+				if o.Key == f.Key && o.Name == f.Name &&
+					o.Spread == "" && o.TypeCond == "" &&
+					reflect.DeepEqual(o.Args, f.Args) &&
+					reflect.DeepEqual(o.Directives, f.Directives) {
+					o.Children = mergeSelFields(
+						append(o.Children, f.Children...))
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// mergeRootFields is mergeSelFields at the root:
+// node(id:) { id } node(id:) { body } is one field
+// with the union selection on a real server.
+func mergeRootFields(in []rootField) []rootField {
+	var out []rootField
+	for _, f := range in {
+		merged := false
+		if f.SpreadName == "" {
+			for i := range out {
+				o := &out[i]
+				if o.Key == f.Key && o.Name == f.Name &&
+					o.SpreadName == "" &&
+					reflect.DeepEqual(o.Args, f.Args) &&
+					reflect.DeepEqual(o.Directives, f.Directives) {
+					o.Selection = mergeSelFields(
+						append(o.Selection, f.Selection...))
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // parseNestedSelection parses a nested selection set
 // into selFields (aliases, directives, fragment
 // spreads and inline fragments recorded).
@@ -693,7 +805,7 @@ func (p *gqlParser) parseNestedSelection() ([]selField, error) {
 		}
 		if t.kind == "punct" && t.text == "}" {
 			p.next()
-			return out, nil
+			return mergeSelFields(out), nil
 		}
 		if t.kind == "spread" {
 			p.next()
@@ -1143,7 +1255,7 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 		if err != nil {
 			return "", nil, nil, nil, nil, nil, err
 		}
-		ops[i].fields = expanded
+		ops[i].fields = mergeRootFields(expanded)
 	}
 	// Fragment definitions are validated even when
 	// unused: an unknown type condition, or a root

@@ -37,7 +37,7 @@ func LoadModel(data []byte) (*Model, error) {
 		return nil, fmt.Errorf("mlrank: parse weights: %w", err)
 	}
 	if m.Format != "bola-rank-weights/v1" {
-		return nil, fmt.Errorf("mlrank: unknown weights format %q", m.Format)
+		return nil, fmt.Errorf("mlrank: unknown weights format") // never echo operator text
 	}
 	if len(m.Features) != len(FeatureNames) {
 		return nil, fmt.Errorf("mlrank: weights have %d features, schema %d",
@@ -46,7 +46,7 @@ func LoadModel(data []byte) (*Model, error) {
 	for i, f := range m.Features {
 		if f != FeatureNames[i] {
 			return nil, fmt.Errorf(
-				"mlrank: feature %d is %q, schema %q", i, f, FeatureNames[i])
+				"mlrank: feature %d does not match schema", i)
 		}
 	}
 	if len(m.Trees) == 0 {
@@ -204,7 +204,8 @@ func PrecisionAtK(ranked []Ranked, k int) float64 {
 	}
 	for _, r := range ranked[:k] {
 		if !r.Row.Label.GroundTruth() ||
-			math.IsNaN(r.Score) || math.IsInf(r.Score, 0) {
+			math.IsNaN(r.Score) || math.IsInf(r.Score, 0) ||
+			r.Score < 0 || r.Score > 1 {
 			return math.NaN()
 		}
 	}

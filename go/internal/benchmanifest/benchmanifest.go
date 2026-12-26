@@ -77,13 +77,35 @@ type Case struct {
 // owner, not a second unit); endpoint template and
 // object ref stay case-sensitive, as URL paths and
 // object IDs are.
+// confusableFold maps Cyrillic/Greek look-alike
+// letters onto the Latin letter they impersonate
+// ("аlice" with a Cyrillic а is alice to every
+// reader, not a second identity). Comparison only:
+// displayed values are never rewritten, and verdict
+// labels are never folded this way (a disguised
+// label refuses instead of upgrading).
+var confusableFold = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ε': 'e', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k',
+	'ν': 'v', 'ω': 'w', 'А': 'a', 'В': 'b', 'Е': 'e',
+	'К': 'k', 'М': 'm', 'Н': 'h', 'О': 'o', 'Р': 'p',
+	'С': 'c', 'Т': 't', 'Х': 'x', 'І': 'i', 'Ј': 'j',
+	'Ѕ': 's', 'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h',
+	'Ι': 'i', 'Κ': 'k', 'Μ': 'm', 'Ν': 'n', 'Ο': 'o',
+	'Ρ': 'p', 'Τ': 't', 'Χ': 'x', 'Ζ': 'z',
+}
+
 // foldLabel is the comparison fold for label fields
 // (lab, owner, attacker, access type, arm names):
 // case, whitespace runs, full-width ASCII forms
 // ("ａｌｉｃｅ" is alice, not a second identity),
-// long s, and combining marks ("alice\u0301" is not a
-// distinct attacker from alice) all fold together, so
-// a disguised spelling cannot dodge duplicate-unit,
+// long s, combining marks ("alice\u0301" is not a
+// distinct attacker from alice), and Cyrillic/Greek
+// homoglyphs all fold together, so a disguised
+// spelling cannot dodge duplicate-unit,
 // owner/attacker, or duplicate-arm checks. Displayed
 // values are never rewritten; only comparisons fold.
 func foldLabel(s string) string {
@@ -97,6 +119,8 @@ func foldLabel(s string) string {
 			// combining mark: dropped
 		case r == 'ſ':
 			b.WriteByte('s')
+		case confusableFold[r] != 0:
+			b.WriteRune(confusableFold[r])
 		default:
 			b.WriteRune(r)
 		}
@@ -105,19 +129,28 @@ func foldLabel(s string) string {
 }
 
 func (c Case) key() string {
-	fold := foldLabel
-	return strings.Join([]string{fold(c.Lab),
+	return strings.Join([]string{foldID(c.Lab),
 		strings.ToUpper(strings.TrimSpace(c.Method)),
 		strings.TrimSpace(c.EndpointTemplate),
 		strings.TrimSpace(c.ObjectRef),
-		fold(c.Owner), fold(c.Attacker), fold(c.AccessType)}, "\x00")
+		foldID(c.Owner), foldID(c.Attacker), foldLabel(c.AccessType)}, "\x00")
 }
 
-// foldID is the ambiguity fold for case IDs: exports
-// and spreadsheets fold case and surrounding space,
-// so IDs differing only by those are one ID.
+// foldID is the ambiguity fold for case IDs and
+// identity/arm labels: exports and spreadsheets fold
+// case and surrounding space, and the verdict
+// JSON-map importer folds separators too, so IDs
+// differing only by case, space or separator
+// ("case-1" / "case_1" / "case1") are one ID —
+// sealing both would leave the set ambiguous in
+// one shape and unscorable in another.
 func foldID(id string) string {
-	return foldLabel(id)
+	return strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r == '.' {
+			return -1
+		}
+		return r
+	}, foldLabel(id))
 }
 
 // validCaseID is the case-ID charset shared with
@@ -153,7 +186,8 @@ func hasBadChars(s string) bool {
 	}
 	for _, r := range s {
 		if r == utf8.RuneError || unicode.IsControl(r) ||
-			unicode.Is(unicode.Cf, r) {
+			unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return true
 		}
 	}
@@ -285,7 +319,7 @@ func (m Manifest) Validate() []string {
 			}
 			if ids[foldID(c.ID)] {
 				problems = append(problems, at+
-					" duplicate case id (exact or differing only by case/whitespace)")
+					" duplicate case id (exact or differing only by case/whitespace/separator)")
 			}
 			ids[foldID(c.ID)] = true
 		}
@@ -357,12 +391,20 @@ func (m Manifest) Validate() []string {
 func (m Manifest) Coverage() string {
 	byAccess := map[string]int{}
 	byLab := map[string]int{}
-	vuln := 0
+	vuln, safe, unlabelled := 0, 0, 0
 	for _, c := range m.Cases {
 		byAccess[c.AccessType]++
 		byLab[c.Lab]++
-		if c.Vulnerable != nil && *c.Vulnerable {
+		switch {
+		case c.Vulnerable == nil:
+			// Never counted as "not vulnerable": an
+			// unsealed manifest's safe stratum must
+			// not inflate with unlabelled cases.
+			unlabelled++
+		case *c.Vulnerable:
 			vuln++
+		default:
+			safe++
 		}
 	}
 	// Coverage is a one-line report: neutralise control
@@ -376,6 +418,7 @@ func (m Manifest) Coverage() string {
 		r := []rune(strings.Map(func(r rune) rune {
 			if r == utf8.RuneError || unicode.IsControl(r) ||
 				unicode.Is(unicode.Cf, r) ||
+				unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
 				strings.ContainsRune(" =[];", r) {
 				return '_'
 			}
@@ -387,21 +430,32 @@ func (m Manifest) Coverage() string {
 		return string(r)
 	}
 	render := func(counts map[string]int) []string {
-		keys := sortedKeys(counts)
+		// Merge by displayed key: labs "a b" and "a=b"
+		// both render a_b, and two a_b=1 strata would
+		// understate the displayed lab's coverage.
+		merged := map[string]int{}
+		for k, n := range counts {
+			merged[sanitise(k)] += n
+		}
+		keys := sortedKeys(merged)
 		parts := []string{}
 		for _, k := range keys {
 			if len(parts) == 32 {
 				parts = append(parts, fmt.Sprintf("+%d_more", len(keys)-32))
 				break
 			}
-			parts = append(parts, fmt.Sprintf("%s=%d", sanitise(k), counts[k]))
+			parts = append(parts, fmt.Sprintf("%s=%d", k, merged[k]))
 		}
 		return parts
 	}
 	parts := render(byLab)
 	access := render(byAccess)
-	return fmt.Sprintf("%d case(s), %d vulnerable / %d not; labs [%s]; access [%s]",
-		len(m.Cases), vuln, len(m.Cases)-vuln,
+	unlabelledNote := ""
+	if unlabelled > 0 {
+		unlabelledNote = fmt.Sprintf(", %d unlabelled", unlabelled)
+	}
+	return fmt.Sprintf("%d case(s), %d vulnerable / %d not%s; labs [%s]; access [%s]",
+		len(m.Cases), vuln, safe, unlabelledNote,
 		strings.Join(parts, " "), strings.Join(access, " "))
 }
 
@@ -788,7 +842,7 @@ func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score,
 		// second fairness arm.
 		if seenArms[foldID(name)] {
 			return nil, nil, fmt.Errorf(
-				"benchmanifest: duplicate arm name (differing only by case/whitespace)")
+				"benchmanifest: duplicate arm name (differing only by case/whitespace/separator)")
 		}
 		seenArms[foldID(name)] = true
 		names = append(names, name)
@@ -840,7 +894,7 @@ func isHex64(s string) bool {
 
 // ParseVerdicts parses an arm verdict file
 // (case ID -> label) strictly: duplicate case IDs
-// (exact, or differing only by case/whitespace) are
+// (exact, or differing only by case/whitespace/separator) are
 // refused instead of silently last-wins, trailing data
 // is refused, and non-string labels fail. Errors never
 // echo case IDs or labels.

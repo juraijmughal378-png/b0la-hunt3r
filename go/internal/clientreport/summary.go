@@ -447,7 +447,7 @@ func fixRecommendations(class string) []string {
 // firstFixAction is the one-line priority-table entry for
 // a finding: the first, class-specific recommendation.
 func firstFixAction(f Finding) string {
-	recs := fixRecommendations(f.Class)
+	recs := fixRecommendations(classOf(f))
 	if len(recs) == 0 {
 		return "-"
 	}

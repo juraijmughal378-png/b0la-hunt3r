@@ -18,7 +18,7 @@ import (
 func RenderText(p Plan) string {
 	var b strings.Builder
 	b.WriteString("B0LA-HUNT3R permutation plan\n")
-	b.WriteString(clean(p.Notice) + "\n\n")
+	b.WriteString(Notice + "\n\n")
 	s := p.Summary
 	fmt.Fprintf(&b, "operations: %d (%d testable, %d untestable, %d duplicate routes, %d invalid)\n",
 		s.Operations, s.TestableOperations, s.Untestable, s.DuplicateRoutes, s.InvalidOperations)
@@ -94,7 +94,8 @@ func RenderText(p Plan) string {
 // log through RenderText.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return '?'
 		}
 		return r

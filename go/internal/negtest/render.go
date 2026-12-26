@@ -78,11 +78,13 @@ func renderGoTest(s Suite) (string, error) {
 	b.WriteString("//\n")
 	b.WriteString("// Negative authorization regression suite: each case proves a\n")
 	b.WriteString("// previously confirmed BOLA / broken-access-control finding\n")
-	b.WriteString("// stays fixed. Per case, in order: the owner identity still\n")
-	b.WriteString("// succeeds (positive control, so a broken endpoint cannot\n")
-	b.WriteString("// pass vacuously), an unauthenticated request is refused,\n")
-	b.WriteString("// and a cross-identity request is refused without leaking\n")
-	b.WriteString("// the owner's canary marker in the response body.\n")
+	b.WriteString("// stays fixed. Per case: the owner identity still succeeds\n")
+	b.WriteString("// (positive control, so a broken endpoint cannot pass\n")
+	b.WriteString("// vacuously), an unauthenticated request is refused, and a\n")
+	b.WriteString("// cross-identity request is refused without leaking the\n")
+	b.WriteString("// owner's canary marker. State-changing cases run the\n")
+	b.WriteString("// negative legs first, so the owner leg cannot consume a\n")
+	b.WriteString("// one-shot transition before they are tested.\n")
 	b.WriteString("//\n")
 	writeHonestyComment(&b, "// ")
 	b.WriteString("// Required environment (missing values FAIL, never skip):\n")
@@ -346,17 +348,20 @@ func TestNegativeAuthorization(t *testing.T) {
 						c.method, c.path, bodyLen)
 				}
 			}
-			if c.method == "DELETE" {
-				// Destructive case (lane G 2026-12-23):
-				// the owner leg deletes the seeded
-				// object, so running it first made the
-				// negative legs pass on the resulting
-				// 404 even when authorization was
+			if c.method == "DELETE" || c.method == "POST" ||
+				c.method == "PUT" || c.method == "PATCH" {
+				// State-changing case (lane G 2026-12-23
+				// for DELETE, generalised review
+				// 2026-12-26): the owner leg can consume
+				// a one-shot transition (delete, cancel),
+				// so running it first made the negative
+				// legs pass on the resulting state
+				// refusal even when authorization was
 				// broken. Negatives first, owner last:
-				// a vulnerable cross-identity delete
-				// is caught by its own status, and a
+				// a vulnerable cross-identity action is
+				// caught by its own status, and a
 				// defended one still leaves the object
-				// for the owner to delete.
+				// for the owner to act on.
 				unauthLeg()
 				crossLeg()
 				ownerLeg()
@@ -401,6 +406,7 @@ func renderShell(s Suite) string {
 	b.WriteString("# succeed (positive control), an unauthenticated request must\n")
 	b.WriteString("# be refused, and a cross-identity request must be refused\n")
 	b.WriteString("# without leaking the owner's canary marker in the body.\n")
+	b.WriteString("# State-changing cases run the negative legs first.\n")
 	b.WriteString("# Redirects are not followed. Missing env vars fail the run.\n")
 	b.WriteString("# Note: bearer tokens and canary markers reach curl/grep\n")
 	b.WriteString("# via stdin, never argv (ps); use CI test\n")
@@ -623,12 +629,14 @@ neg_run_case() {
 		return
 	fi
 
-	# Destructive case (lane G 2026-12-23, matching the
-	# Go suite): a DELETE owner leg destroys the seeded
-	# object, so negatives run first and the owner last;
-	# otherwise the negative legs pass on the resulting
-	# 404 even when authorization is broken.
-	if [ "$_method" = "DELETE" ]; then
+	# State-changing case (lane G 2026-12-23 for DELETE,
+	# generalised review 2026-12-26, matching the Go
+	# suite): the owner leg can consume a one-shot
+	# transition, so negatives run first and the owner
+	# last; otherwise the negative legs pass on the
+	# resulting state refusal even when authorization
+	# is broken.
+	if [ "$_method" = "DELETE" ] || [ "$_method" = "POST" ] || [ "$_method" = "PUT" ] || [ "$_method" = "PATCH" ]; then
 		neg_request "$_method" "$_path" "" "$_body" "$_ctype"
 		neg_expect "$_id" unauthenticated "$_unauth"
 		neg_expect_no_canary "$_id" unauthenticated-canary "$_canary"
@@ -715,9 +723,10 @@ type manifestCase struct {
 }
 
 // manifestChecks lists the assertions in the order the
-// generated suites actually run them (lane G 2026-12-23):
-// DELETE negatives before the destructive owner leg, and
-// the owner-canary presence check on GET.
+// generated suites actually run them (lane G 2026-12-23,
+// generalised review 2026-12-26): state-changing
+// negatives before the owner leg, and the owner-canary
+// presence check on GET.
 func manifestChecks(c Case) []string {
 	owner := []string{"owner_positive_control"}
 	if c.Method == "GET" {
@@ -729,7 +738,8 @@ func manifestChecks(c Case) []string {
 		"cross_identity_status",
 		"cross_identity_canary_absent",
 	}
-	if c.Method == "DELETE" {
+	switch c.Method {
+	case "POST", "PUT", "PATCH", "DELETE":
 		return append(negative, owner...)
 	}
 	return append(owner, negative...)

@@ -69,6 +69,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
@@ -445,6 +446,30 @@ func (in Input) validate() error {
 			}
 		}
 	}
+	// GraphQL mutation carriers on legs bound as reads
+	// (2026-12-26): ?query=mutation{...} on the admin
+	// verify URL, a GET action or a GET restore executes a
+	// mutation while the verdict binds a read function and
+	// no write opt-in is earned. A provable single query
+	// document stays allowed; a mutation/persisted carrier
+	// must be recorded as the state-changing function it is.
+	if graphqlMutationCarrier(in.VerifyURL, "") {
+		return fmt.Errorf("%w: verify URL carries a GraphQL mutation/persisted-operation carrier; the admin read-back must invoke the GET read it names", ErrInvalidInput)
+	}
+	if replay.NonDestructive(in.method()) &&
+		graphqlMutationCarrier(in.Request.URL, in.Request.RequestBody) {
+		return fmt.Errorf("%w: recorded %s request carries a GraphQL mutation/persisted-operation carrier; record the real state-changing method instead of %s so the bound function is the invoked function", ErrInvalidInput, in.method(), in.method())
+	}
+	if in.Restore != nil {
+		rm := strings.ToUpper(strings.TrimSpace(in.Restore.Method))
+		if rm == "" {
+			rm = "PUT"
+		}
+		if replay.NonDestructive(rm) &&
+			graphqlMutationCarrier(in.Restore.URL, in.Restore.RequestBody) {
+			return fmt.Errorf("%w: recorded %s restore carries a GraphQL mutation/persisted-operation carrier; record the real restore method instead of %s", ErrInvalidInput, rm, rm)
+		}
+	}
 	if in.Marker != "" && !canary.Valid(in.Marker) {
 		return fmt.Errorf("%w: marker is not a well-formed canary marker", ErrInvalidInput)
 	}
@@ -568,8 +593,24 @@ func methodOverrideHeader(name string) bool {
 	return false
 }
 
+// Tunnel names other frameworks honour beside _method /
+// method_override (2026-12-26): the override header names
+// sent as form/JSON fields, and http_method_override. The
+// array spelling ({"_method":["DELETE"]}) counts too.
 var jsonMethodTunnelRe = regexp.MustCompile(
-	`(?i)["'](_method|method_override)["']\s*:\s*["']([^"']*)["']`)
+	`(?i)["'](_method|method_override|http_method_override|x-http-method-override|x-method-override)["']\s*:\s*(?:\[\s*)?["']([^"']*)["']`)
+
+func tunnelName(name string) bool {
+	for _, known := range []string{
+		"_method", "method_override", "http_method_override",
+		"x-http-method-override", "x-method-override",
+	} {
+		if strings.EqualFold(name, known) {
+			return true
+		}
+	}
+	return false
+}
 
 // methodTunnelVerb returns the first non-empty verb an
 // _method / method_override tunnel names in the recorded
@@ -602,7 +643,7 @@ func methodTunnelVerb(rawURL, body, recordedMethod string) string {
 		verbs = append(verbs, tunnelVerbsIn(q)...)
 	}
 	verbs = append(verbs, tunnelVerbsIn(body)...)
-	for _, m := range jsonMethodTunnelRe.FindAllStringSubmatch(body, -1) {
+	for _, m := range jsonMethodTunnelRe.FindAllStringSubmatch(decodeUnicodeEscapes(body), -1) {
 		if v := strings.ToUpper(strings.TrimSpace(m[2])); v != "" {
 			verbs = append(verbs, v)
 		}
@@ -613,6 +654,83 @@ func methodTunnelVerb(rawURL, body, recordedMethod string) string {
 		}
 	}
 	return ""
+}
+
+// graphqlMutationCarrier reports whether a leg bound as a
+// read carries a GraphQL operation that is not provably a
+// single query: a query/mutation/extensions/persisted
+// carrier in the URL query, a matrix parameter or a form
+// body, or a GraphQL-shaped JSON body that is not a single
+// query envelope. Duplicate carriers refuse (servers
+// disagree on first-vs-last wins).
+func graphqlMutationCarrier(rawURL, body string) bool {
+	if trimmed := strings.TrimSpace(body); trimmed != "" &&
+		readbody.IsGraphQLShaped(trimmed) &&
+		!readbody.IsGraphQLQueryBody(trimmed) {
+		return true
+	}
+	var pairs []string
+	path := rawURL
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			pairs = append(pairs, seg[i+1:])
+		}
+	}
+	if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+		q := rawURL[i+1:]
+		if j := strings.IndexByte(q, '#'); j >= 0 {
+			q = q[:j]
+		}
+		pairs = append(pairs, q)
+	}
+	if trimmed := strings.TrimSpace(body); trimmed != "" &&
+		trimmed[0] != '{' && trimmed[0] != '[' {
+		pairs = append(pairs, body)
+	}
+	var docs, opNames []string
+	for _, list := range pairs {
+		for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, hasValue := strings.Cut(pair, "=")
+			if !hasValue {
+				continue
+			}
+			if un, err := url.QueryUnescape(name); err == nil {
+				name = un
+			}
+			if un, err := url.QueryUnescape(value); err == nil {
+				value = un
+			}
+			switch strings.ToLower(strings.TrimSpace(strings.SplitN(name, "[", 2)[0])) {
+			case "query":
+				docs = append(docs, value)
+			case "operationname":
+				opNames = append(opNames, value)
+			case "mutation", "extensions", "doc_id", "docid",
+				"documentid", "document_id", "persistedquery":
+				return true
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return len(opNames) > 0
+	}
+	if len(docs) > 1 || len(opNames) > 1 {
+		return true
+	}
+	env := map[string]string{"query": docs[0]}
+	if len(opNames) == 1 {
+		env["operationName"] = opNames[0]
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return true
+	}
+	return !readbody.IsGraphQLQueryBody(string(raw))
 }
 
 // tunnelVerbsIn extracts _method / method_override verbs
@@ -633,8 +751,7 @@ func tunnelVerbsIn(pairs string) []string {
 		if i := strings.IndexByte(name, '['); i >= 0 {
 			name = name[:i]
 		}
-		if !strings.EqualFold(name, "_method") &&
-			!strings.EqualFold(name, "method_override") {
+		if !tunnelName(name) {
 			continue
 		}
 		if un, err := url.QueryUnescape(value); err == nil {
@@ -1108,6 +1225,7 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 		if !readable {
 			obs.VerifyUnreadable = true
 			obs.Skipped = true
+			p.cleanupOK = false
 			p.cleanup = append(p.cleanup, name+": pre-action verify unreadable or flapping between two admin reads; action not sent, pre-existing state unknown and left untouched")
 			return obs, replay.Result{}, marker, nil
 		}
@@ -1119,11 +1237,13 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 		if in.ExpectAbsent != "" {
 			if !present {
 				obs.PreStateWrong, obs.Skipped = true, true
+				p.cleanupOK = false
 				p.cleanup = append(p.cleanup, name+": pre-state already in the effected state; action not sent, pre-existing state left untouched (manual check)")
 				return obs, replay.Result{}, marker, nil
 			}
 		} else if present {
 			obs.PreStateWrong, obs.Skipped = true, true
+			p.cleanupOK = false
 			p.cleanup = append(p.cleanup, name+": pre-state already shows the effect; action not sent, pre-existing state left untouched (manual check)")
 			return obs, replay.Result{}, marker, nil
 		}
@@ -1205,6 +1325,12 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 		obs.EffectPresent = effect(present)
 		if obs.EffectPresent {
 			p.restore(ctx, name, marker, proof)
+		} else if obs.Status == 202 {
+			// Async acceptance with no verified effect: the
+			// pending effect may still land after the run,
+			// so cleanup is not verified (2026-12-26).
+			p.cleanupOK = false
+			p.cleanup = append(p.cleanup, name+": action accepted asynchronously (202) with no verified effect yet; pending effect may still land, manual check required")
 		}
 	}
 	return obs, res, marker, nil
@@ -1737,6 +1863,16 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 			return d
 		}
 		switch {
+		case low.Status == 401 || low.Status == 202 || low.Status == 206:
+			// Session shell / async acceptance / partial
+			// content: the endpoint never judged the low
+			// identity's function rights (or has not served
+			// the full response yet), so no proof value is
+			// not proof of enforcement, and the shell
+			// repeats identically on run 2 (2026-12-26;
+			// mirrors stateverify/oracle's systematic set).
+			d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
+			d.Reason = fmt.Sprintf("low-privilege response answered %d with no proof value (session expiry, async acceptance or partial content cannot be excluded); re-authenticate/settle and re-run", low.Status)
 		case isRefusal(low.Status, true):
 			d.Verdict, d.Rule = oracle.NotConfirmed, RuleRefused
 			d.Reason = fmt.Sprintf("privileged function refused the low-privilege identity with status %d and served no proof value", low.Status)
@@ -1758,7 +1894,10 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 
 	// No proof supplied: similarity never confirms.
 	switch {
-	case low.Status == 401 || low.Status == 403 || low.Status == 404:
+	case low.Status == 401:
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
+		d.Reason = "low-privilege replay answered 401 (session expiry cannot be excluded); the endpoint never judged function-level authorization — re-authenticate and re-run"
+	case low.Status == 403 || low.Status == 404:
 		d.Verdict, d.Rule = oracle.NotConfirmed, RuleRefused
 		d.Reason = fmt.Sprintf("privileged function refused the low-privilege identity with status %d", low.Status)
 	case low.Status >= 500:
@@ -1825,8 +1964,9 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 		// oracle.JudgeWrite's 202 rule).
 		d.Verdict, d.Rule = oracle.Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("low-privilege %s was accepted asynchronously (202) and the admin verify read-back shows no effect yet; settle/poll before judging", obs.Method)
-	case systematicControlStatus(low.Status):
-		// Throttling/timing/proxy-auth: the endpoint never
+	case low.Status == 401 || systematicControlStatus(low.Status):
+		// Session expiry / throttling/timing/proxy-auth:
+		// the endpoint never
 		// judged authorization, so an unchanged state is
 		// not proof of enforcement and repeats identically
 		// on the second clean run (lane E).
@@ -1840,7 +1980,8 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 }
 
 // systematicControlStatus reports statuses that never
-// judge authorization: proxy-auth (407), timing and
+// judge authorization: async acceptance (202, effect/proof
+// may land after the read), proxy-auth (407), timing and
 // throttling (408/421/425/429), partial content (206)
 // and sub-200 non-acceptance. A control leg answered
 // this way is not a clean control, and a low-privilege
@@ -1853,7 +1994,7 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 // bounce it to login (wave52 boundary).
 func systematicControlStatus(status int) bool {
 	switch status {
-	case 206, 407, 408, 421, 425, 429:
+	case 202, 206, 407, 408, 421, 425, 429:
 		return true
 	}
 	return status != 0 && status < 200

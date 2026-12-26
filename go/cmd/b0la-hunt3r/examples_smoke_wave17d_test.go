@@ -180,8 +180,12 @@ func TestExamplesSmokeWave17DQuotedOutputs(t *testing.T) {
 		args []string
 		want []string
 	}{
+		// as_expected 6 -> 4 on 2026-12-26: accessmatrix
+		// double-count fix removed two fabricated verdicts
+		// (path-ID + body-ID refs of one object split
+		// across namesakes); 4 is the honest count.
 		{[]string{"analyze", ex("collection-leak-sample-export.json")},
-			[]string{"as_expected: 6", "inconclusive: 0", "policy_violation: 1",
+			[]string{"as_expected: 4", "inconclusive: 0", "policy_violation: 1",
 				"bob -> object 42"}},
 		{[]string{"analyze", ex("sample-export.json")},
 			[]string{"as_expected: 7", "inconclusive: 1", "policy_violation: 1"}},

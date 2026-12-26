@@ -97,7 +97,7 @@ func HTML(r Report) string {
 		p := f.Pack
 		fmt.Fprintf(&b, "<article aria-labelledby=\"finding-f%d-heading\">\n", i+1)
 		fmt.Fprintf(&b, "<h3 id=\"finding-f%d-heading\">F%d. %s</h3>\n<ul>\n", i+1, i+1, esc(p.Finding.Title))
-		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(canonicalSeverity(p.Finding.Severity)))
+		fmt.Fprintf(&b, "<li>Severity: %s</li>\n", esc(severityLabel(f)))
 		fmt.Fprintf(&b, "<li>OWASP: %s</li>\n<li>CWE: %s</li>\n", esc(dash(p.Finding.OWASP)), esc(dash(p.Finding.CWE)))
 		fmt.Fprintf(&b, "<li>Class: %s (derived from pack title/OWASP mapping)</li>\n", esc(classDisplay(classOf(f))))
 		fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n<li>Accessed as: %s</li>\n</ul>\n",
@@ -112,7 +112,11 @@ func HTML(r Report) string {
 		fmt.Fprintf(&b, "<li>Reproductions: %d (second clean run confirmed: %s)</li>\n",
 			p.Reproduction.Runs, yesNo(p.Reproduction.SecondRunConfirmed))
 		fmt.Fprintf(&b, "<li>%s</li>\n", esc(packTimingLabel(p)))
-		fmt.Fprintf(&b, "<li>%s</li>\n</ul>\n", esc(integrityLabel(f.Integrity)))
+		fmt.Fprintf(&b, "<li>%s</li>\n", esc(integrityLabel(f.Integrity)))
+		if line := cleanupLine(f); line != "" {
+			fmt.Fprintf(&b, "<li>%s</li>\n", esc(line))
+		}
+		b.WriteString("</ul>\n")
 		fmt.Fprintf(&b, "<h4>Comparison matrix</h4>\n<div class=\"table-wrap\" role=\"region\" "+
 			"aria-label=\"Comparison matrix for finding F%d\" tabindex=\"0\">\n"+
 			"<table>\n<caption>Comparison matrix for finding F%d</caption>\n", i+1, i+1)
@@ -129,11 +133,28 @@ func HTML(r Report) string {
 		b.WriteString("</tbody>\n</table>\n</div>\n")
 		b.WriteString("<p>Request/response hashes bind this report to the redacted captures in " +
 			"the evidence pack; auth values and raw proof values are never in either artefact.</p>\n")
-		fmt.Fprintf(&b, "<h4>Remediation</h4>\n<p>%s</p>\n", esc(p.Remediation))
-		b.WriteString("<h4>Recommended fix (standard pattern)</h4>\n" +
-			"<p>The pack remediation above is finding-specific and governs if " +
-			"it ever conflicts with this standard pattern for the class:</p>\n<ul>\n")
-		for _, rec := range fixRecommendations(f.Class) {
+		b.WriteString("<h4>Remediation</h4>\n")
+		switch remediationState(p) {
+		case "missing":
+			b.WriteString("<p>No finding-specific remediation was supplied in the " +
+				"evidence pack.</p>\n")
+		case "generic":
+			fmt.Fprintf(&b, "<p>%s</p>\n", esc(p.Remediation))
+			b.WriteString("<p class=\"warning\">⚠ The pack remediation above is generic — it does not " +
+				"name the authorisation check to change. Follow the standard " +
+				"pattern below:</p>\n")
+		default:
+			fmt.Fprintf(&b, "<p>%s</p>\n", esc(p.Remediation))
+		}
+		b.WriteString("<h4>Recommended fix (standard pattern)</h4>\n")
+		if remediationState(p) == "specific" {
+			b.WriteString("<p>The pack remediation above is finding-specific and governs if " +
+				"it ever conflicts with this standard pattern for the class:</p>\n<ul>\n")
+		} else {
+			b.WriteString("<p>The standard pattern for the class is the actionable " +
+				"guidance for this finding:</p>\n<ul>\n")
+		}
+		for _, rec := range fixRecommendations(classOf(f)) {
 			fmt.Fprintf(&b, "<li>%s</li>\n", esc(rec))
 		}
 		b.WriteString("</ul>\n")
@@ -159,9 +180,10 @@ func HTML(r Report) string {
 			"<table>\n<caption>Fix recommendations in priority order</caption>\n<thead><tr>" +
 			"<th scope=\"col\">Priority</th><th scope=\"col\">Severity</th>" +
 			"<th scope=\"col\">Class</th><th scope=\"col\">First action</th></tr></thead>\n<tbody>\n")
-		for i, f := range r.Findings {
+		for _, i := range r.priorityIndices() {
+			f := r.Findings[i]
 			fmt.Fprintf(&b, "<tr><th scope=\"row\">F%d</th><td>%s</td><td>%s</td><td>%s</td></tr>\n",
-				i+1, esc(canonicalSeverity(f.Pack.Finding.Severity)), esc(classDisplay(classOf(f))),
+				i+1, esc(severityLabel(f)), esc(classDisplay(classOf(f))),
 				esc(firstFixAction(f)))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n" +
@@ -239,6 +261,9 @@ func HTML(r Report) string {
 		if warned {
 			b.WriteString("</ul>\n")
 		}
+		b.WriteString("<p>Matrix rows are rendered as supplied; no manifest or " +
+			"signature was checked for them and their authenticity is not " +
+			"verified by this report.</p>\n")
 		b.WriteString("</section>\n")
 	}
 
@@ -253,12 +278,15 @@ func HTML(r Report) string {
 			fmt.Fprintf(&b, "<li>%s — verdict %s; not counted.%s A clean confirming run is "+
 				"required before this can be reported as an issue. %s</li>\n",
 				esc(p.Finding.Title), esc(p.Oracle.Verdict),
-				esc(demotedConfirmedNote(p)),
+				esc(demotedConfirmedNote(p, integrity)),
 				esc(integrityLabel(integrity)))
 		}
 		b.WriteString("</ul>\n</section>\n")
 	}
 
+	if r.Coverage != nil {
+		b.WriteString(renderCoverageHTML(r.Coverage))
+	}
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}

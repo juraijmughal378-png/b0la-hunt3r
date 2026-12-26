@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Exchange is one recorded request/response in the
@@ -39,6 +41,14 @@ var (
 
 // ClassifyID classifies one path segment.
 func ClassifyID(seg string) IDType {
+	// Fullwidth digits/letters fold; case is preserved
+	// (base64 global IDs are case-sensitive).
+	seg = strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			return r - '！' + '!'
+		}
+		return r
+	}, seg)
 	switch {
 	case intRe.MatchString(seg):
 		return IDInt
@@ -93,11 +103,31 @@ func pathTemplate(path string) (string, IDType, []string) {
 			if id == IDNone {
 				id = t
 			}
+		} else if secretSegment(s) {
+			// Candidate templates are printed: an email or
+			// credential-shaped segment must not ride along.
+			out[i] = "{redacted}"
 		} else {
 			out[i] = strings.ToLower(s)
 		}
 	}
 	return "/" + strings.Join(out, "/"), id, segs
+}
+
+func secretSegment(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(s, "@") {
+		return true
+	}
+	for _, prefix := range []string{"whsec_", "sk_live_", "rk_live_",
+		"ghp_", "github_pat_", "xoxb-", "xoxp-", "npm_", "hf_",
+		"glpat-", "token-", "token_", "secret-", "secret_",
+		"password-", "password_"} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func keySet(body string) map[string]bool {
@@ -117,7 +147,7 @@ func keySet(body string) map[string]bool {
 		switch t := x.(type) {
 		case map[string]any:
 			for k, val := range t {
-				keys[strings.ToLower(k)] = true
+				keys[proofcontract.FoldIdentityLabel(k)] = true
 				walk(val, depth+1)
 			}
 		case []any:
@@ -170,9 +200,12 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 	// Identity collisions would silently merge roles:
 	// owner==other drops the other view, owner/other
 	// named "anon" merges with the anonymous view.
-	if owner == "" || other == "" || owner == other ||
-		owner == "anon" || owner == "anonymous" ||
-		other == "anon" || other == "anonymous" {
+	foldOwner := proofcontract.FoldIdentityLabel(owner)
+	foldOther := proofcontract.FoldIdentityLabel(other)
+	isAnon := func(folded string) bool {
+		return folded == "" || folded == "anon" || folded == "anonymous"
+	}
+	if isAnon(foldOwner) || isAnon(foldOther) || foldOwner == foldOther {
 		return nil, fmt.Errorf("mlrank: owner/other identity labels collide")
 	}
 	type group struct {
@@ -189,20 +222,20 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 			return nil, fmt.Errorf("mlrank: bad exchange URL") // never echo URL: may carry credentials
 		}
 		tmpl, id, segs := pathTemplate(u.Path)
-		key := strings.ToUpper(ex.Method) + " " + tmpl
+		key := foldMethod(ex.Method) + " " + tmpl
 		g, ok := groups[key]
 		if !ok {
-			g = &group{method: strings.ToUpper(ex.Method),
+			g = &group{method: foldMethod(ex.Method),
 				template: tmpl, id: id, segs: segs,
 				views: map[string]Exchange{}}
 			groups[key] = g
 			order = append(order, key)
 		}
-		role := ex.IdentityLabel
-		switch role {
-		case owner:
+		role := ""
+		switch proofcontract.FoldIdentityLabel(ex.IdentityLabel) {
+		case foldOwner:
 			role = "owner"
-		case other:
+		case foldOther:
 			role = "other"
 		case "", "anon", "anonymous":
 			role = "anon"
@@ -362,6 +395,10 @@ func scanJSONValue(decoder *json.Decoder, depth int) error {
 	}
 }
 
+func foldMethod(m string) string {
+	return strings.ToUpper(proofcontract.FoldIdentityLabel(m))
+}
+
 // Candidate is an extracted row plus its path template
 // (shape only, IDs replaced by {id} — safe to print).
 type Candidate struct {
@@ -388,12 +425,12 @@ func ExtractCandidates(exchanges []Exchange, owner, other string) ([]Candidate, 
 			return nil, err
 		}
 		tmpl, _, _ := pathTemplate(u.Path)
-		key := strings.ToUpper(ex.Method) + " " + tmpl
+		key := foldMethod(ex.Method) + " " + tmpl
 		if ex.IdentityLabel == owner && !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
 			byKey[key] = Candidate{
-				Method: strings.ToUpper(ex.Method), Template: tmpl}
+				Method: foldMethod(ex.Method), Template: tmpl}
 		}
 	}
 	sort.Strings(keys)

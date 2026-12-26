@@ -67,7 +67,7 @@ flowchart LR
 
 ## 🧰 Inside
 
-199 CLI commands · 216 internal packages · 8,950 Go tests · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (184 tests)
+200 CLI commands · 217 internal packages · 9,565 Go tests · permutation planner + coverage accounting · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (184 tests)
 
 ## 🗓️ The build
 

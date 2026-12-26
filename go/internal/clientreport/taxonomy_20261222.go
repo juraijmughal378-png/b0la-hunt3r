@@ -3,6 +3,7 @@ package clientreport
 import (
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/bolataxonomy"
@@ -27,6 +28,14 @@ import (
 type TaxonomyFindingInput struct {
 	Finding    Finding
 	Descriptor bolataxonomy.Descriptor
+	// demoted marks a hand-built finding renderable()
+	// already moved to Triage (review 2026-12-26): the
+	// section lists it as excluded and never counts it,
+	// even though its verdict claims confirmed. Direct
+	// callers supply confirmed findings by contract and
+	// cannot set it; their inputs are gated on verdict,
+	// rule, downgrade class and manifest labelling.
+	demoted bool
 }
 
 // taxonomyInputs is the Report wiring behind the opt-in
@@ -47,10 +56,12 @@ func (r Report) taxonomyInputs() []TaxonomyFindingInput {
 	// Demoted hand-built findings ride along so the
 	// section lists them as excluded (lane H); the
 	// taxonomy model re-checks and never counts them.
-	all := append(append([]Finding(nil), r.Findings...), r.demoted...)
-	inputs := make([]TaxonomyFindingInput, len(all))
-	for i, f := range all {
-		inputs[i] = TaxonomyFindingInput{Finding: f}
+	inputs := make([]TaxonomyFindingInput, 0, len(r.Findings)+len(r.demoted))
+	for _, f := range r.Findings {
+		inputs = append(inputs, TaxonomyFindingInput{Finding: f})
+	}
+	for _, f := range r.demoted {
+		inputs = append(inputs, TaxonomyFindingInput{Finding: f, demoted: true})
 	}
 	return inputs
 }
@@ -226,26 +237,59 @@ type taxonomyModel struct {
 // duplicateKey Build uses) are counted once, with the
 // duplicate count stated, so re-supplying one finding
 // cannot inflate a family or a share.
+// taxonomyCountable is the section's gate: not demoted
+// by the report renderer, confirmed verdict, no
+// non-confirming rule, no downgrade class (supplied or
+// derived), no failed/conflicting manifest labelling.
+// Reproduction/identity proof elements are the pack
+// contract's and the report renderer's bar; a direct
+// taxonomy input is a confirmed finding by contract and
+// may carry a minimal pack stub for classification.
+func taxonomyCountable(in TaxonomyFindingInput) bool {
+	f := in.Finding
+	return !in.demoted &&
+		strings.TrimSpace(scrub(f.Pack.Oracle.Verdict)) == proofcontract.VerdictConfirmed &&
+		!disguisedNonConfirmingRule(f.Pack.Oracle.Rule) &&
+		!disguisedNonReportableClass(f.Class) &&
+		canonicalFindingClass(f) != "cache_leak" &&
+		deriveClass(f.Pack) != "cache_leak" &&
+		f.Integrity.Manifest != ManifestInvalid &&
+		f.Integrity.Manifest != ManifestConflicting
+}
+
 func buildTaxonomyModel(inputs []TaxonomyFindingInput) taxonomyModel {
 	var m taxonomyModel
 	seen := map[string]bool{}
 	classifications := make([]bolataxonomy.Classification, 0, len(inputs))
-	for _, in := range inputs {
+	// Valid findings first (review 2026-12-26): a
+	// demoted copy of the same proof arriving first must
+	// not bury the real finding as a "duplicate", and
+	// the gate is the full confirmation bar
+	// (taxonomyCountable), not the raw verdict alone.
+	ordered := append([]TaxonomyFindingInput(nil), inputs...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return taxonomyCountable(ordered[i]) &&
+			!taxonomyCountable(ordered[j])
+	})
+	for _, in := range ordered {
 		key := duplicateKey(in.Finding.Pack)
 		if seen[key] {
 			m.duplicates++
 			continue
 		}
 		seen[key] = true
-		if in.Finding.Pack.Oracle.Verdict != proofcontract.VerdictConfirmed ||
-			disguisedNonConfirmingRule(in.Finding.Pack.Oracle.Rule) {
+		if !taxonomyCountable(in) {
 			// Confirmed beside a known non-confirming
 			// rule is a relabelled pack (lane AY
-			// 2026-12-24): excluded like a refused one,
-			// never classified or counted in a family.
+			// 2026-12-24); single-run, same-identity,
+			// downgrade-class and untrusted-manifest
+			// claims join it (review 2026-12-26):
+			// excluded like a refused one, never
+			// classified or counted in a family.
 			m.excluded = append(m.excluded, in)
 			continue
 		}
+		in.Finding.Class = canonicalFindingClass(in.Finding)
 		c := bolataxonomy.Classify(
 			CompleteTaxonomyDescriptor(in.Finding, in.Descriptor))
 		m.rows = append(m.rows, taxonomyRow{input: in, classification: c})

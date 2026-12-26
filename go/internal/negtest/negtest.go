@@ -28,11 +28,15 @@
 //     enforced status (403/404) AND the response body
 //     does not contain the owner's canary marker.
 //
-// Order is owner, unauthenticated, cross-identity —
-// except DELETE, where the owner leg destroys the seeded
-// object, so the negative legs run first and the owner
-// leg last (lane G 2026-12-23); DELETE cases also sort
-// after every non-destructive case.
+// Order is owner, unauthenticated, cross-identity for
+// read-only cases. For state-changing cases (POST, PUT,
+// PATCH, DELETE) the negative legs run first and the
+// owner leg last: the owner leg can consume a one-shot
+// transition (cancel, delete), after which the negative
+// legs meet a state refusal and pass on a vulnerable
+// target (lane G 2026-12-23 for DELETE, generalised
+// review 2026-12-26); DELETE cases also sort after
+// every non-destructive case.
 //
 // Secret discipline: bearer tokens, the canary marker and the
 // base URL are read from environment variables at run time and
@@ -372,7 +376,19 @@ func Generate(findings []Finding, opts Options) (Suite, error) {
 // sequence is a known rule name matches.
 func foldRuleDisguise(rule string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		// Combining marks only modify the letter they
+		// ride on, and enclosed letters display as the
+		// letter NormalizeRuleName folds them to: both
+		// must reach it intact (review 2026-12-26:
+		// separator-folding them first split
+		// "access_refuse\u0301d" and erased the enclosed
+		// letter of "ⓐccess_refused", generating a suite
+		// for a downgraded finding).
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			isEnclosedLetter(r) {
 			return r
 		}
 		// A separator, not a deletion: dropping it
@@ -380,6 +396,22 @@ func foldRuleDisguise(rule string) string {
 		// unknown "cacheleak" instead of cache_leak.
 		return ' '
 	}, rule)
+}
+
+// isEnclosedLetter reports whether r is an enclosed or
+// decorated letter spelling proofcontract folds to the
+// ASCII letter it displays (circled, parenthesised,
+// squared, regional-indicator forms).
+func isEnclosedLetter(r rune) bool {
+	switch {
+	case r >= '\u249c' && r <= '\u24e9':
+		return true
+	case r >= '\U0001f130' && r <= '\U0001f189':
+		return true
+	case r >= '\U0001f1e6' && r <= '\U0001f1ff':
+		return true
+	}
+	return false
 }
 
 func normalize(f Finding, unauthDefault []int) (Case, error) {

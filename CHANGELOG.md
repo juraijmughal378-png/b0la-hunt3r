@@ -1,5 +1,75 @@
 # Changelog
 
+## 2026-12-26 (Week 4 Oracle day 4, local-only) — permutation coverage accounting, learned variance, adversarial waves
+
+- **perm-coverage (CLI 200)**: executed-results record vs
+  the permplan plan -> planned/executed/untested rows,
+  coverage %, breakdowns by class/relation/tier, row
+  states (confirmed/candidate/not_confirmed/inconclusive/
+  demoted/conflicting/expected_access), untested rows in
+  priority order, unknown executions, duplicates.
+  `--require-complete` exits 1 on any untested/conflicting
+  row or unknown execution; `--emit-untested` prints an
+  authz-matrix plan skeleton (not runnable as-is).
+  Offline; the executed record is operator-supplied and
+  its authenticity is not verified — evidence packs carry
+  the proof, and plan coverage is not app coverage.
+  Demotion uses the shared proofcontract rule set;
+  disguised verdicts normalised; conflicting verdicts
+  count for neither side; hand-edited plans refused.
+  Menu [10] routes to it.
+- **Bridges**: authz-matrix JSON rows now carry
+  owner/accessed_as/path so real matrix records feed
+  perm-coverage directly; client-report gained a
+  permutation-coverage section (`--coverage`) with the
+  same honesty text; report-lint wires cleanup_verified /
+  integrity_label; profile-diff gained repeatable
+  `--baseline` learned-variance advisory (Week 5
+  pull-forward: volatile JSON paths learned from 3+
+  same-identity baselines, private paths never learned,
+  advisory only — the deterministic oracle still decides).
+- **Adversarial waves** (failing test first, minimal fix,
+  positive controls): oracle, stateverify/bfla, GraphQL
+  (graphql/gqlpaths/gqllab), permplan, evidence/
+  proofcontract (SARIF fail-closed on mutated contracts),
+  packverify/evidenceindex/packsign, differ/soft200
+  held-out pairs, clientreport/reportlint, signals,
+  replay/crawl, identities/canary/canaryfile, coverage/
+  specsecurity/accessmatrix, bolataxonomy/negtest/
+  packnegtest, benchmanifest/autorizeimport/verdictbench,
+  models/scope, labplan/planlint/mutation, and guard
+  samples (cors/cookie/csp/frame, jwt/apikey/credential,
+  hpp/host/cache, enumeration/exist/id/globalid, csrf/
+  session/oauth/saml, ssrf/redirect/signedurl/upload,
+  massassign/bulk/tenant/ownership, ratelimit/throttle/
+  otp/password, headerpolicy/piileak/errorleak/dirlisting,
+  session/sessionvalues/grants/actionlevel, recorder/
+  readbody/methodoverride/pathnorm, report/sarif/
+  matrixreport/findingstore, exposure/debugpath/
+  sensitivefile/adminpath, amplify/apicost/bizflow/
+  chainleak, similarity/calibrate/mlrank/bench, depgraph/
+  jslib/versiondrift/zombieapi, authasym/fieldvis/
+  paramtype/pageable, share/rel/targetblank/referrer,
+  charset/contenttype/csv/jsonp, websocket/grpc/soap/xxe,
+  autocomplete/basetag/captcha/clipboard, deserial/
+  domsink/download/eventhandler, fetch/formtransport/
+  history/idle, injectmark/isolation/loginform/
+  mixedcontent). One own-code hang found
+  by fuzzing
+  (duplicate-key scanner) and fixed.
+- Counts: 9,565 Go test functions, 196 fuzz, 122
+  benchmarks, CLI 200, 217 internal packages. Full suite
+  `go test ./... -count=1` PASS (218 packages ok, exit 0,
+  at 9,409 tests before the final guard wave;
+  golden/e2e snapshots updated for bizflow loopback
+  canonicalisation 127.0.0.1 -> localhost, the only
+  drift; final-wave packages and golden/e2e spot checks
+  pass after it). Lab proofs re-verified: gql-live
+  vulnerable CONFIRMED / defended NOT_CONFIRMED,
+  delete-live modes exact. No live third-party target;
+  real DVGA, real Autorize benchmark and first client
+  still open.
+
 ## 2026-12-25 (Week 4 Oracle day 3, local-only) — permutation planner, bound-proof hardening, speed
 
 - **permplan (CLI 199)**: spec operations x ordered identity

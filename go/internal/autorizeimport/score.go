@@ -372,9 +372,10 @@ func validClass(class string) bool {
 
 // validateGroundTruth checks the label set strictly:
 // non-empty, capped, valid unique case IDs (exact or
-// case-folded duplicates refused), valid classes,
+// case/separator-folded duplicates refused), valid
+// classes,
 // no credential-shaped class, and no two class
-// spellings that differ only by letter case (a
+// spellings that differ only by letter case/separator (a
 // spreadsheet fold would merge them silently).
 func validateGroundTruth(truth []GroundTruth) error {
 	if len(truth) == 0 {
@@ -393,12 +394,12 @@ func validateGroundTruth(truth []GroundTruth) error {
 		if byID[g.CaseID] {
 			return fmt.Errorf("autorizeimport: %w %q in ground truth", ErrDuplicate, g.CaseID)
 		}
-		if prev, clash := byFold[strings.ToLower(g.CaseID)]; clash {
-			return fmt.Errorf("autorizeimport: %w: ground-truth case IDs %q and %q differ only by letter case",
+		if prev, clash := byFold[foldCaseID(g.CaseID)]; clash {
+			return fmt.Errorf("autorizeimport: %w: ground-truth case IDs %q and %q differ only by letter case/separator",
 				ErrAmbiguous, prev, g.CaseID)
 		}
 		byID[g.CaseID] = true
-		byFold[strings.ToLower(g.CaseID)] = g.CaseID
+		byFold[foldCaseID(g.CaseID)] = g.CaseID
 		if g.Class == "" {
 			continue
 		}
@@ -409,11 +410,11 @@ func validateGroundTruth(truth []GroundTruth) error {
 			return fmt.Errorf("autorizeimport: ground-truth entry %d: invalid class (want 1-%d chars of [A-Za-z0-9._-], starting alphanumeric)",
 				i+1, MaxClassLen)
 		}
-		if prev, clash := classFold[strings.ToLower(g.Class)]; clash && prev != g.Class {
-			return fmt.Errorf("autorizeimport: %w: classes %q and %q differ only by letter case",
+		if prev, clash := classFold[normaliseFieldName(g.Class)]; clash && prev != g.Class {
+			return fmt.Errorf("autorizeimport: %w: classes %q and %q differ only by letter case/separator",
 				ErrAmbiguous, prev, g.Class)
 		}
-		classFold[strings.ToLower(g.Class)] = g.Class
+		classFold[normaliseFieldName(g.Class)] = g.Class
 	}
 	return nil
 }
@@ -437,12 +438,12 @@ func validateVerdicts(res Result) error {
 		if byID[v.CaseID] {
 			return fmt.Errorf("autorizeimport: %w %q in verdicts", ErrDuplicate, v.CaseID)
 		}
-		if prev, clash := byFold[strings.ToLower(v.CaseID)]; clash {
-			return fmt.Errorf("autorizeimport: %w: verdict case IDs %q and %q differ only by letter case",
+		if prev, clash := byFold[foldCaseID(v.CaseID)]; clash {
+			return fmt.Errorf("autorizeimport: %w: verdict case IDs %q and %q differ only by letter case/separator",
 				ErrAmbiguous, prev, v.CaseID)
 		}
 		byID[v.CaseID] = true
-		byFold[strings.ToLower(v.CaseID)] = v.CaseID
+		byFold[foldCaseID(v.CaseID)] = v.CaseID
 		switch v.Label {
 		case Positive, Negative, Indeterminate:
 		default:

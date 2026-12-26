@@ -203,10 +203,15 @@ func decodeGlobalID(gid string) (string, bool) {
 
 func identityOf(r *http.Request) string {
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") {
+	// The auth scheme is case-insensitive (RFC 7235):
+	// "bearer <token>" is the same credential, and
+	// reading it as unauthenticated manufactures a
+	// defended shape in vulnerable mode (2026-12-26).
+	if len(auth) < len("Bearer ") ||
+		!strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
 		return ""
 	}
-	switch strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) {
+	switch strings.TrimSpace(auth[len("Bearer "):]) {
 	case aliceToken:
 		return "alice"
 	case bobToken:
@@ -289,11 +294,50 @@ func renderObject(full map[string]any, selection []selField, vars map[string]any
 			if !ok {
 				continue
 			}
-			out[f.Key] = renderValue(v, f.Children, vars, fragments)
+			rendered := renderValue(v, f.Children, vars, fragments)
+			if existing, dup := out[f.Key]; dup {
+				// Field merging: the same field reached
+				// through two fragments renders the union
+				// of both selection sets, never last-wins.
+				out[f.Key] = mergeRendered(existing, rendered)
+			} else {
+				out[f.Key] = rendered
+			}
 		}
 	}
 	walk(selection, map[string]bool{})
 	return out
+}
+
+// mergeRendered unions two renderings of one merged
+// field: maps merge key-wise, lists merge per index.
+func mergeRendered(a, b any) any {
+	switch av := a.(type) {
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok {
+			return b
+		}
+		for k, v := range bv {
+			if existing, dup := av[k]; dup {
+				av[k] = mergeRendered(existing, v)
+			} else {
+				av[k] = v
+			}
+		}
+		return av
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(bv) != len(av) {
+			return b
+		}
+		for i := range av {
+			av[i] = mergeRendered(av[i], bv[i])
+		}
+		return av
+	default:
+		return b
+	}
 }
 
 func renderValue(v any, children []selField, vars map[string]any, fragments map[string]fragmentDef) any {
@@ -400,7 +444,7 @@ func isDocumentNodePair(a, b string) bool {
 // be present booleans, duplicate response keys
 // refused. Returns "" or a message. The budget is
 // shared by the caller across the whole operation.
-func validateSelectionBudget(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool, keys map[string]bool, budget *int) string {
+func validateSelectionBudget(selection []selField, typeName string, vars map[string]any, fragments map[string]fragmentDef, seen map[string]bool, keys map[string]string, budget *int) string {
 	typeName = canonicalTypeName(typeName)
 	fields, known := typeFields[typeName]
 	if !known {
@@ -498,10 +542,15 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			}
 			return unknownFieldMessage(f.Name, known)
 		}
-		if keys[f.Key] {
+		// Identical fields merge (GraphQL field
+		// merging): same response key, same field and
+		// arguments is one field; a conflicting reuse
+		// of the key refuses whole.
+		sig := f.Name + "\x00" + fmt.Sprintf("%#v", f.Args)
+		if prev, dup := keys[f.Key]; dup && prev != sig {
 			return "duplicate response key in selection"
 		}
-		keys[f.Key] = true
+		keys[f.Key] = sig
 		if child == "" {
 			if len(f.Children) > 0 {
 				return "scalar field takes no selection set"
@@ -515,7 +564,7 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 		if len(childType) > 2 && childType[:2] == "[]" {
 			childType = childType[2:]
 		}
-		if msg := validateSelectionBudget(f.Children, childType, vars, fragments, seen, map[string]bool{}, budget); msg != "" {
+		if msg := validateSelectionBudget(f.Children, childType, vars, fragments, seen, map[string]string{}, budget); msg != "" {
 			return msg
 		}
 	}
@@ -887,7 +936,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			if len(f.Selection) == 0 {
 				return bad("object field requires a selection set")
 			}
-			if msg := validateSelectionBudget(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}, map[string]bool{}, validationBudget); msg != "" {
+			if msg := validateSelectionBudget(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}, map[string]string{}, validationBudget); msg != "" {
 				return bad(msg)
 			}
 		}
@@ -959,7 +1008,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 	// fragment must not ride along unexamined.
 	for _, def := range fragments {
 		if _, known := typeFields[canonicalTypeName(def.TypeName)]; known {
-			if msg := validateSelectionBudget(def.Selection, def.TypeName, vars, fragments, map[string]bool{}, map[string]bool{}, validationBudget); msg != "" {
+			if msg := validateSelectionBudget(def.Selection, def.TypeName, vars, fragments, map[string]bool{}, map[string]string{}, validationBudget); msg != "" {
 				return map[string]any{"data": nil,
 					"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
 			}

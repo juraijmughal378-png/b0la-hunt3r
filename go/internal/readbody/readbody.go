@@ -420,6 +420,9 @@ var destructiveBodyKeys = map[string]bool{
 	"replace": true, "move": true, "copy": true,
 	"add": true, "unshare": true, "unpublish": true,
 	"deactivate": true, "refund": true,
+	// Wave-7 review: planlint destructive set parity.
+	"promote": true, "impersonate": true, "ban": true,
+	"suspend": true,
 }
 
 var destructiveActionValues = map[string]bool{
@@ -450,7 +453,7 @@ var destructiveActionValues = map[string]bool{
 	"refund": true, "charge": true, "lock": true,
 	"unlock": true, "follow": true, "unfollow": true,
 	"like": true, "unlike": true, "vote": true,
-	"pay": true,
+	"pay": true, "promote": true, "impersonate": true,
 }
 
 // IsSafeReadBody reports whether body may ride a read
@@ -503,6 +506,10 @@ func IsSafeReadBody(method, body string) bool {
 }
 
 func safeJSONFilterBody(body string) bool {
+	return safeJSONFilterBodyDepth(body, 0)
+}
+
+func safeJSONFilterBodyDepth(body string, depth int) bool {
 	// Top level must be an object or array filter; a
 	// bare scalar ("DELETE", 42, true) is not a filter
 	// shape any QUERY endpoint should receive from a
@@ -512,7 +519,7 @@ func safeJSONFilterBody(body string) bool {
 	}
 	dec := json.NewDecoder(strings.NewReader(body))
 	dec.UseNumber()
-	if !walkSafeJSON(dec, 0) {
+	if !walkSafeJSON(dec, depth) {
 		return false
 	}
 	// Exactly one JSON value, nothing trailing.
@@ -639,7 +646,7 @@ func walkSafeJSON(dec *json.Decoder, depth int) bool {
 					if carrierValueUnsafe(raw, carrier, lower == "query") {
 						return false
 					}
-					if !safeJSONFilterBody(string(raw)) && strings.TrimSpace(string(raw)) != "" {
+					if !safeJSONFilterBodyDepth(string(raw), depth+1) && strings.TrimSpace(string(raw)) != "" {
 						// Non-JSON raw cannot occur; a
 						// scalar is fine, containers
 						// were checked by the recursion.
@@ -693,6 +700,9 @@ func walkSafeJSON(dec *json.Decoder, depth int) bool {
 // pollution keys) is still the caller's recursion —
 // this only carries the context that recursion drops.
 func carrierValueUnsafe(raw json.RawMessage, carrier, query bool) bool {
+	if maxJSONNesting(raw) > 64 {
+		return true
+	}
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		return true
@@ -809,9 +819,16 @@ func keyWords(s string) []string {
 		}
 	}
 	for _, r := range s {
+		if folded, ok := foldExtraLetter(r); ok {
+			r = folded
+		} else if folded, ok := homoglyphLetters[r]; ok {
+			r = folded
+		}
 		switch {
 		case r >= 0xff01 && r <= 0xff5e:
 			r = r - 0xff01 + '!' // fullwidth ASCII fold
+		case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r):
+			continue // combining mark: joins the word
 		case r == 0x200b || r == 0x200c || r == 0x200d ||
 			r == 0x200e || r == 0x200f || r == 0xfeff ||
 			r == 0x00ad || r == 0x2060:
@@ -861,6 +878,9 @@ func IsGraphQLShaped(body string) bool {
 var templateDelimiters = []string{
 	"{{", "}}", "{%", "%}", "${", "#{", "*{",
 	"<%", "%>", "[[", "]]",
+	// Wave-7 review: Freemarker directives and Blade
+	// raw echo execute like the delimiters above.
+	"<#", "{!!",
 }
 
 func containsTemplateInjection(s string) bool {
@@ -1065,4 +1085,83 @@ func graphQLStringLiterals(doc string) (lits []string, ok bool) {
 		}
 	}
 	return lits, true
+}
+
+// maxJSONNesting counts container nesting outside
+// strings (wave-7 review): the carrier gate unmarshals
+// the value, so unbounded nesting must refuse before
+// that recursion, not after it.
+func maxJSONNesting(raw []byte) int {
+	depth, max := 0, 0
+	inString, escaped := false, false
+	for _, c := range raw {
+		switch {
+		case inString:
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '{' || c == '[':
+			depth++
+			if depth > max {
+				max = depth
+			}
+		case c == '}' || c == ']':
+			depth--
+		}
+	}
+	return max
+}
+
+// foldExtraLetter folds math/circled/squared/small-cap
+// letter spellings to the ASCII letter they imitate
+// (wave-7 review): a destructive verb spelled with them
+// is the same verb to a normalising server.
+func foldExtraLetter(r rune) (rune, bool) {
+	for _, block := range []struct{ start, base rune }{
+		{0x1d400, 'A'}, {0x1d41a, 'a'}, {0x1d434, 'A'}, {0x1d44e, 'a'},
+		{0x1d468, 'A'}, {0x1d482, 'a'}, {0x1d504, 'A'}, {0x1d51e, 'a'},
+		{0x1d538, 'A'}, {0x1d552, 'a'}, {0x1d56c, 'A'}, {0x1d586, 'a'},
+		{0x1d5a0, 'A'}, {0x1d5ba, 'a'}, {0x1d5d4, 'A'}, {0x1d5ee, 'a'},
+		{0x1d608, 'A'}, {0x1d622, 'a'}, {0x1d63c, 'A'}, {0x1d656, 'a'},
+		{0x1d670, 'A'}, {0x1d68a, 'a'},
+		{0x24b6, 'A'}, {0x24d0, 'a'}, {0x249c, 'a'},
+		{0x1f130, 'A'}, {0x1f170, 'A'}, {0x1f1e6, 'A'},
+	} {
+		if r >= block.start && r < block.start+26 {
+			return block.base + (r - block.start), true
+		}
+	}
+	if r == 0x210e {
+		return 'h', true
+	}
+	if small, ok := smallCaps[r]; ok {
+		return small, true
+	}
+	return r, false
+}
+
+var smallCaps = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f',
+	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
+	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
+	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
+	'ᴢ': 'z',
+}
+
+var homoglyphLetters = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'ԁ': 'd', 'ӏ': 'l', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K',
+	'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J', 'α': 'a', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'κ': 'k', 'ι': 'i',
+	'ν': 'v', 'ω': 'w', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 }

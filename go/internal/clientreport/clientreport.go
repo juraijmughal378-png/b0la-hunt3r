@@ -91,6 +91,10 @@ type Input struct {
 	// RenderTaxonomySection/HTML directly with full
 	// descriptors, or classify with the taxonomy CLI.
 	IncludeTaxonomy bool
+	// Coverage, when non-nil, renders the permutation
+	// coverage section (tested vs untested, CLI 200
+	// accounting). Nil renders no section.
+	Coverage *CoverageSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -269,6 +273,7 @@ type Report struct {
 	// when true, Markdown and HTML both carry the
 	// finding-taxonomy section over Findings.
 	IncludeTaxonomy bool
+	Coverage        *CoverageSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -320,6 +325,7 @@ func Build(in Input) (Report, error) {
 		AccessedAs:      scrub(strings.TrimSpace(in.AccessedAs)),
 		Matrix:          sanitizeMatrix(in.Matrix),
 		MLRanking:       copyMLRanking(in.MLRanking),
+		Coverage:        copyCoverage(in.Coverage),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -331,6 +337,9 @@ func Build(in Input) (Report, error) {
 		if err := r.MLRanking.Validate(); err != nil {
 			return Report{}, err
 		}
+	}
+	if err := r.Coverage.validate(); err != nil {
+		return Report{}, err
 	}
 	hosts := map[string]bool{}
 	methods := map[string]bool{}
@@ -421,7 +430,13 @@ func Build(in Input) (Report, error) {
 			}
 			continue
 		}
-		if pack.Oracle.Verdict != proofcontract.VerdictConfirmed {
+		// Review 2026-12-26: a confirmed pack that does
+		// not meet the confirmation bar (downgrade class
+		// derived from its title, failed manifest
+		// labelling) is triage in Build's Findings too,
+		// not only at render time — API consumers count
+		// Findings directly.
+		if !findingRenderable(Finding{Pack: pack, Class: deriveClass(pack), Integrity: integrity}) {
 			seen[key] = -(len(r.Excluded) + 1)
 			r.Excluded = append(r.Excluded, pack)
 			r.ExcludedIntegrity = append(r.ExcludedIntegrity, integrity)
@@ -693,7 +708,7 @@ var (
 	// list — stripe/gitlab/npm/google/ASIA/xapp/sendgrid/
 	// twilio shapes and slack/discord webhook URLs shipped
 	// verbatim in client deliverables before.
-	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-f]{32})\b|(?i)hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|(?i)(?:discord|discordapp)\.com/api/webhooks/[0-9]{10,}/[A-Za-z0-9_-]{20,}`)
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{30,}|(?:xox[baprs]|xapp)-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|SK[0-9a-f]{32}|whsec_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,})\b|(?i)hooks\.slack\.com/services/[A-Za-z0-9/]{20,}|(?i)(?:discord|discordapp)\.com/api/webhooks/[0-9]{10,}/[A-Za-z0-9_-]{20,}`)
 	basicRe      = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	// PEM private-key blocks, whole block or truncated
@@ -882,7 +897,31 @@ func scrub(s string) string {
 	if emailGate(s) {
 		s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	}
+	// Review 2026-12-26: a secret label spelled in
+	// fullwidth letters or separated by a Unicode space
+	// ("ｐａｓｓｗｏｒｄ：…", "Bearer\u00a0…") matched no
+	// pattern above. Fold that disguise and re-scrub;
+	// only when the folded view actually redacts does
+	// the folded text replace the original, so ordinary
+	// fullwidth/NBSP prose — and a fullwidth severity
+	// the contract must still reject — is untouched.
+	if hasNonASCIIByte(s) {
+		if folded := foldScrubDisguise(s); folded != s {
+			if rescanned := scrub(folded); rescanned != folded {
+				return rescanned
+			}
+		}
+	}
 	return s
+}
+
+func hasNonASCIIByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 // credentialShaped reports whether a bare
@@ -1255,7 +1294,7 @@ func yesNo(v bool) string {
 func retestInstructions(f Finding) []string {
 	p := f.Pack
 	fixed := "the cross-identity request is refused (404 for a non-owned object, identical to a nonexistent one; 401/403/404 for a privileged function) and the proof value is absent"
-	if f.Class == "function_level" {
+	if classOf(f) == "function_level" {
 		fixed = "the low-privilege and unauthenticated requests are refused (401/403/404), no proof value is served and no privileged effect occurs, while the admin identity still succeeds"
 	}
 	return []string{
@@ -1343,7 +1382,7 @@ func Markdown(r Report) string {
 	for i, f := range r.Findings {
 		p := f.Pack
 		fmt.Fprintf(&b, "### F%d. %s\n\n", i+1, inline(p.Finding.Title))
-		fmt.Fprintf(&b, "- Severity: %s\n", inline(canonicalSeverity(p.Finding.Severity)))
+		fmt.Fprintf(&b, "- Severity: %s\n", inline(severityLabel(f)))
 		fmt.Fprintf(&b, "- OWASP: %s\n", inline(dash(p.Finding.OWASP)))
 		fmt.Fprintf(&b, "- CWE: %s\n", inline(dash(p.Finding.CWE)))
 		fmt.Fprintf(&b, "- Class: %s (derived from pack title/OWASP mapping)\n", classLabel(classOf(f)))
@@ -1359,7 +1398,11 @@ func Markdown(r Report) string {
 		fmt.Fprintf(&b, "- Reproductions: %d (second clean run confirmed: %s)\n",
 			p.Reproduction.Runs, yesNo(p.Reproduction.SecondRunConfirmed))
 		fmt.Fprintf(&b, "- %s\n", inline(packTimingLabel(p)))
-		fmt.Fprintf(&b, "- %s\n\n", inline(integrityLabel(f.Integrity)))
+		fmt.Fprintf(&b, "- %s\n", inline(integrityLabel(f.Integrity)))
+		if line := cleanupLine(f); line != "" {
+			fmt.Fprintf(&b, "- %s\n", inline(line))
+		}
+		b.WriteString("\n")
 		b.WriteString("#### Comparison matrix\n\n")
 		b.WriteString("| Leg | Identity | Request | Status | Response SHA-256 |\n|---|---|---|---|---|\n")
 		for _, ex := range p.Exchanges {
@@ -1370,11 +1413,27 @@ func Markdown(r Report) string {
 		b.WriteString("\nRequest/response hashes bind this report to the redacted captures in " +
 			"the evidence pack; auth values and raw proof values are never in either artefact.\n\n")
 		b.WriteString("#### Remediation\n\n")
-		fmt.Fprintf(&b, "%s\n\n", inline(p.Remediation))
+		switch remediationState(p) {
+		case "missing":
+			b.WriteString("No finding-specific remediation was supplied in the " +
+				"evidence pack.\n\n")
+		case "generic":
+			fmt.Fprintf(&b, "%s\n\n", inline(p.Remediation))
+			b.WriteString("⚠ The pack remediation above is generic — it does not " +
+				"name the authorisation check to change. Follow the standard " +
+				"pattern below:\n\n")
+		default:
+			fmt.Fprintf(&b, "%s\n\n", inline(p.Remediation))
+		}
 		b.WriteString("#### Recommended fix (standard pattern)\n\n")
-		b.WriteString("The pack remediation above is finding-specific and governs if " +
-			"it ever conflicts with this standard pattern for the class:\n\n")
-		for _, rec := range fixRecommendations(f.Class) {
+		if remediationState(p) == "specific" {
+			b.WriteString("The pack remediation above is finding-specific and governs if " +
+				"it ever conflicts with this standard pattern for the class:\n\n")
+		} else {
+			b.WriteString("The standard pattern for the class is the actionable " +
+				"guidance for this finding:\n\n")
+		}
+		for _, rec := range fixRecommendations(classOf(f)) {
 			fmt.Fprintf(&b, "- %s\n", inline(rec))
 		}
 		b.WriteString("\n")
@@ -1391,9 +1450,10 @@ func Markdown(r Report) string {
 			"is the class-specific standard pattern; the full pattern and the " +
 			"finding-specific pack remediation are under each finding.\n\n")
 		b.WriteString("| Priority | Severity | Class | First action |\n|---|---|---|---|\n")
-		for i, f := range r.Findings {
+		for _, i := range r.priorityIndices() {
+			f := r.Findings[i]
 			fmt.Fprintf(&b, "| F%d | %s | %s | %s |\n", i+1,
-				inline(canonicalSeverity(f.Pack.Finding.Severity)), classLabel(classOf(f)),
+				inline(severityLabel(f)), classLabel(classOf(f)),
 				cell(firstFixAction(f)))
 		}
 		b.WriteString("\nClosure rule: a finding closes only after its retest " +
@@ -1437,7 +1497,9 @@ func Markdown(r Report) string {
 					"or handing the target back.\n", inline(row.Name), inline(row.Method))
 			}
 		}
-		b.WriteString("\n")
+		b.WriteString("Matrix rows are rendered as supplied; no manifest or " +
+			"signature was checked for them and their authenticity is not " +
+			"verified by this report.\n\n")
 	}
 
 	if len(r.Excluded) > 0 {
@@ -1450,12 +1512,15 @@ func Markdown(r Report) string {
 			fmt.Fprintf(&b, "- %s — verdict %s; not counted.%s A clean confirming run is "+
 				"required before this can be reported as an issue. %s\n",
 				inline(p.Finding.Title), inline(p.Oracle.Verdict),
-				demotedConfirmedNote(p),
+				demotedConfirmedNote(p, integrity),
 				inline(integrityLabel(integrity)))
 		}
 		b.WriteString("\n")
 	}
 
+	if r.Coverage != nil {
+		b.WriteString(renderCoverageMD(r.Coverage))
+	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)
 		if err != nil {

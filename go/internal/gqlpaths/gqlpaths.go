@@ -78,10 +78,10 @@ type Probe struct {
 // only: a blanket (?i) would make [A-Z_] match
 // lowercase and re-admit the false friends.
 var deleteLikeRe = regexp.MustCompile(
-	`^(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop)([A-Z_]|$)` +
-		`|(?i:delete|remove|destroy|erase|purge|archive|trash|wipe|drop)$` +
-		`|[a-z](Delete|Remove|Destroy|Erase|Wipe|Purge|Archive|Trash|Drop)([A-Z_]|$)` +
-		`|_(?i:delete|remove|destroy|erase|wipe|purge|archive|trash|drop)(_|$)`)
+	`^(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge)([A-Z_]|$)` +
+		`|(?i:delete|remove|destroy|erase|purge|archive|trash|wipe|drop|expunge)$` +
+		`|[a-z](Delete|Remove|Destroy|Erase|Wipe|Purge|Archive|Trash|Drop|Expunge)([A-Z_]|$)` +
+		`|_(?i:delete|remove|destroy|erase|wipe|purge|archive|trash|drop|expunge)(_|$)`)
 
 // writeLikeRe is deleteLikeRe's sibling for the other
 // write verbs (lane N): a query/subscription root named
@@ -93,9 +93,9 @@ var deleteLikeRe = regexp.MustCompile(
 // cancelledInvoices, paymentMethods, settings and
 // address stay reads.
 var writeLikeRe = regexp.MustCompile(
-	`^(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge)([A-Z_]|$)` +
-		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge)([A-Z_]|$)` +
-		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge)(_|$)`)
+	`^(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move)([A-Z_]|$)` +
+		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge|Share|Grant|Invite|Merge|Rename|Lock|Unlock|Clear|Confirm|Accept|Decline|Execute|Trigger|Import|Move)([A-Z_]|$)` +
+		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move)(_|$)`)
 
 func isWriteLike(field string) bool {
 	// changeLog is a read listing, not a write verb
@@ -109,6 +109,7 @@ func isWriteLike(field string) bool {
 // the owner's own ID says nothing about another
 // identity's ID, which is exactly the untested case.
 func Plan(entries []graphql.Entry) []Probe {
+	entries = mergeEntries(entries)
 	var probes []Probe
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -132,7 +133,7 @@ func Plan(entries []graphql.Entry) []Probe {
 			Endpoint:      endpoint,
 			IDVariables:   identNames(e.IDVariables),
 			GlobalIDTypes: typeNames(e.GlobalIDTypes),
-			Signal:        stripControls(strings.TrimSpace(e.Verdict)),
+			Signal:        strings.ToLower(stripControls(strings.TrimSpace(e.Verdict))),
 		}
 		// Order matters: delete naming and mutation win
 		// over node/introspection labels, which must never
@@ -232,14 +233,22 @@ func scrubEndpoint(raw string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		s = s[:i]
 	}
+	authorityStart := -1
 	if i := strings.Index(s, "://"); i >= 0 {
-		rest := s[i+3:]
+		authorityStart = i + 3
+	} else if strings.HasPrefix(s, "//") {
+		// Scheme-relative endpoint: userinfo rides in
+		// the same authority position (2026-12-26).
+		authorityStart = 2
+	}
+	if authorityStart >= 0 {
+		rest := s[authorityStart:]
 		authority := rest
 		if j := strings.Index(rest, "/"); j >= 0 {
 			authority = rest[:j]
 		}
 		if at := strings.LastIndex(authority, "@"); at >= 0 {
-			s = s[:i+3] + rest[at+1:]
+			s = s[:authorityStart] + rest[at+1:]
 		}
 	}
 	return s
@@ -493,12 +502,10 @@ func FilterType(probes []Probe, typeName string) []Probe {
 		match := fieldNamesType(p.RootField, typeName)
 		for _, t := range p.GlobalIDTypes {
 			// Singular/plural spelling of the type counts
-			// either way round (operator: Invoices,
-			// decoded prefix: Invoice).
-			t = strings.TrimSpace(t)
-			if strings.EqualFold(t, typeName) ||
-				strings.EqualFold(t+"s", typeName) ||
-				strings.EqualFold(t, typeName+"s") {
+			// either way round, irregular plurals
+			// included (Category/categories,
+			// Status/statuses, Class/classes).
+			if sameTypeName(strings.TrimSpace(t), typeName) {
 				match = true
 			}
 		}
@@ -538,11 +545,104 @@ func fieldNamesType(field, typeName string) bool {
 		if seg == "" {
 			continue
 		}
-		if strings.EqualFold(seg, typeName) ||
-			strings.EqualFold(seg, typeName+"s") ||
-			strings.EqualFold(seg+"s", typeName) {
+		if sameTypeName(seg, typeName) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameTypeName compares type names up to singular/plural
+// spelling.
+func sameTypeName(a, b string) bool {
+	return strings.EqualFold(singularType(a), singularType(b))
+}
+
+func singularType(s string) string {
+	lower := strings.ToLower(s)
+	switch {
+	case strings.HasSuffix(lower, "ies") && len(s) > 3:
+		return s[:len(s)-3] + "y"
+	case strings.HasSuffix(lower, "ses") ||
+		strings.HasSuffix(lower, "xes") ||
+		strings.HasSuffix(lower, "zes") ||
+		strings.HasSuffix(lower, "ches") ||
+		strings.HasSuffix(lower, "shes"):
+		return s[:len(s)-2]
+	case strings.HasSuffix(lower, "s") &&
+		!strings.HasSuffix(lower, "ss") &&
+		!strings.HasSuffix(lower, "us") &&
+		!strings.HasSuffix(lower, "is"):
+		return s[:len(s)-1]
+	}
+	return s
+}
+
+// mergeEntries unions inventory rows for the same
+// (operation, root field, endpoint) path instead of
+// dropping all but the first: the dropped row may be
+// the one carrying the canonical ID variable, the
+// global-ID type, the node flag or the cross-served
+// signal, and losing it misbinds the probe
+// (2026-12-26). The loudest verdict wins.
+func mergeEntries(entries []graphql.Entry) []graphql.Entry {
+	var order []string
+	byKey := map[string]*graphql.Entry{}
+	for _, e := range entries {
+		op := strings.ToLower(strings.TrimSpace(e.Operation))
+		field := stripControls(strings.TrimSpace(e.RootField))
+		endpoint := scrubEndpoint(e.Endpoint)
+		key := op + "\x00" + field + "\x00" + endpoint
+		cur, ok := byKey[key]
+		if !ok {
+			cp := e
+			byKey[key] = &cp
+			order = append(order, key)
+			continue
+		}
+		cur.IDVariables = unionStrings(cur.IDVariables, e.IDVariables)
+		cur.GlobalIDTypes = unionStrings(cur.GlobalIDTypes, e.GlobalIDTypes)
+		cur.Introspection = cur.Introspection || e.Introspection
+		cur.NodeField = cur.NodeField || e.NodeField
+		if verdictRank(e.Verdict) < verdictRank(cur.Verdict) {
+			cur.Verdict = e.Verdict
+		}
+	}
+	out := make([]graphql.Entry, 0, len(order))
+	for _, key := range order {
+		out = append(out, *byKey[key])
+	}
+	return out
+}
+
+func unionStrings(a, b []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, v := range append(append([]string{}, a...), b...) {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func verdictRank(verdict string) int {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case graphql.VerdictGlobalIDCrossServed, graphql.VerdictCrossIDServed:
+		return 0
+	case graphql.VerdictIntrospectionServed:
+		return 1
+	case graphql.VerdictTypeConfusion, graphql.VerdictSensitiveServed:
+		return 2
+	case graphql.VerdictMutationMulti:
+		return 3
+	case graphql.VerdictNodeGlobalIDServed, graphql.VerdictGlobalIDServed,
+		graphql.VerdictServed:
+		return 4
+	case graphql.VerdictInconclusive:
+		return 5
+	default:
+		return 6
+	}
 }

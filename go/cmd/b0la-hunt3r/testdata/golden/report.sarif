@@ -137,7 +137,7 @@
           "kind": "fail",
           "level": "note",
           "message": {
-            "text": "POST 127.0.0.1:3000/api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls) Fix if confirmed: cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
+            "text": "POST localhost:3000/api/admin/invites is a registration flow (1 hit(s), identities bob, statuses 201) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls) Fix if confirmed: cover every sensitive business flow with misuse cases (edited prices, concurrent redemption, direct step calls) and per-account limits"
           },
           "locations": [
             {
@@ -151,21 +151,21 @@
               },
               "logicalLocations": [
                 {
-                  "name": "POST registration /api/admin/invites @127.0.0.1:3000",
+                  "name": "POST registration /api/admin/invites @localhost:3000",
                   "kind": "function"
                 }
               ]
             }
           ],
           "partialFingerprints": {
-            "b0la/v1": "70b2df83cc6b1c22b56eb28968688fc54757e2fcc8027189b04c11d1102ec9c5"
+            "b0la/v1": "c36bb02f8fe828b8c457cd2739aa695b4ad86b748ef842dc2ed2522dd25d3d0e"
           },
           "properties": {
             "authenticatedFinding": false,
             "isFinding": false,
             "loud": false,
             "module": "bizflow",
-            "subject": "POST registration /api/admin/invites @127.0.0.1:3000",
+            "subject": "POST registration /api/admin/invites @localhost:3000",
             "verdict": "bizflow_sensitive_flow"
           }
         },

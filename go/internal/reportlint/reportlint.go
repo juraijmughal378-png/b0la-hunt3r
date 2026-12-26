@@ -85,6 +85,15 @@ const (
 	// Wave12B 2026-12-22: terminal/log injection and
 	// bidi-override content shipped clean in every field.
 	CodeControlCharacters = "control_or_format_characters"
+	// Review 2026-12-26: downgrade classes shipped
+	// CONFIRMED, cleanup-unverified state-changing
+	// findings, and missing/overclaimed integrity
+	// labelling had no gate codes (the last two no
+	// input fields at all).
+	CodeNonReportableClassConfirmed = "non_reportable_class_confirmed"
+	CodeCleanupNotVerified          = "cleanup_not_verified"
+	CodeMissingIntegrityLabel       = "missing_integrity_label"
+	CodeAuthenticityOverclaim       = "authenticity_overclaim"
 )
 
 // Finding mirrors the report fields the gate needs. It is a
@@ -113,6 +122,19 @@ type Finding struct {
 	TaxonomyFamily       string // e.g. OWASP API1:2023 BOLA family label
 	SharedByDesign       bool
 	AnalystDowngradeNote string
+	// CleanupVerified, when non-nil, is the recorded
+	// cleanup state of a state-changing finding: false
+	// is flagged on the finding (the test object may
+	// not have been restored). Nil means the caller did
+	// not supply it to the gate and nothing is invented.
+	CleanupVerified *bool
+	// IntegrityLabel, when non-nil, is the pack
+	// integrity/authenticity label the report carries
+	// for this finding. A supplied-but-empty label
+	// warns; a label claiming a verified signature or
+	// verified authenticity errors (no key reaches
+	// this gate). Nil means not supplied.
+	IntegrityLabel *string
 
 	Description string // free text, scanned for placeholders/secrets
 }
@@ -169,8 +191,12 @@ func (r Result) Pass() bool {
 		return false
 	}
 	for _, is := range r.Issues {
-		if strings.EqualFold(strings.TrimSpace(string(is.Severity)),
-			string(SeverityError)) {
+		// Review 2026-12-26: a disguised severity
+		// ("error<ZWSP>", fullwidth) is the same error
+		// on the printed page and must not pass.
+		if strings.ToLower(strings.TrimSpace(
+			normalizeForScan(string(is.Severity)))) ==
+			string(SeverityError) {
 			return false
 		}
 	}
@@ -207,7 +233,7 @@ func Lint(doc Document) Result {
 		})
 	}
 
-	if strings.TrimSpace(doc.Title) == "" {
+	if visibleText(doc.Title) == "" {
 		add(SeverityError, CodeMissingTitle, "", "report title is empty")
 	}
 
@@ -286,6 +312,10 @@ func Lint(doc Document) Result {
 		}
 	}
 
+	// Prose confirmed-count claims must agree with the
+	// list (review 2026-12-26).
+	lintProseCounts(doc, confirmed, add)
+
 	// Duplicates.
 	seenID := map[string]int{}
 	seenEndpoint := map[string]string{} // key -> first finding id (reportable form)
@@ -296,12 +326,14 @@ func Lint(doc Document) Result {
 		// keys the duplicate maps, the redacted form is what
 		// issues carry.
 		displayID := reportableFindingID(id)
-		if id != "" {
+		if visibleText(id) != "" {
 			// Wave12B: ids differing only by invisible
 			// format characters are the same id on the
 			// printed page, so they key the duplicate map
-			// in stripped form.
-			key := stripFormatChars(id)
+			// in stripped form. Review 2026-12-26:
+			// fullwidth/homoglyph spellings fold too
+			// ("Ｆ-００１" duplicates "F-001").
+			key := normalizeForScan(id)
 			seenID[key]++
 			if seenID[key] == 2 {
 				add(SeverityError, CodeDuplicateFindingID, displayID,
@@ -364,6 +396,9 @@ func Lint(doc Document) Result {
 		scanText(add, id, "fix_recommendation", f.FixRecommendation)
 		scanText(add, id, "taxonomy_family", f.TaxonomyFamily)
 		scanText(add, id, "analyst_downgrade_note", f.AnalystDowngradeNote)
+		if f.IntegrityLabel != nil {
+			scanText(add, id, "integrity_label", *f.IntegrityLabel)
+		}
 		scanText(add, id, "description", f.Description)
 		for i, ref := range f.EvidenceRefs {
 			scanText(add, id, fmt.Sprintf("evidence_refs[%d]", i), ref)
@@ -404,7 +439,7 @@ func lintFinding(f Finding, add addFunc) {
 	verdict := verdictOf(f)
 	isConfirmed := verdict == "CONFIRMED"
 
-	if strings.TrimSpace(f.ID) == "" {
+	if visibleText(f.ID) == "" {
 		add(SeverityError, CodeMissingFindingID, "", "finding has no id")
 	}
 	if visibleText(f.Title) == "" {
@@ -515,13 +550,41 @@ func lintFinding(f Finding, add addFunc) {
 			add(SeverityWarning, CodeWeakFix, id,
 				"fix recommendation is too short or does not address the authorisation check for this finding class")
 		}
-		if f.SharedByDesign && strings.TrimSpace(f.AnalystDowngradeNote) == "" {
+		if f.SharedByDesign && visibleText(f.AnalystDowngradeNote) == "" {
 			add(SeverityError, CodeSharedByDesign, id,
 				"shared-by-design resource is CONFIRMED without an analyst downgrade note")
 		}
 		if visibleText(f.TaxonomyFamily) == "" {
 			add(SeverityWarning, CodeMissingTaxonomyFamily, id,
 				"CONFIRMED finding has no taxonomy family")
+		}
+		// Review 2026-12-26: the oracle downgrades
+		// cache-leak / field-stripped reads; shipping
+		// one CONFIRMED (however the class is spelled)
+		// is the relabel every other surface demotes.
+		if class := foldIdentRule(f.Class); class == "cache_leak" ||
+			class == "field_stripped_read" {
+			add(SeverityError, CodeNonReportableClassConfirmed, id,
+				"CONFIRMED finding carries downgrade class %s; "+
+					"the oracle never reports it as a finding", class)
+		}
+		if f.CleanupVerified != nil && !*f.CleanupVerified {
+			add(SeverityWarning, CodeCleanupNotVerified, id,
+				"cleanup was not verified for this finding; the test "+
+					"object may not have been restored — verify or "+
+					"restore it before handing the target back")
+		}
+		if f.IntegrityLabel != nil {
+			if visibleText(*f.IntegrityLabel) == "" {
+				add(SeverityWarning, CodeMissingIntegrityLabel, id,
+					"CONFIRMED finding carries an empty pack "+
+						"integrity/authenticity label")
+			} else if integrityOverclaim(*f.IntegrityLabel) {
+				add(SeverityError, CodeAuthenticityOverclaim, id,
+					"integrity label claims a verified signature or "+
+						"verified authenticity; no key reaches this "+
+						"gate, so neither can be claimed")
+			}
 		}
 	}
 	for _, ref := range f.EvidenceRefs {
@@ -626,10 +689,11 @@ func hasUsableRef(refs []string) bool {
 	for _, r := range refs {
 		// Lane G 2026-12-23: "n/a" / "none" / "-" as the
 		// sole reference is the absence of evidence
-		// wearing a non-empty string.
-		switch strings.ToLower(strings.TrimSpace(r)) {
-		case "", "n/a", "na", "none", "-", "null", "pending",
-			"not available", "not-available":
+		// wearing a non-empty string. Review
+		// 2026-12-26: disguised spellings ("Ｎ／Ａ",
+		// "n<ZWSP>a", "none.", "evidence pending")
+		// fold to the same absence.
+		if absentEvidenceRef(r) {
 			continue
 		}
 		return true
@@ -1027,6 +1091,13 @@ var secretPatterns = []struct {
 	// both are 20 chars and equally secret.
 	// The canonical AWS documentation example key ends
 	// in EXAMPLE and is not a live credential.
+	// Review 2026-12-26: a raw canary marker is the
+	// proof value itself; it shipped clean because no
+	// shape named it. Separator disguises fold in
+	// normalizeForScan only for format/fullwidth, so
+	// dot/space spellings are in the pattern.
+	{"canary_marker", regexp.MustCompile(`(?i)\bb0la[-.\s]canary[-.\s][0-9a-f]{32}\b`), nil,
+		[]string{"b0la"}, true},
 	{"aws_access_key_id", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 		func(m []string) bool {
 			return !strings.HasSuffix(m[0], "EXAMPLE")

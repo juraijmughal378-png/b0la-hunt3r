@@ -20,7 +20,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[9] menu, reads one choice from stdin, and routes it. It is
+// [1]-[10] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -46,6 +46,7 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[3] Replay cross-identity    [7] Signals"+reset)
 	fmt.Fprintln(stdout, cyan+"[4] Report                   [8] About"+reset)
 	fmt.Fprintln(stdout, cyan+"[9] Permutation plan (permplan)"+reset)
+	fmt.Fprintln(stdout, cyan+"[10] Permutation coverage (perm-coverage)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
@@ -80,10 +81,16 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 		// permplan (CLI 199) planning only: prompt for the
 		// request file, like [1]/[2] prompt for theirs.
 		return cmdPermplan([]string{ask("Permplan request file: ")}, stdout, stderr)
+	case "10":
+		// perm-coverage (CLI 200) offline accounting:
+		// prompt for the plan and executed-record files.
+		plan := ask("Plan file (permplan --json output): ")
+		executed := ask("Executed record file: ")
+		return cmdPermCoverage([]string{plan, executed}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 9 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 10 (0 to exit)."+reset)
 		return 1
 	}
 }

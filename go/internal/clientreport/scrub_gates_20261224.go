@@ -235,6 +235,7 @@ func tokenShapeGate(s string) bool {
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "npm_", "sk-", "k_live_", "k_test_",
 		"AKIA", "ASIA", "AIza", "xox", "xapp-", "SG.", "SK",
+		"whsec_", "GOCSPX-", "ya29.", "hf_",
 	} {
 		if strings.Contains(s, prefix) {
 			return true

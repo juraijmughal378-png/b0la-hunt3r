@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packsign"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
@@ -366,7 +368,7 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	values := map[string]string{}
 	includeTaxonomy := false
 	var packPaths []string
@@ -378,7 +380,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -417,6 +419,19 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		in.Packs = append(in.Packs, pack)
 		in.PackIntegrity = append(in.PackIntegrity,
 			packIntegrityFor(path))
+	}
+	if values["--coverage"] != "" {
+		raw, err := os.ReadFile(values["--coverage"])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read coverage input: %s\n", errNoEcho(err, values["--coverage"]))
+			return 2
+		}
+		cov, err := coverageSummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.Coverage = cov
 	}
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
@@ -506,4 +521,34 @@ func packIntegrityFor(packPath string) clientreport.PackIntegrity {
 		}
 	}
 	return pi
+}
+
+// coverageSummaryFromJSON converts perm-coverage --json
+// output into the client report's coverage summary. The
+// accounting is re-validated by clientreport.Build; a
+// hand-edited coverage file whose arithmetic does not
+// hold is refused there, never rendered as coverage.
+func coverageSummaryFromJSON(raw []byte) (*clientreport.CoverageSummary, error) {
+	var rep permcoverage.Report
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&rep); err != nil {
+		return nil, fmt.Errorf("coverage input is not perm-coverage --json output")
+	}
+	s := rep.Summary
+	cov := &clientreport.CoverageSummary{
+		Planned: s.Planned, ExecutedRows: s.ExecutedRows,
+		Untested: s.Untested, CoveragePercent: s.CoveragePercent,
+		Confirmed: s.Confirmed, Candidate: s.Candidate,
+		NotConfirmed: s.NotConfirmed, Inconclusive: s.Inconclusive,
+		Demoted: s.Demoted, Conflicting: s.Conflicting,
+		ExpectedAccess: s.ExpectedAccess, UnknownExecs: s.UnknownExecs,
+		UntestableOps: s.UntestableOps, Complete: s.Complete,
+	}
+	for _, r := range rep.Untested {
+		cov.UntestedRows = append(cov.UntestedRows, fmt.Sprintf(
+			"[%s %s] %s %s owner=%s accessed-as=%s",
+			r.Row.Tier, r.Row.Class, r.Row.Method, r.Row.Path,
+			r.Row.Owner, r.Row.AccessedAs))
+	}
+	return cov, nil
 }

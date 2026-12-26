@@ -218,8 +218,11 @@ func (r Report) renderable() Report {
 	seen := map[string]bool{}
 	for _, pass := range []bool{true, false} {
 		for _, f := range r.Findings {
-			valid := strings.TrimSpace(scrub(f.Pack.Oracle.Verdict)) == proofcontract.VerdictConfirmed &&
-				!disguisedNonConfirmingRule(f.Pack.Oracle.Rule)
+			// Review 2026-12-26: the full confirmation
+			// bar (second clean run, distinct identities,
+			// no downgrade class, trusted manifest), not
+			// verdict+rule alone.
+			valid := findingRenderable(f)
 			if valid != pass {
 				continue
 			}
@@ -230,6 +233,7 @@ func (r Report) renderable() Report {
 			}
 			seen[key] = true
 			if valid {
+				f.Class = canonicalFindingClass(f)
 				out.Findings = append(out.Findings, f)
 				continue
 			}
@@ -242,13 +246,11 @@ func (r Report) renderable() Report {
 }
 
 // demotedConfirmedNote explains a Triage pack that claims
-// a confirmed verdict beside a non-confirming rule, so the
-// triage line never reads as a finding that was merely
-// misplaced. Empty for ordinary non-confirmed packs.
-func demotedConfirmedNote(p proofcontract.Pack) string {
-	if strings.TrimSpace(scrub(p.Oracle.Verdict)) == proofcontract.VerdictConfirmed &&
-		disguisedNonConfirmingRule(p.Oracle.Rule) {
-		return " Its oracle rule does not confirm a finding, so the confirmed verdict is not accepted."
-	}
-	return ""
+// a confirmed verdict but does not meet the confirmation
+// bar, so the triage line never reads as a finding that
+// was merely misplaced. Empty for ordinary non-confirmed
+// packs. Review 2026-12-26: the reason is the full bar
+// (demotionReason), not the rule alone.
+func demotedConfirmedNote(p proofcontract.Pack, integrity PackIntegrity) string {
+	return demotionReason(Finding{Pack: p, Integrity: integrity})
 }

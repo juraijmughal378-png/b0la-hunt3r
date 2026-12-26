@@ -126,7 +126,8 @@ func NDCGAtK(ranked []Ranked, k int) float64 {
 	}
 	for _, r := range ranked {
 		if !r.Row.Label.GroundTruth() ||
-			math.IsNaN(r.Score) || math.IsInf(r.Score, 0) {
+			math.IsNaN(r.Score) || math.IsInf(r.Score, 0) ||
+			r.Score < 0 || r.Score > 1 {
 			return math.NaN()
 		}
 	}

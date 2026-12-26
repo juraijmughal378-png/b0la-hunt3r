@@ -3408,3 +3408,29 @@ entry; README badge/Tests bullet brought to these
 numbers. No Go toolchain in this lane, so no
 suite-passing claim — parent verifies before push.
 Local only, not pushed.
+
+## 2026-12-26 — Permutation coverage accounting (CLI 200)
+
+`permplan` (CLI 199) enumerates the role-pair
+permutation surface; `perm-coverage` (CLI 200,
+`go/internal/permcoverage`) diffs that plan against
+the executed-results record so untested surface is
+explicit — the gap replay-only tools leave invisible
+(research 2026-12-26: Praetorian Hadrian write-up,
+OWASP WSTG BOLA). Contract: offline, no traffic;
+records match rows by `row_id` or
+method/path/owner/accessed-as tuple, concrete paths
+match plan templates segment-wise, ambiguous matches
+are unknown never guessed; conflicting verdicts count
+for neither side; CONFIRMED+reportable beside a known
+non-confirming rule demotes (shared proofcontract rule
+set); expected-access (higher-privilege) rows never
+count as findings; hand-edited plans are refused.
+The executed record is operator-supplied — authenticity
+is not verified by the accounting, evidence packs
+carry the proof, and plan coverage is not app
+coverage. authz-matrix `--json-out` rows carry
+owner/accessed_as/path so real runs feed it directly;
+`client-report --coverage` renders the section with
+the same labels. `--require-complete` exits 1 on any
+untested/conflicting/unknown row (CI gate).

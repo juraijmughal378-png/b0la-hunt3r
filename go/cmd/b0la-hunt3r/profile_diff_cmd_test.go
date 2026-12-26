@@ -173,3 +173,45 @@ func TestProfileDiffFlagHandling(t *testing.T) {
 			code, stdout.String(), stderr.String())
 	}
 }
+
+// --baseline learned-variance advisory (2026-12-26):
+// noise-only pair reports equivalent=true, private
+// difference equivalent=false, fewer than 3 baselines
+// is a usage error. Exit code stays the profile verdict.
+func TestProfileDiffBaselineVariance(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	b1 := write("b1.json", `{"owner":"alice","ts":1,"request_id":"r1"}`)
+	b2 := write("b2.json", `{"owner":"alice","ts":2,"request_id":"r2"}`)
+	b3 := write("b3.json", `{"owner":"alice","ts":3,"request_id":"r3"}`)
+	a := write("a.json", `{"owner":"alice","ts":1,"request_id":"r1"}`)
+	noise := write("noise.json", `{"owner":"alice","ts":99,"request_id":"r9"}`)
+	priv := write("priv.json", `{"owner":"bob","ts":1,"request_id":"r1"}`)
+
+	code, out, _ := runCLI("profile-diff",
+		"--baseline", b1, "--baseline", b2, "--baseline", b3, a, noise)
+	if !strings.Contains(out, "equivalent=true") ||
+		!strings.Contains(out, "oracle decides") {
+		t.Fatalf("noise exit=%d out=%s", code, out)
+	}
+	code, out, _ = runCLI("profile-diff",
+		"--baseline", b1, "--baseline", b2, "--baseline", b3, a, priv)
+	if code != 1 || !strings.Contains(out, "equivalent=false") {
+		t.Fatalf("private exit=%d out=%s", code, out)
+	}
+	code, _, _ = runCLI("profile-diff", "--baseline", b1, a, noise)
+	if code != 2 {
+		t.Fatalf("one baseline exit=%d, want 2", code)
+	}
+	code, out, _ = runCLI("profile-diff", "--json",
+		"--baseline", b1, "--baseline", b2, "--baseline", b3, a, noise)
+	if !strings.Contains(out, `"variance"`) || !strings.Contains(out, `"equivalent": true`) {
+		t.Fatalf("json exit=%d out=%s", code, out)
+	}
+}

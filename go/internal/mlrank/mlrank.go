@@ -136,7 +136,7 @@ func (r Row) Validate() error {
 		}
 	}
 	if !r.Label.Valid() {
-		return fmt.Errorf("mlrank: invalid label %q", r.Label)
+		return fmt.Errorf("mlrank: invalid label") // never echo: may be a planted secret
 	}
 	if !validSource(r.Source) {
 		return fmt.Errorf("mlrank: invalid source provenance")
@@ -151,6 +151,14 @@ func (r Row) Validate() error {
 func validSource(s string) bool {
 	if s == "" || len(s) > 64 {
 		return false
+	}
+	// A provenance token shaped like a credential is a
+	// planted secret, not provenance.
+	for _, prefix := range []string{"whsec_", "sk_live_", "rk_live_",
+		"ghp_", "github_pat_", "npm_", "hf_", "glpat_"} {
+		if strings.HasPrefix(s, prefix) {
+			return false
+		}
 	}
 	for _, c := range s {
 		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
@@ -211,11 +219,22 @@ func (r Row) CSV() string {
 	for _, v := range r.Features {
 		parts = append(parts, fmt.Sprintf("%.6g", v))
 	}
-	binary := fmt.Sprint(r.Label.Binary())
-	if r.Label == LabelUnlabelled {
-		binary = "" // unjudged is not a negative
+	// Hand-built rows: an invalid/disguised label or
+	// source must not forge CSV columns/rows, leak a
+	// planted secret, or render binary 0 for an unjudged
+	// candidate (that trains it as a negative).
+	label, binary, source := "{invalid-label}", "", "{invalid-source}"
+	if r.Label.Valid() {
+		label = string(r.Label)
+		binary = fmt.Sprint(r.Label.Binary())
+		if r.Label == LabelUnlabelled {
+			binary = "" // unjudged is not a negative
+		}
 	}
-	parts = append(parts, string(r.Label), binary, r.Source)
+	if validSource(r.Source) {
+		source = r.Source
+	}
+	parts = append(parts, label, binary, source)
 	return strings.Join(parts, ",")
 }
 
@@ -233,8 +252,15 @@ func Summarise(rows []Row) Stats {
 	s := Stats{Rows: len(rows), ByLabel: map[Label]int{},
 		BySource: map[string]int{}}
 	for _, r := range rows {
-		s.ByLabel[r.Label]++
-		s.BySource[r.Source]++
+		label, source := r.Label, r.Source
+		if !label.Valid() {
+			label = "{invalid-label}"
+		}
+		if !validSource(source) {
+			source = "{invalid-source}"
+		}
+		s.ByLabel[label]++
+		s.BySource[source]++
 		s.Positives += r.Label.Binary()
 	}
 	return s

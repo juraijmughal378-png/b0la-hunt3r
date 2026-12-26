@@ -27,12 +27,12 @@ import (
 // is differ's normalised, truncated excerpts inside
 // the JSON differences, exactly as profilediff returns
 // them.
-const profileDiffUsage = "usage: b0la-hunt3r profile-diff [--profile <auto|json|html|xml|form|text>] [--content-type <type>] [--json] <a-file> <b-file>"
+const profileDiffUsage = "usage: b0la-hunt3r profile-diff [--profile <auto|json|html|xml|form|text>] [--content-type <type>] [--baseline <file> ...] [--json] <a-file> <b-file>"
 
 func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
 	profileName, contentType := "", ""
 	profileSet, contentTypeSet, asJSON := false, false, false
-	var files []string
+	var files, baselineFiles []string
 	seenFlag := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
@@ -40,12 +40,19 @@ func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
 			files = append(files, arg)
 			continue
 		}
-		if seenFlag[arg] {
+		if seenFlag[arg] && arg != "--baseline" {
 			fmt.Fprintln(stderr, profileDiffUsage)
 			return 2
 		}
 		seenFlag[arg] = true
 		switch arg {
+		case "--baseline":
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+				fmt.Fprintln(stderr, profileDiffUsage)
+				return 2
+			}
+			i++
+			baselineFiles = append(baselineFiles, argv[i])
 		case "--profile", "--content-type":
 			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 				fmt.Fprintln(stderr, profileDiffUsage)
@@ -126,12 +133,70 @@ func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
 	} else {
 		result = profilediff.Compare(headers, bodies[0], bodies[1])
 	}
-	if asJSON {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(result); err != nil {
+	// Learned-variance advisory (2026-12-26): with at
+	// least three same-identity baseline bodies, learn
+	// which paths vary on their own and report whether
+	// the pair differs only there. Advisory only — the
+	// exit code stays the profile-diff verdict, and
+	// neither verdict confirms a finding.
+	var variance *differ.VarianceProfile
+	var varianceEq bool
+	var varianceDiffs []string
+	if len(baselineFiles) > 0 {
+		if len(baselineFiles) < 3 {
+			fmt.Fprintln(stderr, "ERROR: --baseline needs at least 3 same-identity baseline files")
+			return 2
+		}
+		samples := make([]string, 0, len(baselineFiles))
+		for _, path := range baselineFiles {
+			raw, err := readFileCapped(path, 8<<20)
+			if err != nil {
+				fmt.Fprintln(stderr, "ERROR: cannot read baseline file")
+				return 2
+			}
+			samples = append(samples, string(raw))
+		}
+		prof, err := differ.LearnVariance(samples)
+		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 2
+		}
+		eq, diffs, err := prof.Equivalent(bodies[0], bodies[1])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: variance comparison: %v\n", err)
+			return 2
+		}
+		variance, varianceEq, varianceDiffs = &prof, eq, diffs
+	}
+	if asJSON {
+		if variance != nil {
+			raw, err := json.Marshal(result)
+			if err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+			var view map[string]any
+			if err := json.Unmarshal(raw, &view); err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+			view["variance"] = map[string]any{
+				"profile": variance, "equivalent": varianceEq,
+				"non_volatile_differences": varianceDiffs,
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(view); err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
+		} else {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(result); err != nil {
+				fmt.Fprintf(stderr, "ERROR: %v\n", err)
+				return 2
+			}
 		}
 	} else {
 		shownType := result.ContentType
@@ -151,6 +216,12 @@ func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
 				reportLintCell(d.Path), reportLintCell(d.Kind))
 		}
 		fmt.Fprintf(stdout, "  note: %s\n", result.HonestyNote)
+		if variance != nil {
+			fmt.Fprintf(stdout, "  variance: samples=%d volatile=%v refused=%v equivalent=%v non_volatile_differences=%v\n",
+				variance.Samples, variance.VolatilePaths, variance.RefusedPaths,
+				varianceEq, varianceDiffs)
+			fmt.Fprintf(stdout, "  variance note: %s\n", variance.Notice)
+		}
 	}
 	if result.Equal {
 		return 0
