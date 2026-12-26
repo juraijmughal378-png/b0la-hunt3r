@@ -175,24 +175,28 @@ type Entry struct {
 // counts, identity labels and statuses only — never a
 // request body, a header value or a URL value.
 func (e Entry) Detail() string {
-	ids := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		ids[i] = displayLabel(id)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Successes = reviewClampNonNeg(e.Successes)
+	if e.Successes > e.Hits {
+		e.Successes = e.Hits
 	}
+	e.MaxDuplicates = reviewClampNonNeg(e.MaxDuplicates)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := reviewDedupeLabels(e.Identities)
 	seen := fmt.Sprintf("%d hit(s), %d success(es), identities %s, statuses %s",
 		e.Hits, e.Successes, strings.Join(ids, ", "),
 		joinStatuses(e.Statuses))
-	switch e.Verdict {
-	case VerdictDuplicateSuccess:
+	switch {
+	case e.Verdict == VerdictDuplicateSuccess && e.MaxDuplicates >= 2 && e.Successes >= 2:
 		return fmt.Sprintf("one identity was served 2xx up to %d times for a byte-identical request body on a race-prone endpoint; %s; signal only, sequential duplicates may be legitimate retries and only a parallel probe confirms a race",
 			e.MaxDuplicates, seen)
-	case VerdictNoIdempotencyGuard:
+	case e.Verdict == VerdictNoIdempotencyGuard && e.Successes > 0 && e.HeadersCaptured:
 		return fmt.Sprintf("race-prone mutating endpoint served 2xx with captured request headers and no idempotency-key or conditional-request guard header on any served hit; %s; signal only, a server-side lock or unique constraint may still guard it",
 			seen)
-	case VerdictUnguardedSurface:
+	case e.Verdict == VerdictUnguardedSurface && e.Successes > 0:
 		return fmt.Sprintf("race-prone mutating endpoint served 2xx with no loud race signal in the recording (no duplicate success, no captured unguarded request); %s; inventory only, headers captured: %t",
 			seen, e.HeadersCaptured)
-	case VerdictRefusedOnly:
+	case e.Verdict == VerdictRefusedOnly && e.Successes == 0 && len(e.Statuses) > 0 && allRefusedStatuses(e.Statuses):
 		return fmt.Sprintf("race-prone mutating endpoint seen only refused (4xx) and never served 2xx; %s; a guard may exist",
 			seen)
 	}
@@ -409,6 +413,7 @@ func displayLabel(label string) string {
 		return foldLookalikeRune(r)
 	}, label)
 	if containsSecretShape(label) || isEmailShaped(label) ||
+		strings.ContainsAny(label, ",;") ||
 		len([]rune(label)) > 128 {
 		sum := sha256.Sum256([]byte(label))
 		return fmt.Sprintf("{redacted}~%x", sum[:4])
@@ -505,7 +510,7 @@ func foldLookalikeRune(r rune) rune {
 	if folded, ok := homoglyphs[r]; ok {
 		return folded
 	}
-	return r
+	return reviewFoldRune(r)
 }
 
 func foldLookalikes(s string) string {
@@ -518,9 +523,12 @@ func foldLookalikes(s string) string {
 }
 
 var secretPrefixes = []string{
-	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_",
+	"sk-live-", "sk-proj-", "sk-", "sk_live", "rk_live",
+	"whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+	"ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 	"xoxp-", "xoxa-", "xoxs-", "AIza", "AKIA", "ASIA",
+	"password=", "passwd=", "token=", "secret=",
 }
 
 // containsSecretShape reports whether s carries a
@@ -545,7 +553,7 @@ func containsSecretShape(s string) bool {
 
 func isEmailShaped(s string) bool {
 	at := strings.Index(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
 }
 
 // cleanURL applies browser URL spelling rules that
@@ -770,7 +778,7 @@ func templateOf(path string) string {
 		case isIDShaped(seg):
 			segments = append(segments, "{id}")
 		default:
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, reviewSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")
@@ -835,4 +843,13 @@ func cloneEntry(e Entry) Entry {
 	e.Identities = append([]string{}, e.Identities...)
 	e.Statuses = append([]int{}, e.Statuses...)
 	return e
+}
+
+func allRefusedStatuses(statuses []int) bool {
+	for _, s := range statuses {
+		if s < 400 || s > 499 {
+			return false
+		}
+	}
+	return true
 }

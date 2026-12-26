@@ -61,6 +61,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"net/url"
 	"regexp"
@@ -166,12 +167,64 @@ type Entry struct {
 // Detail explains the entry in one sentence. It is
 // value-free: names and numbers only.
 func (e Entry) Detail() string {
-	where := fmt.Sprintf("%s %s", e.Method, e.Endpoint)
-	if e.Param != "" {
-		where += fmt.Sprintf(" parameter %q", e.Param)
+	// Scrub even hand-built entries and never claim a
+	// shape the entry's own counts/statuses refute
+	// (review 2026-12-26).
+	method := normalizeMethod(e.Method)
+	endpoint := e.Endpoint
+	if strings.Contains(endpoint, "://") || strings.HasPrefix(endpoint, "/") {
+		endpoint = endpointTemplate(endpoint)
+	} else {
+		endpoint = endpointTemplate("/" + endpoint)
 	}
+	where := fmt.Sprintf("%s %s", method, endpoint)
+	if e.Param != "" {
+		param := displayParam(e.Param)
+		if reviewSecretShaped(param) || reviewCredentialPair(param) {
+			param = "{redacted}"
+		}
+		where += fmt.Sprintf(" parameter %q", param)
+	}
+	identities := make([]string, len(e.Identities))
+	for i, id := range e.Identities {
+		identities[i] = normalizeLabel(id)
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	statuses := dedupeInts(e.Statuses)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; values not recorded",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(dedupeStrings(identities), ", "), joinStatuses(statuses))
+	served := false
+	for _, s := range statuses {
+		if s >= 200 && s < 300 {
+			served = true
+		}
+	}
+	below := false
+	switch e.Verdict {
+	case VerdictLargePageServed:
+		below = !served || e.MaxObserved < LargePageThreshold && e.MaxObserved != -1
+	case VerdictUnpaginatedListServed:
+		below = !served || e.MaxObserved < LargeListThreshold
+	case VerdictExpensiveGraphQLServe:
+		threshold := int64(GraphQLDepthThreshold)
+		if e.Kind == KindGraphQLAliases {
+			threshold = GraphQLAliasThreshold
+		}
+		below = !served || e.MaxObserved < threshold
+	case VerdictLargeResponseServed:
+		below = !served || e.MaxObserved < LargeResponseThreshold
+	case VerdictRepeatedExpensive:
+		below = e.MaxObserved < RepeatThreshold
+	case VerdictRefused:
+		below = !onlyRefused(statuses)
+	}
+	if below {
+		return fmt.Sprintf("%s carried a costly shape (%s, max observed %d) below its verdict threshold or without the recorded statuses to judge it (%s) — cannot be judged from the recording alone",
+			where, e.Kind, e.MaxObserved, seen)
+	}
 	fix := "fix if confirmed: cap page size and list length server-side, bound GraphQL depth/aliases/cost, paginate or stream large answers, and rate-limit expensive routes per identity"
 	switch e.Verdict {
 	case VerdictLargePageServed:
@@ -215,12 +268,33 @@ func normalizeLabel(label string) string {
 		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
 			return -1
 		}
-		return r
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return foldExtraLetter(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	// Secret/email/comma/credential-pair labels redact
+	// with a hash so distinct labels stay distinct
+	// (review 2026-12-26).
+	at := strings.LastIndex(label, "@")
+	if reviewSecretShaped(label) || reviewCredentialPair(label) ||
+		strings.ContainsAny(label, ",;") || at > 0 && at < len(label)-1 ||
+		models.IsTokenPathSegment(label) {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(label))
+		return fmt.Sprintf("{redacted}~%08x", h.Sum32())
+	}
+	if runes := []rune(label); len(runes) > 128 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(label))
+		return fmt.Sprintf("%s~%08x", string(runes[:128]), h.Sum32())
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops all
@@ -230,9 +304,21 @@ func normalizeMethod(method string) string {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return foldExtraLetter(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func joinStatuses(statuses []int) string {
@@ -1320,7 +1406,8 @@ func endpointTemplate(rawURL string) string {
 				segments = segments[:len(segments)-1]
 			}
 		default:
-			if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
+			if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
+				reviewIDSuffixSegment(seg) {
 				segments = append(segments, "{id}")
 			} else {
 				segments = append(segments, models.FoldPathSegment(seg))
@@ -1345,6 +1432,13 @@ func canonicalHost(parsed *url.URL) string {
 		host = decoded
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	// Punycode/unicode and inet_aton loopback spellings
+	// of one origin group together; homograph hosts are
+	// not folded into the Latin host (2026-12-26).
+	host = decodePunycodeHosts(host)
+	if host == "127.0.0.1" || atonLoopback(host) {
+		host = "localhost"
+	}
 	if !strings.Contains(host, ":") { // not an IPv6 literal
 		labels := strings.Split(host, ".")
 		for i, label := range labels {

@@ -177,18 +177,52 @@ type Entry struct {
 // value-free: the marker kind only, never any part of
 // the body that carried it.
 func (e Entry) Detail() string {
-	where := fmt.Sprintf("%s %s carried a %s marker", e.Method, e.Endpoint, e.Marker)
+	// Scrub even hand-built entries and never claim more
+	// than the statuses support.
+	method := normalizeMethod(e.Method)
+	endpoint := e.Endpoint
+	if parsed := endpointTemplate(endpoint); parsed != "/" || endpoint == "/" {
+		endpoint = parsed
+	} else {
+		endpoint = "/"
+	}
+	marker := e.Marker
+	switch marker {
+	case MarkerJavaSerialized, MarkerPHPSerializedObject,
+		MarkerDotNetBinaryFormatter, MarkerYAMLUnsafeTag,
+		MarkerPythonPickle:
+	default:
+		marker = "{redacted}"
+	}
+	ids := []string{}
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" {
+			ids = append(ids, label)
+		}
+	}
+	statuses := reviewCleanStatuses(e.Statuses)
+	where := fmt.Sprintf("%s %s carried a %s marker", method, endpoint, marker)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; body not recorded",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
-	switch e.Verdict {
-	case VerdictDeserializationMarkerServed:
+		reviewClampHits(e.Hits), strings.Join(reviewDedupeStrings(ids), ", "),
+		joinStatuses(statuses))
+	served := false
+	for _, st := range statuses {
+		if st >= 200 && st < 300 {
+			served = true
+		}
+	}
+	switch {
+	case e.Verdict == VerdictDeserializationMarkerServed && served:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the server deserialized it; confirm live whether the format reaches a decoder; fix if confirmed: do not deserialize untrusted input — use a data-only format, or sign and allowlist types",
 			where, seen)
-	case VerdictMarkerRefused:
+	case e.Verdict == VerdictMarkerRefused && onlyRefused(statuses):
 		return fmt.Sprintf("%s and every recorded attempt was refused 4xx (%s) — consistent with the marker being rejected",
 			where, seen)
-	default:
+	case e.Verdict == VerdictMarkerInconclusive:
 		return fmt.Sprintf("%s with no 2xx serve and not only 4xx refusals (%s) — cannot be judged from the recording alone",
+			where, seen)
+	default:
+		return fmt.Sprintf("%s (%s) — verdict not supported by the recorded statuses; cannot be judged from the recording alone",
 			where, seen)
 	}
 }
@@ -809,8 +843,10 @@ func endpointTemplate(rawURL string) string {
 		}
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) {
 			segments = append(segments, "{id}")
+		} else if folded, ok := reviewSegment(seg); ok {
+			segments = append(segments, folded)
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, models.FoldPathSegment(folded))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")

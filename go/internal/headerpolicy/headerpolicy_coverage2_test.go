@@ -24,7 +24,7 @@ func TestDetailRemainingVerdicts(t *testing.T) {
 		{VerdictCORSWildcardCreds, "Access-Control-Allow-Origin: *"},
 		{VerdictCORSNullOriginCreds, "null origin"},
 		{VerdictCORSCredentialedExt, "external origin"},
-		{"not-a-real-verdict", "external origin"},
+		{"not-a-real-verdict", "unrecognised header-policy verdict"},
 	}
 	for _, tc := range cases {
 		e := Entry{Verdict: tc.verdict, Method: "GET", Endpoint: "/api/v1/me"}

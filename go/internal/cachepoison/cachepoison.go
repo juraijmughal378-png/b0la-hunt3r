@@ -146,6 +146,10 @@ var unkeyedHeaders = []string{
 	"x-original-uri",
 	"x-forwarded-uri",
 	"x-forwarded-path",
+	// 2026-12-26 review: scheme/URL steering spellings.
+	"x-forwarded-protocol",
+	"x-forwarded-ssl",
+	"x-url",
 }
 
 // privateSegments mark a path as private-looking when a
@@ -408,6 +412,9 @@ func parseRecordedURL(raw string) (*url.URL, error) {
 	// Leading AND trailing C0/space trim, as a browser
 	// applies: a padded ".../account  " keys as /account,
 	// it does not vanish or split the template.
+	if i := strings.Index(raw, "://"); i > 0 {
+		raw = foldLookalikes(raw[:i]) + raw[i:]
+	}
 	raw = strings.Trim(
 		wsStripReplacer.Replace(raw),
 		" \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
@@ -463,7 +470,8 @@ func normalizeHeaderName(name string) string {
 		return r
 	}, name)
 	name = strings.TrimSuffix(name, ":")
-	return strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	name = strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	return strings.ReplaceAll(name, ".", "-")
 }
 
 // scrubHeaderNames keeps only known unkeyed header names
@@ -494,7 +502,7 @@ func scrubHeaderNames(headers []string) []string {
 // header is part of the cache key (when the cache honours
 // Vary), so it cannot poison across values.
 func splitByVary(unkeyed []string, respHeaders []models.HeaderRecord) (uncovered, covered []string) {
-	varyValues := models.HeaderValues(respHeaders, "vary")
+	varyValues := headerValues(respHeaders, "vary")
 	if len(varyValues) == 0 {
 		return unkeyed, nil
 	}
@@ -537,13 +545,13 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	if len(headers) == 0 {
 		return false
 	}
-	if models.HasHeader(headers, "age") {
+	if hasHeader(headers, "age") {
 		return true
 	}
-	if v, ok := models.HeaderValue(headers, "x-cache"); ok && xCacheHit(v) {
+	if v, ok := headerValue(headers, "x-cache"); ok && xCacheHit(v) {
 		return true
 	}
-	ccValues := models.HeaderValues(headers, "cache-control")
+	ccValues := headerValues(headers, "cache-control")
 	// Duplicate numeric directives: the smallest value
 	// governs (a cache may honour the first occurrence,
 	// so a lone 0 must not be overridden by a later 60).
@@ -557,7 +565,7 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 		// fold: "ｐublic", "pub<zwsp>lic" and, critically,
 		// "no-store<zwsp>" / "private<zwsp>" must judge as
 		// the directive they spell, in both directions.
-		name = strings.ToLower(strings.TrimSpace(foldLookalikes(name)))
+		name = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(foldLookalikes(name))), "_", "-")
 		value = strings.Trim(strings.TrimSpace(foldLookalikes(value)), `"`)
 		switch name {
 		case "no-store":
@@ -655,7 +663,7 @@ func parseDeltaSeconds(value string) int {
 
 // pragmaNoCache reports a Pragma: no-cache token.
 func pragmaNoCache(headers []models.HeaderRecord) bool {
-	for _, value := range models.HeaderValues(headers, "pragma") {
+	for _, value := range headerValues(headers, "pragma") {
 		for _, part := range strings.Split(value, ",") {
 			if strings.EqualFold(strings.TrimSpace(foldLookalikes(part)), "no-cache") {
 				return true
@@ -672,7 +680,7 @@ func pragmaNoCache(headers []models.HeaderRecord) bool {
 func expiresFuture(headers []models.HeaderRecord) bool {
 	var earliest time.Time
 	found := false
-	for _, value := range models.HeaderValues(headers, "expires") {
+	for _, value := range headerValues(headers, "expires") {
 		when, err := http.ParseTime(strings.TrimSpace(value))
 		if err != nil {
 			continue
@@ -730,7 +738,7 @@ func splitDirectives(value string) []string {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(https?:)?//(?:[^/@\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
+	`(?i)(https?:)?//(?:[^/\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
 
 // entitySlashRe matches HTML-entity spellings of '/'
 // (&#x2f; / &#47;) that an HTML body may carry inside a
@@ -750,6 +758,8 @@ func decodeReflectedURLText(text string) string {
 	text = strings.ReplaceAll(text, `\u005C`, `\`)
 	text = strings.ReplaceAll(text, `\u002f`, `/`)
 	text = strings.ReplaceAll(text, `\u002F`, `/`)
+	text = unicodeEscapeRe.ReplaceAllStringFunc(text, decodeASCIIEscape)
+	text = numericEntityRe.ReplaceAllStringFunc(text, decodeASCIIEscape)
 	text = entitySlashRe.ReplaceAllString(text, `/`)
 	text = entityColonRe.ReplaceAllString(text, `:`)
 	// Browsers remove tab/LF/CR everywhere in a URL, so
@@ -812,7 +822,7 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 		}
 	}
 	scan(e.ResponseBody)
-	if loc, ok := models.HeaderValue(e.ResponseHeaders, "location"); ok {
+	if loc, ok := headerValue(e.ResponseHeaders, "location"); ok {
 		scan(loc)
 	}
 	return out
@@ -993,6 +1003,10 @@ var homoglyphs = map[rune]rune{
 	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'è': 'e', 'é': 'e',
+	'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'ù': 'u', 'ú': 'u',
+	'û': 'u', 'ü': 'u', 'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
 }
 
 // foldLookalikes folds fullwidth ASCII and homoglyph
@@ -1009,6 +1023,8 @@ func foldLookalikes(s string) string {
 		case unicode.Is(unicode.Cf, r):
 			return -1
 		case r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		case unicode.Is(unicode.Mn, r):
 			return -1
 		}
 		if folded, ok := homoglyphs[r]; ok {
@@ -1171,7 +1187,7 @@ func stripControls(s string) string {
 // spellings. Loopback spellings fold to "localhost" so
 // 127.0.0.1, [::1] and localhost compare equal.
 func canonicalHostname(host string) string {
-	host = strings.TrimSpace(host)
+	host = foldLookalikes(strings.TrimSpace(host))
 	host = strings.Map(func(r rune) rune {
 		switch {
 		case r >= '０' && r <= '９':
@@ -1189,7 +1205,7 @@ func canonicalHostname(host string) string {
 		!strings.ContainsAny(decoded, "/@:?#[]") {
 		host = decoded
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = strings.ToLower(strings.TrimRight(host, "."))
 	if strings.HasPrefix(host, "[") {
 		if i := strings.Index(host, "]"); i >= 0 {
 			host = host[1:i]
@@ -1234,7 +1250,7 @@ func canonicalHostname(host string) string {
 		for i, label := range labels {
 			if strings.HasPrefix(label, "xn--") {
 				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
-					labels[i] = decoded
+					labels[i] = foldLookalikes(decoded)
 				}
 			}
 		}
@@ -1366,4 +1382,75 @@ func parseAton(host string) (net.IP, bool) {
 	}
 	return net.IPv4(byte(addr>>24), byte(addr>>16),
 		byte(addr>>8), byte(addr)), true
+}
+
+// headerValues/headerValue/hasHeader are the local
+// allowlisted-value lookups (2026-12-26 review):
+// models matches header names ASCII-exact, so a
+// fullwidth "ｃache-control" or zero-width "va\u200bry"
+// evaded cacheability/Vary judgement. Names compare
+// through normalizeHeaderName; values carrying controls
+// are refused, as models refuses them.
+func headerValues(headers []models.HeaderRecord, name string) []string {
+	var out []string
+	for _, h := range headers {
+		if h.Present && h.Value != "" &&
+			normalizeHeaderName(h.Name) == name && headerValueSafe(h.Value) {
+			out = append(out, h.Value)
+		}
+	}
+	return out
+}
+
+func headerValue(headers []models.HeaderRecord, name string) (string, bool) {
+	if values := headerValues(headers, name); len(values) > 0 {
+		return values[0], true
+	}
+	return "", false
+}
+
+func hasHeader(headers []models.HeaderRecord, name string) bool {
+	for _, h := range headers {
+		if h.Present && normalizeHeaderName(h.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
+func headerValueSafe(value string) bool {
+	for _, r := range value {
+		if (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) ||
+			r == 0x2028 || r == 0x2029 {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	unicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+	numericEntityRe = regexp.MustCompile(`&#(?:x([0-9a-fA-F]+)|([0-9]+));`)
+)
+
+// decodeASCIIEscape decodes one \uXXXX / numeric-entity
+// escape when it spells a printable ASCII character;
+// anything else stays as written.
+func decodeASCIIEscape(match string) string {
+	var digits string
+	base := 16
+	if strings.HasPrefix(match, `\u`) {
+		digits = match[2:]
+	} else if sub := numericEntityRe.FindStringSubmatch(match); sub != nil {
+		if sub[1] != "" {
+			digits = sub[1]
+		} else {
+			digits, base = sub[2], 10
+		}
+	}
+	n, err := strconv.ParseInt(digits, base, 32)
+	if err != nil || n < 0x21 || n > 0x7e {
+		return match
+	}
+	return string(rune(n))
 }

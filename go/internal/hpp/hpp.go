@@ -170,6 +170,12 @@ var securityParams = map[string]bool{
 	"clearance": true, "plan": true, "subscription": true,
 	"callback": true, "returnto": true, "destination": true,
 	"active": true, "approved": true,
+	// 2026-12-26 review: credential names that stayed
+	// quiet inventory when duplicated.
+	"clientsecret": true, "privatekey": true,
+	"passwd": true, "pwd": true, "authorization": true,
+	"cookie": true, "jwt": true, "creditcard": true,
+	"ssn": true, "auth": true,
 }
 
 func isSecurityParam(name string) bool {
@@ -202,7 +208,7 @@ func isSecurityParam(name string) bool {
 	// *_url name carries identity, credential or
 	// navigation weight. The boundary requirement keeps
 	// lookalikes (valid, grid, tokenize, curl) quiet.
-	for _, suffix := range []string{"id", "token", "url"} {
+	for _, suffix := range []string{"id", "token", "url", "secret", "key", "password"} {
 		if hasBoundarySuffix(name, suffix) {
 			return true
 		}
@@ -232,7 +238,9 @@ func privilegeLeaf(leaf string) bool {
 		"entitlement", "clearance", "scope", "verified",
 		"isverified", "approved", "active", "plan",
 		"subscription", "balance", "amount", "price",
-		"total", "discount", "credit", "wallet":
+		"total", "discount", "credit", "wallet",
+		"owner", "ownerid", "token", "email", "password",
+		"secret", "apikey", "tenantid", "orgid":
 		return true
 	}
 	return false
@@ -291,12 +299,24 @@ func (e Entry) Detail() string {
 	}
 	identities := make([]string, 0, len(e.Identities))
 	for _, id := range e.Identities {
-		if cleaned := cleanIdentity(id); cleaned != "" {
+		if cleaned := cleanIdentity(id); cleaned != "" &&
+			!contains(identities, cleaned) {
 			identities = append(identities, cleaned)
+			if len(identities) == 64 {
+				break
+			}
 		}
 	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	switch e.Verdict {
 	case VerdictSecurityDuplicated:
 		return fmt.Sprintf("security parameter %q arrived up to %d times with different values in the %s and was served 2xx; which copy each layer read is unproven — a live probe must vary the copies; %s",
@@ -505,7 +525,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // loopback spellings unified. It is a grouping key only,
 // never rendered (methodoverride precedent).
 func canonicalOrigin(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	rawURL = foldSchemePrefix(strings.TrimSpace(rawURL))
+	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" {
 		// Malformed recordings group by their raw
 		// authority spelling, hashed so no credential
@@ -522,7 +543,27 @@ func canonicalOrigin(rawURL string) string {
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.ToLower(foldLookalikes(parsed.Hostname()))
 	host = strings.TrimRight(host, ".")
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = foldLookalikes(decoded)
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+		}
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	} else if ip, ok := parseAtonIPv4(host); ok {
 		if ip.IsLoopback() {
 			host = "localhost"
 		} else {
@@ -533,7 +574,9 @@ func canonicalOrigin(rawURL string) string {
 	if port != "" {
 		if n, err := strconv.Atoi(port); err == nil {
 			port = strconv.Itoa(n)
-			if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			if scheme == "https" && n == 443 || scheme == "http" && n == 80 ||
+				scheme == "wss" && n == 443 || scheme == "ws" && n == 80 ||
+				scheme == "ftp" && n == 21 {
 				port = ""
 			}
 		}
@@ -717,13 +760,20 @@ func isEmailShaped(s string) bool {
 // entry or spoofing a report.
 func foldLookalikes(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || isFormatRune(r) {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) ||
+			unicode.Is(unicode.Mn, r) {
 			return -1
+		}
+		if r == 0x00a0 {
+			return ' '
 		}
 		if r >= 0xff01 && r <= 0xff5e {
 			return r - 0xfee0
 		}
 		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
 			return folded
 		}
 		return r
@@ -877,6 +927,7 @@ func observations(e models.Exchange) []observation {
 // Only "&" separates pairs.
 func parseQuery(rawURL string) *paramValues {
 	p := newParamValues()
+	rawURL = foldSchemePrefix(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		// A malformed path escape must not hide a real
@@ -930,9 +981,9 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 	if body == "" {
 		return empty, SourceBody
 	}
-	if ct, ok := models.HeaderValue(e.RequestHeaders, "content-type"); ok &&
+	if ct, ok := contentTypeValue(e.RequestHeaders); ok &&
 		strings.TrimSpace(ct) != "" {
-		ct = strings.ToLower(ct)
+		ct = strings.ToLower(foldLookalikes(ct))
 		switch {
 		case strings.Contains(ct, "application/x-www-form-urlencoded"):
 			p := newParamValues()
@@ -1365,7 +1416,7 @@ func normalizeRaw(raw string) string {
 // to {id} and folds token-shaped segments, so one entry
 // covers every object of an endpoint.
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	parsed, err := url.Parse(foldSchemePrefix(rawURL))
 	if err != nil {
 		return "/"
 	}
@@ -1447,5 +1498,202 @@ func containsInt(list []int, want int) bool {
 // profile): building a strings.Replacer per call
 // allocated ~2GB per 10k-exchange Collect roll-up;
 // a Replacer is safe for concurrent use, so build once.
-var perfReplacer1 = strings.NewReplacer("_", "", "-", "")
-var perfReplacer2 = strings.NewReplacer("_", "", "-", "", ".", "")
+var perfReplacer1 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "/", "")
+var perfReplacer2 = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "/", "")
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-26 review, cachepoison parity): a
+// math-bold "id" evaded the security judgement and a
+// math-bold identity/method split grouping.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// foldSchemePrefix folds a lookalike scheme spelling
+// (fullwidth/math "https") to ASCII so the URL parses
+// and groups with the plain spelling.
+func foldSchemePrefix(rawURL string) string {
+	if i := strings.Index(rawURL, "://"); i > 0 {
+		return foldLookalikes(rawURL[:i]) + rawURL[i:]
+	}
+	return rawURL
+}
+
+// contentTypeValue finds the recorded Content-Type by
+// normalised header name: a fullwidth/zero-width name
+// spelling must not evade the body-kind judgement in
+// either direction (2026-12-26 review). Values carrying
+// controls are refused, as models.HeaderValue refuses
+// them.
+func contentTypeValue(headers []models.HeaderRecord) (string, bool) {
+	for _, h := range headers {
+		if !h.Present || h.Value == "" {
+			continue
+		}
+		name := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				return r
+			}
+			return -1
+		}, strings.ToLower(foldLookalikes(h.Name)))
+		if name != "contenttype" {
+			continue
+		}
+		for _, r := range h.Value {
+			if (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) {
+				return "", false
+			}
+		}
+		return h.Value, true
+	}
+	return "", false
+}
+
+// parseAtonIPv4 parses inet_aton IPv4 spellings (127.1,
+// 2130706433, 0x7f000001, 0177.0.0.1) for origin
+// grouping, so they pool with the dotted form.
+func parseAtonIPv4(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		base, digits := 10, part
+		switch {
+		case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+			base, digits = 16, part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base, digits = 8, part[1:]
+		}
+		v, err := strconv.ParseUint(digits, base, 64)
+		if err != nil {
+			return nil, false
+		}
+		vals[i] = v
+	}
+	last := vals[len(vals)-1]
+	if last >= uint64(1)<<(8*(4-len(vals)+1)) {
+		return nil, false
+	}
+	for _, v := range vals[:len(vals)-1] {
+		if v > 255 {
+			return nil, false
+		}
+	}
+	addr := last
+	for i, v := range vals[:len(vals)-1] {
+		addr += v << (8 * (3 - i))
+	}
+	return net.IPv4(byte(addr>>24), byte(addr>>16),
+		byte(addr>>8), byte(addr)), true
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492) for origin grouping; malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
+}

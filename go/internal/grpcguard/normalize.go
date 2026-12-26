@@ -7,10 +7,14 @@ package grpcguard
 // group together.
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -18,23 +22,34 @@ import (
 // once, not per call. Replacer is concurrency-safe.
 var wsStripReplacer = strings.NewReplacer("\t", "", "\n", "", "\r", "")
 
-// normalizeLabel folds identity padding: controls become
-// field breaks, zero-width characters drop, first field
-// wins.
+// normalizeLabel folds identity padding: controls and
+// list separators become field breaks, zero-width
+// characters drop, extra-letter spellings fold, first
+// field wins. A secret/credential/email-shaped label is
+// a value, not a name, and redacts with a hash suffix
+// so distinct labels stay distinct (2026-12-26).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || r == ',' || r == ';' || r == '|' {
 			return ' '
 		}
 		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	id := fields[0]
+	if reviewSecretShaped(id) || reviewCredentialPair(id) ||
+		strings.Contains(id, "@") || models.IsTokenPathSegment(id) ||
+		len([]rune(id)) > 64 {
+		sum := sha256.Sum256([]byte(id))
+		return fmt.Sprintf("{redacted}~%x", sum[:4])
+	}
+	return id
 }
 
 // normalizeMethod drops whitespace/control/zero-width
@@ -46,9 +61,13 @@ func normalizeMethod(method string) string {
 			r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	return method
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -83,23 +102,23 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j]) // bytes, not runes: UTF-8 hosts survive
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // parseAton parses an inet_aton IPv4 spelling (127.1,
@@ -171,6 +190,9 @@ func cleanSegment(seg string) string {
 	if i := strings.Index(seg, ";"); i >= 0 {
 		seg = seg[:i]
 	}
+	// No letter folding here: protobuf service/method
+	// names are exact identifiers, a fullwidth/math
+	// spelling is a different method (pinned).
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1

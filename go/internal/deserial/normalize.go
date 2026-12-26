@@ -32,7 +32,11 @@ func normalizeLabel(label string) string {
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		label = foldExtraLetters(fields[0])
+		if reviewLabelShaped(label) {
+			return "{redacted}~" + reviewHashSuffix(label)
+		}
+		return label
 	}
 	return ""
 }
@@ -48,7 +52,19 @@ func normalizeMethod(method string) string {
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(foldExtraLetters(method))
+	if method == "" {
+		return ""
+	}
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // browserURLSpelling rewrites a recorded URL the way a
@@ -83,19 +99,20 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decodedB strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decodedB.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decodedB.WriteByte(hostport[j])
 	}
+	decoded := decodedB.String()
 	if decoded == hostport {
 		return raw
 	}
@@ -176,7 +193,7 @@ func canonicalHostPort(scheme, host string) string {
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		name = host[1 : len(host)-1]
 	}
-	name = strings.TrimSuffix(name, ".")
+	name = decodePunycodeHosts(strings.TrimSuffix(name, "."))
 	switch {
 	case isLoopbackHost(name) && !strings.HasSuffix(name, ".localhost"):
 		name = "localhost"

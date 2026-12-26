@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/signals"
@@ -155,8 +156,12 @@ func checkSpecPath(path string) error {
 // characters, which can forge or reorder lines when the
 // caller echoes a path in a read error.
 func hasHostileChars(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
 	return strings.ContainsFunc(s, func(r rune) bool {
-		return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r)
+		return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029'
 	})
 }
 
@@ -241,6 +246,12 @@ func (r Result) Text() string {
 		return n
 	}
 	signals, loud := clamp(r.Signals), clamp(r.Loud)
+	if r.clampedIterations() == 0 || r.Exchanges <= 0 {
+		// Run cannot produce signals without iterations
+		// over exchanges; a hand-built shape claiming
+		// them renders the impossible part as zero.
+		signals, loud = 0, 0
+	}
 	if loud > signals {
 		loud = signals
 	}

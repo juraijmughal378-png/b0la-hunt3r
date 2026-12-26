@@ -112,6 +112,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -228,23 +229,38 @@ func (e Entry) Detail() string {
 			identities = append(identities, d)
 		}
 	}
+	// Hand-built entries cannot print negative or
+	// inflated counts (wave-7 review).
+	hits, variantHits, canonicalRefused := e.Hits, e.VariantHits, e.CanonicalRefused
+	if hits < 0 {
+		hits = 0
+	}
+	if variantHits < 0 {
+		variantHits = 0
+	}
+	if hits > variantHits {
+		hits = variantHits
+	}
+	if canonicalRefused < 0 {
+		canonicalRefused = 0
+	}
 	shapes := strings.Join(shapeNames, ", ")
 	seen := fmt.Sprintf("identities %s, statuses %s",
 		strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictVariantServedCanonicalRefused:
 		return fmt.Sprintf("non-canonical path spelling (%s) served 2xx while the canonical spelling was refused 401/403 for the same identity; %d served variant hit(s) of %d variant hit(s), canonical refused %d time(s), %s",
-			shapes, e.Hits, e.VariantHits, e.CanonicalRefused, seen)
+			shapes, hits, variantHits, canonicalRefused, seen)
 	case VerdictVariantServed:
-		if e.CanonicalRefused > 0 {
+		if canonicalRefused > 0 {
 			return fmt.Sprintf("non-canonical path spelling (%s) served 2xx with no same-identity canonical refusal recorded (canonical refused %d time(s) for other identities); %d served variant hit(s) of %d variant hit(s), %s",
-				shapes, e.CanonicalRefused, e.Hits, e.VariantHits, seen)
+				shapes, canonicalRefused, hits, variantHits, seen)
 		}
 		return fmt.Sprintf("non-canonical path spelling (%s) served 2xx with no canonical refusal recorded; %d served variant hit(s) of %d variant hit(s), %s",
-			shapes, e.Hits, e.VariantHits, seen)
+			shapes, hits, variantHits, seen)
 	case VerdictVariantRefused:
 		return fmt.Sprintf("non-canonical path spelling (%s) seen only refused 4xx; %d refused variant hit(s) of %d variant hit(s), canonical refused %d time(s), %s",
-			shapes, e.Hits, e.VariantHits, e.CanonicalRefused, seen)
+			shapes, hits, variantHits, canonicalRefused, seen)
 	}
 	return seen
 }
@@ -277,8 +293,12 @@ var homoglyphs = map[rune]rune{
 // with the plain spelling instead of splitting.
 func foldLookalikes(s string) string {
 	return strings.Map(func(r rune) rune {
-		if isFormatRune(r) {
+		if isFormatRune(r) || unicode.Is(unicode.Mn, r) ||
+			unicode.Is(unicode.Me, r) {
 			return -1
+		}
+		if folded, ok := foldExtraLetter(r); ok {
+			return folded
 		}
 		if r >= 0xff01 && r <= 0xff5e {
 			return r - 0xfee0
@@ -296,7 +316,8 @@ func foldLookalikes(s string) string {
 var secretPrefixes = []string{
 	"sk-live-", "sk-proj-", "sk-ant-", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
-	"xoxa-", "xoxr-", "xoxs-", "-----begin", "akia", "asia", "aiza",
+	"xoxa-", "xoxr-", "xoxs-", "xoxe-", "-----begin", "akia", "asia", "aiza",
+	"whsec_", "sk_live", "rk_live", "npm_", "hf_", "pypi-",
 }
 
 // containsSecretShape reports credential-shaped material
@@ -330,7 +351,7 @@ func containsSecretShape(s string) bool {
 
 func emailShaped(s string) bool {
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".") &&
+	return at > 0 && at < len(s)-1 &&
 		!strings.ContainsAny(s, " \t\r\n")
 }
 
@@ -361,7 +382,7 @@ func normalizeLabel(label string) string {
 	// so same-identity evidence cannot be dodged — or
 	// split — by respelling the label's case.
 	name := strings.ToLower(fields[0])
-	if containsSecretShape(name) {
+	if strings.ContainsAny(name, ",;=:") || containsSecretShape(name) {
 		return "{redacted}~" + hashSuffix(name)
 	}
 	if runes := []rune(name); len(runes) > 128 {
@@ -1294,6 +1315,12 @@ func hasLookalikeChar(raw string) bool {
 			if _, ok := homoglyphs[r]; ok {
 				return true
 			}
+			if _, ok := foldExtraLetter(r); ok {
+				return true
+			}
+			if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1490,3 +1517,39 @@ var (
 // allocated ~2GB per 10k-exchange Collect roll-up;
 // a Replacer is safe for concurrent use, so build once.
 var perfReplacer1 = strings.NewReplacer("／", "/", "∕", "/", "＼", "/")
+
+// foldExtraLetter folds math/circled/squared/small-cap
+// letter spellings to the ASCII letter they imitate
+// (wave-7 review): a destructive verb spelled with them
+// is the same verb to a normalising server.
+func foldExtraLetter(r rune) (rune, bool) {
+	for _, block := range []struct{ start, base rune }{
+		{0x1d400, 'A'}, {0x1d41a, 'a'}, {0x1d434, 'A'}, {0x1d44e, 'a'},
+		{0x1d468, 'A'}, {0x1d482, 'a'}, {0x1d504, 'A'}, {0x1d51e, 'a'},
+		{0x1d538, 'A'}, {0x1d552, 'a'}, {0x1d56c, 'A'}, {0x1d586, 'a'},
+		{0x1d5a0, 'A'}, {0x1d5ba, 'a'}, {0x1d5d4, 'A'}, {0x1d5ee, 'a'},
+		{0x1d608, 'A'}, {0x1d622, 'a'}, {0x1d63c, 'A'}, {0x1d656, 'a'},
+		{0x1d670, 'A'}, {0x1d68a, 'a'},
+		{0x24b6, 'A'}, {0x24d0, 'a'}, {0x249c, 'a'},
+		{0x1f130, 'A'}, {0x1f170, 'A'}, {0x1f1e6, 'A'},
+	} {
+		if r >= block.start && r < block.start+26 {
+			return block.base + (r - block.start), true
+		}
+	}
+	if r == 0x210e {
+		return 'h', true
+	}
+	if small, ok := smallCaps[r]; ok {
+		return small, true
+	}
+	return r, false
+}
+
+var smallCaps = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f',
+	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
+	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
+	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
+	'ᴢ': 'z',
+}

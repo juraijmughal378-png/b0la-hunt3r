@@ -1,6 +1,7 @@
 package bizflow
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -84,5 +85,79 @@ func TestRepeatedNonOneTimeFlowIsQuiet(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("repeated booking not flagged: %+v", entries)
+	}
+}
+
+// Round 2, 2026-12-11 extra session. The remaining
+// uncovered branches were templateOf's unparseable-URL
+// guard and ID fold, bodyKeys' empty body, walkBody's
+// 4-level depth bound, Detail's step-skip sentence,
+// and the repeat tie: two identities tied at the
+// repeat threshold both count as repeaters.
+func TestTemplateOfEdges(t *testing.T) {
+	if got := templateOf("://bad url"); got != "/" {
+		t.Fatalf("unparseable = %q", got)
+	}
+	if got := templateOf("https://shop.example.test/api/checkout/123/confirm"); got != "/api/checkout/{id}/confirm" {
+		t.Fatalf("id fold = %q", got)
+	}
+	if got := templateOf("https://shop.example.test/api/cart"); got != "/api/cart" {
+		t.Fatalf("plain = %q", got)
+	}
+}
+
+func TestBodyKeysEdges(t *testing.T) {
+	if prices, _, ok := bodyKeys(""); ok || len(prices) != 0 {
+		t.Fatalf("empty body = (%v, %v)", prices, ok)
+	}
+	// A price key nested 6 levels deep is past the
+	// 4-level walk bound: never collected.
+	deep := `{"a":{"b":{"c":{"d":{"e":{"f":{"price":9}}}}}}}`
+	if prices, _, ok := bodyKeys(deep); !ok || len(prices) != 0 {
+		t.Fatalf("deep price = (%v, %v)", prices, ok)
+	}
+	// The same key shallow is collected.
+	if prices, _, ok := bodyKeys(`{"price": 9}`); !ok || len(prices) != 1 || prices[0] != "price" {
+		t.Fatalf("shallow price = (%v, %v)", prices, ok)
+	}
+}
+
+func TestDetailStepSkip(t *testing.T) {
+	entries := Analyze([]models.Exchange{
+		ex("alice", "POST", "https://shop.example.test/api/cart", 200, `{}`),
+		ex("alice", "POST", "https://shop.example.test/api/checkout", 200, `{}`),
+		ex("alice", "POST", "https://shop.example.test/api/payment", 200, `{}`),
+		ex("bob", "POST", "https://shop.example.test/api/payment", 200, `{}`),
+	})
+	for _, e := range entries {
+		if e.Verdict == VerdictStepSkip {
+			d := e.Detail()
+			if !strings.Contains(d, "payment") || !strings.Contains(d, "skippable") {
+				t.Fatalf("detail wrong: %s", d)
+			}
+			return
+		}
+	}
+	t.Fatalf("step skip not flagged: %+v", entries)
+}
+
+func TestRepeatTieBothIdentities(t *testing.T) {
+	exchanges := []models.Exchange{}
+	for i := 0; i < 5; i++ {
+		exchanges = append(exchanges,
+			ex("alice", "POST", "https://shop.example.test/api/coupon/redeem", 200, `{"code": "WELCOME10"}`),
+			ex("bob", "POST", "https://shop.example.test/api/coupon/redeem", 200, `{"code": "WELCOME10"}`))
+	}
+	found := false
+	for _, e := range Analyze(exchanges) {
+		if e.Verdict == VerdictRepeatedUse {
+			found = true
+			if len(e.Identities) != 2 {
+				t.Fatalf("repeat identities = %v, want both", e.Identities)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("tied repeat not flagged")
 	}
 }

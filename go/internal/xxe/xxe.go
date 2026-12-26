@@ -162,9 +162,25 @@ func (e Entry) Detail() string {
 	}
 	where := fmt.Sprintf("%s %s carried a %s marker",
 		normalizeMethod(e.Method), endpointTemplate(e.Endpoint), marker)
+	statuses := reviewDedupeInts(e.Statuses)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; body not recorded",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
-	switch e.Verdict {
+		reviewClampHits(e.Hits), strings.Join(identities, ", "), joinStatuses(statuses))
+	// A hand-built verdict its own statuses refute
+	// claims nothing (2026-12-26).
+	served := false
+	for _, status := range statuses {
+		if status >= 200 && status < 300 {
+			served = true
+		}
+	}
+	verdict := e.Verdict
+	if verdict == VerdictExternalEntityServed && !served {
+		verdict = VerdictMarkerInconclusive
+	}
+	if verdict == VerdictMarkerRefused && !onlyRefused(statuses) {
+		verdict = VerdictMarkerInconclusive
+	}
+	switch verdict {
 	case VerdictExternalEntityServed:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the external reference was resolved; confirm live whether the parser fetches it; fix if confirmed: disable DTD processing and external entities in the XML parser",
 			where, seen)
@@ -842,11 +858,11 @@ func endpointTemplate(rawURL string) string {
 				continue
 			}
 			switch {
-			case containsSecretPrefix(part):
-				segments = append(segments, "{redacted}")
 			case numericRe.MatchString(part) || uuidRe.MatchString(part) ||
 				objectIDRe.MatchString(part):
 				segments = append(segments, "{id}")
+			case containsSecretPrefix(part) || reviewIDSegment(part):
+				segments = append(segments, "{redacted}")
 			case len([]rune(part)) > 128:
 				segments = append(segments, "{redacted}")
 			default:

@@ -66,7 +66,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -153,20 +152,20 @@ type Entry struct {
 // hand-built entry cannot print a token-shaped identity
 // or parameter segment.
 func (e Entry) Detail() string {
-	identities := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		identities[i] = normalizeLabel(id)
-	}
+	e = reviewCleanEntry(e)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictEndpoint:
 		return fmt.Sprintf("search-shaped endpoint served; %s", seen)
 	case VerdictDeepFilter:
-		if e.MaxDepth > 0 {
+		if e.MaxDepth >= deepNesting {
 			return fmt.Sprintf("filter nested %d levels deep, served 2xx; %s", e.MaxDepth, seen)
 		}
-		return fmt.Sprintf("%d distinct filter keys in one request, served 2xx; %s", e.MaxFilters, seen)
+		if e.MaxFilters >= manyFilterKeys {
+			return fmt.Sprintf("%d distinct filter keys in one request, served 2xx; %s", e.MaxFilters, seen)
+		}
+		return fmt.Sprintf("filter shape below the deep-filter threshold; no deep-filter claim; %s", seen)
 	case VerdictSort:
 		return fmt.Sprintf("sort parameter %q served; %s", foldParam(e.Param), seen)
 	case VerdictWildcard:
@@ -186,12 +185,12 @@ func joinStatuses(statuses []int) string {
 // Analyze inventories search shapes in exchanges.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type key struct {
-		method, template, verdict string
+		origin, method, template, verdict string
 	}
 	byKey := map[key]*Entry{}
 	add := func(method, template, verdict, param string, depth, filters int, e models.Exchange) {
 		param = foldParam(param)
-		k := key{method, template, verdict}
+		k := key{reviewOriginKey(e.URL), method, template, verdict}
 		en, ok := byKey[k]
 		if !ok {
 			en = &Entry{Template: template, Method: method, Verdict: verdict, Param: param}
@@ -285,40 +284,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // normalizeLabel folds padded/control spellings of one
 // identity together (first field wins).
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
-			r >= 0x2066 && r <= 0x2069 || r == 0x00ad || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		// A token-shaped identity label is a credential
-		// that wandered into the label field, not a name
-		// (wave 5C): fold it like a token path segment so
-		// it never reaches a report. Ordinary labels
-		// (alice, bob) pass through unchanged.
-		return models.FoldPathSegment(fields[0])
-	}
-	return ""
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops all
 // whitespace/control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
-			r >= 0x200b && r <= 0x200f || r == 0xfeff || r == 0x2060 ||
-			r >= 0x2066 && r <= 0x2069 || r == 0x00ad ||
-			r >= 0x202a && r <= 0x202e {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // parseQuery splits a raw query on & and ; (both are
@@ -354,7 +326,7 @@ func parseQuery(raw string) url.Values {
 		// same parameter (wave17B, as wave 5C folded
 		// fullwidth path segments): ｑ, filter［a］ and
 		// " q " judge as q / filter[a].
-		paramName := strings.TrimSpace(foldPathSpelling(stripControls(decodedName)))
+		paramName := strings.TrimSpace(foldPathSpelling(stripControls(reviewFoldString(decodedName))))
 		out[paramName] = append(out[paramName], decodedValue)
 	}
 	return out
@@ -479,7 +451,7 @@ func isPathSeparator(r rune) bool {
 // filter / sort parameter in the query.
 func isSearchShaped(u *url.URL, q url.Values) bool {
 	for _, seg := range strings.FieldsFunc(u.Path, isPathSeparator) {
-		seg = foldPathSpelling(stripControls(seg))
+		seg = foldPathSpelling(stripControls(reviewFoldString(seg)))
 		// The whole segment too: fulltext/autocomplete
 		// are one token, not a camelCase split.
 		if searchTokens[strings.ToLower(seg)] {
@@ -812,7 +784,7 @@ func templateOf(rawURL string) string {
 		if isIDShaped(seg) {
 			segments = append(segments, "{id}")
 		} else {
-			segments = append(segments, models.FoldPathSegment(seg))
+			segments = append(segments, reviewSegment(seg))
 		}
 	}
 	return "/" + strings.Join(segments, "/")

@@ -432,7 +432,13 @@ func stripControls(s string) string {
 		if isFormatRune(r) {
 			return -1
 		}
-		return foldFullwidth(r)
+		if r >= 0x0300 && r <= 0x036f {
+			// Combining marks are identity spelling
+			// (decomposeLatin groups composed and
+			// decomposed forms); never drop them here.
+			return r
+		}
+		return foldFullwidth(foldExtraLetter(r))
 	}, s)
 }
 
@@ -594,8 +600,8 @@ func latinDecomp(r rune) (base, mark rune, ok bool) {
 // module's rule). Grouping keeps the real label, so two
 // redacted identities stay two identities internally.
 func displayIdentity(identity string) string {
-	if i := strings.Index(identity, "@"); i > 0 &&
-		strings.Contains(identity[i:], ".") {
+	if strings.Contains(identity, "@") || reviewSecretShaped(identity) ||
+		reviewCredentialPair(identity) {
 		return "{redacted}"
 	}
 	if models.IsTokenPathSegment(identity) ||
@@ -617,7 +623,8 @@ func cleanMethod(method string) string {
 		return ""
 	}
 	upper := strings.ToUpper(fields[0])
-	if models.IsTokenPathSegment(upper) ||
+	if reviewSecretShaped(upper) || reviewCredentialPair(upper) ||
+		models.IsTokenPathSegment(upper) ||
 		(len(upper) >= 16 && models.FoldPathSegment(upper) != upper) {
 		return "{redacted}"
 	}
@@ -634,7 +641,7 @@ func cleanMethod(method string) string {
 // its resource name, so /orders-v1/list and /users-v2/list
 // never merge into one family.
 func canonicalVariant(segment string) (string, bool) {
-	lowered := strings.ToLower(segment)
+	lowered := strings.ToLower(foldExtraLetters(segment))
 	if lowered == "beta" || lowered == "legacy" {
 		return lowered, true
 	}
@@ -905,7 +912,7 @@ func normaliseHost(host string) string {
 	if net.ParseIP(hostname) == nil {
 		labels := strings.Split(hostname, ".")
 		for i, label := range labels {
-			if models.IsTokenPathSegment(label) ||
+			if reviewSecretShaped(label) || models.IsTokenPathSegment(label) ||
 				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 				labels[i] = "{redacted}"
 			}
@@ -1049,15 +1056,18 @@ func deprecatedResponse(ex models.Exchange) bool {
 	// counts as presence, as before.
 	for _, h := range ex.ResponseHeaders {
 		if !h.Present ||
-			!strings.EqualFold(strings.TrimSpace(h.Name), "deprecation") {
+			!strings.EqualFold(strings.TrimSpace(foldExtraLetters(h.Name)), "deprecation") {
 			continue
 		}
 		if v := strings.ToLower(strings.TrimSpace(h.Value)); v != "false" && v != "?0" {
 			return true
 		}
 	}
-	if models.HasHeader(ex.ResponseHeaders, "sunset") {
-		return true
+	for _, h := range ex.ResponseHeaders {
+		if h.Present &&
+			strings.EqualFold(strings.TrimSpace(foldExtraLetters(h.Name)), "sunset") {
+			return true
+		}
 	}
 	if ex.ResponseBody == "" {
 		return false
@@ -1066,6 +1076,7 @@ func deprecatedResponse(ex models.Exchange) bool {
 	// at all. An escaped key ("depre\u0063ated") carries
 	// a \u escape, so that spelling still parses.
 	if !containsFoldASCII(ex.ResponseBody, "deprecated") &&
+		!containsFoldExtra(ex.ResponseBody, "deprecated") &&
 		!strings.Contains(ex.ResponseBody, `\u`) {
 		return false
 	}
@@ -1109,7 +1120,7 @@ func hasDeprecatedTrue(value any, depth int) bool {
 	switch v := value.(type) {
 	case *jsonx.Object:
 		for key, child := range v.Values {
-			if strings.EqualFold(key, "deprecated") {
+			if strings.EqualFold(foldExtraLetters(key), "deprecated") {
 				// APIs in the wild emit the marker as a
 				// string or a number as often as a bool.
 				switch v := child.(type) {
@@ -1172,18 +1183,28 @@ const lowTrafficMinExchanges = 50
 // displayField renders one interpolated Detail field on
 // a single line, however the entry was constructed.
 func displayField(s string) string {
-	return strings.Join(strings.Fields(stripControls(s)), " ")
+	s = strings.Join(strings.Fields(stripControls(s)), " ")
+	if strings.Contains(s, "/") {
+		parts := strings.Split(s, "/")
+		for i, seg := range parts {
+			if strings.Contains(seg, "@") || reviewSecretShaped(seg) ||
+				reviewCredentialPair(seg) {
+				parts[i] = "{redacted}"
+			}
+		}
+		return strings.Join(parts, "/")
+	}
+	if strings.Contains(s, "@") || reviewSecretShaped(s) ||
+		reviewCredentialPair(s) {
+		return "{redacted}"
+	}
+	return s
 }
 
 // displayList renders a Detail list, "none" when empty
 // rather than a blank.
 func displayList(list []string) string {
-	cleaned := make([]string, 0, len(list))
-	for _, item := range list {
-		if item = displayField(item); item != "" {
-			cleaned = append(cleaned, item)
-		}
-	}
+	cleaned := dedupeReview(list)
 	if len(cleaned) == 0 {
 		return "none"
 	}
@@ -1192,6 +1213,28 @@ func displayList(list []string) string {
 
 // Detail explains the entry in one sentence, value-free.
 func (e Entry) Detail() string {
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	// A hand-built verdict without its evidence fields
+	// claims nothing (review 2026-12-26).
+	switch e.Verdict {
+	case VerdictDeprecatedServed:
+		if !e.Deprecated {
+			e.Verdict = ""
+		}
+	case VerdictOldVersionServed:
+		if e.Oldest == "" || e.Newest == "" ||
+			versionRank(e.Oldest) < 0 ||
+			versionRank(e.Oldest) >= versionRank(e.Newest) {
+			e.Verdict = ""
+		}
+	case VerdictNonProdHost:
+		if e.NonProdHost == "" || e.ProdHost == "" ||
+			e.NonProdHost == e.ProdHost {
+			e.Verdict = ""
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), methods %s, identities %s, statuses %s",
 		e.Hits, displayList(e.Methods), displayList(e.Identities), joinStatuses(e.Statuses))
 	fix := "fix if confirmed: retire the old version deliberately with a sunset date, route all traffic through the gateway inventory, and require a spec entry for every route in CI"
@@ -1219,12 +1262,16 @@ func (e Entry) Detail() string {
 }
 
 func joinStatuses(statuses []int) string {
-	if len(statuses) == 0 {
-		return "none"
-	}
-	parts := make([]string, 0, len(statuses))
+	seen := map[int]bool{}
+	parts := []string{}
 	for _, s := range statuses {
-		parts = append(parts, fmt.Sprintf("%d", s))
+		if s >= 100 && s <= 599 && !seen[s] {
+			seen[s] = true
+			parts = append(parts, fmt.Sprintf("%d", s))
+		}
+	}
+	if len(parts) == 0 {
+		return "none"
 	}
 	return strings.Join(parts, ", ")
 }

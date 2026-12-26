@@ -160,14 +160,28 @@ func (e Entry) Detail() string {
 	// identity, whatever the caller put in the fields.
 	identities := make([]string, 0, len(e.Identities))
 	for _, id := range e.Identities {
-		if label := normalizeLabel(id); label != "" {
+		if label := normalizeLabel(id); label != "" &&
+			!containsString(identities, label) {
 			identities = append(identities, label)
+			if len(identities) == 64 {
+				break
+			}
 		}
 	}
 	e.Identities = identities
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
 	e.Suffix = scrubSuffix(e.Suffix)
 	endpoint := scrubEndpoint(e.Endpoint)
-	subject := strings.TrimSpace(normalizeMethod(e.Method) + " " + endpoint + e.Suffix)
+	method := normalizeMethod(e.Method)
+	if len(method) > 16 || secretSegment(method) {
+		method = "{redacted}"
+	}
+	subject := strings.TrimSpace(method + " " + endpoint + e.Suffix)
 	switch e.Verdict {
 	case VerdictPrivateWithStaticSuffixServed:
 		return fmt.Sprintf("%s: private-looking path with static suffix %s served 200 with private-looking JSON field name(s) (email/balance/token; names only, values not recorded) (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module, so declared cache policy is judged by header-policy, not here, and caching is not proven; confirm live whether the suffixed URL is stored and served unauthenticated; fix if confirmed: send Cache-Control: private, no-store on authenticated responses, vary on Cookie/Authorization, and reject or normalise static suffixes on dynamic routes so the cache key cannot diverge from the origin route",
@@ -206,7 +220,17 @@ func scrubEndpoint(endpoint string) string {
 		if j := strings.LastIndex(authority, "@"); j >= 0 {
 			authority = authority[j+1:]
 		}
-		endpoint = endpoint[:i+3] + authority + tail
+		labels := strings.Split(authority, ".")
+		for k, label := range labels {
+			name := label
+			if c := strings.Index(name, ":"); c >= 0 {
+				name = name[:c]
+			}
+			if secretSegment(name) {
+				labels[k] = "{redacted}"
+			}
+		}
+		endpoint = endpoint[:i+3] + strings.Join(labels, ".") + tail
 	}
 	head, tail := "", endpoint
 	if i := strings.Index(endpoint, "://"); i >= 0 {
@@ -241,6 +265,10 @@ var homoglyphs = map[rune]rune{
 	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
 	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'è': 'e', 'é': 'e',
+	'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'ù': 'u', 'ú': 'u',
+	'û': 'u', 'ü': 'u', 'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
 }
 
 // foldLookalikes folds fullwidth ASCII (including the
@@ -257,12 +285,41 @@ func foldLookalikes(s string) string {
 			return -1
 		case r >= 0xfe00 && r <= 0xfe0f:
 			return -1
+		case unicode.Is(unicode.Mn, r):
+			return -1
 		}
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
 		return r
 	}, s)
+}
+
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
 }
 
 func joinStatuses(statuses []int) string {
@@ -458,6 +515,10 @@ func normaliseRecordedURL(raw string) string {
 	if colon < 0 {
 		return raw
 	}
+	if folded := foldLookalikes(raw[:colon]); folded != raw[:colon] {
+		raw = folded + raw[colon:]
+		colon = strings.Index(raw, ":")
+	}
 	switch strings.ToLower(raw[:colon]) {
 	case "http", "https":
 	default:
@@ -481,6 +542,10 @@ func normaliseRecordedURL(raw string) string {
 // the same spellings with a matrix parameter appended
 // (the matrix value is dropped, never recorded).
 func splitStaticSuffix(segment string) (stem, suffix string, ok bool) {
+	// Trailing dots/controls are dressing some origins
+	// strip (account.css. / account.css%00 route as the
+	// private path); they must not hide the suffix.
+	segment = strings.TrimRight(segment, ". \t\r\n\x00\x0b\x0c")
 	if semi := strings.Index(segment, ";"); semi >= 0 {
 		head := segment[:semi]
 		for _, param := range strings.Split(segment[semi+1:], ";") {
@@ -552,7 +617,7 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 			rendered = append(rendered, "{id}")
 		case privateSegments[strings.ToLower(seg)]:
 			rendered = append(rendered, strings.ToLower(seg))
-		case secretSegment(seg):
+		case len([]rune(seg)) > 128 || secretSegment(seg):
 			rendered = append(rendered, "{redacted}")
 		default:
 			rendered = append(rendered, escapeSegment(models.FoldPathSegment(seg)))
@@ -576,6 +641,15 @@ func foldHost(scheme, host string) string {
 		hostname = strings.Trim(hostname, "[]")
 	}
 	hostname = canonicalHostname(hostname)
+	if !strings.Contains(hostname, ":") {
+		labels := strings.Split(hostname, ".")
+		for i, label := range labels {
+			if secretSegment(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		hostname = strings.Join(labels, ".")
+	}
 	if strings.Contains(hostname, ":") {
 		hostname = "[" + hostname + "]"
 	}
@@ -835,6 +909,7 @@ func scrubSuffix(suffix string) string {
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
+	method = foldLookalikes(method)
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f || r == 0xa0 ||
 			unicode.Is(unicode.Cf, r) {
@@ -948,7 +1023,18 @@ func canonicalHostname(host string) string {
 	if ip, ok := parseAton(host); ok {
 		return ip.String()
 	}
-	return host
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = foldLookalikes(decoded)
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	return foldLookalikes(host)
 }
 
 // parseAton parses inet_aton IPv4 spellings (1-4 parts,
@@ -1010,4 +1096,98 @@ func parseURLLoose(rawURL string) (*url.URL, error) {
 		return nil, err
 	}
 	return url.Parse(rawURL[:i+3] + decoded + tail)
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492) so punycode and unicode spellings of one
+// host group together; malformed input reports false.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

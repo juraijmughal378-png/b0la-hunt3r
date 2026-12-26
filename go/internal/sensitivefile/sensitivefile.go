@@ -177,14 +177,20 @@ func (e Entry) Detail() string {
 	if kind == KindLockfile {
 		lower = " (lower sensitivity: exact dependency versions, no secret by itself)"
 	}
-	switch e.Verdict {
-	case VerdictServed:
+	served := false
+	for _, status := range e.Statuses {
+		if status >= 200 && status < 300 {
+			served = true
+		}
+	}
+	switch {
+	case e.Verdict == VerdictServed && served:
 		return fmt.Sprintf("%s: sensitive file (%s)%s served a 2xx response (%d hit(s), identities %s, statuses %s) — signal only: headers are not judged by this module and bodies are not inspected, so confirm the file content was disclosed and who may reach it live; fix if confirmed: remove the file from the web root or deny it at the server, and rotate anything it contained",
 			subject, kind, lower, max(e.Hits, 0), strings.Join(identities, ", "), joinStatuses(e.Statuses))
-	case VerdictRefused:
+	case e.Verdict == VerdictRefused && onlyRefused(e.Statuses):
 		return fmt.Sprintf("%s: sensitive file (%s)%s refused every recorded attempt (%s) — consistent with the file being denied or gated",
 			subject, kind, lower, joinStatuses(e.Statuses))
-	case VerdictInconclusive:
+	case e.Verdict == VerdictServed || e.Verdict == VerdictRefused || e.Verdict == VerdictInconclusive:
 		return fmt.Sprintf("%s: sensitive file (%s)%s showed no 2xx serve and not only 401/403 refusals in the recordings (statuses %s) — cannot be judged from the recording alone",
 			subject, kind, lower, joinStatuses(e.Statuses))
 	default:
@@ -635,7 +641,7 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 		switch {
 		case seg == "{id}" || seg == "{redacted}":
 			parts = append(parts, seg)
-		case secretSegment(seg) || models.IsTokenPathSegment(seg) || tokenInName(lower) ||
+		case strings.Contains(seg, "@") || secretSegment(seg) || models.IsTokenPathSegment(seg) || tokenInName(lower) ||
 			strings.Contains(seg, "=") || len(seg) > 64 || !utf8.ValidString(seg):
 			parts = append(parts, "{redacted}")
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg) || shortIDSegment(seg):
@@ -746,6 +752,7 @@ var confusableLatin = map[rune]rune{
 // so an obfuscated label or method is judged as the text
 // it spells (wave9).
 func foldLookalikes(s string) string {
+	s = foldExtraLetters(s)
 	return strings.Map(func(r rune) rune {
 		switch {
 		case unicode.Is(unicode.Cf, r) || r == utf8.RuneError:
@@ -783,6 +790,9 @@ func foldSegmentLookalikes(part string) string {
 		if _, ok := confusableLatin[r]; ok {
 			continue
 		}
+		if _, ok := extraFoldRune(r); ok {
+			continue
+		}
 		return part
 	}
 	return folded
@@ -810,7 +820,8 @@ var credentialNames = []string{
 func secretSegment(seg string) bool {
 	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
 	} {
 		if strings.HasPrefix(lower, prefix) {
@@ -881,7 +892,8 @@ func secretShapedLabel(label string) bool {
 		}
 	}
 	for _, prefix := range []string{
-		"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
 		"xoxr-", "xoxs-", "akia", "asia", "aiza",
 	} {
@@ -892,7 +904,7 @@ func secretShapedLabel(label string) bool {
 	if models.IsTokenPathSegment(label) {
 		return true
 	}
-	if at := strings.Index(label, "@"); at > 0 && strings.Contains(label[at:], ".") {
+	if at := strings.Index(label, "@"); at > 0 && at < len(label)-1 {
 		return true
 	}
 	return false
@@ -910,7 +922,7 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = fields[0]
-	if secretShapedLabel(label) {
+	if secretShapedLabel(label) || strings.ContainsAny(label, ",;") {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
@@ -1032,7 +1044,7 @@ func canonicalHostPort(scheme, hostport string) string {
 	} else {
 		host = strings.Trim(hostport, "[]")
 	}
-	host = foldLookalikes(strings.ToLower(strings.TrimRight(host, ".")))
+	host = foldHostName(strings.ToLower(strings.TrimRight(host, ".")))
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else if v4, ok := parseWHATWGIPv4(host); ok {

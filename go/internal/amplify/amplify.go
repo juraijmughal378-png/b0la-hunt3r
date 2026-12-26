@@ -168,8 +168,33 @@ func (e Entry) Detail() string {
 	for i, identity := range e.Identities {
 		identities[i] = displayIdentity(identity)
 	}
+	identities = dedupeStrings(identities)
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(dedupeInts(e.Statuses)))
+	// A hand-built entry must not claim a loud shape its
+	// own counts refute (review 2026-12-26).
+	below := false
+	switch e.Verdict {
+	case VerdictSensitiveAlias:
+		below = e.MaxSensitiveRepeats < sensitiveRepeats
+	case VerdictLargeBatch:
+		below = e.MaxBatch < largeBatchSize
+	case VerdictManyAliases:
+		below = e.MaxAliases < manyAliases
+	case VerdictRestArrayPack:
+		below = e.MaxRestPack < restPackSize
+	case VerdictBatchServed:
+		below = e.MaxBatch < minBatchServed
+	case VerdictAliasesServed:
+		below = e.MaxAliases < minAliasesServed
+	}
+	if below {
+		return fmt.Sprintf("amplification signal below its verdict threshold on the recorded counts; %s", seen)
+	}
 	switch e.Verdict {
 	case VerdictSensitiveAlias:
 		field := sanitizeFieldName(e.SensitiveField)
@@ -207,6 +232,8 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	// 2026-12-26 wave-8: webhook/npm/HF/GitLab/PyPI shapes.
+	"whsec_", "npm_", "hf_", "glpat-", "pypi-", "xoxe-",
 }
 
 // containsSecretShape reports whether a credential shape
@@ -295,14 +322,18 @@ func foldLookalikes(s string) string {
 			if folded, ok := homoglyphs[r]; ok {
 				return folded
 			}
-			return r
+			// Math/circled/small-cap/combining spellings
+			// aggregate with the plain one (2026-12-26).
+			return foldExtraLetter(r)
 		}
 	}, s)
 }
 
 func isEmailShaped(s string) bool {
+	// Dotless domains (alice@localhost) are identifiers
+	// too (2026-12-26).
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
 }
 
 // displayIdentity renders an identity label safely:
@@ -325,7 +356,8 @@ func displayIdentity(label string) string {
 	if isDisplayedLabel(label) {
 		return label // already a redacted/capped display form
 	}
-	if containsSecretShape(label) || isEmailShaped(label) {
+	if containsSecretShape(label) || isEmailShaped(label) ||
+		strings.ContainsAny(label, ",;") || reviewCredentialPair(label) {
 		return redactedLabel(label)
 	}
 	if runes := []rune(label); len(runes) > 128 {
@@ -1284,7 +1316,7 @@ func templateOf(rawURL string) string {
 			case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
 				isColonCredential(seg):
 				segments = append(segments, "{redacted}")
-			case isIDShaped(seg):
+			case isIDShaped(seg) || reviewIDSuffixSegment(seg):
 				segments = append(segments, "{id}")
 			default:
 				segments = append(segments, models.FoldPathSegment(seg))

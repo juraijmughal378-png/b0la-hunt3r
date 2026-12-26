@@ -62,6 +62,7 @@ package pageable
 
 import (
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"sort"
@@ -126,6 +127,12 @@ type Entry struct {
 	Identities   []string
 	Hits         int
 	Statuses     []int
+
+	// origin scopes grouping to one host (2026-12-26):
+	// the same template on two hosts is two surfaces, and
+	// pooling their identities/hits fabricates one entry.
+	// Sort tiebreak only; never rendered.
+	origin string
 }
 
 // Detail explains the entry in one sentence, value-free.
@@ -133,28 +140,51 @@ func (e Entry) Detail() string {
 	// Sanitised even for a manually built Entry: a label
 	// or param carrying a newline must not inject extra
 	// lines into a report (wave 58).
-	identities := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		identities[i] = normalizeLabel(id)
+	// Hand-built entries sanitise like recorded ones:
+	// duplicate identities/statuses dedupe, bogus
+	// statuses and negative hits never print, and a
+	// verdict its own maxima refute is not asserted
+	// (2026-12-26).
+	seenID := map[string]bool{}
+	identities := []string{}
+	for _, id := range e.Identities {
+		id = normalizeLabel(id)
+		if id != "" && !seenID[id] {
+			seenID[id] = true
+			identities = append(identities, id)
+		}
 	}
 	param := normalizeLabel(e.Param)
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	seenStatus := map[int]bool{}
+	statuses := []int{}
+	for _, st := range e.Statuses {
+		if st >= 100 && st <= 599 && !seenStatus[st] {
+			seenStatus[st] = true
+			statuses = append(statuses, st)
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
-	switch e.Verdict {
-	case VerdictLargePage:
+		hits, strings.Join(identities, ", "), joinStatuses(statuses))
+	switch {
+	case e.Verdict == VerdictLargePage && e.MaxPageSize >= largePageSize:
 		return fmt.Sprintf("largest %s requested was %d records, served 2xx; %s",
 			param, e.MaxPageSize, seen)
-	case VerdictDeepOffset:
+	case e.Verdict == VerdictDeepOffset &&
+		(e.MaxOffset >= deepOffset || e.MaxPage >= deepPageNumber):
 		if e.MaxOffset > 0 {
 			return fmt.Sprintf("deepest %s requested was %d, served 2xx; %s",
 				param, e.MaxOffset, seen)
 		}
 		return fmt.Sprintf("deepest %s requested was page %d, served 2xx; %s",
 			param, e.MaxPage, seen)
-	case VerdictListUnpaged:
+	case e.Verdict == VerdictListUnpaged && e.MaxListItems >= minListItems:
 		return fmt.Sprintf("served a list of up to %d items with no pagination parameter; %s",
 			e.MaxListItems, seen)
-	case VerdictLargeBody:
+	case e.Verdict == VerdictLargeBody && e.MaxBodyBytes >= largeBodyBytes:
 		return fmt.Sprintf("served an unpaged response of up to %d bytes; %s",
 			e.MaxBodyBytes, seen)
 	}
@@ -172,14 +202,14 @@ func joinStatuses(statuses []int) string {
 // Analyze inventories pagination shapes in exchanges.
 func Analyze(exchanges []models.Exchange) []Entry {
 	type key struct {
-		method, template, verdict string
+		method, template, verdict, origin string
 	}
 	byKey := map[key]*Entry{}
 	add := func(method, template, verdict, param string, pageSize, offset, page, bodyBytes, listItems int, e models.Exchange) {
-		k := key{method, template, verdict}
+		k := key{method, template, verdict, canonicalOrigin(e.URL)}
 		en, ok := byKey[k]
 		if !ok {
-			en = &Entry{Template: template, Method: method, Verdict: verdict, Param: param}
+			en = &Entry{Template: template, Method: method, Verdict: verdict, Param: param, origin: k.origin}
 			byKey[k] = en
 		}
 		en.Hits++
@@ -245,7 +275,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		page, pageNumParam := largestIntParam(q, pageParams)
 		hasPaging := pageSize >= 0 || offset >= 0 || page >= 0
 		for key, values := range q {
-			switch strings.ToLower(key) {
+			switch foldParamKey(key) {
 			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before":
 				// An empty/whitespace cursor is a client
 				// placeholder, not paging (wave 58).
@@ -294,6 +324,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// faked with a test.
 		if out[i].Method != out[j].Method {
 			return out[i].Method < out[j].Method
+		}
+		if out[i].origin != out[j].origin {
+			return out[i].origin < out[j].origin
 		}
 		return out[i].Verdict < out[j].Verdict
 	})
@@ -384,7 +417,10 @@ func foldSegment(seg string) string {
 	if seg == "" {
 		return ""
 	}
-	if isIDShaped(seg) {
+	if strings.Contains(seg, "@") {
+		return "{redacted}"
+	}
+	if isIDShaped(seg) || idSuffixSegment(seg) {
 		return "{id}"
 	}
 	return models.FoldPathSegment(seg)
@@ -414,9 +450,94 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
+		if r >= '！' && r <= '～' {
+			return r - 0xfee0
+		}
 		return r
-	}, label)
-	return strings.TrimSpace(label)
+	}, foldExtraLetters(label))
+	label = strings.TrimSpace(label)
+	// Secret/comma/email/credential-pair labels never
+	// print; the hash keeps distinct labels distinct
+	// (2026-12-26, sibling inventory rule).
+	if label != "" && (secretLabelShape(label) ||
+		strings.ContainsAny(label, ",;@=")) {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(label))
+		return fmt.Sprintf("{redacted}~%08x", h.Sum32())
+	}
+	return label
+}
+
+var secretLabelPrefixes = []string{
+	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
+	"xoxa-", "xoxr-", "xoxs-", "-----begin", "whsec_",
+	"npm_", "pypi-", "xoxe-", "hf_", "glpat-",
+}
+
+func secretLabelShape(label string) bool {
+	lowered := strings.ToLower(label)
+	for _, prefix := range secretLabelPrefixes {
+		if strings.Contains(lowered, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(label, func(r rune) bool {
+		return r <= 0x20 || strings.ContainsRune(`/:\|,;=`, r)
+	}) {
+		if models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldParamKey folds a query parameter name for paging
+// judgement: extra-letter/fullwidth/format/combining
+// spellings of limit/offset/page/cursor are the same
+// parameter (2026-12-26).
+func foldParamKey(key string) string {
+	// Fullwidth/padded/NUL lookalikes stay quiet — a
+	// server does not honour them as the parameter
+	// (wave58 pin). Extra-letter and format spellings
+	// fold: frameworks that normalise unicode names
+	// route on them.
+	key = foldExtraLetters(key)
+	key = strings.Map(func(r rune) rune {
+		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 || r == 0xfeff || r == 0x00ad {
+			return -1
+		}
+		return r
+	}, key)
+	return strings.ToLower(key)
+}
+
+// canonicalOrigin scopes grouping to one host: scheme/
+// host case, trailing dots, punycode/unicode and
+// inet_aton loopback spellings fold; homograph hosts do
+// not pool with the Latin host they imitate.
+func canonicalOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.TrimRight(strings.ToLower(foldHostName(u.Hostname())), ".")
+	if atonLoopback(host) || host == "localhost" {
+		host = "localhost"
+	}
+	origin := scheme + "://" + host
+	if port := u.Port(); port != "" {
+		if n, err := strconv.Atoi(port); err == nil {
+			if !(scheme == "http" && n == 80 || scheme == "https" && n == 443) {
+				origin += ":" + strconv.Itoa(n)
+			}
+		} else {
+			origin += ":" + port
+		}
+	}
+	return origin
 }
 
 // normalizeMethod upper-cases a method and drops
@@ -427,8 +548,11 @@ func normalizeMethod(method string) string {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
+		if r >= '！' && r <= '～' {
+			return r - 0xfee0
+		}
 		return r
-	}, method)
+	}, foldExtraLetters(method))
 	return strings.ToUpper(method)
 }
 
@@ -458,11 +582,11 @@ func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if !names[strings.ToLower(key)] {
+		if !names[foldParamKey(key)] {
 			continue
 		}
 		for _, raw := range q[key] {
-			raw = strings.TrimSpace(raw)
+			raw = foldParamKey(strings.TrimSpace(raw))
 			n, err := strconv.Atoi(raw)
 			if err != nil {
 				// Overflow digit strings are the largest
@@ -479,7 +603,7 @@ func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 			// Canonical lowercase name; equal values keep
 			// the smallest name so the result does not
 			// depend on spelling or order (wave 58).
-			if name := strings.ToLower(key); n > best ||
+			if name := foldParamKey(key); n > best ||
 				(n == best && bestName != "" && name < bestName) {
 				best, bestName = n, name
 			}

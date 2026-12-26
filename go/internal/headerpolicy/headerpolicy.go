@@ -199,8 +199,10 @@ func (e Entry) Detail() string {
 		return e.Method + " " + e.Endpoint + " set a session-like cookie with no SameSite attribute — modern browsers default to Lax, but the policy should be explicit; set SameSite=Lax or Strict"
 	case VerdictSessionCookieBadSame:
 		return e.Method + " " + e.Endpoint + " set a session-like cookie with an unrecognised SameSite value — browsers may ignore it; use Lax, Strict or None (with Secure)"
-	default:
+	case VerdictCORSCredentialedExt:
 		return e.Method + " " + e.Endpoint + " allowed credentialed CORS for an external origin — confirm that origin is a trusted frontend you control, otherwise remove it from the allowlist"
+	default:
+		return e.Method + " " + e.Endpoint + " carries an unrecognised header-policy verdict — not judged here"
 	}
 }
 
@@ -222,8 +224,8 @@ type Coverage struct {
 func CoverageOf(exchanges []models.Exchange) Coverage {
 	c := Coverage{Scanned: len(exchanges)}
 	for _, ex := range exchanges {
-		_, cache := models.HeaderValue(ex.ResponseHeaders, "cache-control")
-		_, cors := models.HeaderValue(ex.ResponseHeaders, "access-control-allow-origin")
+		_, cache := headerValueFolded(ex.ResponseHeaders, "cache-control")
+		_, cors := headerValueFolded(ex.ResponseHeaders, "access-control-allow-origin")
 		if cache {
 			c.CacheJudged++
 		}
@@ -294,14 +296,16 @@ func templateOf(rawURL string) string {
 			segments = append(segments, "{redacted}")
 			continue
 		}
-		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) {
-			segments = append(segments, "{id}")
-		} else if containsSecretShape(seg) || looksLikeEmail(seg) {
-			// A credential-pair segment (sessionKey=…)
-			// or an email segment must not print in the
-			// entry endpoint itself, not only in Detail
-			// (2026-12-23 review).
+		// A credential-pair segment (sessionKey=…) or an
+		// email segment must not print in the entry
+		// endpoint itself, not only in Detail
+		// (2026-12-23 review); secret shape is judged
+		// before the ID fold so a token renders
+		// {redacted}, not {id} (2026-12-26 wave-7).
+		if containsSecretShape(seg) || looksLikeEmail(seg) {
 			segments = append(segments, "{redacted}")
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || shortIDSegment(seg) {
+			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, escapeSegment(models.FoldPathSegment(seg)))
 		}
@@ -377,9 +381,9 @@ func cacheDirectives(value string) map[string]string {
 }
 
 func authenticated(ex models.Exchange) bool {
-	return models.HasHeader(ex.RequestHeaders, "authorization") ||
-		models.HasHeader(ex.RequestHeaders, "cookie") ||
-		models.HasHeader(ex.ResponseHeaders, "set-cookie")
+	return hasHeaderFolded(ex.RequestHeaders, "authorization") ||
+		hasHeaderFolded(ex.RequestHeaders, "cookie") ||
+		hasHeaderFolded(ex.ResponseHeaders, "set-cookie")
 }
 
 // Analyze judges recorded exchanges. Entries are loudest
@@ -412,7 +416,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Cache privacy: judged only when the value was
 		// recorded, the response succeeded, and the
 		// request/response carries authentication evidence.
-		if ccs := models.HeaderValues(ex.ResponseHeaders, "cache-control"); len(ccs) > 0 &&
+		if ccs := headerValuesFolded(ex.ResponseHeaders, "cache-control"); len(ccs) > 0 &&
 			success && (method == "GET" || method == "HEAD") && authenticated(ex) {
 			// Cache-Control is a list header: duplicate
 			// records combine before judging.
@@ -460,8 +464,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// record alone claimed an allowance that never
 		// took effect — and flipped with record order
 		// (2026-12-23 review).
-		acao, hasACAO := models.HeaderValue(ex.ResponseHeaders, "access-control-allow-origin")
-		acac, hasACAC := models.HeaderValue(ex.ResponseHeaders, "access-control-allow-credentials")
+		acao, hasACAO := headerValueFolded(ex.ResponseHeaders, "access-control-allow-origin")
+		acac, hasACAC := headerValueFolded(ex.ResponseHeaders, "access-control-allow-credentials")
 		if hasACAO && hasACAC &&
 			presentCount(ex.ResponseHeaders, "access-control-allow-origin") == 1 &&
 			presentCount(ex.ResponseHeaders, "access-control-allow-credentials") == 1 &&
@@ -473,7 +477,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			case strings.EqualFold(acao, "null"):
 				add(VerdictCORSNullOriginCreds, method, endpoint, ex.IdentityLabel)
 			default:
-				if origin, ok := models.HeaderValue(ex.RequestHeaders, "origin"); ok &&
+				if origin, ok := headerValueFolded(ex.RequestHeaders, "origin"); ok &&
 					sameOrigin(origin, acao) &&
 					externalOrigin(acao, ex.URL) {
 					add(VerdictCORSCredentialedExt, method, endpoint, ex.IdentityLabel)
@@ -583,7 +587,7 @@ func canonicalAuthority(u *url.URL) string {
 func presentCount(headers []models.HeaderRecord, name string) int {
 	n := 0
 	for _, h := range headers {
-		if h.Present && strings.EqualFold(strings.TrimSpace(h.Name), name) {
+		if h.Present && foldHeaderName(h.Name) == name {
 			n++
 		}
 	}
@@ -594,7 +598,7 @@ func presentCount(headers []models.HeaderRecord, name string) int {
 func cookieFlagsOf(ex models.Exchange) []models.CookieFlags {
 	var out []models.CookieFlags
 	for _, h := range ex.ResponseHeaders {
-		if h.Present && strings.EqualFold(h.Name, "set-cookie") {
+		if h.Present && foldHeaderName(h.Name) == "set-cookie" {
 			out = append(out, h.Cookies...)
 		}
 	}
@@ -602,7 +606,7 @@ func cookieFlagsOf(ex models.Exchange) []models.CookieFlags {
 }
 
 func frameStrong(ex models.Exchange) bool {
-	vs := models.HeaderValues(ex.ResponseHeaders, "x-frame-options")
+	vs := headerValuesFolded(ex.ResponseHeaders, "x-frame-options")
 	if len(vs) == 0 {
 		return false
 	}
@@ -628,7 +632,7 @@ func frameStrong(ex models.Exchange) bool {
 func cspFrameState(ex models.Exchange) (present, unjudgeable bool) {
 	for _, h := range ex.ResponseHeaders {
 		if !h.Present ||
-			!strings.EqualFold(strings.TrimSpace(h.Name), "content-security-policy") {
+			foldHeaderName(h.Name) != "content-security-policy" {
 			continue
 		}
 		present = true
@@ -722,15 +726,15 @@ func hardeningVerdicts(ex models.Exchange) []string {
 
 	if u, err := url.Parse(cleanRecordedURL(ex.URL)); err == nil &&
 		strings.EqualFold(u.Scheme, "https") {
-		if !models.HasHeader(resp, "strict-transport-security") {
+		if !hasHeaderFolded(resp, "strict-transport-security") {
 			add(VerdictHSTSMissing)
-		} else if v, ok := models.HeaderValue(resp, "strict-transport-security"); ok && hstsWeak(v) {
+		} else if v, ok := headerValueFolded(resp, "strict-transport-security"); ok && hstsWeak(v) {
 			add(VerdictHSTSWeak)
 		}
 	}
-	if !models.HasHeader(resp, "x-content-type-options") {
+	if !hasHeaderFolded(resp, "x-content-type-options") {
 		add(VerdictXCTOMissing)
-	} else if vs := models.HeaderValues(resp, "x-content-type-options"); len(vs) > 0 &&
+	} else if vs := headerValuesFolded(resp, "x-content-type-options"); len(vs) > 0 &&
 		!strings.EqualFold(strings.TrimSpace(strings.Join(vs, ", ")), "nosniff") {
 		add(VerdictXCTOInvalid)
 	}
@@ -738,20 +742,20 @@ func hardeningVerdicts(ex models.Exchange) []string {
 	// when its shapes cannot settle frame-ancestors;
 	// see cspFrameState and Coverage.
 	if _, cspUnjudgeable := cspFrameState(ex); !cspUnjudgeable {
-		if !models.HasHeader(resp, "x-frame-options") {
+		if !hasHeaderFolded(resp, "x-frame-options") {
 			add(VerdictFrameMissing)
-		} else if _, ok := models.HeaderValue(resp, "x-frame-options"); ok && !frameStrong(ex) {
+		} else if _, ok := headerValueFolded(resp, "x-frame-options"); ok && !frameStrong(ex) {
 			add(VerdictFrameWeak)
 		}
 	}
-	if !models.HasHeader(resp, "referrer-policy") {
+	if !hasHeaderFolded(resp, "referrer-policy") {
 		add(VerdictReferrerMissing)
-	} else if vs := models.HeaderValues(resp, "referrer-policy"); len(vs) > 0 &&
+	} else if vs := headerValuesFolded(resp, "referrer-policy"); len(vs) > 0 &&
 		referrerWeak(strings.Join(vs, ", ")) {
 		add(VerdictReferrerWeak)
 	}
-	if !models.HasHeader(resp, "permissions-policy") &&
-		!models.HasHeader(resp, "feature-policy") {
+	if !hasHeaderFolded(resp, "permissions-policy") &&
+		!hasHeaderFolded(resp, "feature-policy") {
 		add(VerdictPermissionsMissing)
 	}
 	for _, c := range cookieFlagsOf(ex) {
@@ -875,6 +879,7 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "github_pat_",
 	"akia", "asia", "aiza", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
 	"xoxs-", "glpat-", "hf_", "npm_", "pypi-",
+	"whsec_", "ghu_", "ghs_", "ghr_",
 }
 
 // containsSecretShape reports a credential glued into a
@@ -960,7 +965,13 @@ func looksLikeEmail(s string) bool {
 // so distinct labels stay distinct records
 // (2026-12-19 hardening).
 func normalizeLabel(label string) string {
-	label = foldFullwidth(stripFormat(label))
+	label = foldDisguiseRunes(stripFormat(label))
+	label = strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphLetters[r]; ok {
+			return folded
+		}
+		return r
+	}, label)
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -986,7 +997,7 @@ func normalizeLabel(label string) string {
 // ASCII; a secret-shaped, over-long or non-token method
 // renders redacted rather than printing verbatim.
 func normalizeMethod(method string) string {
-	method = foldFullwidth(stripFormat(method))
+	method = foldDisguiseRunes(stripFormat(method))
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
@@ -1021,6 +1032,8 @@ func displayEndpoint(endpoint string) string {
 		seg = stripFormat(seg)
 		switch {
 		case seg == "{id}" || seg == "{redacted}":
+		case shortIDSegment(seg):
+			seg = "{id}"
 		case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
 			looksLikeEmail(seg):
 			seg = "{redacted}"
@@ -1095,6 +1108,7 @@ func canonicalHostname(host string) string {
 		host = decoded
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = canonicalOriginHost(host)
 	if isLoopbackHost(host) {
 		return "localhost"
 	}

@@ -68,6 +68,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -103,6 +104,12 @@ var hostParams = map[string]bool{
 	"xoriginalhost": true, "forwardedhost": true, "originalhost": true,
 	"httphost": true, "servername": true,
 	"xforwardedserver": true, "xhttphostoverride": true,
+	// 2026-12-26 review: CGI-env spellings and
+	// host-steering names that evaded the inventory.
+	"httpxforwardedhost": true, "httpxhost": true,
+	"redirecthost": true, "returnhost": true,
+	"callbackhost": true, "hosturl": true, "vhost": true,
+	"virtualhost": true, "sitehost": true, "serverhost": true,
 }
 
 // hostHeaderNames maps a normalised recorded header name
@@ -118,7 +125,10 @@ var hostHeaderNames = map[string]string{
 
 // foldFullwidth maps fullwidth ASCII and ideographic /
 // fullwidth dots to their ASCII forms, the UTS46 mapping
-// a browser applies to host spellings.
+// a browser applies to host spellings. Homoglyph/math
+// parameter spellings deliberately stay quiet (the
+// server does not see "host"); identity labels fold
+// them separately in normalizeLabel.
 func foldFullwidth(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
@@ -139,6 +149,64 @@ func foldFullwidth(s string) string {
 	}, s)
 }
 
+// foldLabelLookalikes folds homoglyph/accented/math
+// letters in an identity label (an analyst spelling,
+// not a wire name) so twins pool and a disguised
+// credential label still redacts.
+func foldLabelLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x', 'у': 'y',
+	'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
+	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o', 'ρ': 'p',
+	'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M',
+	'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ä': 'a', 'è': 'e', 'é': 'e',
+	'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i', 'î': 'i', 'ï': 'i',
+	'ò': 'o', 'ó': 'o', 'ô': 'o', 'ö': 'o', 'ù': 'u', 'ú': 'u',
+	'û': 'u', 'ü': 'u', 'ý': 'y', 'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+}
+
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
 // normalizeLabel folds padded/control spellings of one
 // identity to its first field, so an identity can neither
 // split into several nor inject a line into Detail. The
@@ -154,7 +222,7 @@ func normalizeLabel(label string) string {
 			return -1
 		}
 		return r
-	}, foldFullwidth(label))
+	}, foldLabelLookalikes(foldFullwidth(label)))
 	fields := strings.Fields(label)
 	if len(fields) == 0 {
 		return ""
@@ -232,7 +300,36 @@ func normaliseParam(name string) string {
 }
 
 func isHostParam(name string) bool {
-	return hostParams[normaliseParam(name)]
+	if hostParams[normaliseParam(name)] {
+		return true
+	}
+	// Nested spellings carry the host in a part:
+	// config[host] and config.host are the host
+	// parameter to frameworks that expand them
+	// (2026-12-26 review).
+	for _, part := range strings.FieldsFunc(foldFullwidth(name),
+		func(r rune) bool {
+			return r == '[' || r == ']' || r == '.' || r == '/'
+		}) {
+		if hostParams[normaliseParam(part)] {
+			return true
+		}
+	}
+	return false
+}
+
+// hostParamPart returns the nested part of name that is
+// a host parameter, for canonical grouping.
+func hostParamPart(name string) (string, bool) {
+	for _, part := range strings.FieldsFunc(foldFullwidth(name),
+		func(r rune) bool {
+			return r == '[' || r == ']' || r == '.' || r == '/'
+		}) {
+		if hostParams[normaliseParam(part)] {
+			return part, true
+		}
+	}
+	return "", false
 }
 
 // Entry is one (method, endpoint template, parameter)
@@ -254,14 +351,48 @@ type Entry struct {
 // value-free: the parameter name only, never the supplied
 // host value, the userinfo username or its password.
 func (e Entry) Detail() string {
-	where := fmt.Sprintf("%s %s parameter %q", e.Method, e.Endpoint, e.Param)
+	// Scrub even hand-built entries (2026-12-26 review:
+	// Detail printed every field verbatim, so a secret
+	// in method/endpoint/param/identity leaked).
+	method := normalizeMethod(e.Method)
+	if len(method) > 16 || secretShapedLabel(method) {
+		method = "{redacted}"
+	}
+	param := e.Param
+	if param != ParamUserinfo {
+		if isHostParam(param) {
+			param = canonicalParam(param)
+		} else {
+			param = "{redacted}"
+		}
+	}
+	endpoint := scrubEndpoint(e.Endpoint)
+	identities := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if label := normalizeLabel(id); label != "" &&
+			!containsString(identities, label) {
+			identities = append(identities, label)
+			if len(identities) == 64 {
+				break
+			}
+		}
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	statuses := e.Statuses
+	if len(statuses) > 64 {
+		statuses = statuses[:64]
+	}
+	where := fmt.Sprintf("%s %s parameter %q", method, endpoint, param)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	switch e.Verdict {
 	case VerdictHostParamServed:
 		return fmt.Sprintf("%s carried a client-supplied host value and was served 2xx (%s; value not recorded) — signal only: the host may be ignored or allowlisted, and headers are not judged by this module, so check live whether generated absolute URLs (password-reset, canonical, redirect) or cache keys trust it; fix if confirmed: derive absolute URLs from a configured canonical origin and allowlist any client-supplied host", where, seen)
 	case VerdictUserinfoURLServed:
-		return fmt.Sprintf("%s %s carried userinfo in the URL authority and was served 2xx (%s; username and password not recorded) — signal only: parsers disagree on userinfo@host, so check live which host the application and any downstream fetcher or link generator read; fix if confirmed: reject or strip userinfo in request URLs and build absolute URLs from a configured canonical origin", e.Method, e.Endpoint, seen)
+		return fmt.Sprintf("%s %s carried userinfo in the URL authority and was served 2xx (%s; username and password not recorded) — signal only: parsers disagree on userinfo@host, so check live which host the application and any downstream fetcher or link generator read; fix if confirmed: reject or strip userinfo in request URLs and build absolute URLs from a configured canonical origin", method, endpoint, seen)
 	case VerdictHostParamRefused:
 		return fmt.Sprintf("%s carried a client-supplied host value and every recorded attempt was refused 4xx (%s; value not recorded) — consistent with host validation being present", where, seen)
 	default:
@@ -297,10 +428,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if userinfo {
 			kind = "userinfo"
 		}
-		key := kind + "\x00" + method + "\x00" + endpoint + "\x00" + normaliseParam(param)
 		if !userinfo {
 			param = canonicalParam(param)
 		}
+		key := kind + "\x00" + method + "\x00" + endpoint + "\x00" + normaliseParam(param)
 		agg, ok := groups[key]
 		if !ok {
 			agg = &entryAgg{
@@ -462,8 +593,11 @@ func endpointTemplate(parsed *url.URL) string {
 	// mint an unbounded endpoint (or Detail) from a huge
 	// path. Ordinary routes are far below either cap.
 	for i, seg := range segments {
-		if runes := []rune(seg); len(runes) > 128 {
-			segments[i] = string(runes[:128])
+		if len([]rune(seg)) > 128 {
+			// Fold, never truncate-print: the first 128
+			// runes of a long segment are still its
+			// content (2026-12-26 review).
+			segments[i] = "{redacted}"
 		}
 	}
 	if len(segments) > 32 {
@@ -496,6 +630,9 @@ func parseRecordedURL(raw string) (*url.URL, error) {
 		}
 		return r
 	}, strings.TrimSpace(raw))
+	if i := strings.Index(clean, "://"); i > 0 {
+		clean = foldFullwidth(clean[:i]) + clean[i:]
+	}
 	if i := strings.IndexAny(clean, "?#"); i >= 0 {
 		clean = strings.ReplaceAll(clean[:i], "\\", "/") + clean[i:]
 	} else {
@@ -605,7 +742,7 @@ func normaliseHeaderName(name string) string {
 // https://host:80 is a different service from
 // https://host and must not merge with it.
 func normaliseHost(scheme, hostport string) string {
-	hostport = strings.ToLower(foldFullwidth(strings.TrimSpace(hostport)))
+	hostport = strings.ToLower(foldLabelLookalikes(foldFullwidth(strings.TrimSpace(hostport))))
 	host, port := hostport, ""
 	if h, p, err := net.SplitHostPort(hostport); err == nil {
 		host, port = h, p
@@ -628,7 +765,13 @@ func normaliseHost(scheme, hostport string) string {
 	if !isIP {
 		labels := strings.Split(host, ".")
 		for i, label := range labels {
-			if models.IsTokenPathSegment(label) {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					label = foldLabelLookalikes(decoded)
+					labels[i] = label
+				}
+			}
+			if models.IsTokenPathSegment(label) || secretShapedLabel(label) {
 				labels[i] = "{redacted}"
 			}
 		}
@@ -729,7 +872,16 @@ func shortIDSegment(seg string) bool {
 }
 
 func canonicalParam(name string) string {
+	if !hostParams[normaliseParam(name)] {
+		if part, ok := hostParamPart(name); ok {
+			name = part
+		}
+	}
 	switch normaliseParam(name) {
+	case "httpxforwardedhost":
+		return "x-forwarded-host"
+	case "httpxhost":
+		return "x-host"
 	case "baseurl":
 		return "base_url"
 	case "siteurl":
@@ -821,6 +973,9 @@ func bodyParams(body string) []paramValue {
 		walk(parsed, "", 6)
 		return out
 	}
+	if strings.Contains(strings.ToLower(trimmed), "content-disposition:") {
+		return multipartParams(trimmed)
+	}
 	if !strings.Contains(trimmed, "=") {
 		return nil
 	}
@@ -855,4 +1010,177 @@ func sortedStatuses(set map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubEndpoint makes a (possibly hand-built) endpoint
+// safe for Detail: controls/format drop, query/fragment
+// and userinfo strip, and credential-shaped host labels
+// or path segments render {redacted}.
+func scrubEndpoint(endpoint string) string {
+	endpoint = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, endpoint)
+	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
+		endpoint = endpoint[:i]
+	}
+	head, tail := "", endpoint
+	if i := strings.Index(endpoint, "://"); i >= 0 {
+		rest := endpoint[i+3:]
+		authority, path := rest, ""
+		if j := strings.Index(rest, "/"); j >= 0 {
+			authority, path = rest[:j], rest[j:]
+		}
+		if j := strings.LastIndex(authority, "@"); j >= 0 {
+			authority = authority[j+1:]
+		}
+		labels := strings.Split(authority, ".")
+		for k, label := range labels {
+			// A port rides on the last label; judge the
+			// label itself.
+			name := label
+			if c := strings.Index(name, ":"); c >= 0 {
+				name = name[:c]
+			}
+			if secretShapedLabel(name) || models.IsTokenPathSegment(name) {
+				labels[k] = "{redacted}"
+			}
+		}
+		head, tail = endpoint[:i+3]+strings.Join(labels, "."), path
+	}
+	parts := strings.Split(tail, "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		if len([]rune(part)) > 128 || secretShapedLabel(part) ||
+			models.FoldPathSegment(part) != part {
+			parts[i] = "{redacted}"
+		}
+	}
+	return strings.ReplaceAll(head+strings.Join(parts, "/"), " ", "%20")
+}
+
+var multipartFieldRe = regexp.MustCompile(
+	"(?is)content-disposition:\\s*form-data;([^\\r\\n]*)\\bname\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s;]+))([^\\r\\n]*)(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)(.*?)(?:\\r?\\n--|\\z)")
+
+var filenameParamRe = regexp.MustCompile(`(?i)\bfilename\s*=`)
+
+// multipartParams returns multipart form fields (file
+// parts skipped): a host field in a multipart body is
+// the same client-supplied host shape as a form field
+// (2026-12-26 review).
+func multipartParams(body string) []paramValue {
+	var out []paramValue
+	for _, m := range multipartFieldRe.FindAllStringSubmatch(body, -1) {
+		if filenameParamRe.MatchString(m[1]) || filenameParamRe.MatchString(m[5]) {
+			continue
+		}
+		name := m[2]
+		if name == "" {
+			name = m[3]
+		}
+		if name == "" {
+			name = m[4]
+		}
+		value := strings.TrimSuffix(strings.TrimSuffix(m[6], "\r\n"), "\n")
+		out = append(out, paramValue{name, value})
+	}
+	return out
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492) so punycode and unicode spellings of one
+// host group together; malformed input reports false.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			tt := tmin
+			if k > bias {
+				tt = k - bias
+				if tt > tmax {
+					tt = tmax
+				}
+			}
+			if digit < tt {
+				break
+			}
+			w *= base - tt
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

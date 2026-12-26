@@ -164,12 +164,24 @@ type Entry struct {
 // hand-built Entry cannot inject lines or leak a value
 // that rode in as a field name or identity label.
 func (e Entry) Detail() string {
-	ids := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		ids[i] = cleanIdentity(id)
+	ids := []string{}
+	for _, id := range e.Identities {
+		if id = cleanIdentity(id); !contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
+	}
+	statuses := []int{}
+	for _, s := range e.Statuses {
+		if s >= 100 && s <= 599 && !containsInt(statuses, s) {
+			statuses = append(statuses, s)
+		}
 	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, strings.Join(ids, ", "), joinStatuses(e.Statuses))
+		hits, strings.Join(ids, ", "), joinStatuses(statuses))
 	field := e.Field
 	if !safeFieldName(field) {
 		field = "{field}"
@@ -433,6 +445,17 @@ func foldText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if isCombiningMark(r) {
+			continue
+		}
+		if folded, ok := foldExtraLetter(r); ok {
+			b.WriteRune(folded)
+			continue
+		}
+		if folded, ok := foldExtraDigit(r); ok {
+			b.WriteRune(folded)
+			continue
+		}
 		switch {
 		case r >= 0xFF01 && r <= 0xFF5E:
 			b.WriteRune(r - 0xFEE0)
@@ -737,10 +760,32 @@ func safeFieldName(field string) bool {
 	// not schema: canonical name only. Ordinary long
 	// schema words (confirmation, authentication as a
 	// joined part) are the accepted tradeoff.
-	for _, part := range splitFieldParts(field) {
+	parts := splitFieldParts(field)
+	for _, part := range parts {
 		if len(part) >= 13 && part != "authorization" &&
 			part != "socialsecurity" {
 			return false
+		}
+	}
+	// A digit-bearing part glued to a schema name
+	// (password_hunter2) is a value riding in the key:
+	// canonical name only (2026-12-26 wave-7).
+	if len(parts) > 1 {
+		for _, part := range parts {
+			if part == "last4" {
+				continue
+			}
+			hasDigit, allDigit := false, true
+			for _, r := range part {
+				if r >= '0' && r <= '9' {
+					hasDigit = true
+				} else {
+					allDigit = false
+				}
+			}
+			if hasDigit && !allDigit {
+				return false
+			}
 		}
 	}
 	digits := 0
@@ -775,10 +820,14 @@ func displayField(field, canonical string) string {
 // and a label that is itself PII-shaped (an email or a
 // long digit run) replaced by a placeholder.
 func cleanIdentity(id string) string {
-	cleaned := strings.Join(strings.FieldsFunc(foldText(id), func(r rune) bool {
+	fields := strings.FieldsFunc(foldText(id), func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r) ||
 			r == ',' || r == ';' || r == '"' || r == '\\'
-	}), " ")
+	})
+	cleaned := ""
+	if len(fields) > 0 {
+		cleaned = fields[0]
+	}
 	if cleaned == "" {
 		return "unknown"
 	}
@@ -1067,7 +1116,7 @@ func templateOf(rawURL string) string {
 		case strings.Contains(seg, "@") || strings.ContainsFunc(seg, unicode.IsControl) ||
 			containsSecretShape(seg):
 			segments = append(segments, "{redacted}")
-		case isIDShaped(seg):
+		case isIDShaped(seg) || shortIDSegment(seg):
 			segments = append(segments, "{id}")
 		default:
 			if shape, _ := valueShape(seg); shape != "" {

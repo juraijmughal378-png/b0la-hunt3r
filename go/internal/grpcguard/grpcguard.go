@@ -154,8 +154,26 @@ type Entry struct {
 // identifiers, counts and the matched keyword only —
 // never a header value or error message.
 func (e Entry) Detail() string {
+	// Hand-built entries: scrub, dedupe, clamp, and
+	// claim only what the fields support (2026-12-26).
+	e.Identities = reviewDedupeStrings(mapLabels(e.Identities))
+	e.Statuses = reviewDedupeInts(e.Statuses)
+	e.Hits = reviewClampHits(e.Hits)
+	e.Service = scrubName(e.Service)
+	e.RPCMethod = scrubName(e.RPCMethod)
+	e.Keyword = scrubName(e.Keyword)
+	served := false
+	for _, s := range e.Statuses {
+		if s >= 200 && s <= 299 {
+			served = true
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
+	if !served && e.Verdict != VerdictError {
+		return fmt.Sprintf("gRPC %s/%s recorded without a 2xx serve in its own statuses; %s",
+			e.Service, e.RPCMethod, seen)
+	}
 	switch e.Verdict {
 	case VerdictReflection:
 		return fmt.Sprintf("server reflection %s/%s served 2xx — full schema exposed to callers; %s",
@@ -231,7 +249,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		// Error detail is judged on any status: an error
 		// response is where leaked detail lives.
-		if models.HasHeader(e.ResponseHeaders, "grpc-message") {
+		if hasHeaderFolded(e.ResponseHeaders, "grpc-message") {
 			add(e, template, service, rpcMethod, VerdictError, "", false)
 		}
 		if e.Status < 200 || e.Status > 299 {
@@ -295,10 +313,10 @@ func isGRPC(e models.Exchange, segments []string) bool {
 // fallback.
 func hasGRPCContentType(headers []models.HeaderRecord) bool {
 	for _, h := range headers {
-		if !h.Present || !strings.EqualFold(h.Name, "content-type") || h.Value == "" {
+		if !h.Present || !strings.EqualFold(foldExtraLetters(strings.TrimSpace(h.Name)), "content-type") || h.Value == "" {
 			continue
 		}
-		essence, _, _ := strings.Cut(h.Value, ";")
+		essence, _, _ := strings.Cut(foldExtraLetters(h.Value), ";")
 		essence = strings.ToLower(strings.Trim(essence, " \t"))
 		subtype, ok := strings.CutPrefix(essence, "application/")
 		if !ok {
@@ -491,7 +509,11 @@ func serviceMethod(segments []string) (string, string) {
 func templateOf(segments []string) string {
 	folded := make([]string, len(segments))
 	for i, seg := range segments {
-		folded[i] = models.FoldPathSegment(seg)
+		if reviewIDSegment(seg) || reviewSecretShaped(seg) {
+			folded[i] = "{id}"
+		} else {
+			folded[i] = models.FoldPathSegment(seg)
+		}
 	}
 	return "/" + strings.Join(folded, "/")
 }

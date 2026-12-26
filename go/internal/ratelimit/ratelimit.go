@@ -264,7 +264,7 @@ func credentialPairName(seg string) (string, bool) {
 // header value or body text.
 func (e Entry) Detail() string {
 	seen := fmt.Sprintf("%d hit(s), %d served 2xx, %d throttled 429, identities %s, statuses %s",
-		e.Hits, e.Served, e.Throttled,
+		clampCount(e.Hits), clampCount(e.Served), clampCount(e.Throttled),
 		strings.Join(displayLabels(e.Identities), ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictNoEvidenceManyHits:
@@ -319,7 +319,8 @@ func displayLabel(label string) string {
 	if label == "" || strings.HasPrefix(label, "{redacted}") {
 		return label
 	}
-	if containsSecretShape(label) || isEmailShaped(label) {
+	if containsSecretShape(label) || isEmailShaped(label) ||
+		strings.ContainsAny(label, ",;") {
 		return "{redacted}~" + labelHash(label)
 	}
 	if runes := []rune(label); len(runes) > 128 {
@@ -329,11 +330,24 @@ func displayLabel(label string) string {
 }
 
 func displayLabels(labels []string) []string {
-	out := make([]string, len(labels))
-	for i, label := range labels {
-		out[i] = displayLabel(foldLookalikes(label))
+	seen := map[string]bool{}
+	out := []string{}
+	for _, label := range labels {
+		display := displayLabel(foldLookalikes(label))
+		if display == "" || seen[display] {
+			continue
+		}
+		seen[display] = true
+		out = append(out, display)
 	}
 	return out
+}
+
+func clampCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 func labelHash(label string) string {
@@ -357,6 +371,7 @@ var secretPrefixes = []string{
 	"sk-live-", "sk_live_", "sk-proj-", "ghp_", "gho_", "github_pat_",
 	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
 	"dop_v1_", "npm_", "pypi-", "shpat_", "-----begin",
+	"whsec_", "rk_live_", "hf_", "ghu_", "ghs_", "ghr_",
 }
 
 func containsSecretShape(s string) bool {
@@ -408,6 +423,9 @@ func foldLookalikes(s string) string {
 			continue
 		default:
 			if mapped, ok := confusableLatin[r]; ok {
+				r = mapped
+				changed = true
+			} else if mapped, ok := foldExtraLetter(r); ok {
 				r = mapped
 				changed = true
 			}
@@ -476,10 +494,16 @@ func normalizeMethod(method string) string {
 }
 
 func joinStatuses(statuses []int) string {
-	parts := make([]string, len(statuses))
-	for i, s := range statuses {
-		parts[i] = strconv.Itoa(s)
+	seen := map[int]bool{}
+	parts := []string{}
+	for _, s := range statuses {
+		if s < 100 || s > 999 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		parts = append(parts, strconv.Itoa(s))
 	}
+	sort.Strings(parts)
 	return strings.Join(parts, ",")
 }
 

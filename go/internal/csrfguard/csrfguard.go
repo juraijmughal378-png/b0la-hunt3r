@@ -224,9 +224,16 @@ func (e Entry) Detail() string {
 			}
 		}
 	}
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
+	statuses := make([]int, 0, len(e.Statuses))
+	seenStatus := map[int]bool{}
+	for _, s := range e.Statuses {
+		if !seenStatus[s] {
+			seenStatus[s] = true
+			statuses = append(statuses, s)
+			if len(statuses) == 64 {
+				break
+			}
+		}
 	}
 	hits := e.Hits
 	if hits < 0 {
@@ -876,7 +883,7 @@ func hostOf(rawURL string) string {
 	if err != nil {
 		return ""
 	}
-	host := strings.TrimRight(strings.ToLower(foldLookalikes(parsed.Hostname())), ".")
+	host := strings.TrimRight(strings.ToLower(foldHost(parsed.Hostname())), ".")
 	// IP literals canonicalise (expanded IPv6, IPv4-mapped
 	// forms, and the inet_aton spellings browsers accept:
 	// 127.1, 0x7f.0.0.1, 0177.0.0.1, 2130706433) and every
@@ -1089,7 +1096,8 @@ func shortHash(s string) string {
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-live-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"sk-live-", "sk_live_", "rk_live_", "whsec_", "npm_",
+		"hf_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
 		"-----begin",
 	} {
@@ -1149,6 +1157,9 @@ func foldLookalikes(s string) string {
 			continue // zero-width / bidi / soft hyphen
 		default:
 			if mapped, ok := confusableLatin[r]; ok {
+				r = mapped
+				changed = true
+			} else if mapped, ok := smallCapLatin[r]; ok {
 				r = mapped
 				changed = true
 			} else if mapped, ok := foldMathCircled(r); ok {
@@ -1225,6 +1236,143 @@ func cleanSegment(seg string) string {
 		}
 	}
 	return b.String()
+}
+
+// smallCapLatin folds small-cap and modifier capital
+// letters to the Latin letter they imitate (2026-12-26):
+// a small-cap method/header/identity rendered as the
+// plain spelling but evaded judgement or split twins.
+var smallCapLatin = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u1d2c': 'A', '\u1d2e': 'B', '\u1d30': 'D', '\u1d31': 'E',
+	'\u1d33': 'G', '\u1d34': 'H', '\u1d35': 'I', '\u1d36': 'J',
+	'\u1d37': 'K', '\u1d38': 'L', '\u1d39': 'M', '\u1d3a': 'N',
+	'\u1d3c': 'O', '\u1d3e': 'P', '\u1d3f': 'R', '\u1d40': 'T',
+	'\u1d41': 'U', '\u2c7d': 'V', '\u1d42': 'W',
+}
+
+// foldHost folds only the host spellings a browser's
+// IDNA mapping folds (fullwidth ASCII, unicode dots,
+// format bytes). A Cyrillic/Greek homograph host is a
+// DIFFERENT origin and must never pool with the Latin
+// host it imitates (2026-12-26). Punycode labels decode
+// so xn-- and unicode spellings of one host group.
+func foldHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61 || r == 0xff0e:
+			return '.'
+		case r == 0x200b || r == 0x200c || r == 0x200d ||
+			r == 0x200e || r == 0x200f || r == 0x2060 ||
+			r == 0xfeff || r == 0x00ad:
+			return -1
+		}
+		return r
+	}, host)
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(strings.ToLower(label), "xn--") {
+				if decoded, ok := decodePunycodeLabel(strings.ToLower(label[4:])); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		d := i - oldi
+		if oldi == 0 {
+			d /= 700
+		} else {
+			d /= 2
+		}
+		d += d / outLen
+		k := 0
+		for d > (base-tmin)*tmax/2 {
+			d /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*d/(d+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }
 
 // Hoisted constant replacers (2026-12-23 stress

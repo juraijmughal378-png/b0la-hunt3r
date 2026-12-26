@@ -88,14 +88,22 @@ var (
 	// string alg, which is what keeps version strings,
 	// hostnames and other dotted text out.
 	candidateRe = regexp.MustCompile(`[A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_+\-/]*={0,2}\.[A-Za-z0-9_+\-/]*={0,2}`)
-	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	numericRe   = regexp.MustCompile(`^\d+$`)
+	// stdCandidateRe additionally admits the standard
+	// base64 alphabet (+/) in the header segment, but
+	// only behind a delimiter: a bare / in a header
+	// segment is indistinguishable from a path slash,
+	// and letting the header run across slashes would
+	// swallow the preceding path segment and hide the
+	// real token (2026-12-26).
+	stdCandidateRe = regexp.MustCompile("(?:^|[\"'`=:(\t ])([A-Za-z0-9+/]{8,}={0,2}\\.[A-Za-z0-9_+\\-/]*={0,2}\\.[A-Za-z0-9_+\\-/]*={0,2})")
+	uuidRe         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	numericRe      = regexp.MustCompile(`^\d+$`)
 	// headerValueRe bounds what alg/typ spellings may be
 	// recorded verbatim; anything longer or stranger is
 	// recorded as "other" so an attacker-chosen header
 	// string cannot ride into a report.
 	headerValueRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,31}$`)
-	unionRe       = regexp.MustCompile(`(?i)(?:\bunion(?:[ \t\r\n]|%20|%09|\+)+(?:all(?:[ \t\r\n]|%20|%09|\+)+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
+	unionRe       = regexp.MustCompile(`(?i)(?:\bunion(?:[ \t\r\n]|%20|%09|%0a|%0b|%0c|%0d|\+)+(?:all(?:[ \t\r\n]|%20|%09|%0a|%0b|%0c|%0d|\+)+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
 	// Boolean/stacked-query kid shapes that need no quote
 	// (2026-12-19): "1 OR 1=1", "x; DROP TABLE keys".
 	orTautologyRe = regexp.MustCompile(`(?i)\bor\s+\d+\s*=\s*\d+`)
@@ -366,6 +374,15 @@ func shapesInExchange(ex models.Exchange) []headerShape {
 			current = decoded
 		}
 	}
+	// A JSON body may spell token characters as unicode
+	// escapes (\u002e for the segment dot); a JSON
+	// parser decodes them to the same token, so scan
+	// that spelling too (2026-12-26).
+	for _, source := range append([]string{}, sources...) {
+		if decoded := decodeJSONEscapes(source); decoded != source {
+			sources = append(sources, decoded)
+		}
+	}
 	seenTokens := map[string]bool{}
 	shapes := []headerShape{}
 	for _, source := range sources {
@@ -378,7 +395,14 @@ func shapesInExchange(ex models.Exchange) []headerShape {
 		if len(source) < 10 || strings.Count(source, ".") < 2 {
 			continue
 		}
+		var locs [][2]int
 		for _, loc := range candidateRe.FindAllStringIndex(source, -1) {
+			locs = append(locs, [2]int{loc[0], loc[1]})
+		}
+		for _, m := range stdCandidateRe.FindAllStringSubmatchIndex(source, -1) {
+			locs = append(locs, [2]int{m[2], m[3]})
+		}
+		for _, loc := range locs {
 			if !standalone(source, loc[0], loc[1]) {
 				continue
 			}
@@ -419,7 +443,26 @@ func standalone(source string, start, end int) bool {
 
 func isSegmentByte(b byte) bool {
 	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' ||
-		b >= '0' && b <= '9' || b == '-' || b == '_'
+		b >= '0' && b <= '9' || b == '-' || b == '_' ||
+		b == '+' || b == '/'
+}
+
+var jsonEscapeRe = regexp.MustCompile(`\\u00([0-9a-fA-F]{2})`)
+
+// decodeJSONEscapes decodes \u00XX escapes naming an
+// ASCII character, the spelling a JSON parser resolves
+// before a token is used. Scan-time only.
+func decodeJSONEscapes(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	return jsonEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
+		n, err := strconv.ParseUint(m[4:], 16, 8)
+		if err != nil || n < 0x20 || n > 0x7e {
+			return m
+		}
+		return string(rune(n))
+	})
 }
 
 // decodeHeader decodes a candidate's header segment only
@@ -437,6 +480,10 @@ func decodeHeader(token string) (headerShape, bool) {
 		return headerShape{}, false
 	}
 	trimmed := strings.TrimRight(segment, "=")
+	// Standard-alphabet segments (+/) are accepted by
+	// some issuers/verifiers; translate as jwtclaims
+	// does so the header is not invisible (2026-12-26).
+	trimmed = strings.NewReplacer("+", "-", "/", "_").Replace(trimmed)
 	raw, err := base64.RawURLEncoding.DecodeString(trimmed)
 	if err != nil {
 		return headerShape{}, false
@@ -602,6 +649,11 @@ func normaliseAlg(alg string) string {
 	// lenient verifier and must not inventory as a
 	// harmless "other" (2026-12-25).
 	trimmed := strings.Trim(foldDisguised(alg), " \t\r\n\v\f")
+	// A NUL suffix truncates the alg in C-backed
+	// verifiers ("none\x00" reads as "none").
+	if i := strings.IndexByte(trimmed, 0); i >= 0 {
+		trimmed = strings.Trim(trimmed[:i], " \t\r\n\v\f")
+	}
 	if strings.EqualFold(trimmed, "none") {
 		return "none"
 	}
@@ -721,6 +773,10 @@ func kidInjectionShaped(kid string) bool {
 		"%2e./", `%2e.\`, "..%00/", `..%00\`,
 		// Overlong-encoded dots (2026-12-19).
 		"%c0%ae%c0%ae",
+		// IIS %u spellings and three-byte overlong
+		// separators (2026-12-26).
+		"..%u2215", "..%u005c", "..%u002f",
+		"%e0%80%af", "%e0%80%9c",
 	} {
 		if strings.Contains(lowered, marker) {
 			return true

@@ -132,18 +132,31 @@ type Entry struct {
 // value-free: the key name only, never any part of the
 // body or query that carried it.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	where := fmt.Sprintf("%s %s carried the prototype-pollution key %s", e.Method, e.Endpoint, e.Key)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; values not recorded",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
-	switch e.Verdict {
-	case VerdictProtoKeyServed:
+	served, refused := false, len(e.Statuses) > 0
+	for _, s := range e.Statuses {
+		if s >= 200 && s < 300 {
+			served = true
+		}
+		if s < 400 || s >= 500 {
+			refused = false
+		}
+	}
+	switch {
+	case e.Verdict == VerdictProtoKeyServed && served:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the key was merged or a prototype polluted; confirm live whether it reaches a merge/clone/set-by-path sink; fix if confirmed: reject or strip __proto__, constructor and prototype keys before merging untrusted input, or merge into null-prototype objects / Maps",
 			where, seen)
-	case VerdictProtoKeyRefused:
+	case e.Verdict == VerdictProtoKeyRefused && refused:
 		return fmt.Sprintf("%s and every recorded attempt was refused 4xx (%s) — consistent with the key being rejected",
 			where, seen)
-	default:
+	case e.Verdict == VerdictProtoKeyInconclusive:
 		return fmt.Sprintf("%s with no 2xx serve and not only 4xx refusals (%s) — cannot be judged from the recording alone",
+			where, seen)
+	default:
+		return fmt.Sprintf("%s — verdict not judged from this entry (%s); signal only",
 			where, seen)
 	}
 }
@@ -511,13 +524,12 @@ func endpointTemplate(rawURL string) string {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments,
-				cleanSegment(models.FoldPathSegment(seg)))
+				reviewSegment(seg))
 		}
 	}
 	endpoint := "/" + strings.Join(segments, "/")
 	if parsed.Host != "" {
-		host := strings.TrimSuffix(
-			strings.ToLower(parsed.Hostname()), ".")
+		host := reviewHost(parsed.Hostname())
 		if strings.Contains(host, ":") {
 			host = "[" + host + "]" // IPv6 literal
 		}
@@ -539,7 +551,7 @@ func endpointTemplate(rawURL string) string {
 			endpoint = "//" + host + endpoint
 		}
 	}
-	return endpoint
+	return reviewScrubEndpoint(endpoint)
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -565,19 +577,13 @@ func sortedStatuses(set map[int]bool) []int {
 // newlines) collapses, so padding cannot split one
 // identity or inject a fake detail line.
 func cleanIdentity(label string) string {
-	return strings.Join(strings.Fields(label), " ")
+	return reviewLabel(label)
 }
 
 // cleanMethod normalises a recorded method: control
 // bytes vanish, whitespace collapses, upper case.
 func cleanMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(strings.Join(strings.Fields(method), " "))
+	return reviewMethod(method)
 }
 
 // cleanSegment percent-encodes control bytes in a path

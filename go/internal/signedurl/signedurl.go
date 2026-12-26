@@ -160,9 +160,21 @@ func (e Entry) Detail() string {
 	where := fmt.Sprintf("%s exchange carried a presigned URL for %s",
 		cleanMethod(e.Method), displayEndpoint(e.Endpoint))
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s; signature and path not recorded",
-		e.Hits, strings.Join(displayIdentities(e.Identities), ", "), joinStatuses(e.Statuses))
+		clampHits(e.Hits), strings.Join(displayIdentities(e.Identities), ", "),
+		joinStatuses(dedupeStatuses(e.Statuses)))
 	fix := "fix if confirmed: mint presigned URLs with minutes-scale expiry, scope them to one object and method, and prefer authenticated download routes for private data"
-	switch e.Verdict {
+	// A verdict the proven lifetime contradicts is not
+	// repeated as fact (review 2026-12-26).
+	verdict := e.Verdict
+	switch {
+	case verdict == VerdictLongLived && e.MaxLifetimeSeconds <= LongLivedThreshold:
+		verdict = ""
+	case verdict == VerdictExtended && e.MaxLifetimeSeconds <= ExtendedThreshold:
+		verdict = ""
+	case verdict == VerdictShortLived && e.MaxLifetimeSeconds > ExtendedThreshold:
+		verdict = ""
+	}
+	switch verdict {
 	case VerdictLongLived:
 		return fmt.Sprintf("%s with proven lifetime up to %d seconds via %q, over the %d-second threshold (%s) — signal only: whoever holds the link is authorised until it expires; %s",
 			where, e.MaxLifetimeSeconds, param, LongLivedThreshold, seen, fix)
@@ -667,7 +679,7 @@ func observe(raw string) (observation, bool) {
 func normalise(name string) string {
 	var b strings.Builder
 	for _, r := range name {
-		r = foldLookalike(r)
+		r = foldDisguisedRune(foldLookalike(r))
 		if isFormatRune(r) || unicode.IsSpace(r) {
 			continue
 		}
@@ -907,6 +919,8 @@ var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"whsec_", "npm_", "hf_", "glpat-", "pypi-",
+	"dop_v1_", "shpat_", "xoxe-",
 }
 
 func hasSecretPrefix(s string) bool {
@@ -981,7 +995,8 @@ func cleanIdentity(label string) string {
 	if cleaned == "" {
 		return ""
 	}
-	if containsSecretShape(cleaned) || utf8.RuneCountInString(cleaned) > 64 {
+	if containsSecretShape(cleaned) || identityLeakShaped(cleaned) ||
+		utf8.RuneCountInString(cleaned) > 64 {
 		return redactedWithHash(cleaned)
 	}
 	return cleaned
@@ -1014,7 +1029,7 @@ func cleanMethod(raw string) string {
 	if containsSecretShape(raw) {
 		return "{redacted}"
 	}
-	fields := strings.Fields(foldStrip(raw))
+	fields := strings.Fields(foldDisguisedLetters(foldStrip(raw)))
 	if len(fields) == 0 {
 		return ""
 	}
@@ -1047,7 +1062,7 @@ func displayParam(param string) string {
 // scheme://host survives, host labels judged as in
 // normaliseHost.
 func displayEndpoint(endpoint string) string {
-	endpoint = strings.TrimSpace(foldStrip(endpoint))
+	endpoint = strings.TrimSpace(foldHostText(endpoint))
 	if endpoint == "(relative)" || endpoint == "{redacted}" {
 		return endpoint
 	}
@@ -1092,7 +1107,7 @@ func displayEndpoint(endpoint string) string {
 // (loopback folds to localhost), token-shaped labels
 // redacted (wave 41; extended 2026-12-19).
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(strings.TrimSpace(foldStrip(host)))
+	host = strings.ToLower(strings.TrimSpace(foldHostText(host)))
 	port := ""
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		host, port = h, p
@@ -1112,6 +1127,9 @@ func normaliseHost(scheme, host string) string {
 			host = "[" + ip.String() + "]"
 		}
 	} else {
+		// Punycode and unicode spellings of one host
+		// group together (review 2026-12-26).
+		host = decodePunycodeHosts(host)
 		labels := strings.Split(host, ".")
 		for i, label := range labels {
 			judged := label

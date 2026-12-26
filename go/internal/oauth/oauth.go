@@ -317,9 +317,14 @@ func firstField(s string) string {
 
 func scrubIdentities(identities []string) []string {
 	out := make([]string, 0, len(identities))
+	seen := map[string]bool{}
 	for _, identity := range identities {
-		if cleaned := cleanIdentity(identity); cleaned != "" {
+		if cleaned := cleanIdentity(identity); cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
 			out = append(out, cleaned)
+			if len(out) == 64 {
+				break
+			}
 		}
 	}
 	return out
@@ -327,6 +332,7 @@ func scrubIdentities(identities []string) []string {
 
 func scrubNames(names []string) []string {
 	out := make([]string, 0, len(names))
+	seen := map[string]bool{}
 	for _, name := range names {
 		name = firstField(foldLookalikes(name))
 		if name == "" {
@@ -336,7 +342,13 @@ func scrubNames(names []string) []string {
 			len([]rune(name)) > 128 {
 			name = "{redacted}"
 		}
-		out = append(out, name)
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+			if len(out) == 64 {
+				break
+			}
+		}
 	}
 	return out
 }
@@ -409,12 +421,12 @@ func (p *flowParams) add(name, value string) {
 	switch normaliseParam(name) {
 	case "responsetype":
 		for _, token := range splitValues(value) {
-			if token = strings.ToLower(token); responseTypes[token] {
+			if token = strings.ToLower(foldLookalikes(token)); responseTypes[token] {
 				p.responseTypes[token] = true
 			}
 		}
 	case "granttype":
-		value = strings.ToLower(strings.TrimSpace(value))
+		value = strings.ToLower(strings.TrimSpace(foldLookalikes(value)))
 		if grantTypes[value] || (urnGrantRe.MatchString(value) && !containsSecretShape(value)) {
 			p.grantTypes[value] = true
 		}
@@ -440,7 +452,7 @@ func (p *flowParams) add(name, value string) {
 			p.codeChallenge = true
 		}
 	case "codechallengemethod":
-		switch strings.ToLower(strings.TrimSpace(value)) {
+		switch strings.ToLower(strings.TrimSpace(foldLookalikes(value))) {
 		case "plain":
 			p.challengeMethod = "plain"
 		case "s256":
@@ -986,7 +998,7 @@ func endpointTemplate(parsed *url.URL) string {
 // scheme's default (wave 41; leading-zero spellings
 // group with the plain port).
 func normaliseHost(scheme, host string) string {
-	host = foldUnicodeDots(foldLookalikes(strings.TrimSpace(host)))
+	host = foldUnicodeDots(strings.TrimSpace(host))
 	port := ""
 	if strings.HasPrefix(host, "[") {
 		if end := strings.Index(host, "]"); end >= 0 && end+1 < len(host) && host[end+1] == ':' {
@@ -995,7 +1007,29 @@ func normaliseHost(scheme, host string) string {
 	} else if i := strings.LastIndex(host, ":"); i >= 0 {
 		port, host = host[i+1:], host[:i]
 	}
-	host = strings.TrimSuffix(host, ".")
+	host = strings.TrimSuffix(foldHost(host), ".")
+	// IP literals canonicalise and every loopback
+	// spelling (127.1, 2130706433, [::1]) is localhost,
+	// so one endpoint does not split by spelling
+	// (2026-12-26).
+	{
+		name := strings.Trim(host, "[]")
+		ip := net.ParseIP(name)
+		if ip == nil {
+			if aton, ok := parseAtonIP(name); ok {
+				ip = aton
+			}
+		}
+		if ip != nil {
+			if ip.IsLoopback() {
+				host = "localhost"
+			} else if ip.To4() == nil {
+				host = "[" + ip.String() + "]"
+			} else {
+				host = ip.String()
+			}
+		}
+	}
 	if !strings.HasPrefix(host, "[") {
 		labels := strings.Split(host, ".")
 		for i, label := range labels {
@@ -1076,6 +1110,12 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := smallCapLatin[r]; ok {
+			return folded
+		}
+		if folded, ok := foldMathCircled(r); ok {
+			return folded
+		}
 		return r
 	}, s)
 }
@@ -1091,7 +1131,9 @@ var homoglyphs = map[rune]rune{
 // secretPrefixes are credential shapes that must never
 // print, however they were labelled (shadow precedent).
 var secretPrefixes = []string{
-	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_",
+	"glpat-", "dop_v1_", "pypi-", "shpat_",
+	"ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
 }
@@ -1180,7 +1222,10 @@ func cleanMethod(raw string) string {
 // label redacts to a hashed placeholder instead of
 // printing (2026-12-19).
 func cleanIdentity(label string) string {
-	cleaned := strings.TrimSpace(stripControl(foldLookalikes(label)))
+	// Commas/semicolons would let one label forge a
+	// multi-identity list in Detail (2026-12-26).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
+	cleaned := strings.Join(strings.Fields(stripControl(foldLookalikes(label))), " ")
 	if cleaned == "" {
 		return ""
 	}
@@ -1430,6 +1475,173 @@ func parseAtonPart(part string) (uint64, bool) {
 		return 0, false
 	}
 	return value, true
+}
+
+// smallCapLatin folds small-cap and modifier capital
+// letters to the Latin letter they imitate (2026-12-26):
+// a small-cap method/header/identity rendered as the
+// plain spelling but evaded judgement or split twins.
+var smallCapLatin = map[rune]rune{
+	'\u1d00': 'a', '\u0299': 'b', '\u1d04': 'c', '\u1d05': 'd',
+	'\u1d07': 'e', '\ua730': 'f', '\u0262': 'g', '\u029c': 'h',
+	'\u026a': 'i', '\u1d0a': 'j', '\u1d0b': 'k', '\u029f': 'l',
+	'\u1d0d': 'm', '\u0274': 'n', '\u1d0f': 'o', '\u1d18': 'p',
+	'\u0280': 'r', '\ua731': 's', '\u1d1b': 't', '\u1d1c': 'u',
+	'\u1d20': 'v', '\u1d21': 'w', '\u028f': 'y', '\u1d22': 'z',
+	'\u1d2c': 'A', '\u1d2e': 'B', '\u1d30': 'D', '\u1d31': 'E',
+	'\u1d33': 'G', '\u1d34': 'H', '\u1d35': 'I', '\u1d36': 'J',
+	'\u1d37': 'K', '\u1d38': 'L', '\u1d39': 'M', '\u1d3a': 'N',
+	'\u1d3c': 'O', '\u1d3e': 'P', '\u1d3f': 'R', '\u1d40': 'T',
+	'\u1d41': 'U', '\u2c7d': 'V', '\u1d42': 'W',
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter they
+// imitate (2026-12-25, cookieprefix wave-41 parity): a
+// math-bold identity twin fabricated a multi-identity
+// verdict, a math-bold credential label printed readable,
+// and a math-bold method/header evaded judgement.
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
+}
+
+// foldHost folds only the host spellings a browser's
+// IDNA mapping folds (fullwidth ASCII, unicode dots,
+// format bytes). A Cyrillic/Greek homograph host is a
+// DIFFERENT origin and must never pool with the Latin
+// host it imitates (2026-12-26). Punycode labels decode
+// so xn-- and unicode spellings of one host group.
+func foldHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff61 || r == 0xff0e:
+			return '.'
+		case r == 0x200b || r == 0x200c || r == 0x200d ||
+			r == 0x200e || r == 0x200f || r == 0x2060 ||
+			r == 0xfeff || r == 0x00ad:
+			return -1
+		}
+		return r
+	}, host)
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(strings.ToLower(label), "xn--") {
+				if decoded, ok := decodePunycodeLabel(strings.ToLower(label[4:])); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
+	return host
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		d := i - oldi
+		if oldi == 0 {
+			d /= 700
+		} else {
+			d /= 2
+		}
+		d += d / outLen
+		k := 0
+		for d > (base-tmin)*tmax/2 {
+			d /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*d/(d+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }
 
 // Hoisted constant replacers (2026-12-23 stress

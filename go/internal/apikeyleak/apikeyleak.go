@@ -126,6 +126,7 @@ const (
 	PatternShopifyToken      = "shopify_token"
 	PatternHuggingFaceToken  = "huggingface_token"
 	PatternGroqAPIKey        = "groq_api_key"
+	PatternSlackWebhook      = "slack_webhook"
 	PatternLabelledSecret    = "labelled_secret_field"
 )
 
@@ -165,6 +166,10 @@ var providerPatterns = []patternDef{
 	{PatternShopifyToken, []string{"shp"}, regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}\b`)},
 	{PatternHuggingFaceToken, []string{"hf_"}, regexp.MustCompile(`\bhf_[A-Za-z0-9]{34,}\b`)},
 	{PatternGroqAPIKey, []string{"gsk_"}, regexp.MustCompile(`\bgsk_[A-Za-z0-9]{40,}\b`)},
+	// A Slack incoming-webhook URL is itself the
+	// credential: anyone holding it can post
+	// (2026-12-26).
+	{PatternSlackWebhook, []string{"hooks.slack.com"}, regexp.MustCompile(`\bhttps://hooks\.slack\.com/services/T[A-Za-z0-9]{8,}/B[A-Za-z0-9]{8,}/[A-Za-z0-9]{24}\b`)},
 	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[ \t]*\n[A-Za-z][A-Za-z-]*:[^\n]*)*(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
@@ -184,7 +189,7 @@ var providerPatterns = []patternDef{
 // colon (bot-token shape) — but not quotes, whitespace
 // or form delimiters.
 var labelledRe = regexp.MustCompile(
-	"(?i)(?:api[_-]?keys?|apikey|api[_-]?secret|api[_-]?token|app[_-]?secret|bearer[_-]?token|client[_-]?secret|consumer[_-]?secret|master[_-]?key|oauth[_-]?token|service[_-]?key|session[_-]?secret|session[_-]?token|shared[_-]?secret|webhook[_-]?secret|secret[_-]?key|secret[_-]?token|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|private[_-]?token|encryption[_-]?key|signing[_-]?key|aws[_-]?secret[_-]?access[_-]?key)(?:[_-]?v\\d+|\\d+)?(?:\\[\\d*\\])?(?:[\"'`\u201c\u201d\u2018\u2019]?\\s*(?:=>|[:=])\\s*(?:\\[\\s*)?[\"'`\u201c\u201d\u2018\u2019]?|[:=]\\s*[>|][+-]?[ \\t]*\\r?\\n[ \\t]*[\"']?|>\\s*(?:<!\\[CDATA\\[)?)([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
+	"(?i)(?:api[_. -]?keys?|apikey|api[_. -]?secret|api[_. -]?token|app[_. -]?secret|bearer[_. -]?token|client[_. -]?secret|consumer[_. -]?secret|master[_. -]?key|oauth[_. -]?token|service[_. -]?key|session[_. -]?secret|session[_. -]?token|shared[_. -]?secret|webhook[_. -]?secret|secret[_. -]?key|secret[_. -]?token|access[_. -]?key|auth[_. -]?key|access[_. -]?token|auth[_. -]?token|refresh[_. -]?token|private[_. -]?key|private[_. -]?token|encryption[_. -]?key|signing[_. -]?key|aws[_. -]?secret[_. -]?access[_. -]?key)(?:[_. -]?v\\d+|\\d+)?(?:\\[\\d*\\])?(?:[\"'`\u201c\u201d\u2018\u2019]?\\s*(?:=>|[:=])\\s*(?:\\[\\s*)?[\"'`\u201c\u201d\u2018\u2019]?|[:=]\\s*[>|][+-]?[ \\t]*\\r?\\n[ \\t]*[\"']?|>\\s*(?:<!\\[CDATA\\[)?)([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
 
 // arrayValueRe continues a labelled array value:
 // api_keys: ["first", "second", …] — every element is
@@ -391,7 +396,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	senders := map[[sha256.Size]byte]map[string]bool{}
 	servedTo := map[[sha256.Size]byte]map[string]bool{}
 	for i, ex := range exchanges {
-		for _, occ := range scan(ex.URL, LocationRequestURL) {
+		// A URL fragment is never sent to the server:
+		// a key carried only there was not in the
+		// served URL (2026-12-26, jwtalg rule).
+		requestURL := ex.URL
+		if j := strings.Index(requestURL, "#"); j >= 0 {
+			requestURL = requestURL[:j]
+		}
+		for _, occ := range scan(requestURL, LocationRequestURL) {
 			occ.exchange = i
 			occs = append(occs, occ)
 			if occ.comparable {
@@ -880,7 +892,12 @@ func endpointTemplate(rawURL string) string {
 			host = "{redacted}"
 		} else {
 			if i := strings.LastIndex(host, ":"); i >= 0 && !strings.HasSuffix(host, "]") {
-				if port := host[i+1:]; port == "80" || port == "443" {
+				// Only the scheme's own default port
+				// folds: https://host:80 is a different
+				// origin from https://host and must not
+				// pool with it (2026-12-26).
+				if port := host[i+1:]; scheme == "https" && port == "443" ||
+					scheme == "http" && port == "80" {
 					host = host[:i]
 				}
 			}
@@ -923,6 +940,7 @@ var loweredKeyShapeRe = regexp.MustCompile(
 		`|shp(?:at|ca|pa|ss)_[a-f0-9]{32}` +
 		`|hf_[a-z0-9]{34,}` +
 		`|gsk_[a-z0-9]{40,}` +
+		`|hooks\.slack\.com/services/t[a-z0-9]{8,}/b[a-z0-9]{8,}/[a-z0-9]{24}` +
 		`|private[-_ ]key`)
 
 // carriesKeyShape reports whether text contains a

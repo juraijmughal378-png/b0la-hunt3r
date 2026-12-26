@@ -80,7 +80,8 @@ func valueShaped(s string) bool {
 			return true
 		}
 	}
-	if i := strings.Index(s, "@"); i > 0 && strings.Contains(s[i:], ".") {
+	if strings.Contains(s, "@") || reviewSecretShaped(s) ||
+		reviewCredentialPair(s) {
 		return true
 	}
 	return models.IsTokenPathSegment(s) ||
@@ -101,7 +102,7 @@ func normalizeLabel(label string) string {
 		if isFormatRune(r) {
 			return -1
 		}
-		return foldFullwidth(r)
+		return foldExtraLetter(foldFullwidth(r))
 	}, label)
 	fields := strings.Fields(label)
 	if len(fields) == 0 {
@@ -129,7 +130,7 @@ func normalizeMethod(method string) string {
 			unicode.IsSpace(r) || isFormatRune(r) {
 			return -1
 		}
-		return foldFullwidth(r)
+		return foldExtraLetter(foldFullwidth(r))
 	}, method)
 	method = strings.ToUpper(method)
 	if len(method) > 32 || valueShaped(method) {
@@ -170,23 +171,23 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j]) // bytes, not runes: UTF-8 hosts survive
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // parseAton parses an inet_aton IPv4 spelling (127.1,
@@ -263,7 +264,7 @@ func canonicalHostPort(scheme, host string) string {
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		name = host[1 : len(host)-1]
 	}
-	name = strings.TrimSuffix(name, ".")
+	name = decodePunycodeHosts(strings.TrimSuffix(name, "."))
 	// A credential-prefixed label riding in a subdomain
 	// never prints verbatim (2026-12-23).
 	if !isLoopbackHost(name) && net.ParseIP(name) == nil {
@@ -317,6 +318,6 @@ func cleanSegment(seg string) string {
 		if r < 0x20 || r >= 0x7f && r <= 0x9f || isFormatRune(r) {
 			return -1
 		}
-		return foldFullwidth(r)
+		return foldExtraLetter(foldFullwidth(r))
 	}, seg)
 }

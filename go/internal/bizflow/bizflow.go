@@ -223,7 +223,10 @@ func normalizeLabel(label string) string {
 		if unicode.Is(unicode.Cf, r) {
 			return -1
 		}
-		return r
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return foldExtraLetter(r)
 	}, label)
 	return strings.Join(strings.Fields(label), " ")
 }
@@ -235,8 +238,11 @@ func normalizeLabel(label string) string {
 // distinct, so counting is unaffected.
 func displayIdentity(identity string) string {
 	redact := false
-	if i := strings.Index(identity, "@"); i > 0 &&
-		strings.Contains(identity[i:], ".") {
+	if i := strings.Index(identity, "@"); i > 0 && i < len(identity)-1 {
+		redact = true
+	}
+	if reviewSecretShaped(identity) || reviewCredentialPair(identity) ||
+		strings.ContainsAny(identity, ",;") {
 		redact = true
 	}
 	if models.IsTokenPathSegment(identity) ||
@@ -280,6 +286,12 @@ func hostOf(rawURL string) (display, key string) {
 		return "", ""
 	}
 	hostname := strings.ToLower(parsed.Hostname())
+	// Punycode/unicode and inet_aton loopback spellings
+	// are one flow space (2026-12-26).
+	hostname = decodePunycodeHosts(hostname)
+	if hostname == "127.0.0.1" || atonLoopback(hostname) {
+		hostname = "localhost"
+	}
 	if !strings.Contains(hostname, ":") {
 		labels := []string{}
 		for _, label := range strings.Split(hostname, ".") {
@@ -356,6 +368,14 @@ func tokens(segment string) []string {
 	if i := strings.Index(segment, ";"); i >= 0 {
 		segment = segment[:i]
 	}
+	// Math/fullwidth spellings tokenise as the word they
+	// spell (2026-12-26).
+	segment = strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return foldExtraLetter(r)
+	}, segment)
 	var spaced strings.Builder
 	runes := []rune(segment)
 	for i, r := range runes {
@@ -415,7 +435,10 @@ func templateOf(rawURL string) string {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
-			return r
+			if r >= 0xff01 && r <= 0xff5e {
+				return r - 0xfee0
+			}
+			return foldExtraLetter(r)
 		}, seg)
 		switch seg {
 		case "", ".":
@@ -424,7 +447,7 @@ func templateOf(rawURL string) string {
 				segments = segments[:len(segments)-1]
 			}
 		default:
-			if isIDShaped(seg) {
+			if isIDShaped(seg) || reviewIDSuffixSegment(seg) {
 				segments = append(segments, "{id}")
 			} else if i := strings.Index(seg, "="); i >= 0 {
 				// name=value: the value half is never
@@ -489,6 +512,12 @@ func bodyKeys(body string) (prices []string, quantities map[string]string, ok bo
 	// string "-5" is not the negative-quantity shape
 	// (both pinned).
 	record := func(key, scalar string, isNumber bool) {
+		key = strings.Map(func(r rune) rune {
+			if r >= 0xff01 && r <= 0xff5e {
+				return r - 0xfee0
+			}
+			return foldExtraLetter(r)
+		}, key)
 		lowered := strings.ToLower(key)
 		if priceKeys[lowered] {
 			prices = append(prices, lowered)
@@ -670,11 +699,36 @@ func (e Entry) Detail() string {
 	}
 	e.Method, e.Template, e.Flow = clean(e.Method), clean(e.Template), clean(e.Flow)
 	e.Field, e.Shape, e.Step, e.RetryShape = clean(e.Field), clean(e.Shape), clean(e.Step), clean(e.RetryShape)
+	// Hand-built fields scrub like recorded ones: ID
+	// segments fold, secret host labels/fields redact
+	// (review 2026-12-26).
+	if strings.HasPrefix(e.Template, "/") {
+		e.Template = templateOf(e.Template)
+	}
+	if reviewSecretShaped(e.Field) || reviewCredentialPair(e.Field) {
+		e.Field = "{redacted}"
+	}
 	if e.Host != "" {
-		e.Template = clean(e.Host) + e.Template
+		host := clean(e.Host)
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if reviewSecretShaped(label) || models.IsTokenPathSegment(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		e.Template = strings.Join(labels, ".") + e.Template
+	}
+	hits := e.Hits
+	if hits < 0 {
+		hits = 0
 	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		e.Hits, identityList, joinStatuses(e.Statuses))
+		hits, identityList, joinStatuses(dedupeInts(e.Statuses)))
+	if e.Verdict == VerdictRepeatedUse && e.Hits < RepeatedThreshold ||
+		e.Verdict == VerdictDistributedUse && len(identities) < DistributedThreshold {
+		return fmt.Sprintf("%s %s is a %s flow (%s) — inventoried quiet: the recorded counts are below the repeated/distributed threshold",
+			e.Method, e.Template, e.Flow, seen)
+	}
 	switch e.Verdict {
 	case VerdictClientPriced:
 		return fmt.Sprintf("%s %s is a %s flow whose request body carries price key %q (%s) — signal only: the client supplies a price-shaped value the server must recompute, not trust; fix if confirmed: price, discount and currency on the server from item IDs and quantities, in integer minor units",
@@ -690,7 +744,7 @@ func (e Entry) Detail() string {
 			e.Method, e.Template, e.Flow, e.Hits, e.RetryShape, seen)
 	case VerdictDistributedUse:
 		return fmt.Sprintf("%s %s is a %s flow hit by %d distinct identities with no single identity reaching the repeat threshold (%s) — signal only: the spread across identities is the distributed-automation shape (a botnet stays under every per-identity limit); recordings carry no timestamps so rate cannot be judged; fix if confirmed: limit the flow per account and per instrument, correlate identities by device/payment linkage, and monitor aggregate velocity",
-			e.Method, e.Template, e.Flow, len(e.Identities), seen)
+			e.Method, e.Template, e.Flow, len(identities), seen)
 	default:
 		return fmt.Sprintf("%s %s is a %s flow (%s) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls)",
 			e.Method, e.Template, e.Flow, seen)
