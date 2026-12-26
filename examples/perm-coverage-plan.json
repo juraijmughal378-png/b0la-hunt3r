@@ -1,0 +1,1052 @@
+{
+  "notice": "planning only: no traffic sent; a plan row is not a finding and proves nothing about the target",
+  "rows": [
+    {
+      "id": "perm-23482e24f468",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "admin",
+      "accessed_as": "alice",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 70,
+      "tier": "P1",
+      "notes": [
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-6fc644626469",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "admin",
+      "accessed_as": "anon",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 80,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-8f067b80b4d4",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "admin",
+      "accessed_as": "bob",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 70,
+      "tier": "P1",
+      "notes": [
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-7a0d1505edd5",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "alice",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 45,
+      "tier": "P3",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-f8fcc8450f04",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "alice",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 80,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-0ed75f1902a3",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "alice",
+      "accessed_as": "bob",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 65,
+      "tier": "P1",
+      "notes": [
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-e8dd2d91b529",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "bob",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 45,
+      "tier": "P3",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-1230a8a13df6",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "bob",
+      "accessed_as": "alice",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 65,
+      "tier": "P1",
+      "notes": [
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-0eae567863e6",
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "deleteNote",
+      "owner": "bob",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "delete",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 80,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+        "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+      ]
+    },
+    {
+      "id": "perm-33d4e6e2eb6f",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "admin",
+      "accessed_as": "alice",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 50,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-8be202ab2478",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "admin",
+      "accessed_as": "anon",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-845254350515",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "admin",
+      "accessed_as": "bob",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 50,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-7f3ae4f007d7",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "alice",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 25,
+      "tier": "P4",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-c5b6f9fa009e",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "alice",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-4b95899cc2d6",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "alice",
+      "accessed_as": "bob",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 45,
+      "tier": "P3"
+    },
+    {
+      "id": "perm-ce7e8a6fb463",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "bob",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 25,
+      "tier": "P4",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-75367c4fc3f3",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "bob",
+      "accessed_as": "alice",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 45,
+      "tier": "P3"
+    },
+    {
+      "id": "perm-a1b000b34309",
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "getNote",
+      "owner": "bob",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-fba949318744",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "admin",
+      "accessed_as": "alice",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 60,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-ec3898606a6a",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "admin",
+      "accessed_as": "anon",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 70,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-806a2f72d9ac",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "admin",
+      "accessed_as": "bob",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 60,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-c41e1210ca8f",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "alice",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 35,
+      "tier": "P3",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-9d68a4829699",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "alice",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 70,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-9c4da8a34b9d",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "alice",
+      "accessed_as": "bob",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 55,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-5fed9b0a8d9c",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "bob",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 35,
+      "tier": "P3",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-9511d4d57e2d",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "bob",
+      "accessed_as": "alice",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 55,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-639cf9aeb510",
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "operation_id": "updateNote",
+      "owner": "bob",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "write",
+      "object_refs": [
+        {
+          "location": "path",
+          "name": "noteId",
+          "inferred": true
+        }
+      ],
+      "authz_matrix_kind": "write",
+      "requires_restore": true,
+      "priority": 70,
+      "tier": "P1",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-9f3ada01b1b0",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "admin",
+      "accessed_as": "alice",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 50,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-b191eb704854",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "admin",
+      "accessed_as": "anon",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-446e47956bcf",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "admin",
+      "accessed_as": "bob",
+      "owner_privilege": 100,
+      "accessed_as_privilege": 10,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 50,
+      "tier": "P2"
+    },
+    {
+      "id": "perm-add4f3a8fe4b",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "alice",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 25,
+      "tier": "P4",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-4e0dc82ae22d",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "alice",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    },
+    {
+      "id": "perm-ecfff13c3916",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "alice",
+      "accessed_as": "bob",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 45,
+      "tier": "P3"
+    },
+    {
+      "id": "perm-3ee8b861a67e",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "bob",
+      "accessed_as": "admin",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 100,
+      "relation": "higher_privilege_access",
+      "expectation": "expected_allowed_or_policy_dependent",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 25,
+      "tier": "P4",
+      "notes": [
+        "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+      ]
+    },
+    {
+      "id": "perm-af7b28e9d18b",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "bob",
+      "accessed_as": "alice",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 10,
+      "relation": "equal_privilege",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 45,
+      "tier": "P3"
+    },
+    {
+      "id": "perm-bf4631470fcf",
+      "method": "GET",
+      "path": "/api/profile",
+      "operation_id": "getProfile",
+      "owner": "bob",
+      "accessed_as": "anon",
+      "owner_privilege": 10,
+      "accessed_as_privilege": 0,
+      "relation": "lower_privilege_access",
+      "expectation": "expected_denied",
+      "class": "read",
+      "object_refs": [
+        {
+          "location": "query",
+          "name": "userId"
+        }
+      ],
+      "authz_matrix_kind": "read",
+      "priority": 60,
+      "tier": "P2",
+      "notes": [
+        "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+      ]
+    }
+  ],
+  "untestable": [],
+  "unknown_privilege": [],
+  "skipped": [
+    {
+      "reason": "self_pair_baseline",
+      "detail": "16 owner==accessed-as pair(s) are the baseline legs every cross-identity row is compared against; counted in summary.baseline_self_pairs, not listed per operation"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "admin",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "alice",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "bob",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "admin",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "alice",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "bob",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "admin",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "alice",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/notes/{noteId}",
+      "owner": "anon",
+      "accessed_as": "bob",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/profile",
+      "owner": "anon",
+      "accessed_as": "admin",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/profile",
+      "owner": "anon",
+      "accessed_as": "alice",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    },
+    {
+      "method": "GET",
+      "path": "/api/profile",
+      "owner": "anon",
+      "accessed_as": "bob",
+      "reason": "anonymous_cannot_own_canary",
+      "detail": "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+    }
+  ],
+  "summary": {
+    "operations": 4,
+    "testable_operations": 4,
+    "untestable_operations": 0,
+    "duplicate_routes": 0,
+    "invalid_operations": 0,
+    "identities": 4,
+    "unknown_privilege_identities": 0,
+    "rows": 36,
+    "baseline_self_pairs": 16,
+    "skipped_pairs": 12,
+    "orphan_object_refs": 0,
+    "by_class": {
+      "delete": 9,
+      "read": 18,
+      "write": 9
+    },
+    "by_relation": {
+      "equal_privilege": 8,
+      "higher_privilege_access": 8,
+      "lower_privilege_access": 20
+    },
+    "by_tier": {
+      "P1": 10,
+      "P2": 14,
+      "P3": 8,
+      "P4": 4
+    }
+  }
+}

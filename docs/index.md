@@ -11,7 +11,9 @@ and quickstart, then:
   proof core (canary, replay, oracle, evidence) and
   the client-deliverables/triage layer (CLI 191–196)
   and the `permplan` role-pair planner (CLI 199,
-  planning only — a plan row is not a finding).
+  planning only — a plan row is not a finding) with
+  [perm-coverage](perm-coverage.md) execution-coverage
+  accounting (CLI 200, untested rows explicit).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -24,7 +26,7 @@ and quickstart, then:
   §25: taxonomy, negtest incl. `--workflow`, report-lint
   incl. `--sarif`, soft200-judge, verify-pack,
   profile-diff, calibration corpora; §28 evidence-index,
-  §29 permplan), with
+  §29 permplan, §30 perm-coverage), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool

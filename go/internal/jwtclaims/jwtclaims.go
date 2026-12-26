@@ -54,6 +54,11 @@ var AuthzClaimNames = map[string]bool{
 	"permission": true, "privilege": true, "member_of": true,
 	"super_admin": true, "is_super_admin": true,
 	"authorization": true,
+	// 2026-12-26: role-by-id, singular group,
+	// capability lists, ownership and user-type
+	// spellings carry the same authorisation weight.
+	"role_id": true, "group": true, "capabilities": true,
+	"is_owner": true, "owner": true, "user_type": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -304,7 +309,9 @@ func jwtShaped(value string) bool {
 func sortedNameVariants(m map[string]string, name string) []string {
 	var out []string
 	for key := range m {
-		if strings.EqualFold(strings.TrimSpace(key), name) {
+		// Homoglyph/fullwidth header and cookie names
+		// fold like the plain spelling (2026-12-26).
+		if strings.EqualFold(strings.TrimSpace(foldLookalikes(key)), name) {
 			out = append(out, key)
 		}
 	}
@@ -648,8 +655,20 @@ var credentialPrefixes = []string{
 
 func credentialPrefix(lower string) bool {
 	for _, prefix := range credentialPrefixes {
-		if strings.HasPrefix(lower, prefix) {
-			return true
+		// A credential prefix buried after a short stem
+		// (x-sk_live_...) is still credential material;
+		// a prefix glued inside an ordinary word
+		// (task-force) is not (2026-12-26).
+		for start := 0; ; {
+			i := strings.Index(lower[start:], prefix)
+			if i < 0 {
+				break
+			}
+			i += start
+			if i == 0 || strings.ContainsRune("-_.", rune(lower[i-1])) {
+				return true
+			}
+			start = i + 1
 		}
 	}
 	return false
@@ -794,7 +813,13 @@ func normaliseAlg(value any) string {
 	if !ok {
 		return "other"
 	}
-	trimmed := strings.TrimSpace(alg)
+	// Disguised spellings (homoglyph, fullwidth,
+	// zero-width, NUL-truncated) judge like the plain
+	// alg, as in jwtalg (2026-12-26).
+	trimmed := strings.TrimSpace(foldLookalikes(alg))
+	if i := strings.IndexByte(trimmed, 0); i >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:i])
+	}
 	if strings.EqualFold(trimmed, "none") {
 		return "none"
 	}

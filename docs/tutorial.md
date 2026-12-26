@@ -1500,6 +1500,36 @@ a row is the replay/matrix engine's job under the
 operator's gates, and only a deterministic oracle
 confirmation makes anything reportable.
 
+## 30. Permutation coverage: `perm-coverage` (2026-12-26)
+
+`perm-coverage` (CLI 200) closes the loop §29 opens:
+it diffs a `permplan --json` plan against the
+executed-results record and states which planned
+cross-identity rows were actually executed and which
+remain **untested** — the surface replay-only tools
+leave invisible. Offline; no traffic is sent.
+
+```sh
+/tmp/b0la-hunt3r perm-coverage examples/perm-coverage-plan.json examples/perm-coverage-executed.json
+/tmp/b0la-hunt3r perm-coverage --require-complete examples/perm-coverage-plan.json examples/perm-coverage-executed.json; echo $?
+```
+
+Expected for the bundled sample (verified 2026-12-26):
+`planned rows: 36  executed rows: 4  untested: 32
+coverage: 11.1%`, `confirmed: 1`, `UNTESTED ROWS
+(32)` in priority order, `complete: NO`; the
+`--require-complete` form exits 1 (CI gate), the plain
+form exits 0. The executed record is operator-supplied
+and its authenticity is not verified by this report —
+evidence packs carry the proof — and plan coverage is
+not app coverage (untestable-by-swap operations are
+listed separately). `--emit-untested` prints an
+authz-matrix plan skeleton for the untested rows
+(labelled not runnable as-is), and
+`client-report --coverage <perm-coverage.json>`
+renders the tested-vs-untested section in the client
+report. See `docs/perm-coverage.md`.
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.

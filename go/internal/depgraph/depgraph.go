@@ -73,6 +73,7 @@ var homoglyphs = map[rune]rune{
 // plain ASCII and drops format characters (zero-width, bidi,
 // soft hyphen), which never carry route/name meaning here.
 func foldLookalikes(s string) string {
+	s = foldExtraLetters(s)
 	var b strings.Builder
 	for _, r := range s {
 		if unicode.Is(unicode.Cf, r) {
@@ -274,6 +275,9 @@ var secretPrefixes = []string{
 // material: a known provider prefix glued anywhere, or a
 // token-shaped value.
 func secretShaped(s string) bool {
+	if reviewSecretShaped(s) {
+		return true
+	}
 	lower := strings.ToLower(foldLookalikes(s))
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lower, prefix) {
@@ -289,6 +293,15 @@ func secretShaped(s string) bool {
 // field named "evil\nFAKE LOG postId" must not forge log
 // lines (wave 20).
 func displayName(s string) string {
+	// An email-shaped segment and a credential
+	// name=value segment are values, not route
+	// structure (review 2026-12-26).
+	if strings.Contains(s, "@") {
+		return "{redacted}"
+	}
+	if i := strings.Index(s, "="); i > 0 && reviewCredentialPair(s) {
+		return s[:i] + "={redacted}"
+	}
 	if secretShaped(s) {
 		return "{redacted}"
 	}

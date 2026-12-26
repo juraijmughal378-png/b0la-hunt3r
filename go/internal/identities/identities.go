@@ -81,29 +81,91 @@ func configError(format string, args ...any) *IdentityConfigError {
 // fewer than MinIdentities identities, reuses a label, or gives an
 // identity no auth material.
 func LoadIdentities(path string) ([]models.Identity, error) {
+	// Only a regular file: opening a FIFO/device would block
+	// or stream forever, and a directory is not a config.
+	// Path and OS/YAML error text are scrubbed: a credential
+	// pasted into a path component must not echo into logs
+	// (review 2026-12-26).
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, configError("Cannot read identities file %s: %s",
+			safePathEcho(path), scrubSecretText(err.Error()))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, configError(
+			"Identities file %s is not a regular file; refusing to read it.",
+			safePathEcho(path))
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, configError("Cannot read identities file %s: %v", path, err)
+		return nil, configError("Cannot read identities file %s: %s",
+			safePathEcho(path), scrubSecretText(err.Error()))
 	}
 	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {
+		return nil, configError(
+			"Identities file %s changed while opening; refusing to read it.",
+			safePathEcho(path))
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxIdentitiesFile+1))
 	if err != nil {
-		return nil, configError("Cannot read identities file %s: %v", path, err)
+		return nil, configError("Cannot read identities file %s: %s",
+			safePathEcho(path), scrubSecretText(err.Error()))
 	}
 	if len(raw) > maxIdentitiesFile {
 		return nil, configError(
 			"Identities file %s is too large (over %d bytes); refusing to parse.",
-			path, maxIdentitiesFile)
+			safePathEcho(path), maxIdentitiesFile)
 	}
 	var node yaml.Node
 	if err := yaml.Unmarshal(raw, &node); err != nil {
-		return nil, configError("Identities file %s is not valid YAML: %v", path, err)
+		return nil, configError("Identities file %s is not valid YAML: %s",
+			safePathEcho(path), scrubSecretText(err.Error()))
 	}
 	data, err := nodeToAny(&node)
 	if err != nil {
-		return nil, configError("Identities file %s is not valid YAML: %v", path, err)
+		return nil, configError("Identities file %s is not valid YAML: %s",
+			safePathEcho(path), scrubSecretText(err.Error()))
 	}
 	return ParseIdentities(data)
+}
+
+// secretPrefixes are credential shapes that must never echo
+// into error output, wherever in the text they appear.
+var secretPrefixes = []string{
+	"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
+	"aiza", "ya29.", "bearer ",
+}
+
+// safePathEcho renders a path with credential-shaped
+// components redacted, keeping ordinary components readable.
+func safePathEcho(path string) string {
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if part != "" && safeLabel(part) == "{redacted}" {
+			parts[i] = "{redacted}"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// scrubSecretText redacts credential-shaped tokens from
+// error text (OS/YAML errors can carry the path or a config
+// fragment verbatim).
+func scrubSecretText(s string) string {
+	fields := strings.Fields(s)
+	for i, f := range fields {
+		lower := strings.ToLower(f)
+		for _, prefix := range secretPrefixes {
+			if strings.Contains(lower, prefix) {
+				fields[i] = "{redacted}"
+				break
+			}
+		}
+	}
+	return strings.Join(fields, " ")
 }
 
 // ParseIdentities validates already-parsed YAML data and builds
@@ -487,12 +549,14 @@ func principalHeaderName(lower string) bool {
 	case "authorization", "proxy-authorization",
 		"cookie", "cookie2", "token", "auth", "jwt",
 		"bearer", "x-auth", "x-jwt", "x-session",
-		"x-session-id", "session", "session-id":
+		"x-session-id", "session", "session-id",
+		"sid", "access", "refresh":
 		return true
 	}
 	return strings.HasSuffix(name, "-token") ||
 		strings.HasSuffix(name, "-session") ||
-		strings.HasSuffix(name, "-auth")
+		strings.HasSuffix(name, "-auth") ||
+		strings.HasSuffix(name, "-sid")
 }
 
 // principalCookieName reports whether a cookie name is
@@ -538,7 +602,8 @@ func principalCookieName(name string) bool {
 	}
 	switch lower {
 	case "sid", "sess", "phpsessid", "jsessionid",
-		"connect.sid", "login", "sso", "saml", "oidc":
+		"connect.sid", "login", "sso", "saml", "oidc",
+		"access", "refresh", "bearer":
 		return true
 	}
 	return strings.HasSuffix(lower, ".sid") ||
@@ -580,7 +645,18 @@ func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identi
 			// (review 2026-12-23: a bold-math spelling
 			// of another label printed as that label).
 			(r >= '\U0001d400' && r <= '\U0001d7ff') ||
-			(r >= '\u2460' && r <= '\u24ff') {
+			(r >= '\u2460' && r <= '\u24ff') ||
+			// Squared/negative/parenthesised/regional
+			// letterforms and ligatures (review
+			// 2026-12-26: a squared-A spelling loaded
+			// as a twin of "alice", an ff ligature as
+			// a twin of "aff").
+			(r >= '\U0001f110' && r <= '\U0001f12e') ||
+			(r >= '\U0001f130' && r <= '\U0001f149') ||
+			(r >= '\U0001f150' && r <= '\U0001f169') ||
+			(r >= '\U0001f170' && r <= '\U0001f189') ||
+			(r >= '\U0001f1e6' && r <= '\U0001f1ff') ||
+			(r >= '\ufb00' && r <= '\ufb06') {
 			return models.Identity{}, configError(
 				"%s label contains control, format or visually ambiguous characters; refusing a label that would look different in reports than it acts.", where)
 		}
@@ -757,13 +833,26 @@ func CheckFunctionRoles(admin, low models.Identity) error {
 // а printed as "alice" while comparing unequal).
 // Genuinely distinct unicode labels stay distinct.
 func labelKey(label string) string {
-	folded := strings.Map(func(r rune) rune {
-		if latin, ok := homoglyphFold[r]; ok {
-			return latin
+	var b strings.Builder
+	for _, r := range strings.ToLower(label) {
+		if expanded, ok := ligatureFold[r]; ok {
+			b.WriteString(expanded)
+			continue
 		}
-		return foldLabelRune(r)
-	}, strings.ToLower(label))
-	return strings.Join(strings.Fields(folded), " ")
+		if latin, ok := homoglyphFold[r]; ok {
+			r = latin
+		} else {
+			r = foldLabelRune(r)
+		}
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+var ligatureFold = map[rune]string{
+	'\ufb00': "ff", '\ufb01': "fi", '\ufb02': "fl",
+	'\ufb03': "ffi", '\ufb04': "ffl", '\ufb05': "st",
+	'\ufb06': "st",
 }
 
 // foldLabelRune folds styled-letter spellings that
@@ -783,6 +872,16 @@ func foldLabelRune(r rune) rune {
 		return 'a' + (r - '\u24d0')
 	case r >= '\u249c' && r <= '\u24b5': // parenthesised a-z
 		return 'a' + (r - '\u249c')
+	case r >= '\U0001f110' && r <= '\U0001f129': // parenthesised A-Z
+		return 'a' + (r - '\U0001f110')
+	case r >= '\U0001f130' && r <= '\U0001f149': // squared A-Z
+		return 'a' + (r - '\U0001f130')
+	case r >= '\U0001f150' && r <= '\U0001f169': // negative circled A-Z
+		return 'a' + (r - '\U0001f150')
+	case r >= '\U0001f170' && r <= '\U0001f189': // negative squared A-Z
+		return 'a' + (r - '\U0001f170')
+	case r >= '\U0001f1e6' && r <= '\U0001f1ff': // regional indicators
+		return 'a' + (r - '\U0001f1e6')
 	case r >= '\U0001d400' && r <= '\U0001d6a5':
 		// Thirteen mathematical letter blocks of 52
 		// (A-Z then a-z); holes in the script blocks
@@ -838,6 +937,8 @@ var homoglyphFold = map[rune]rune{
 	'ω': 'w', 'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h',
 	'Ι': 'i', 'Κ': 'k', 'Μ': 'm', 'Ν': 'n', 'Ο': 'o',
 	'Ρ': 'p', 'Τ': 't', 'Χ': 'x', 'Ζ': 'z',
+	// Armenian lookalikes (review 2026-12-26).
+	'օ': 'o', 'ո': 'n', 'ս': 'u',
 }
 
 // safeLabel folds control/format characters to spaces
@@ -853,14 +954,32 @@ func safeLabel(label string) string {
 		return label
 	}
 	lower := strings.ToLower(label)
-	for _, prefix := range []string{
-		"sk-", "sk_live", "sk_test", "ghp_", "gho_", "ghu_",
-		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
-		"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
-		"aiza", "ya29.", "bearer ",
-	} {
-		if strings.HasPrefix(lower, prefix) {
+	// Anywhere, not just at the start: "alice ghp_..." is a
+	// secret in the label slot too (review 2026-12-26).
+	for _, prefix := range secretPrefixes {
+		if strings.Contains(lower, prefix) {
 			return "{redacted}"
+		}
+	}
+	for _, field := range strings.Fields(label) {
+		if strings.Count(field, ".") == 2 && len(field) >= 24 {
+			return "{redacted}" // JWT-shaped field
+		}
+		if len(field) >= 20 {
+			var letter, digit, separator bool
+			for _, r := range field {
+				switch {
+				case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+					letter = true
+				case r >= '0' && r <= '9':
+					digit = true
+				default:
+					separator = true
+				}
+			}
+			if letter && digit && !separator {
+				return "{redacted}"
+			}
 		}
 	}
 	if strings.Contains(label, "@") ||
@@ -951,12 +1070,12 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 		seen[strings.ToLower(ks)] = true
 		vs, ok := val.(string)
 		if !ok || strings.TrimSpace(vs) == "" {
-			return nil, configError("%s['%s'] must be a non-empty string.", where, ks)
+			return nil, configError("%s['%s'] must be a non-empty string.", where, safeFieldEcho(ks))
 		}
 		if credentialValueSmuggles(vs, headers) {
 			return nil, configError(
 				"%s['%s'] contains characters that would smuggle extra %s; refusing.",
-				where, ks, map[bool]string{true: "headers", false: "cookies"}[headers])
+				where, safeFieldEcho(ks), map[bool]string{true: "headers", false: "cookies"}[headers])
 		}
 		result[ks] = vs
 	}

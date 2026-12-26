@@ -1,6 +1,6 @@
 # CLI catalogue
 
-The usage block below is byte-identical to the binary usage output (200 lines: `<target-url>` plus 199 named subcommands), pinned line-for-line against the dispatch table, the package header comment and `docs/architecture.md` command groups by `TestUsageListsEveryCommand`; last updated 2026-12-25 (`permplan`, CLI 199, spec-driven role-pair permutation planner, planning only). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
+The usage block below is byte-identical to the binary usage output (201 lines: `<target-url>` plus 200 named subcommands), pinned line-for-line against the dispatch table, the package header comment and `docs/architecture.md` command groups by `TestUsageListsEveryCommand`; last updated 2026-12-26 (`perm-coverage`, CLI 200, permutation plan execution-coverage accounting, offline). Inventory commands are offline over Recorder exports and emit signals, not findings. See `usage-signals-reports.md` for the report workflow.
 
 ```text
 Usage:
@@ -60,7 +60,7 @@ Usage:
   b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]
   b0la-hunt3r plan-lint <plan.json> [...]
   b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
-  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
+  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
   b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
   b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)
   b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]
@@ -200,10 +200,11 @@ Usage:
   b0la-hunt3r report-lint [--json|--sarif] <report.json>
   b0la-hunt3r soft200-judge [--json] <responses.json>
   b0la-hunt3r verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]
-  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--json] <a-file> <b-file>
+  b0la-hunt3r profile-diff [--profile P] [--content-type CT] [--baseline <file> ...] [--json] <a-file> <b-file>
   b0la-hunt3r round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]
   b0la-hunt3r menu
   b0la-hunt3r permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]
+  b0la-hunt3r perm-coverage [--json] [--require-complete] [--emit-untested] <plan.json> <executed.json>
 
 Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json
 ```

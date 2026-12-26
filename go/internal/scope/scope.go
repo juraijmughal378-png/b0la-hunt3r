@@ -59,6 +59,27 @@ func normalizeEntry(h string) string {
 		strings.Contains(h, ":") {
 		h = h[1 : len(h)-1]
 	}
+	// An entry that can never be a hostname — pattern,
+	// URL, port, userinfo, path, whitespace/control,
+	// empty label — is dropped, never stored where a
+	// later reader might honour it as a pattern
+	// (review 2026-12-26). One trailing root dot is a
+	// deliberate exact spelling and stays.
+	if h == "" || strings.HasPrefix(h, ".") ||
+		strings.Contains(h, "..") ||
+		strings.ContainsAny(h, "*%/@?#\\[]") {
+		return ""
+	}
+	for _, r := range h {
+		if r <= 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	// One colon is host:port, not a host; several colons
+	// are an IPv6 literal, which Hostname() returns bare.
+	if strings.Count(h, ":") == 1 {
+		return ""
+	}
 	return h
 }
 
@@ -106,8 +127,7 @@ func (s *Scope) Clone() *Scope {
 		if !allowed {
 			continue
 		}
-		if host = normalizeEntry(host); host != "" &&
-			!strings.ContainsAny(host, "*%") {
+		if host = normalizeEntry(host); host != "" {
 			hosts[host] = true
 		}
 	}

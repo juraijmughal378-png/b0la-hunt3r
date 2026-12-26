@@ -120,6 +120,8 @@ const MemoKeyMaxLen = 256
 // fill the cap ahead of repeatable vocabulary.
 func MemoKeySafe(key string) bool {
 	return len(key) <= MemoKeyMaxLen &&
+		!strings.ContainsAny(key, " \t\r\n") &&
+		!credentialGluedSegment(key) &&
 		!IsTokenPathSegment(key) &&
 		!uuidLikeSegment(key) &&
 		!objectIDLikeSegment(key) &&
@@ -141,7 +143,14 @@ func MemoKeySafe(key string) bool {
 // route word) is replaced by the clone for the same
 // reason.
 func MemoStore(cache *sync.Map, size *atomic.Int64, capacity int64, key string, value any) bool {
-	if len(key) > MemoKeyMaxLen {
+	// Defence in depth: the store itself refuses a
+	// secret-shaped key or string value, so a caller
+	// that forgets the MemoKeySafe gate cannot retain
+	// the credential verbatim (review 2026-12-26).
+	if !MemoKeySafe(key) {
+		return false
+	}
+	if v, ok := value.(string); ok && v != key && !MemoKeySafe(v) {
 		return false
 	}
 	if size.Add(1) > capacity {
@@ -149,8 +158,12 @@ func MemoStore(cache *sync.Map, size *atomic.Int64, capacity int64, key string, 
 		return false
 	}
 	cloned := strings.Clone(key)
-	if s, ok := value.(string); ok && s == key {
-		value = cloned
+	if s, ok := value.(string); ok {
+		if s == key {
+			value = cloned
+		} else {
+			value = strings.Clone(s)
+		}
 	}
 	if _, loaded := cache.LoadOrStore(cloned, value); loaded {
 		size.Add(-1)
@@ -177,6 +190,12 @@ func MemoHashLoad(cache *sync.Map, key string) (any, bool) {
 // only ever store redaction/sensitivity verdicts here,
 // never a verbatim keep of a secret-shaped value.
 func MemoHashStore(cache *sync.Map, size *atomic.Int64, capacity int64, key string, value any) bool {
+	// The value must be a verdict, never the secret
+	// itself or a secret-shaped string.
+	if v, ok := value.(string); ok && v != "" &&
+		(v == key || !MemoKeySafe(v)) {
+		return false
+	}
 	if size.Add(1) > capacity {
 		size.Add(-1)
 		return false

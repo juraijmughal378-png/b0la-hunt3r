@@ -209,9 +209,10 @@ has run.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (199 named
-      subcommands — `permplan` (CLI 199, planning only)
-      added 2026-12-25; `menu` (CLI 198) added 2026-12-23
+- [x] README quickstart, CLI catalogue (200 named
+      subcommands — `perm-coverage` (CLI 200, coverage
+      accounting) added 2026-12-26; `permplan`
+      (CLI 199, planning only) added 2026-12-25; `menu` (CLI 198) added 2026-12-23
       evening, registered 2026-12-24; `round2-plan`
       (CLI 197) added 2026-12-23 —
       mutation round-2 verb/content-type planning,

@@ -42,6 +42,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -347,10 +348,13 @@ func normalizeField(field string) string {
 			r == 0x00ad || r == 0xfeff:
 			return -1
 		}
+		if unicode.Is(unicode.Mn, r) {
+			return -1 // combining mark: ro\u0301le is role
+		}
 		if folded, ok := fieldHomoglyphs[r]; ok {
 			return folded
 		}
-		return r
+		return foldDisguisedRune(r)
 	}, strings.TrimSpace(field))
 }
 
@@ -374,6 +378,45 @@ var fieldHomoglyphs = map[rune]rune{
 	'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O', 'Ö': 'O', 'Ø': 'O',
 	'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U',
 	'Ý': 'Y', 'Ñ': 'N', 'Ç': 'C',
+}
+
+// foldDisguisedRune folds math-alphanumeric, circled,
+// parenthesised and small-cap letters to the Latin letter
+// they imitate (2026-12-26 review; sibling precedent).
+func foldDisguisedRune(r rune) rune {
+	for _, start := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= start && r < start+52 {
+			if off := r - start; off < 26 {
+				return 'A' + off
+			} else {
+				return 'a' + off - 26
+			}
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c
+	}
+	if folded, ok := smallCapLatin[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var smallCapLatin = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+	'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
 }
 
 func sameField(a, b string) bool {
@@ -555,8 +598,15 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 		probe.Field = normalizeField(probe.Field)
 		probeKey := strings.ToLower(probe.Field) + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
 		if probe.Field == "" || len([]rune(probe.Field)) > maxFieldRunes || seenProbes[probeKey] {
+			shownField := probe.Field
+			if len([]rune(shownField)) > maxFieldRunes {
+				// An oversize field is not a property name;
+				// echoing it verbatim leaked secret-shaped
+				// input whole (2026-12-26 review).
+				shownField = "{redacted}"
+			}
 			results = append(results, models.PropertyProbeResult{
-				Field: probe.Field, PlantedValue: probe.PlantedValue,
+				Field: shownField, PlantedValue: probe.PlantedValue,
 				Verdict: "inconclusive",
 				Detail:  "Blank, oversize or duplicate probe skipped; no injection sent.",
 			})

@@ -36,18 +36,14 @@ import "strings"
 // Ordinary keys that merely contain those words
 // (cleanupVerified) do not fold to a claim key.
 func honestyPropertyKey(key string) bool {
-	var b strings.Builder
-	for _, r := range foldRunes(key) {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
-			(r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		}
-	}
-	switch strings.ToLower(b.String()) {
+	switch claimKeyFold(key) {
 	case "isfinding", "authenticatedfinding", "authenticated",
 		"isauthenticated", "confirmed", "isconfirmed",
 		"verified", "isverified", "signatureverified",
-		"manifestverified", "authenticityverified":
+		"manifestverified", "authenticityverified",
+		"finding", "findings", "reportable",
+		"oracleconfirmed", "secondrunconfirmed",
+		"proofverified":
 		return true
 	}
 	return false

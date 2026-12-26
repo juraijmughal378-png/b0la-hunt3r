@@ -1,0 +1,2166 @@
+{
+  "notice": "Coverage accounting only: no traffic was sent. The executed-results record is operator-supplied and its authenticity is not verified by this report; evidence packs carry the proof. Plan coverage is not app coverage — untestable-by-swap operations are listed separately.",
+  "summary": {
+    "planned": 36,
+    "executed_rows": 4,
+    "untested": 32,
+    "coverage_percent": 11.11111111111111,
+    "confirmed": 1,
+    "candidate": 0,
+    "not_confirmed": 2,
+    "inconclusive": 1,
+    "demoted": 0,
+    "conflicting": 0,
+    "expected_access": 0,
+    "duplicate_rows": 0,
+    "unknown_executions": 0,
+    "untestable_operations": 0,
+    "by_class": {
+      "delete": {
+        "planned": 9,
+        "executed": 1,
+        "untested": 8
+      },
+      "read": {
+        "planned": 18,
+        "executed": 2,
+        "untested": 16
+      },
+      "write": {
+        "planned": 9,
+        "executed": 1,
+        "untested": 8
+      }
+    },
+    "by_relation": {
+      "equal_privilege": {
+        "planned": 8,
+        "executed": 4,
+        "untested": 4
+      },
+      "higher_privilege_access": {
+        "planned": 8,
+        "executed": 0,
+        "untested": 8
+      },
+      "lower_privilege_access": {
+        "planned": 20,
+        "executed": 0,
+        "untested": 20
+      }
+    },
+    "by_tier": {
+      "P1": {
+        "planned": 10,
+        "executed": 1,
+        "untested": 9
+      },
+      "P2": {
+        "planned": 14,
+        "executed": 1,
+        "untested": 13
+      },
+      "P3": {
+        "planned": 8,
+        "executed": 2,
+        "untested": 6
+      },
+      "P4": {
+        "planned": 4,
+        "executed": 0,
+        "untested": 4
+      }
+    },
+    "complete": false
+  },
+  "rows": [
+    {
+      "row": {
+        "id": "perm-23482e24f468",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-6fc644626469",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-8f067b80b4d4",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-7a0d1505edd5",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 45,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-f8fcc8450f04",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-0ed75f1902a3",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "alice",
+        "accessed_as": "bob",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 65,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "not_confirmed",
+      "executions": 1,
+      "verdicts": [
+        "NOT_CONFIRMED"
+      ],
+      "detail": "executed; cross-identity access not confirmed"
+    },
+    {
+      "row": {
+        "id": "perm-e8dd2d91b529",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 45,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-1230a8a13df6",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 65,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-0eae567863e6",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-33d4e6e2eb6f",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-8be202ab2478",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-845254350515",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-7f3ae4f007d7",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-c5b6f9fa009e",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-4b95899cc2d6",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "alice",
+        "accessed_as": "bob",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "confirmed",
+      "executions": 1,
+      "verdicts": [
+        "CONFIRMED"
+      ],
+      "detail": "reportable confirmed execution recorded (authenticity not verified here; evidence pack carries the proof)"
+    },
+    {
+      "row": {
+        "id": "perm-ce7e8a6fb463",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-75367c4fc3f3",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-a1b000b34309",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-fba949318744",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 60,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-ec3898606a6a",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-806a2f72d9ac",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 60,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-c41e1210ca8f",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 35,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9d68a4829699",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9c4da8a34b9d",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "alice",
+        "accessed_as": "bob",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 55,
+        "tier": "P2"
+      },
+      "state": "not_confirmed",
+      "executions": 1,
+      "verdicts": [
+        "NOT_CONFIRMED"
+      ],
+      "detail": "executed; cross-identity access not confirmed"
+    },
+    {
+      "row": {
+        "id": "perm-5fed9b0a8d9c",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 35,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9511d4d57e2d",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 55,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-639cf9aeb510",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9f3ada01b1b0",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-b191eb704854",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-446e47956bcf",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-add4f3a8fe4b",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-4e0dc82ae22d",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-ecfff13c3916",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "alice",
+        "accessed_as": "bob",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "inconclusive",
+      "executions": 1,
+      "verdicts": [
+        "INCONCLUSIVE"
+      ],
+      "detail": "executed; verdict inconclusive — authorization may never have been judged"
+    },
+    {
+      "row": {
+        "id": "perm-3ee8b861a67e",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-af7b28e9d18b",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-bf4631470fcf",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    }
+  ],
+  "untested_rows": [
+    {
+      "row": {
+        "id": "perm-0eae567863e6",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-6fc644626469",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-f8fcc8450f04",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 80,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-23482e24f468",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-639cf9aeb510",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-8f067b80b4d4",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9d68a4829699",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-ec3898606a6a",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 70,
+        "tier": "P1",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-1230a8a13df6",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 65,
+        "tier": "P1",
+        "notes": [
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-4e0dc82ae22d",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-806a2f72d9ac",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 60,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-8be202ab2478",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-a1b000b34309",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-b191eb704854",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "anon",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-bf4631470fcf",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-c5b6f9fa009e",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "alice",
+        "accessed_as": "anon",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 0,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 60,
+        "tier": "P2",
+        "notes": [
+          "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-fba949318744",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 60,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9511d4d57e2d",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 55,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-33d4e6e2eb6f",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-446e47956bcf",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-845254350515",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "admin",
+        "accessed_as": "bob",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-9f3ada01b1b0",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "admin",
+        "accessed_as": "alice",
+        "owner_privilege": 100,
+        "accessed_as_privilege": 10,
+        "relation": "lower_privilege_access",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 50,
+        "tier": "P2"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-75367c4fc3f3",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-7a0d1505edd5",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 45,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-af7b28e9d18b",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "alice",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 10,
+        "relation": "equal_privilege",
+        "expectation": "expected_denied",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 45,
+        "tier": "P3"
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-e8dd2d91b529",
+        "method": "DELETE",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "deleteNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "delete",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 45,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed",
+          "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-5fed9b0a8d9c",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 35,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-c41e1210ca8f",
+        "method": "PUT",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "updateNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "write",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "write",
+        "requires_restore": true,
+        "priority": 35,
+        "tier": "P3",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-3ee8b861a67e",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-7f3ae4f007d7",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-add4f3a8fe4b",
+        "method": "GET",
+        "path": "/api/profile",
+        "operation_id": "getProfile",
+        "owner": "alice",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "query",
+            "name": "userId"
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    },
+    {
+      "row": {
+        "id": "perm-ce7e8a6fb463",
+        "method": "GET",
+        "path": "/api/notes/{noteId}",
+        "operation_id": "getNote",
+        "owner": "bob",
+        "accessed_as": "admin",
+        "owner_privilege": 10,
+        "accessed_as_privilege": 100,
+        "relation": "higher_privilege_access",
+        "expectation": "expected_allowed_or_policy_dependent",
+        "class": "read",
+        "object_refs": [
+          {
+            "location": "path",
+            "name": "noteId",
+            "inferred": true
+          }
+        ],
+        "authz_matrix_kind": "read",
+        "priority": 25,
+        "tier": "P4",
+        "notes": [
+          "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed"
+        ]
+      },
+      "state": "untested",
+      "executions": 0,
+      "detail": "planned but no executed record — untested surface, not a pass"
+    }
+  ],
+  "unknown_executions": [],
+  "untestable_operations": []
+}

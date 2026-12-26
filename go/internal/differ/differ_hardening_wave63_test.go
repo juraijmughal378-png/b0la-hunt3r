@@ -307,12 +307,13 @@ func TestWave63RobustnessHugeAndMalformed(t *testing.T) {
 	if got := render(NormalizeValue(cyclic)); !strings.Contains(got, maskDeep) {
 		t.Errorf("cyclic value not depth-capped: %.80s", got)
 	}
-	// Duplicate Keys render once.
+	// Duplicate Keys render once. (The stringly-typed id
+	// canonicalises to the number 7, 2026-12-26.)
 	dup := &jsonx.Object{
 		Keys:   []string{"id", "id"},
 		Values: map[string]any{"id": "7"},
 	}
-	if got := render(NormalizeValue(dup)); got != `{"id":"7"}` {
+	if got := render(NormalizeValue(dup)); got != `{"id":7}` {
 		t.Errorf("duplicate keys normalised to %s", got)
 	}
 	// Canary-heavy text: linear, not quadratic (pre-wave this

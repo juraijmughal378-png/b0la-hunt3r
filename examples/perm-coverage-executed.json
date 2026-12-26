@@ -1,0 +1,41 @@
+[
+  {
+    "method": "GET",
+    "path": "/api/notes/{noteId}",
+    "owner": "alice",
+    "accessed_as": "bob",
+    "verdict": "CONFIRMED",
+    "class": "object_read",
+    "rule": "canary_marker_match",
+    "reportable": true,
+    "cleanup_verified": true
+  },
+  {
+    "method": "DELETE",
+    "path": "/api/notes/{noteId}",
+    "owner": "alice",
+    "accessed_as": "bob",
+    "verdict": "NOT_CONFIRMED",
+    "class": "object_delete",
+    "rule": "state_unchanged",
+    "cleanup_verified": true
+  },
+  {
+    "method": "PUT",
+    "path": "/api/notes/{noteId}",
+    "owner": "alice",
+    "accessed_as": "bob",
+    "verdict": "NOT_CONFIRMED",
+    "class": "object_write",
+    "rule": "state_unchanged",
+    "cleanup_verified": true
+  },
+  {
+    "method": "GET",
+    "path": "/api/profile",
+    "owner": "alice",
+    "accessed_as": "bob",
+    "verdict": "INCONCLUSIVE",
+    "rule": "systematic_refusal"
+  }
+]

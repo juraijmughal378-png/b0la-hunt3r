@@ -690,3 +690,13 @@ above, wearing a field name.
     and prove scoping with a non-sharee check — a
     declared-shared row sends no traffic and proves
     nothing about enforcement.
+12. Coverage claims need the accounting, not the vibe
+    (2026-12-26): `permplan` enumerates the role-pair
+    permutation surface and `perm-coverage` diffs it
+    against the executed record, so untested rows are
+    explicit. The executed record is operator-supplied
+    and its authenticity is not verified by the report;
+    a 100% figure covers the plan, not the app
+    (untestable-by-swap operations sit outside it).
+    Never present plan coverage as proof the traffic
+    happened — evidence packs carry that proof.

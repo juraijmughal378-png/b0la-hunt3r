@@ -57,7 +57,10 @@
 package existoracle
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -71,7 +74,9 @@ import (
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
-	numericRe  = regexp.MustCompile(`^\d+$`)
+	numericRe  = regexp.MustCompile(`^-?\d+$`)
+	hexIDRe    = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
+	dottedIDRe = regexp.MustCompile(`^-?\d+\.([A-Za-z][A-Za-z0-9]{0,9})$`)
 )
 
 // Verdicts.
@@ -87,10 +92,18 @@ const (
 // a verbose error page can never bloat a report.
 const maxBodyEvidence = 200
 
+// maxTemplateLen bounds a rendered endpoint template.
+const maxTemplateLen = 512
+
+// maxEvidenceBodies caps distinct evidence rows kept per
+// status class; verdicts still judge every distinct body.
+const maxEvidenceBodies = 20
+
 // isIDShaped reports whether a path segment is an object identifier
 // by shape — the same rule ownership uses (numeric, UUID, 24-hex).
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
+		hexIDRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment)
 }
@@ -108,18 +121,43 @@ func EndpointTemplate(method, rawURL string) string {
 	if err != nil {
 		return method + " /"
 	}
-	segments := canonicalSegments(parsed)
+	segments := foldTemplateSegments(canonicalSegments(parsed))
+	template := method + " /" + strings.Join(segments, "/")
+	// A hostile or pathological path must not bloat a
+	// report verbatim; Analyze keeps truncated templates
+	// from grouping distinct paths via a hash suffix.
+	if len(template) > maxTemplateLen {
+		cut := template[:maxTemplateLen]
+		if i := strings.LastIndex(cut, "/"); i > 0 {
+			cut = cut[:i]
+		}
+		template = cut + "/…"
+	}
+	return template
+}
+
+// foldTemplateSegments collapses ID-shaped segments and
+// folds token-shaped ones, exactly as EndpointTemplate
+// renders them.
+func foldTemplateSegments(segments []string) []string {
+	out := make([]string, len(segments))
 	for i, seg := range segments {
 		switch {
 		case hasControlOrInvalid(seg):
-			segments[i] = "{redacted}"
+			out[i] = "{redacted}"
 		case isIDShaped(seg):
-			segments[i] = "{id}"
+			out[i] = "{id}"
+		case strings.Contains(seg, ":"):
+			out[i] = foldColonSegment(seg)
 		default:
-			segments[i] = models.FoldPathSegment(seg)
+			if m := dottedIDRe.FindStringSubmatch(seg); m != nil {
+				out[i] = "{id}." + m[1]
+			} else {
+				out[i] = models.FoldPathSegment(seg)
+			}
 		}
 	}
-	return method + " /" + strings.Join(segments, "/")
+	return out
 }
 
 // canonicalSegments splits a URL path the way servers
@@ -140,7 +178,7 @@ func canonicalSegments(parsed *url.URL) []string {
 			if i := strings.Index(part, ";"); i >= 0 {
 				part = part[:i]
 			}
-			part = strings.TrimSpace(part)
+			part = foldLookalikes(strings.TrimSpace(part))
 			if part == "" || part == "." {
 				continue
 			}
@@ -179,8 +217,23 @@ type TemplateAnalysis struct {
 	Bodies404       []string
 }
 
-// Detail explains the analysis in one sentence.
+// Detail explains the analysis in one sentence. The
+// template is re-scrubbed through EndpointTemplate so even
+// a hand-built analysis cannot leak a secret-shaped segment,
+// and a split verdict with fewer than two error exchanges
+// is reported as inconclusive, matching Analyze's own rule
+// (review 2026-12-26).
 func (a TemplateAnalysis) Detail() string {
+	template := a.Template
+	if i := strings.Index(template, " "); i > 0 {
+		template = EndpointTemplate(template[:i], template[i+1:])
+	} else {
+		template = strings.TrimPrefix(EndpointTemplate("GET", template), "GET ")
+	}
+	a.Template = template
+	if a.ErrorCount < 2 && a.Verdict != VerdictInconclusive {
+		a.Verdict = VerdictInconclusive
+	}
 	switch a.Verdict {
 	case VerdictStatusSplit:
 		detail := fmt.Sprintf("template %q returns both 403 and 404 — the status alone maps which IDs exist (CWE-566)", a.Template)
@@ -224,9 +277,15 @@ func truncate(s string) string {
 var (
 	longStringValueRe = regexp.MustCompile(`:\s*"[^"]{8,}"`)
 	quotedLongRe      = regexp.MustCompile(`"[^"]{12,}"|'[^']{12,}'`)
-	canaryRe          = regexp.MustCompile(`b0la-canary-[0-9a-fA-F]{32}`)
-	secretAssignRe    = regexp.MustCompile(`(?i)(token|secret|password|passwd|session|auth|api[-_]?key)(\s*[:=]\s*)[^\s"',;}&]{4,}`)
-	opaqueTokenRe     = regexp.MustCompile(`[A-Za-z0-9_\-]{16,}`)
+	canaryRe          = regexp.MustCompile(`(?i)b0la[-_]canary(?:[-_][0-9a-z]+)?`)
+	secretAssignRe    = regexp.MustCompile(`(?i)(access[-_]?token|refresh[-_]?token|id[-_]?token|api[-_]?token|api[-_]?key|private[-_]?key|access[-_]?key|secret[-_]?key|token|secret|password|passwd|passphrase|passcode|pwd|pass|session|auth|authorization|cookie|credential|csrf|xsrf|otp|signature)(\s*[:=]\s*)[^\s"',;}&]{4,}`)
+	bearerRe          = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
+	ipv6CandidateRe   = regexp.MustCompile(`[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}`)
+	opaqueTokenRe     = regexp.MustCompile(`[A-Za-z0-9_\-]{8,}`)
+	emailRe           = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	ipv4Re            = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	jwtRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
+	allCapsSnakeRe    = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
 )
 
 // maskEvidence hides secret-shaped values in error body
@@ -274,7 +333,7 @@ func distinctBodiesFull(bodies []string) ([]string, map[string]bool) {
 		if !seen[key] {
 			seen[key] = true
 			evidence := truncate(maskEvidence(full))
-			if !evidenceSeen[evidence] {
+			if len(out) < maxEvidenceBodies && !evidenceSeen[evidence] {
 				evidenceSeen[evidence] = true
 				out = append(out, evidence)
 			}
@@ -287,18 +346,55 @@ func distinctBodiesFull(bodies []string) ([]string, map[string]bool) {
 // for distinctness judging; see distinctBodies.
 func maskDynamic(s string) string {
 	s = canaryRe.ReplaceAllString(s, "{masked}")
+	s = jwtRe.ReplaceAllString(s, "{masked}")
+	s = emailRe.ReplaceAllString(s, "{masked}")
+	s = ipv4Re.ReplaceAllString(s, "{masked}")
+	// IPv6 literals are dynamic caller addresses like IPv4:
+	// mask validated ones (a clock time 12:34:56 is not an
+	// address and stays), so evidence never prints them and
+	// bodies differing only by caller address do not split.
+	s = ipv6CandidateRe.ReplaceAllStringFunc(s, func(tok string) string {
+		if ip := net.ParseIP(tok); ip != nil && strings.Contains(tok, ":") {
+			return "{masked}"
+		}
+		return tok
+	})
+	s = bearerRe.ReplaceAllString(s, "$1 {masked}")
 	s = secretAssignRe.ReplaceAllString(s, "$1$2{masked}")
 	return opaqueTokenRe.ReplaceAllStringFunc(s, func(tok string) string {
-		hasLetter, hasDigit := false, false
+		// ALL_CAPS_SNAKE is the error-code convention
+		// (ERR_403_OWNER_ONLY): a variant word, not an
+		// opaque token, so it still splits bodies.
+		if allCapsSnakeRe.MatchString(tok) {
+			return tok
+		}
+		hasUpper, hasLower, hasDigit := false, false, false
+		digitBeforeLetter := false
+		seenDigit := false
 		for _, r := range tok {
 			switch {
 			case r >= '0' && r <= '9':
-				hasDigit = true
-			case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
-				hasLetter = true
+				hasDigit, seenDigit = true, true
+			case r >= 'a' && r <= 'z':
+				hasLower = true
+				if seenDigit {
+					digitBeforeLetter = true
+				}
+			case r >= 'A' && r <= 'Z':
+				hasUpper = true
+				if seenDigit {
+					digitBeforeLetter = true
+				}
 			}
 		}
-		if hasLetter && hasDigit {
+		hasLetter := hasUpper || hasLower
+		if len(tok) >= 16 && hasLetter && hasDigit {
+			return "{masked}"
+		}
+		// Short random-looking codes (Xk9mQ2wZ) are dynamic
+		// values; a trailing-digit word (Forbidden403) is
+		// not folded.
+		if hasUpper && hasLower && hasDigit && digitBeforeLetter {
 			return "{masked}"
 		}
 		return tok
@@ -324,16 +420,47 @@ func canonicalAuthority(rawURL string) string {
 		return ""
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	host := strings.ToLower(parsed.Hostname())
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
+	host = strings.TrimRight(foldLookalikes(host), ".")
 	port := parsed.Port()
+	if trimmed := strings.TrimLeft(port, "0"); trimmed != "" {
+		port = trimmed
+	} else if port != "" {
+		port = "0"
+	}
 	if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
 		port = ""
 	}
 	if isLoopbackHost(host) {
 		host = "localhost"
+	} else if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			// IPv4-mapped spellings (::ffff:7f00:1) included.
+			host = "localhost"
+		} else {
+			// Expanded/compressed IPv6 spellings unify.
+			host = ip.String()
+		}
+	} else if addr, ok := parseAtonHost(host); ok {
+		// inet_aton spellings (134744072, 0x8.8.8.8) resolve
+		// to the dotted quad a browser reaches.
+		host = fmt.Sprintf("%d.%d.%d.%d", addr>>24,
+			addr>>16&0xff, addr>>8&0xff, addr&0xff)
+	}
+	if host != "localhost" && net.ParseIP(host) == nil {
+		// A token-shaped subdomain label is a credential
+		// carrier, never report structure. Analyze keeps
+		// distinct token hosts from grouping via a hash.
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if secretShaped(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
@@ -353,35 +480,42 @@ func isLoopbackHost(host string) bool {
 		return true
 	}
 	inner := strings.TrimPrefix(host, "::ffff:")
-	parts := strings.Split(inner, ".")
+	addr, ok := parseAtonHost(inner)
+	return ok && addr>>24 == 127
+}
+
+// parseAtonHost resolves an inet_aton host spelling
+// (1-4 decimal/octal/hex parts) to its IPv4 address.
+func parseAtonHost(host string) (uint32, bool) {
+	parts := strings.Split(host, ".")
 	if len(parts) > 4 {
-		return false
+		return 0, false
 	}
 	vals := make([]uint64, len(parts))
 	for i, part := range parts {
 		if part == "" {
-			return false
+			return 0, false
 		}
 		var v uint64
 		var err error
 		if v, err = parseAtonPart(part); err != nil {
-			return false
+			return 0, false
 		}
 		vals[i] = v
 	}
 	remaining := 4 - (len(vals) - 1)
 	if vals[len(vals)-1] >= 1<<(8*remaining) {
-		return false
+		return 0, false
 	}
 	var addr uint32
 	for i := 0; i < len(vals)-1; i++ {
 		if vals[i] > 255 {
-			return false
+			return 0, false
 		}
 		addr |= uint32(vals[i]) << (24 - 8*i)
 	}
 	addr |= uint32(vals[len(vals)-1])
-	return addr>>24 == 127
+	return addr, true
 }
 
 func parseAtonPart(part string) (uint64, error) {
@@ -434,7 +568,7 @@ func Analyze(exchanges []models.Exchange) []TemplateAnalysis {
 		}
 		template := EndpointTemplate(ex.Method, ex.URL)
 		host := canonicalAuthority(ex.URL)
-		key := host + "\x00" + template
+		key := host + "\x00" + template + groupingDiscriminator(ex, template, host)
 		analysis, ok := grouped[key]
 		if !ok {
 			analysis = &TemplateAnalysis{
@@ -472,7 +606,10 @@ func Analyze(exchanges []models.Exchange) []TemplateAnalysis {
 		if a.Template != b.Template {
 			return a.Template < b.Template
 		}
-		return a.Host < b.Host
+		if a.Host != b.Host {
+			return a.Host < b.Host
+		}
+		return order[i] < order[j]
 	})
 	out := make([]TemplateAnalysis, 0, len(order))
 	for _, key := range order {
@@ -518,16 +655,24 @@ func normalizeLabel(label string) string {
 		if r < 0x20 || r == 0x7f {
 			return ' '
 		}
-		if r >= 0x200b && r <= 0x200f || r >= 0x202a && r <= 0x202e ||
-			r == 0xfeff {
-			return -1
-		}
 		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	}, foldLookalikes(label))
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	// A secret- or email-shaped label is a credential/PII
+	// carrier, never an identity name worth printing. Any
+	// @-bearing label counts (alice@localhost has no dot),
+	// as does a credential pair (password=…, alice:…)
+	// the shared segment rule would fold.
+	if len(fields[0]) > 64 || secretShaped(fields[0]) ||
+		strings.Contains(fields[0], "@") ||
+		strings.ContainsAny(fields[0], "=:") &&
+			models.FoldPathSegment(fields[0]) != fields[0] {
+		return "{redacted}"
+	}
+	return fields[0]
 }
 
 // normalizeMethod takes the first field of a method,
@@ -535,11 +680,14 @@ func normalizeLabel(label string) string {
 // stay: GET2 is a different method from GET, not a padded
 // spelling of it.
 func normalizeMethod(method string) string {
-	fields := strings.Fields(method)
+	fields := strings.Fields(foldLookalikes(method))
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.Map(func(r rune) rune {
+	if secretPrefix(fields[0]) {
+		return "{redacted}"
+	}
+	normalized := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z':
 			return r - ('a' - 'A')
@@ -548,6 +696,169 @@ func normalizeMethod(method string) string {
 		}
 		return -1
 	}, fields[0])
+	// Real methods top out at VERSION-CONTROL (15); a
+	// longer token-shaped method is a credential carrier.
+	if len(normalized) > 16 {
+		return "{redacted}"
+	}
+	return normalized
+}
+
+// foldLookalikes folds fullwidth ASCII and Cyrillic/Greek
+// lookalike letters to the Latin letter they imitate and
+// drops format/bidi characters, so padded or spoofed
+// spellings of one route/identity/host aggregate instead
+// of splitting (sibling shadow/tenantid direction; a
+// legitimately non-Latin name partially folds — deliberate
+// anti-spoof tradeoff).
+func foldLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3000:
+			return ' '
+		case r == 0x00ad || r == 0x061c || r == 0x180e ||
+			r >= 0x200b && r <= 0x200f ||
+			r >= 0x202a && r <= 0x202e ||
+			r >= 0x2060 && r <= 0x2064 ||
+			r >= 0x2066 && r <= 0x2069 ||
+			r == 0xfeff || r >= 0xfe00 && r <= 0xfe0f:
+			return -1
+		}
+		if folded, ok := homoglyphs[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+var homoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'ѕ': 's', 'і': 'i', 'ј': 'j', 'һ': 'h',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H',
+	'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X', 'Ѕ': 'S',
+	'І': 'I', 'Ј': 'J',
+	'ο': 'o', 'ρ': 'p', 'τ': 't', 'κ': 'k', 'ι': 'i', 'ν': 'v',
+	'ω': 'w', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Κ': 'K', 'Ι': 'I',
+	'Ν': 'N', 'Ω': 'W',
+}
+
+var secretPrefixes = []string{
+	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+	"sk-", "sk_live", "sk_test", "rk_live", "pk_live",
+	"akia", "asia", "aiza", "xoxb-", "xoxp-", "xoxa-",
+	"xoxr-", "xoxs-", "glpat-", "bearer ", "basic ",
+	"b0la-canary", "b0la_canary",
+}
+
+func secretPrefix(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range secretPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// secretShaped reports whether a label/host segment looks
+// like a credential or email rather than a name: a known
+// credential prefix, an email shape, or a long opaque
+// token (letters+digits, token characters only).
+func secretShaped(s string) bool {
+	if secretPrefix(s) {
+		return true
+	}
+	if at := strings.Index(s, "@"); at > 0 && strings.Contains(s[at:], ".") {
+		return true
+	}
+	if len(s) < 16 {
+		return false
+	}
+	hasLetter, hasDigit := false, false
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			hasLetter = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
+var credentialColonNames = map[string]bool{
+	"user": true, "username": true, "password": true,
+	"passwd": true, "pwd": true, "root": true, "token": true,
+	"secret": true, "auth": true, "credential": true,
+	"api-key": true, "apikey": true, "session": true,
+}
+
+// foldColonSegment handles colon-bearing segments: the
+// Google custom-method shape ({id}:cancel) keeps its verb,
+// a credential pair (user:<secret>) folds whole, and plain
+// word pairs (en:us) stay structure.
+func foldColonSegment(seg string) string {
+	parts := strings.Split(seg, ":")
+	if credentialColonNames[strings.ToLower(parts[0])] {
+		return "{redacted}"
+	}
+	changed := false
+	for i, part := range parts {
+		switch {
+		case isIDShaped(part):
+			parts[i], changed = "{id}", true
+		case secretShaped(part):
+			parts[i], changed = "{redacted}", true
+		}
+	}
+	if !changed {
+		return models.FoldPathSegment(seg)
+	}
+	return strings.Join(parts, ":")
+}
+
+// groupingDiscriminator keeps display-redacted or truncated
+// grouping values from merging distinct endpoints: the
+// display stays clean, the key carries a short hash of the
+// raw value. Two different unparseable URLs, token methods
+// or token hosts never fabricate one template; the same
+// raw value repeated still groups with itself.
+func groupingDiscriminator(ex models.Exchange, template, host string) string {
+	extra := ""
+	if _, err := parseBrowserURL(ex.URL); err != nil {
+		extra += "\x00url:" + shortHash(ex.URL)
+	}
+	if normalizeMethod(ex.Method) == "{redacted}" {
+		extra += "\x00method:" + shortHash(ex.Method)
+	}
+	if strings.Contains(host, "{redacted}") {
+		if parsed, err := parseBrowserURL(ex.URL); err == nil {
+			extra += "\x00host:" + shortHash(strings.ToLower(parsed.Hostname()))
+		}
+	}
+	if strings.HasSuffix(template, "/…") {
+		// Hash the full folded template: raw-URL hashing
+		// split one endpoint by query noise and by the ID
+		// value itself, hiding a real split past the
+		// truncation point (review 2026-12-26).
+		full := template
+		if parsed, err := parseBrowserURL(ex.URL); err == nil {
+			full = normalizeMethod(ex.Method) + " /" + strings.Join(
+				foldTemplateSegments(canonicalSegments(parsed)), "/")
+		}
+		extra += "\x00path:" + shortHash(full)
+	}
+	return extra
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
 }
 
 // parseBrowserURL parses a recorded URL the way a browser

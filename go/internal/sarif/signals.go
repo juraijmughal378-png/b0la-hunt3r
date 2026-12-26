@@ -65,8 +65,8 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 	ruleByID := map[string]Rule{}
 	results := []Result{}
 	for _, in := range inputs {
-		module := cleanLabel(in.Module, "unknown")
-		verdict := cleanLabel(in.Verdict, "unknown")
+		module := neutraliseClaimLabel(cleanLabel(in.Module, "unknown"))
+		verdict := neutraliseClaimLabel(cleanLabel(in.Verdict, "unknown"))
 		ruleID := signalRuleID(module, verdict)
 		level := "note"
 		if in.Loud {

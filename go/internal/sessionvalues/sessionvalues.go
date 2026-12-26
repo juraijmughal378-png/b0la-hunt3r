@@ -125,6 +125,7 @@ var nameLookalikes = map[rune]rune{
 // non-alphanumerics.
 func normaliseName(name string) string {
 	name = strings.Map(func(r rune) rune {
+		r = foldExtraLetter(r)
 		if folded, ok := nameLookalikes[r]; ok {
 			return folded
 		}
@@ -398,8 +399,15 @@ func (s *SessionValueStore) Observe(exchange models.Exchange) []models.SessionVa
 		if current, ok := s.values[key]; ok && current.Value == item.value {
 			continue
 		}
+		name := item.name
+		if containsSecretShape(name) {
+			// The stored name prints in reports; a
+			// secret-shaped field name is tracked by its
+			// normalised key, never echoed (2026-12-26).
+			name = "{redacted}"
+		}
 		sv := models.SessionValue{
-			Name:           item.name,
+			Name:           name,
 			Value:          item.value,
 			SourceEndpoint: source,
 		}
@@ -479,14 +487,45 @@ func (s *SessionValueStore) Substitute(exchange models.Exchange) models.Exchange
 
 func (s *SessionValueStore) substituteURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.RawQuery == "" {
+	if err != nil {
 		return rawURL
 	}
-	refreshed, changed := s.substitutePairs(parsed.RawQuery)
+	changed := false
+	if parsed.RawQuery != "" {
+		refreshed, queryChanged := s.substitutePairs(parsed.RawQuery)
+		if queryChanged {
+			parsed.RawQuery = refreshed
+			changed = true
+		}
+	}
+	// Matrix parameters in the path carry session fields
+	// too (/submit;csrf_token=...): refresh them in place,
+	// preserving the route and unrelated parameters
+	// (review 2026-12-26).
+	if strings.Contains(parsed.EscapedPath(), ";") {
+		segments := strings.Split(parsed.EscapedPath(), "/")
+		for i, segment := range segments {
+			head, matrix, found := strings.Cut(segment, ";")
+			if !found {
+				continue
+			}
+			refreshed, matrixChanged := s.substitutePairs(matrix)
+			if matrixChanged {
+				segments[i] = head + ";" + refreshed
+				changed = true
+			}
+		}
+		if changed {
+			escaped := strings.Join(segments, "/")
+			if decoded, derr := url.PathUnescape(escaped); derr == nil {
+				parsed.Path = decoded
+				parsed.RawPath = escaped
+			}
+		}
+	}
 	if !changed {
 		return rawURL
 	}
-	parsed.RawQuery = refreshed
 	return parsed.String()
 }
 
@@ -772,8 +811,9 @@ func stripFormatChars(s string) string {
 }
 
 var secretPrefixes = []string{
-	"sk-", "sk_", "ghp_", "gho_", "github_pat_", "akia", "asia",
-	"xoxb-", "xoxp-", "aiza", "glpat-", "bearer", "basic",
+	"sk-", "sk_", "ghp_", "gho_", "ghu_", "github_pat_", "akia", "asia",
+	"xoxb-", "xoxp-", "xoxe-", "aiza", "glpat-", "bearer", "basic",
+	"whsec_", "npm_", "hf_", "rk_live_", "sk_live", "pypi-", "dop_v1_",
 }
 
 func containsSecretShape(s string) bool {
@@ -866,8 +906,8 @@ func displaySegment(seg string) string {
 	if containsSecretShape(seg) {
 		return "{redacted}"
 	}
-	if strings.Contains(seg, "@") && strings.Contains(seg, ".") {
-		return "{redacted}" // email-shaped
+	if strings.Contains(seg, "@") {
+		return "{redacted}" // email-shaped, dotless included
 	}
 	for _, sep := range []string{":", "="} {
 		if i := strings.Index(seg, sep); i > 0 {

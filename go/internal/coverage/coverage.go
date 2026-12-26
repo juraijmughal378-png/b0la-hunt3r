@@ -228,7 +228,12 @@ func SpecOperations(spec map[string]any) []models.Operation {
 	paths, _ := spec["paths"].(map[string]any)
 	for rawPath, item := range paths {
 		path := strings.TrimSpace(rawPath)
-		if len(path) > maxPathBytes || !validRoutePath(path) {
+		if len(path) > maxPathBytes || !validRoutePath(path) ||
+			strings.HasPrefix(path, "x-") {
+			// An x- key in the paths object is a
+			// specification extension, not a path item:
+			// its value may carry a "get" key, but it
+			// declares no operation (review 2026-12-26).
 			continue
 		}
 		itemMap, ok := item.(map[string]any)
@@ -368,9 +373,21 @@ func SpecPathPrefixes(spec, item, details map[string]any) []string {
 		if holder == nil {
 			continue
 		}
-		servers, ok := holder["servers"].([]any)
-		if !ok || len(servers) == 0 {
+		rawServers, present := holder["servers"]
+		if !present {
 			continue
+		}
+		// A servers declaration overrides the levels below
+		// it. One that is present but unusable (empty, not
+		// a list, no usable URL) must not silently inherit
+		// the global prefix — traffic to that prefix would
+		// read as covering an operation that never
+		// declared it. The bare path is inventoried
+		// instead, as for a malformed basePath (review
+		// 2026-12-26).
+		servers, ok := rawServers.([]any)
+		if !ok || len(servers) == 0 {
+			return []string{""}
 		}
 		prefixes := []string{}
 		seen := map[string]bool{}
@@ -393,6 +410,7 @@ func SpecPathPrefixes(spec, item, details map[string]any) []string {
 		if len(prefixes) > 0 {
 			return prefixes
 		}
+		return []string{""}
 	}
 	if basePath, ok := spec["basePath"].(string); ok {
 		if prefix, ok := cleanPathPrefix(basePath); ok {
@@ -440,23 +458,7 @@ func serverPathPrefix(rawURL string, server map[string]any) (string, bool) {
 		pathPart = raw
 	}
 	if variables, ok := server["variables"].(map[string]any); ok {
-		for name, rawVar := range variables {
-			variable, ok := rawVar.(map[string]any)
-			if !ok {
-				continue
-			}
-			if def, ok := variable["default"].(string); ok {
-				// EscapedPath percent-encodes the braces
-				// of a {variable} placeholder.
-				for _, placeholder := range []string{
-					"{" + name + "}",
-					"%7B" + name + "%7D",
-					"%7b" + name + "%7d",
-				} {
-					pathPart = strings.ReplaceAll(pathPart, placeholder, def)
-				}
-			}
-		}
+		pathPart = substituteServerVariables(pathPart, variables)
 	}
 	// An unsubstituted variable stays a template segment,
 	// spelled with literal braces like a path template.
@@ -464,6 +466,61 @@ func serverPathPrefix(rawURL string, server map[string]any) (string, bool) {
 		"%7B", "{", "%7b", "{", "%7D", "}", "%7d", "}",
 	).Replace(pathPart)
 	return cleanPathPrefix(pathPart)
+}
+
+// substituteServerVariables replaces each {variable}
+// placeholder (literal or percent-encoded braces, as
+// EscapedPath spells them) with its declared default, in
+// one pass over the path. Inserted defaults are never
+// re-scanned: a default spelling "{other}" stays a
+// template segment, and the result never depends on map
+// iteration order (review 2026-12-26). A placeholder with
+// no declared string default is left as written.
+func substituteServerVariables(pathPart string, variables map[string]any) string {
+	var out strings.Builder
+	for i := 0; i < len(pathPart); {
+		name, width, ok := serverPlaceholderAt(pathPart[i:])
+		if !ok {
+			out.WriteByte(pathPart[i])
+			i++
+			continue
+		}
+		if variable, isMap := variables[name].(map[string]any); isMap {
+			if def, isText := variable["default"].(string); isText {
+				out.WriteString(def)
+				i += width
+				continue
+			}
+		}
+		out.WriteString(pathPart[i : i+width])
+		i += width
+	}
+	return out.String()
+}
+
+// serverPlaceholderAt reports the variable name and byte
+// width of a placeholder at the start of s: "{name}",
+// "%7Bname%7D" or the lower-case encoded spelling. A name
+// carrying a slash or brace is not a variable.
+func serverPlaceholderAt(s string) (string, int, bool) {
+	for _, braces := range [][2]string{
+		{"{", "}"}, {"%7B", "%7D"}, {"%7b", "%7d"},
+	} {
+		rest, ok := strings.CutPrefix(s, braces[0])
+		if !ok {
+			continue
+		}
+		end := strings.Index(rest, braces[1])
+		if end <= 0 {
+			return "", 0, false
+		}
+		name := rest[:end]
+		if strings.ContainsAny(name, "/{}") {
+			return "", 0, false
+		}
+		return name, len(braces[0]) + end + len(braces[1]), true
+	}
+	return "", 0, false
 }
 
 // cleanPathPrefix normalises a raw prefix to "" or
@@ -582,8 +639,12 @@ func routeSignature(path string) string {
 	for _, segment := range templateSegments(path) {
 		// Placeholder names are erased wherever they sit,
 		// so {id}.json and {name}.json are one route while
-		// {id}.json and {id}.xml stay distinct.
-		segment = placeholderRe.ReplaceAllString(segment, "{}")
+		// {id}.json and {id}.xml stay distinct. The
+		// sentinel cannot occur in a valid route segment
+		// (control bytes are rejected), so a literal {}
+		// segment never collides with a parameter
+		// (review 2026-12-26).
+		segment = placeholderRe.ReplaceAllString(segment, "\x00{}\x00")
 		signature.WriteString(strconv.Itoa(len(segment)))
 		signature.WriteByte(':')
 		signature.WriteString(segment)

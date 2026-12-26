@@ -39,15 +39,77 @@ func scrubSecretValues(s string, secrets ...string) string {
 			continue
 		}
 		s = replaceFoldASCII(s, secret, "<redacted>")
+		s = maskUnitSpelling(s, secret, "<redacted>")
 		for _, part := range strings.FieldsFunc(secret, func(r rune) bool {
 			return r == ' ' || r == '\t' || r == ';' || r == ','
 		}) {
 			if len(part) >= 4 {
 				s = replaceFoldASCII(s, part, "<redacted>")
+				s = maskUnitSpelling(s, part, "<redacted>")
+			}
+		}
+		// Punctuation-glued sub-parts are the same secret
+		// halved: the signature segment of a JWT, the
+		// value half of "session=<value>". Only long or
+		// digit+letter parts qualify, so ordinary words
+		// inside a hyphenated secret stay readable
+		// (review 2026-12-26).
+		for _, part := range strings.FieldsFunc(secret, func(r rune) bool {
+			return !isAlphanumericByte(byte(r)) || r >= 0x80
+		}) {
+			if len(part) >= 8 ||
+				(len(part) >= 6 && hasDigit(part) && (hasUpper(part) || hasLower(part))) {
+				s = replaceFoldASCII(s, part, "<redacted>")
+				s = maskUnitSpelling(s, part, "<redacted>")
 			}
 		}
 	}
 	return s
+}
+
+// scrubTokenShapes masks token/credential-shaped runs in
+// a kept field (title, label, header name/value) even
+// when the value is not this struct's own secret: a JWT
+// or "password=..." smuggled into a title is credential
+// material whoever minted it (review 2026-12-26).
+// Ordinary words, routes and allowlisted header values
+// ("application/json") stay readable.
+func scrubTokenShapes(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if !tokenRunByte(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && tokenRunByte(s[j]) {
+			j++
+		}
+		if run := s[i:j]; !strings.HasPrefix(run, "canary-sha256:") &&
+			(IsTokenPathSegment(run) ||
+				credentialGluedSegment(run)) {
+			b.WriteString("<redacted>")
+		} else {
+			b.WriteString(run)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+func tokenRunByte(c byte) bool {
+	return isAlphanumericByte(c) ||
+		strings.IndexByte("-_.+/=:@;&", c) >= 0
+}
+
+// safeEndpointField renders an endpoint/source field:
+// own marker scrubbed, URL userinfo/query/fragment
+// dropped and token segments folded, token shapes in
+// plain text masked. Benign templates stay readable.
+func safeEndpointField(s, marker string) string {
+	return scrubTokenShapes(
+		safeSourceEndpoint(scrubMarkerField(s, marker), ""))
 }
 
 // identitySecrets lists every credential value an
@@ -66,8 +128,8 @@ func (i Identity) identitySecrets() []string {
 // safeLabel is the identity label with any smuggled
 // credential scrubbed and canonical markers masked.
 func (i Identity) safeLabel() string {
-	return scrubMarkerField(
-		scrubSecretValues(i.Label, i.identitySecrets()...), "")
+	return scrubTokenShapes(scrubMarkerField(
+		scrubSecretValues(i.Label, i.identitySecrets()...), ""))
 }
 
 // safeRole is the declared role when it is a real role,
@@ -126,7 +188,8 @@ func safeSourceEndpoint(source, secret string) string {
 }
 
 func (v SessionValue) safeName() string {
-	return scrubMarkerField(scrubSecretValues(v.Name, v.Value), "")
+	return scrubTokenShapes(
+		scrubMarkerField(scrubSecretValues(v.Name, v.Value), ""))
 }
 
 func (v SessionValue) safeSource() string {
@@ -190,11 +253,11 @@ func (h HeaderRecord) safeHeaderValue() string {
 	if sensitiveHeaderName(h.Name) || !headerValueSafe(h.Value) {
 		return "<redacted>"
 	}
-	return scrubMarkerField(h.Value, "")
+	return scrubTokenShapes(scrubMarkerField(h.Value, ""))
 }
 
 func (h HeaderRecord) safeName() string {
-	return scrubMarkerField(h.Name, "")
+	return scrubTokenShapes(scrubMarkerField(h.Name, ""))
 }
 
 // safeCookies copies the cookie flags with the two
@@ -288,9 +351,9 @@ func (h HeaderRecord) LogValue() slog.Value {
 // and session tokens; their length is the safe summary.
 func (e Exchange) String() string {
 	return "Exchange{IdentityLabel:" +
-		strconv.Quote(foldControls(scrubMarkerField(e.IdentityLabel, ""))) +
+		strconv.Quote(foldControls(scrubTokenShapes(scrubMarkerField(e.IdentityLabel, "")))) +
 		", Method:" +
-		strconv.Quote(foldControls(scrubMarkerField(e.Method, ""))) +
+		strconv.Quote(foldControls(scrubTokenShapes(scrubMarkerField(e.Method, "")))) +
 		", URL:" + strconv.Quote(RedactURL(e.URL)) +
 		", Status:" + strconv.Itoa(e.Status) +
 		", RequestBodyBytes:" + strconv.Itoa(len(e.RequestBody)) +
@@ -318,8 +381,8 @@ func (e Exchange) MarshalJSON() ([]byte, error) {
 		RequestHeaders    []HeaderRecord
 		ResponseHeaders   []HeaderRecord
 	}{
-		IdentityLabel:     scrubMarkerField(e.IdentityLabel, ""),
-		Method:            scrubMarkerField(e.Method, ""),
+		IdentityLabel:     scrubTokenShapes(scrubMarkerField(e.IdentityLabel, "")),
+		Method:            scrubTokenShapes(scrubMarkerField(e.Method, "")),
 		URL:               RedactURL(e.URL),
 		Status:            e.Status,
 		RequestBodyBytes:  len(e.RequestBody),
@@ -339,8 +402,8 @@ func (e Exchange) MarshalText() ([]byte, error) {
 // MarshalJSON.
 func (e Exchange) MarshalYAML() (any, error) {
 	return map[string]any{
-		"identity_label":      scrubMarkerField(e.IdentityLabel, ""),
-		"method":              scrubMarkerField(e.Method, ""),
+		"identity_label":      scrubTokenShapes(scrubMarkerField(e.IdentityLabel, "")),
+		"method":              scrubTokenShapes(scrubMarkerField(e.Method, "")),
 		"url":                 RedactURL(e.URL),
 		"status":              e.Status,
 		"request_body_bytes":  len(e.RequestBody),
@@ -354,8 +417,8 @@ func (e Exchange) MarshalYAML() (any, error) {
 // only, no bodies or URL credentials.
 func (e Exchange) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("identity_label", scrubMarkerField(e.IdentityLabel, "")),
-		slog.String("method", scrubMarkerField(e.Method, "")),
+		slog.String("identity_label", scrubTokenShapes(scrubMarkerField(e.IdentityLabel, ""))),
+		slog.String("method", scrubTokenShapes(scrubMarkerField(e.Method, ""))),
 		slog.String("url", RedactURL(e.URL)),
 		slog.Int("status", e.Status),
 		slog.Int("request_body_bytes", len(e.RequestBody)),

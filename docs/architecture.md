@@ -38,9 +38,10 @@ checks landed 2026-12-21; the safe-read-body gate
 lives in leaf package `internal/readbody` so the
 replay engine enforces it for every caller.
 
-The Go tree has **215 internal packages**
-(`go/internal/<package>`, recount 2026-12-24;
-`internal/packsign` joined 2026-12-24) plus the
+The Go tree has **217 internal packages**
+(`go/internal/<package>`, recount 2026-12-26;
+`internal/permplan` joined 2026-12-25,
+`internal/permcoverage` joined 2026-12-26) plus the
 `cmd/b0la-hunt3r` dispatch package. Most internal
 packages are offline signal inventories; the proof
 core and its supporting packages are described below.
@@ -52,9 +53,9 @@ clean run.
 
 ## Command groups
 
-The binary's dispatch table has **199 named
+The binary's dispatch table has **200 named
 subcommands**, plus the bare `<target-url>` scope check
-and `--version` (counted 2026-12-25: 200 usage lines
+and `--version` (counted 2026-12-26: 201 usage lines
 including `<target-url>`, see `cli-catalogue.md`). The three commands added since the
 180-command tree are `verify-action` (181st),
 `similarity-bench` (182nd) and `client-report`
@@ -68,7 +69,10 @@ and `profile-diff` (196th) joined 2026-12-22;
 (198th, interactive launcher) joined 2026-12-23 evening
 (registered in usage/catalogue 2026-12-24); `permplan`
 (199th, spec-driven role-pair permutation planner,
-planning only) joined 2026-12-25. (Historical dev-log ordinals call
+planning only) joined 2026-12-25; `perm-coverage`
+(200th, permutation plan execution-coverage
+accounting, untested rows explicit, offline) joined
+2026-12-26. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -97,9 +101,9 @@ output and `cli-catalogue.md` by
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
-| Proof-core offline tools | 11 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu`, `permplan` |
+| Proof-core offline tools | 12 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu`, `permplan`, `perm-coverage` |
 | Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
-| **Total** | **199** | |
+| **Total** | **200** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

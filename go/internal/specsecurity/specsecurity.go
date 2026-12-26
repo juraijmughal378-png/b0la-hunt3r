@@ -726,6 +726,12 @@ func SpecSecurityInventory(spec map[string]any) []models.OperationSecurity {
 	inventory := []models.OperationSecurity{}
 	paths, _ := spec["paths"].(map[string]any)
 	for path, item := range paths {
+		if strings.HasPrefix(strings.TrimSpace(path), "x-") {
+			// A specification extension, not a path
+			// item: it declares no operation (review
+			// 2026-12-26).
+			continue
+		}
 		itemMap, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -829,17 +835,20 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 	// whether it is defined or dangling.
 	defined := definedSchemes(spec)
 	referenced := make(map[string]bool)
-	collect := func(requirement any) {
-		req, ok := requirement.([]any)
-		if !ok {
-			return
-		}
-		for _, alternative := range req {
-			alt, ok := alternative.(map[string]any)
-			if !ok {
-				continue
+	// A requirement map without the list around it earns
+	// no secured state in the inventory, but the names it
+	// carries are still references: dropping them hid the
+	// dangling scheme entirely (review 2026-12-26). Bare
+	// string shapes stay non-references, as pinned.
+	var collect func(requirement any)
+	collect = func(requirement any) {
+		switch req := requirement.(type) {
+		case []any:
+			for _, alternative := range req {
+				collect(alternative)
 			}
-			for name := range alt {
+		case map[string]any:
+			for name := range req {
 				if validSchemeName(name) {
 					referenced[name] = true
 				}
@@ -848,7 +857,10 @@ func DanglingSchemeReferences(spec map[string]any) []string {
 	}
 	collect(spec["security"])
 	paths, _ := spec["paths"].(map[string]any)
-	for _, item := range paths {
+	for path, item := range paths {
+		if strings.HasPrefix(strings.TrimSpace(path), "x-") {
+			continue
+		}
 		itemMap, ok := item.(map[string]any)
 		if !ok {
 			continue

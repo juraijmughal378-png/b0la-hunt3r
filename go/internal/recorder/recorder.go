@@ -24,7 +24,9 @@ package recorder
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +41,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
@@ -213,8 +217,10 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		"QUERY", http.MethodPost, http.MethodPut,
 		http.MethodPatch, http.MethodDelete:
 	default:
-		return models.Exchange{}, fmt.Errorf(
-			"method %s is not allowed for recording", method)
+		// Never echo the method: a credential recorded
+		// as the method must not reach logs (wave-7).
+		return models.Exchange{}, errors.New(
+			"method is not allowed for recording")
 	}
 	if _, err := r.scope.Check(url); err != nil {
 		return models.Exchange{}, err
@@ -446,12 +452,14 @@ func toRecord(e models.Exchange) exchangeRecord {
 // do not; long joined spellings ("accesstoken") match by
 // substring.
 func credentialKey(name string) bool {
+	name = foldNameLookalikes(name)
 	var segments []string
 	var cur strings.Builder
 	runes := []rune(name)
 	for i, r := range runes {
 		switch {
-		case r == '_' || r == '-' || r == '.' || r == ' ':
+		case r == '_' || r == '-' || r == '.' || r == ' ' ||
+			r == '[' || r == ']' || r == '(' || r == ')':
 			if cur.Len() > 0 {
 				segments = append(segments, strings.ToLower(cur.String()))
 				cur.Reset()
@@ -475,7 +483,7 @@ func credentialKey(name string) bool {
 			"token", "secret", "authorization", "auth", "cookie",
 			"session", "credential", "credentials", "signature",
 			"authentication", "csrf", "xsrf",
-			"sig", "otp", "jwt", "bearer", "hmac", "sid", "key":
+			"sig", "otp", "totp", "mfa", "jwt", "bearer", "hmac", "sid", "key":
 			// A bare "key" segment counts only beside api/
 			// private/access, handled below; skip it here.
 			if seg != "key" {
@@ -491,6 +499,10 @@ func credentialKey(name string) bool {
 		// verification_code / reset_code exported
 		// their values verbatim.
 		"magiclink", "verificationcode", "resetcode",
+		// Wave-7 review: joined spellings with no
+		// credential segment of their own.
+		"authcode", "backupcode", "signingkey",
+		"encryptionkey", "masterkey", "sshkey",
 	} {
 		if strings.Contains(joined, marker) {
 			return true
@@ -603,7 +615,18 @@ var (
 		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|api[_-]?key|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
 )
 
+var (
+	// XML element form: <password>…</password> (wave-7).
+	bodyXMLElementRe = regexp.MustCompile(
+		`(?is)(<[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*(?:\s[^>]*)?>)[^<]*(</[a-z0-9_-]+>)`)
+	// Multipart field form: name="password" blank-line value.
+	bodyMultipartRe = regexp.MustCompile(
+		`(?is)(name\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["'][^\r\n]*(?:\r\n|\n)(?:[A-Za-z-]+:[^\r\n]*(?:\r\n|\n))*(?:\r\n|\n))[^\r\n]+`)
+)
+
 func scrubTextCredentials(s string) string {
+	s = bodyXMLElementRe.ReplaceAllString(s, "${1}REDACTED${2}")
+	s = bodyMultipartRe.ReplaceAllString(s, "${1}REDACTED")
 	s = allowlistedBearerRe.ReplaceAllString(s, "$1 REDACTED")
 	s = allowlistedPassPinPairRe.ReplaceAllString(s, "$1=REDACTED")
 	s = bodyJSONPairRe.ReplaceAllString(s, `${1}"REDACTED"`)
@@ -719,6 +742,13 @@ func syncRecordingDir(dir string) {
 var maxRecordingFileBytes int64 = 512 << 20
 
 func readRecordingFile(path string) ([]byte, error) {
+	// A FIFO/device path would block or stream forever
+	// (wave-7 review); recordings are regular files.
+	if info, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if !info.Mode().IsRegular() {
+		return nil, errors.New("recording path is not a regular file; refusing to load it")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -1370,15 +1400,102 @@ func copyStringMap(in map[string]string) map[string]string {
 }
 
 func normalizeLabel(label string) string {
-	fields := strings.Fields(label)
+	fields := strings.Fields(foldNameLookalikes(label))
 	if len(fields) == 0 {
 		return ""
 	}
-	return strings.Map(func(r rune) rune {
+	name := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
 			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
 			return -1
 		}
 		return r
 	}, fields[0])
+	// A secret/comma-shaped label must not print in an
+	// export or forge a multi-identity list (wave-7);
+	// hash suffix keeps distinct labels distinct.
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"whsec_", "sk-", "sk_live", "rk_live",
+		"ghp_", "github_pat_", "glpat-", "npm_", "hf_", "xoxb-", "xoxe-"} {
+		if strings.Contains(lower, prefix) || strings.ContainsAny(name, ",;=@") {
+			sum := sha256.Sum256([]byte(name))
+			return "{redacted}~" + hex.EncodeToString(sum[:4])
+		}
+	}
+	if utf8.RuneCountInString(name) > 128 {
+		sum := sha256.Sum256([]byte(name))
+		return string([]rune(name)[:64]) + "…~" + hex.EncodeToString(sum[:4])
+	}
+	return name
+}
+
+// foldNameLookalikes folds fullwidth/math/circled/
+// homoglyph spellings and drops format/combining
+// characters, so a disguised credential name or
+// identity label judges as its plain spelling.
+func foldNameLookalikes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) ||
+			unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		if folded, ok := foldExtraLetter(r); ok {
+			return folded
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if folded, ok := homoglyphLetters[r]; ok {
+			return folded
+		}
+		return r
+	}, s)
+}
+
+// foldExtraLetter folds math/circled/squared/small-cap
+// letter spellings to the ASCII letter they imitate
+// (wave-7 review): a destructive verb spelled with them
+// is the same verb to a normalising server.
+func foldExtraLetter(r rune) (rune, bool) {
+	for _, block := range []struct{ start, base rune }{
+		{0x1d400, 'A'}, {0x1d41a, 'a'}, {0x1d434, 'A'}, {0x1d44e, 'a'},
+		{0x1d468, 'A'}, {0x1d482, 'a'}, {0x1d504, 'A'}, {0x1d51e, 'a'},
+		{0x1d538, 'A'}, {0x1d552, 'a'}, {0x1d56c, 'A'}, {0x1d586, 'a'},
+		{0x1d5a0, 'A'}, {0x1d5ba, 'a'}, {0x1d5d4, 'A'}, {0x1d5ee, 'a'},
+		{0x1d608, 'A'}, {0x1d622, 'a'}, {0x1d63c, 'A'}, {0x1d656, 'a'},
+		{0x1d670, 'A'}, {0x1d68a, 'a'},
+		{0x24b6, 'A'}, {0x24d0, 'a'}, {0x249c, 'a'},
+		{0x1f130, 'A'}, {0x1f170, 'A'}, {0x1f1e6, 'A'},
+	} {
+		if r >= block.start && r < block.start+26 {
+			return block.base + (r - block.start), true
+		}
+	}
+	if r == 0x210e {
+		return 'h', true
+	}
+	if small, ok := smallCaps[r]; ok {
+		return small, true
+	}
+	return r, false
+}
+
+var smallCaps = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e', 'ꜰ': 'f',
+	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
+	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
+	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
+	'ᴢ': 'z',
+}
+
+var homoglyphLetters = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c', 'х': 'x',
+	'у': 'y', 'к': 'k', 'і': 'i', 'ѕ': 's', 'ј': 'j', 'һ': 'h',
+	'ԁ': 'd', 'ӏ': 'l', 'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K',
+	'М': 'M', 'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J', 'α': 'a', 'ο': 'o',
+	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'κ': 'k', 'ι': 'i',
+	'ν': 'v', 'ω': 'w', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 }

@@ -148,7 +148,17 @@ func volatileNameRefused(snake string) bool {
 			case "start", "starts", "begin", "begins", "end",
 				"ends", "due", "scheduled", "appointment",
 				"meeting", "deadline", "birth", "departure",
-				"arrival":
+				"arrival",
+				// Account-state times (2026-12-26):
+				// last_login_at / password_changed_at
+				// name security events, renews_at an
+				// entitlement, paid/charged/refunded/
+				// shipped/delivered/cancelled a record
+				// event — none rotates per fetch.
+				"login", "password", "renews", "renewal",
+				"paid", "charged", "refunded", "shipped",
+				"delivered", "cancelled", "canceled",
+				"suspended", "banned":
 				return true
 			}
 			if end == len(snake) {
@@ -166,7 +176,15 @@ func volatileNameRefused(snake string) bool {
 			switch snake[start:end] {
 			case "failed", "failure", "failures", "attempt",
 				"attempts", "lockout", "otp", "login",
-				"password", "auth", "banned", "suspended":
+				"password", "auth", "banned", "suspended",
+				// Private/account-state counters
+				// (2026-12-26): unread mail, active
+				// sessions, credits/points/coins and
+				// quota/seats/devices are the account's
+				// state, not engagement noise.
+				"unread", "session", "sessions", "credits",
+				"points", "coins", "balance", "quota",
+				"seats", "devices":
 				return true
 			}
 			if end == len(snake) {
@@ -466,13 +484,16 @@ func maskJSONStringURLParams(s string) string {
 // that are shaped like cache-busters (see
 // cacheBusterValueMasks); empty and digit-free values stay.
 func replaceCacheBusters(s string) string {
-	return cacheBustRe.ReplaceAllStringFunc(s, func(match string) string {
+	out := cacheBustRe.ReplaceAllStringFunc(s, func(match string) string {
 		eq := strings.IndexByte(match, '=')
 		if eq < 0 || !cacheBusterValueMasks(match[eq+1:]) {
 			return match
 		}
 		return match[:eq+1] + MaskVolatile
 	})
+	// Asset ?v= version parameters (2026-12-26), on the
+	// HTML profile's asset-path-only terms.
+	return replaceAssetVersionParams(out)
 }
 
 // maskXMLISOTimes masks ISO times in XML element text,

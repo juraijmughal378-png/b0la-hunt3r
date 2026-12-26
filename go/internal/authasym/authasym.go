@@ -132,13 +132,12 @@ func cleanDetail(value string) string {
 		parts := strings.Split(b.String(), "/")
 		for i, part := range parts {
 			parts[i] = stripSegmentTail(part)
-			if secretSegment(parts[i]) {
-				parts[i] = "{redacted}"
-			}
+			parts[i] = foldIDSegment(parts[i])
 		}
 		return models.RedactPath(strings.Join(parts, "/"))
 	}
-	if secretSegment(value) || models.IsTokenPathSegment(value) {
+	if secretSegment(value) || models.IsTokenPathSegment(value) ||
+		strings.ContainsAny(value, "@,;") || credentialPairValue(value) {
 		return "{redacted}"
 	}
 	return value
@@ -157,7 +156,7 @@ func normalizeToken(value string) string {
 			return -1
 		}
 		return r
-	}, value)
+	}, foldExtraLetters(value))
 }
 
 // strength ranks a declared-auth state on the ladder
@@ -433,7 +432,7 @@ func cleanPath(raw string) (string, bool) {
 		}
 		return r
 	}, raw)
-	path = strings.TrimSpace(path)
+	path = foldExtraLetters(strings.TrimSpace(path))
 	// RFC 6570 operator templates ({;id}, {/id}, {?id},
 	// {#id}, wave 5C) name a parameter segment; without
 	// this the ?/# cut and matrix stripping below ate
@@ -843,6 +842,7 @@ func secretSegment(seg string) bool {
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+		"whsec_", "npm_", "pypi-", "xoxe-", "hf_",
 	} {
 		if strings.HasPrefix(lowered, prefix) {
 			return true
@@ -876,8 +876,24 @@ func secretSegment(seg string) bool {
 // foldIDSegment folds a concrete identifier segment to
 // {id}; route words and short numbers are untouched.
 func foldIDSegment(seg string) string {
-	if secretSegment(seg) {
+	if secretSegment(seg) || strings.Contains(seg, "@") {
 		return "{redacted}"
+	}
+	if idSuffixSegment(seg) {
+		return "{id}"
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 && isAllDigits(seg[:i]) {
+		ext := seg[i+1:]
+		alpha := ext != "" && len(ext) <= 10
+		for _, r := range ext {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9') {
+				alpha = false
+			}
+		}
+		if alpha {
+			return "{id}." + strings.ToLower(ext)
+		}
 	}
 	if len(seg) >= 10 && isAllDigits(seg) {
 		return "{id}"

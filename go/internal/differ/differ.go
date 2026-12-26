@@ -618,7 +618,11 @@ func isVolatileSnake(snake string) bool {
 		return true
 	}
 	switch snake {
-	case "timestamp", "count", "views", "likes", "downloads":
+	case "timestamp", "count", "views", "likes", "downloads",
+		// Live-audience counters (2026-12-26) rotate
+		// between fetches like view_count.
+		"viewers_now", "watching_now", "active_viewers",
+		"online_now":
 		return true
 	}
 	for _, compound := range []string{
@@ -698,7 +702,13 @@ func isMetadataSnake(snake string) bool {
 		// pin_location, otp_attempts_remaining.
 		"note", "notes", "description", "comment", "comments",
 		"balance", "price", "amount", "recipe", "flavor",
-		"flavour", "dish", "location", "remaining", "attempts":
+		"flavour", "dish", "location", "remaining", "attempts",
+		// A *_at tail names when, not the secret itself
+		// (2026-12-26): password_changed_at is a security
+		// event time; the volatile *_at rules then decide
+		// it (refused for password/login, masked for
+		// token_expires_at).
+		"at":
 		return true
 	}
 	return false
@@ -732,7 +742,12 @@ func isContentShapeSnake(snake string) bool {
 		// an appointment/deadline ISO time are the private
 		// value itself, not rotation.
 		"owner", "balance", "amount", "price", "total",
-		"salary", "rent", "appointment", "deadline":
+		"salary", "rent", "appointment", "deadline",
+		// Entitlement windows (2026-12-26): valid_until
+		// and the billing period bounds are what the
+		// account is entitled to, not fetch time.
+		"valid_until", "valid_from", "current_period_end",
+		"current_period_start", "period_end", "period_start":
 		return true
 	}
 	for _, suffix := range []string{
@@ -740,7 +755,8 @@ func isContentShapeSnake(snake string) bool {
 		"_fingerprint", "_reference", "_serial", "_etag",
 		"_username", "_email", "_phone", "_account",
 		"_owner", "_balance", "_amount", "_price",
-		"_appointment", "_deadline",
+		"_appointment", "_deadline", "_valid_until",
+		"_valid_from",
 	} {
 		if strings.HasSuffix(snake, suffix) {
 			return true
@@ -1095,6 +1111,11 @@ func maskStringCtx(s string, ctx normCtx) string {
 			return MaskEpoch
 		case len(trimmed) >= 32 && longHexRe.MatchString(trimmed):
 			return MaskHex
+		case relativeLabelShape(trimmed):
+			// Whole-value relative label ("5m ago",
+			// 2026-12-26) at the text profile's
+			// magnitude cap.
+			return MaskElapsed
 		}
 	}
 	return maskEmbeddedSecrets(s)
@@ -1696,6 +1717,14 @@ type normCtx struct {
 	// mask whole (wave 63), unlike an unlabelled element of
 	// a singular session/secret container (Lane Q guard).
 	arrayItemsMask bool
+	// inArray: this value is an element of an array, so an
+	// object here is a record in a list, not the fetched
+	// object itself (2026-12-26 transaction timestamps).
+	inArray bool
+	// keySnake is the enclosing field name, for guards
+	// that depend on what the field names (2026-12-26:
+	// a version string is not a number).
+	keySnake string
 }
 
 // maxNormalizeDepth aligns with jsonx's parse cap, so a
@@ -1731,6 +1760,8 @@ func normalize(value any, ctx normCtx, depth int) any {
 		if len(v.Keys) > 8 {
 			seen = make(map[string]bool, len(v.Keys))
 		}
+		recordTime := ctx.inArray && ctx.mask == "" &&
+			hasMoneySibling(v.Keys)
 		for _, key := range v.Keys {
 			outKey := maskedKeyNameCtx(key, ctx)
 			if seen != nil {
@@ -1742,6 +1773,11 @@ func normalize(value any, ctx normCtx, depth int) any {
 				continue
 			}
 			out.Keys = append(out.Keys, outKey)
+			if recordTime && isRecordTimeKey(key) {
+				out.Values[outKey] = normalize(v.Values[key],
+					normCtx{noShape: true}, depth+1)
+				continue
+			}
 			out.Values[outKey] = normalizeContainerField(key, v.Values[key], ctx, depth)
 		}
 		return out
@@ -1758,6 +1794,8 @@ func normalize(value any, ctx normCtx, depth int) any {
 			Keys:   make([]string, 0, len(v)),
 			Values: make(map[string]any, len(v)),
 		}
+		recordTime := ctx.inArray && ctx.mask == "" &&
+			hasMoneySibling(keys)
 		for _, key := range keys {
 			outKey := maskedKeyNameCtx(key, ctx)
 			if _, dup := out.Values[outKey]; dup {
@@ -1770,14 +1808,21 @@ func normalize(value any, ctx normCtx, depth int) any {
 				continue
 			}
 			out.Keys = append(out.Keys, outKey)
+			if recordTime && isRecordTimeKey(key) {
+				out.Values[outKey] = normalize(v[key],
+					normCtx{noShape: true}, depth+1)
+				continue
+			}
 			out.Values[outKey] = normalizeContainerField(key, v[key], ctx, depth)
 		}
 		return out
 	case []any:
 		out := make([]any, len(v))
+		itemCtx := ctx
+		itemCtx.inArray = true
 		for i, item := range v {
 			if ctx.mask != "" && ctx.arrayItemsMask {
-				out[i] = normalize(item, ctx, depth+1)
+				out[i] = normalize(item, itemCtx, depth+1)
 				continue
 			}
 			if ctx.mask != "" {
@@ -1789,7 +1834,7 @@ func normalize(value any, ctx normCtx, depth int) any {
 				out[i] = normalizeGuardedValue(item, ctx, depth+1)
 				continue
 			}
-			out[i] = normalize(item, ctx, depth+1)
+			out[i] = normalize(item, itemCtx, depth+1)
 		}
 		return out
 	case string:
@@ -1798,6 +1843,18 @@ func normalize(value any, ctx normCtx, depth int) any {
 		}
 		if ctx.mask != "" {
 			return maskedScalar(v, ctx.mask)
+		}
+		// Spelling canonicalisation (2026-12-26):
+		// stringly-typed scalars, UUID/email-domain case,
+		// XML entities and NFD spelling merge with the
+		// same value spelled the other way. A canonical
+		// string still goes through masking, so an
+		// entity-encoded secret assignment masks.
+		if canonical, ok := canonicalScalarValue(v, ctx.id, ctx.keySnake); ok {
+			if s, isString := canonical.(string); isString {
+				return maskStringCtx(s, ctx)
+			}
+			return canonical
 		}
 		return maskStringCtx(v, ctx)
 	case json.Number:
@@ -2013,9 +2070,10 @@ func compactContains(snake, needle string) bool {
 // nonce_length) is content, not a rotating value.
 func normalizeField(key string, child any, ctx normCtx, depth int) any {
 	snake := snakeKey(key)
+	ctx.keySnake = snake
 	switch {
 	case isSessionCredentialSnake(snake):
-		return normalize(child, normCtx{mask: MaskSecret}, depth+1)
+		return normalize(child, normCtx{mask: MaskSecret, keySnake: snake}, depth+1)
 	case isIDSnake(snake):
 		if ctx.mask != "" {
 			// A container under an id-shaped field inside
@@ -2026,7 +2084,7 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 			// bare id/uuid/guid credential fields.
 			return normalize(child, ctx, depth+1)
 		}
-		return normalize(child, normCtx{id: true}, depth+1)
+		return normalize(child, normCtx{id: true, keySnake: snake}, depth+1)
 	case isVolatileSnake(snake):
 		if isMaskableScalar(child) && volatileValueMasks(child) {
 			placeholder := MaskVolatile
@@ -2045,17 +2103,19 @@ func normalizeField(key string, child any, ctx normCtx, depth int) any {
 		return normalize(child, normCtx{
 			mask:           MaskSession,
 			arrayItemsMask: pluralCredentialArray(snake, child),
+			keySnake:       snake,
 		}, depth+1)
 	case isSecretSnake(snake), isLongCodeValue(snake, child):
 		return normalize(child, normCtx{
 			mask:           MaskSecret,
 			arrayItemsMask: pluralCredentialArray(snake, child),
+			keySnake:       snake,
 		}, depth+1)
 	case isContentShapeSnake(snake):
 		if ctx.mask != "" {
 			return normalize(child, ctx, depth+1)
 		}
-		return normalize(child, normCtx{noShape: true}, depth+1)
+		return normalize(child, normCtx{noShape: true, keySnake: snake}, depth+1)
 	default:
 		return normalize(child, ctx, depth+1)
 	}

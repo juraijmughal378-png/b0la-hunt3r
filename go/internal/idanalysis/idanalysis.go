@@ -50,7 +50,7 @@ var (
 	// Prefixed integers: usr_41, ORD-1001, inv-2026-001, -3.
 	prefixedRe   = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9_-]*[-_]|[A-Za-z]+|-)([0-9]+)$`)
 	credPrefixRe = regexp.MustCompile(`(?i)^(sk-|sk_live|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[baprs]-|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,})`)
-	credKVRe     = regexp.MustCompile(`(?i)^(password|passwd|pwd|token|secret|api[-_]?key|auth|session|cookie)\s*[:=]`)
+	credKVRe     = regexp.MustCompile(`(?i)(^|[-_./])(password|passwd|pwd|token|secret|api[-_]?key|auth|session|cookie|access[-_]?token|refresh[-_]?token|client[-_]?secret|private[-_]?key|bearer|credential)s?\s*[:=]`)
 )
 
 var notes = map[string]string{
@@ -206,9 +206,17 @@ func secretShaped(s string) bool {
 		gluedSecretRe.MatchString(s) {
 		return true
 	}
-	if strings.Contains(s, "@") && strings.Contains(s, ".") &&
+	if at := strings.Index(s, "@"); at > 0 &&
 		!strings.ContainsAny(s, " /") {
-		return true // email-shaped account identifier
+		return true // email-shaped account identifier (dot or not)
+	}
+	// A credential pair under any name (admin:hunter2,
+	// x-api-key=…) the shared segment rule folds is a
+	// credential carrier, whatever this module's own
+	// name list says (review 2026-12-26).
+	if strings.ContainsAny(s, "=:") &&
+		models.FoldPathSegment(s) != s {
+		return true
 	}
 	return models.IsTokenPathSegment(s)
 }
@@ -333,12 +341,14 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 	sortedIDs := append([]string{}, ids...)
 	sort.Strings(sortedIDs)
 	sample := []string{}
+	shownSeen := map[string]bool{}
 	for _, id := range sortedIDs {
 		if len(sample) == 3 {
 			break
 		}
 		shown := displaySample(id)
-		if len(sample) == 0 || sample[len(sample)-1] != shown {
+		if !shownSeen[shown] {
+			shownSeen[shown] = true
 			sample = append(sample, shown)
 		}
 	}
@@ -469,6 +479,27 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 			}
 		}
 	}
+	if profile.Kind == "hex" && len(ids) > 0 {
+		// A 24-hex ObjectId is not 96 unguessable bits: the
+		// first 4 bytes are a creation timestamp, leaving a
+		// 5-byte random value and a 3-byte counter. Cap the
+		// estimate and say so, like time-ordered UUIDs
+		// (review 2026-12-26).
+		objectIDs := 0
+		for _, id := range ids {
+			if len(id) == 24 && shape(id) == "hex" {
+				objectIDs++
+			}
+		}
+		if float64(objectIDs)/float64(len(ids)) >= 0.6 {
+			if profile.EntropyBits > 64 {
+				profile.EntropyBits = 64
+			}
+			profile.Note = "ObjectId-style hex: the timestamp prefix leaks " +
+				"creation order and narrows guessing to the random/counter " +
+				"tail — leak-driven, but order-revealing, not fully unguessable."
+		}
+	}
 	return profile
 }
 
@@ -483,7 +514,18 @@ func ProfileFamilies(omap *ownership.OwnershipMap) []models.IdFamilyProfile {
 	}
 	merged := make(map[string][]string)
 	for family, ids := range omap.Families() {
-		base := strings.SplitN(family, "#", 2)[0]
+		base := family
+		if i := strings.Index(family, "#"); i >= 0 {
+			// Only an extraction field path (dot-joined
+			// keys, never a path) merges into the base. A
+			// literal # inside a path segment
+			// (api/a#b/{id}) is a different resource and
+			// must not pool with api/a (review 2026-12-26).
+			if suffix := family[i+1:]; suffix != "" &&
+				!strings.Contains(suffix, "/") {
+				base = family[:i]
+			}
+		}
 		merged[base] = append(merged[base], ids...)
 	}
 	families := make([]string, 0, len(merged))

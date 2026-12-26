@@ -302,6 +302,8 @@ func profileMaskForKey(key string) string {
 		return MaskCursor
 	case isTrackingKey(snake, compact):
 		return MaskTracking
+	case isRateLimitKey(snake, compact):
+		return MaskRateLimit
 	case isTimingKey(snake, compact):
 		return MaskElapsed
 	case isETagKey(snake, compact):
@@ -339,7 +341,11 @@ func isRequestIDKey(snake, compact string) bool {
 		// whose S…,VS…,VE… value is not a plain number, so
 		// it masks here rather than under the numeric-only
 		// timing guard.
-		"xtimer":
+		"xtimer",
+		// Deployment identifiers (2026-12-26) name the
+		// serving build, not the object; exact names
+		// only, so deploy_notes / release_title stay.
+		"deployid", "deploymentid", "releaseid":
 		return true
 	}
 	for _, suffix := range []string{
@@ -422,6 +428,10 @@ func isTimingKey(snake, compact string) bool {
 		"_duration_ms", "_elapsed_ms", "_latency_ms", "_took_ms",
 		"_duration_seconds", "_elapsed_seconds",
 		"_latency_seconds", "_time_ms",
+		// generated_in_ms / rendered_in_seconds
+		// (2026-12-26); the media/schedule token guard
+		// above still refuses video_in_ms and friends.
+		"_in_ms", "_in_seconds",
 	} {
 		if strings.HasSuffix(snake, suffix) {
 			return true
@@ -625,7 +635,10 @@ func profileMaskValue(value any, depth int, parentKey string) any {
 		for i, item := range v {
 			out[i] = profileMaskValue(item, depth+1, parentKey)
 		}
-		return out
+		// Set-like string arrays (permissions, tags, …)
+		// sort: order there is serialisation noise
+		// (2026-12-26). Ranked lists keep their order.
+		return sortSetLikeArray(parentKey, out)
 	case string:
 		// HTML embedded in a JSON string (body_html)
 		// masks its markup rotation under the narrow
@@ -701,22 +714,22 @@ func profileMaskField(key string, child any, depth int, parentKey string) any {
 		}
 		return profileMaskValue(child, depth+1, key)
 	}
-	if placeholder == MaskElapsed {
-		// A timing label masks only a numeric measurement;
-		// prose under duration_ms stays content
-		// (2026-12-25). Containers take the rotation guard
-		// below.
+	if placeholder == MaskElapsed || placeholder == MaskRateLimit {
+		// A timing/rate-limit label masks only a numeric
+		// measurement; prose under duration_ms stays
+		// content (2026-12-25). Containers take the
+		// rotation guard below.
 		switch child.(type) {
 		case *jsonx.Object, map[string]any, []any:
 		default:
 			if timingValueMasks(child) {
-				return MaskElapsed
+				return placeholder
 			}
 			return profileMaskValue(child, depth+1, key)
 		}
 	}
 	if placeholder == MaskRequestID || placeholder == MaskTracking ||
-		placeholder == MaskElapsed {
+		placeholder == MaskElapsed || placeholder == MaskRateLimit {
 		switch child.(type) {
 		case *jsonx.Object, map[string]any, []any:
 			// Rotation containers collapse only where
@@ -984,7 +997,13 @@ func maskDynamicText(s string) string {
 }
 
 func normalizeTextProfile(body string) string {
-	return maskDynamicText(normalizeText(body))
+	// Encoding/serialisation variants (2026-12-26): a
+	// BOM, CRLF line endings and trailing blank lines are
+	// not content differences.
+	body = strings.TrimPrefix(body, "\ufeff")
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body = strings.ReplaceAll(body, "\r", "\n")
+	return strings.TrimSpace(maskDynamicText(normalizeText(body)))
 }
 
 // --- HTML profile -------------------------------------------------
@@ -1320,6 +1339,10 @@ var (
 )
 
 func normalizeXMLProfile(body string) string {
+	// CDATA vs escaped text and attribute order are
+	// serialisation variants (2026-12-26).
+	body = canonicalizeXMLResidual(
+		strings.TrimPrefix(body, "\ufeff"))
 	out := xmlDeclRe.ReplaceAllString(body, "<?xml?>")
 	out = mapCanarySegments(out, func(segment string) string {
 		s := xmlLeafRe.ReplaceAllStringFunc(segment, func(match string) string {

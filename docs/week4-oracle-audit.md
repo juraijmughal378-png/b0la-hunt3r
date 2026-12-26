@@ -1,4 +1,4 @@
-# Week 4 (Oracle) — gap audit, 2026-12-22; updated 2026-12-24
+# Week 4 (Oracle) — gap audit, 2026-12-22; updated 2026-12-26
 
 Week 4 in `PLAN.md` (23–29 Dec) asks for three things:
 
@@ -565,6 +565,66 @@ shared-declaration / systematic-refusal recognisers.
 `replay.sh` multi-leg, pack signing, BFLA/GraphQL
 second-run binding and per-run timestamps landed
 2026-12-24 (update section at top).
+
+## Update 2026-12-26 — coverage accounting + adversarial lanes
+
+Research steering: replay-only tools (Autorize family)
+test only traffic the operator generated; the untested
+remainder is invisible, so "authorization was tested"
+is unverifiable (Praetorian Hadrian write-up, OWASP
+WSTG BOLA). `permplan` (CLI 199, 25 Dec) enumerates
+the permutation surface; today closes the loop:
+
+- **`perm-coverage` (CLI 200, `internal/permcoverage`)**:
+  diffs a permplan plan against the executed-results
+  record — planned/executed/untested with breakdowns by
+  class/relation/tier, untested rows in priority order,
+  unknown executions with reasons, conflicting verdicts
+  never resolved to the scarier one, demotion of
+  CONFIRMED+reportable beside a known non-confirming
+  rule, expected-access rows (higher privilege) never
+  counted as findings, class-mismatched records unknown,
+  hand-edited plans (summary/row disagreement, duplicate
+  IDs/tuples, self-pairs) refused. Concrete paths match
+  plan templates segment-wise; ambiguous templates are
+  unknown, never guessed. `--require-complete` is the
+  CI gate (exit 1). Honesty on the face: executed
+  record is operator-supplied, authenticity not
+  verified; plan coverage is not app coverage.
+- **Matrix bridge**: authz-matrix `--json-out` rows now
+  carry `owner`/`accessed_as`/`path` (path only, no
+  host/query) so a real matrix run feeds perm-coverage
+  directly. Menu [10] routes to perm-coverage.
+- **Client report coverage section**:
+  `client-report --coverage <perm-coverage.json>`
+  renders tested-vs-untested (MD+HTML) with the same
+  honesty labels; invalid coverage arithmetic is
+  refused at Build and omitted-with-note in a
+  hand-built report.
+- **Fuzz-found hang fixed**: the first duplicate-key
+  scanner looped forever on malformed JSON; replaced
+  with the iterative case-folding scanner permplan
+  uses (case-variant duplicate keys also refused).
+  Fuzz: FuzzParseExecuted 238k execs/30s PASS,
+  FuzzParsePlan 43k/30s PASS.
+- **Adversarial lanes** (each hole reproduced as a
+  failing test before the fix): oracle (systematic-
+  refusal spellings/statuses, write/markerless shells,
+  shared/public spellings, reflected-input encodings,
+  bodyless-status marker), packverify/evidenceindex
+  (spoofing filenames, reserved names, secret/marker
+  confusables, disguised verdicts, case-variant
+  manifest, bounded listings; packsign pinned clean),
+  differ/soft200 (~115 held-out pairs; false-equals in
+  account-state counters and security timestamps
+  fixed), clientreport/reportlint (single-run and
+  same-identity findings demoted, downgrade classes,
+  manifest-invalid packs, cleanup flags, prose-count
+  mismatch, authenticity overclaim gate).
+
+Still open, unchanged: real DVGA, real Autorize
+benchmark, first client. No live third-party target
+was touched today; unit/lab proof only.
 
 ## Update 2026-12-25 — binding and integrity hardening
 

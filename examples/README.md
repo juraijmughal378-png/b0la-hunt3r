@@ -16,7 +16,7 @@ bob's thing 43.
 - `collection-leak-sample-export.json` — alice's thing 42 learned
   from its detail endpoint leaks through bob's collection list
   (`GET /api/things`): `b0la-hunt3r analyze examples/collection-leak-sample-export.json`
-  gives 6 as_expected, 1 policy_violation (bob -> object 42 via
+  gives 4 as_expected, 1 policy_violation (bob -> object 42 via
   the list), 0 inconclusive.
 - `identities.example.yaml` — the config shape, with placeholder
   tokens. Never commit a filled copy with real credentials.
@@ -602,3 +602,18 @@ alice's thing 42 content).
   accounting. Planning only: no traffic sent, a plan
   row is not a finding; identities are labels/roles
   only, credential fields are refused.
+
+- `perm-coverage-plan.json` + `perm-coverage-executed.json`
+  — the `perm-coverage` subcommand (CLI 200,
+  2026-12-26): the 36-row plan generated from
+  `permplan-sample-request.json`, plus a deliberately
+  partial executed record (4 rows) so the untested
+  accounting is visible.
+  `b0la-hunt3r perm-coverage examples/perm-coverage-plan.json examples/perm-coverage-executed.json`
+  → `planned rows: 36  executed rows: 4  untested: 32`,
+  exit 0; `--require-complete` exits 1. Offline; the
+  executed record is operator-supplied, authenticity
+  not verified by the report.
+  `perm-coverage-report.json` is the `--json` output for
+  that pair, ready to feed a client report:
+  `b0la-hunt3r client-report --coverage examples/perm-coverage-report.json examples/client-report-sample-pack.json`

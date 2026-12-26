@@ -183,7 +183,7 @@ func normalizeMethod(method string) string {
 			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, method)
 	return strings.ToUpper(method)
 }
@@ -203,7 +203,9 @@ func normalizeLabel(label string) string {
 		if unicode.Is(unicode.Cf, r) {
 			return -1
 		}
-		return r
+		// Disguised-letter spellings aggregate with the
+		// plain label; case stays exact (pinned rule).
+		return foldExtraLetter(r)
 	}, label)
 	return strings.Join(strings.Fields(label), " ")
 }
@@ -238,7 +240,8 @@ func displayLabel(key string) string {
 var secretPrefixes = []string{
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "akia", "asia", "aiza",
-	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "-----begin",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
+	"whsec_", "npm_", "hf_", "pypi-", "dop_v1_", "-----begin",
 }
 
 func hasSecretPrefix(s string) bool {
@@ -392,6 +395,22 @@ func hostKey(parsed *url.URL) string {
 	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
 	if host == "" {
 		return ""
+	}
+	// Percent-encoded, fullwidth and punycode spellings
+	// of one host are one service (review 2026-12-26);
+	// a homograph host is not folded into the Latin one.
+	if decoded, err := url.PathUnescape(host); err == nil {
+		host = strings.TrimRight(strings.ToLower(decoded), ".")
+	}
+	host = strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return r
+	}, host)
+	host = decodePunycodeHosts(host)
+	if atonLoopback(host) {
+		host = "localhost"
 	}
 	// Loopback spellings are one service, and IP hosts
 	// canonicalise (expanded/compressed IPv6 unify) —
@@ -1084,7 +1103,17 @@ func (g Grant) Detail() string {
 	if g.ObjectID == "" {
 		object = "(unscoped — no object ID in the request)"
 	}
-	switch g.Verdict {
+	// A hand-built Grant whose fields refute its verdict
+	// prints the inconclusive wording, never the claim
+	// (review 2026-12-26).
+	verdict := g.Verdict
+	if verdict == VerdictOutlivesRevocation && g.RevokedIndex < 0 {
+		verdict = VerdictInconclusive
+	}
+	if verdict == VerdictRevokedCleanly && g.RevokedIndex < 0 {
+		verdict = VerdictInconclusive
+	}
+	switch verdict {
 	case VerdictOutlivesRevocation:
 		return fmt.Sprintf("%s grant by %s on object %s was revoked (exchange %d) but a later exchange still delivered the object — the grant outlived its revocation (cf. CVE-2026-66000)", kind, identity, object, g.RevokedIndex)
 	case VerdictRevokedCleanly:

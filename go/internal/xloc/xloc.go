@@ -141,7 +141,12 @@ func (c Conflict) Detail() string {
 	for _, loc := range locationOrder {
 		if values, ok := c.Locations[loc]; ok {
 			shown := make([]string, 0, len(values))
+			seenShown := map[string]bool{}
 			for _, v := range values {
+				if seenShown[v] {
+					continue
+				}
+				seenShown[v] = true
 				if isCollectableValue(v) {
 					shown = append(shown, normaliseValue(v))
 				} else {
@@ -166,12 +171,14 @@ func (c Conflict) Detail() string {
 			}
 		}
 		return fmt.Sprintf("parameter %q repeats in the %s with different values (%s) — the check may read one occurrence while the data layer acts on another", c.Parameter, loc, joined)
-	default: // KindArrayID
+	case KindArrayID:
 		n := 0
 		if values, ok := c.Locations["body"]; ok {
-			n = len(values)
+			n = len(distinct(values))
 		}
 		return fmt.Sprintf("parameter %q carries an array of %d distinct IDs in the body (%s) — a batch shape: the check may see one element while the action uses another", c.Parameter, n, joined)
+	default:
+		return fmt.Sprintf("parameter %q carries an unjudged identifier signal (%s) — no conflict kind is claimed", c.Parameter, joined)
 	}
 }
 
@@ -256,12 +263,66 @@ func widthFold(r rune) rune {
 	return r
 }
 
+// extraLetterFold folds math-bold/circled/small-cap
+// spellings to plain letters (2026-12-26 review), so a
+// disguised parameter name aggregates with its plain
+// spelling and a disguised sensitive name stays sensitive.
+func extraLetterFold(r rune) rune {
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c
+	case r >= 0x1f130 && r <= 0x1f149:
+		return 'A' + r - 0x1f130
+	case r >= 0x1f170 && r <= 0x1f189:
+		return 'A' + r - 0x1f170
+	case r >= 0x1f1e6 && r <= 0x1f1ff:
+		return 'A' + r - 0x1f1e6
+	}
+	for _, block := range []struct{ start, base rune }{
+		{0x1d400, 'A'}, {0x1d41a, 'a'}, {0x1d434, 'A'},
+		{0x1d44e, 'a'}, {0x1d468, 'A'}, {0x1d482, 'a'},
+		{0x1d49c, 'A'}, {0x1d4b6, 'a'}, {0x1d4d0, 'A'},
+		{0x1d4ea, 'a'}, {0x1d504, 'A'}, {0x1d51e, 'a'},
+		{0x1d538, 'A'}, {0x1d552, 'a'}, {0x1d56c, 'A'},
+		{0x1d586, 'a'}, {0x1d5a0, 'A'}, {0x1d5ba, 'a'},
+		{0x1d5d4, 'A'}, {0x1d5ee, 'a'}, {0x1d608, 'A'},
+		{0x1d622, 'a'}, {0x1d63c, 'A'}, {0x1d656, 'a'},
+		{0x1d670, 'A'}, {0x1d68a, 'a'},
+	} {
+		if r >= block.start && r < block.start+26 {
+			return block.base + r - block.start
+		}
+	}
+	if folded, ok := smallCaps[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var smallCaps = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+	'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
+	'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e',
+	'ᶠ': 'f', 'ᵍ': 'g', 'ʰ': 'h', 'ⁱ': 'i', 'ʲ': 'j',
+	'ᵏ': 'k', 'ˡ': 'l', 'ᵐ': 'm', 'ⁿ': 'n', 'ᵒ': 'o',
+	'ᵖ': 'p', 'ʳ': 'r', 'ˢ': 's', 'ᵗ': 't', 'ᵘ': 'u',
+	'ᵛ': 'v', 'ʷ': 'w', 'ˣ': 'x', 'ʸ': 'y', 'ᶻ': 'z',
+}
+
 // nameFold additionally folds accented letters and common
 // Cyrillic/Greek homoglyphs in parameter names, so an obfuscated
 // sensitive name (tökén, tоken with a Cyrillic о) is still
 // recognised as sensitive and an obfuscated ID name still
 // aggregates with its plain spelling.
 func nameFold(r rune) rune {
+	r = extraLetterFold(r)
 	r = widthFold(r)
 	switch {
 	case r >= 'à' && r <= 'å' || r >= 'À' && r <= 'Å':
@@ -312,7 +373,7 @@ func nameFold(r rune) rune {
 func foldNameString(name string) string {
 	var out strings.Builder
 	for _, r := range name {
-		if isFormatRune(r) || r < 0x20 || r == 0x7f {
+		if isFormatRune(r) || r < 0x20 || r == 0x7f || r >= 0x0300 && r <= 0x036f {
 			continue
 		}
 		out.WriteRune(nameFold(r))
@@ -604,7 +665,8 @@ func isSecretShapedValue(v string) bool {
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
-		"dop_v1_", "hf_", "-----begin",
+		"dop_v1_", "hf_", "-----begin", "whsec_", "xoxe-",
+		"password=", "passwd=", "token=", "secret=", "api_key=",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
@@ -1408,7 +1470,7 @@ func cleanLabel(label string) string {
 func cleanIdentityLabel(label string) string {
 	joined := cleanLabel(label)
 	lower := strings.ToLower(joined)
-	secret := strings.Contains(joined, "@") ||
+	secret := strings.ContainsAny(joined, ",;@=") ||
 		models.IsTokenPathSegment(joined) ||
 		len([]rune(joined)) > 64
 	if !secret {
@@ -1416,7 +1478,8 @@ func cleanIdentityLabel(label string) string {
 			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "npm_", "pypi-",
-			"dop_v1_", "hf_", "-----begin",
+			"dop_v1_", "hf_", "-----begin", "whsec_", "xoxe-",
+			"password=", "passwd=", "token=", "secret=", "api_key=",
 		} {
 			if strings.Contains(lower, prefix) {
 				secret = true

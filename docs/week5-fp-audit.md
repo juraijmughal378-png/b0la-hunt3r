@@ -1,4 +1,34 @@
-# Week 5 (false-positive killers) — gap audit, 2026-12-22; updated 2026-12-23
+# Week 5 (false-positive killers) — gap audit, 2026-12-22; updated 2026-12-26
+
+## Update 2026-12-26 — held-out pairs + learned variance
+
+- **Held-out hunt (~115 pairs, differ + soft200):**
+  false-equals fixed in account-state counters
+  (`unread*_count`, `credits_count`), security
+  timestamps (`last_login_at`, `password_changed_at`),
+  validity bounds and transaction-record timestamps;
+  false-differents fixed for cache-busters, timing,
+  viewer counts, relative-time labels, deploy IDs,
+  rate-limit remaining, stringly-typed scalars, UUID/
+  email-domain case, entities, NFC, CDATA, set-like
+  array order. soft200 refusal shapes (login wall,
+  WAF/captcha/maintenance, SPA shell, framework
+  unauthenticated spellings) now judge enforced, with
+  data-page and owner-data controls pinned. Ad copy is
+  deliberately not masked in the proof-grade
+  normaliser.
+- **Learned-variance profile (new):**
+  `differ.LearnVariance` learns volatile JSON leaf
+  paths from >=3 same-identity baseline bodies
+  (stability-check diffing); `profile-diff --baseline
+  <file> ...` reports whether a pair differs only on
+  learned-volatile paths. Private paths (owner/email/
+  balance/permission/canary/email-shaped values) are
+  refused as volatile even when they vary across
+  samples — personalised content is identity proof,
+  not noise. Triage only; the oracle decides. A
+  poisoned baseline can still hide a difference, so
+  baselines must be same-identity recordings.
 
 ## Update 2026-12-23 — status after today's lanes (honest)
 

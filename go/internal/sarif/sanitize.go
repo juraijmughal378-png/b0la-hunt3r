@@ -205,7 +205,7 @@ func scrubText(s string) string {
 	// secret-sized length and a successful decode keep
 	// ordinary routes in prose untouched.
 	if !strings.Contains(s, "/") {
-		return candidateRe.ReplaceAllStringFunc(s, scrubCandidate)
+		return neutraliseClaimText(candidateRe.ReplaceAllStringFunc(s, scrubCandidate))
 	}
 	s = b64SlashRe.ReplaceAllStringFunc(s, func(m string) string {
 		trimmed := strings.TrimRight(m, "=")
@@ -222,7 +222,7 @@ func scrubText(s string) string {
 		}
 		return m
 	})
-	return candidateRe.ReplaceAllStringFunc(s, scrubCandidate)
+	return neutraliseClaimText(candidateRe.ReplaceAllStringFunc(s, scrubCandidate))
 }
 
 // sensitiveLabelStems are substrings every sensitiveKVRe
@@ -527,7 +527,7 @@ var secretPrefixes = []string{
 	"sg.", "ya29.", "gocspx-",
 	"akia", "asia", "abia", "acca", "aiza", "-----begin",
 	"age-secret-key-", "shpat_", "sq0atp-", "xai-",
-	"lin_api_", "pplx-", "tvly-",
+	"lin_api_", "pplx-", "tvly-", "whsec_",
 }
 
 // secretish reports whether s is shaped like a secret, token
@@ -1031,7 +1031,7 @@ func cleanRuleID(id string) string {
 	if out == "" {
 		return "UNKNOWN_RULE"
 	}
-	return out
+	return neutraliseClaimRuleID(out)
 }
 
 func levelRank(level string) int {
@@ -1203,7 +1203,8 @@ func sanitizeProperties(properties map[string]any, depth int) map[string]any {
 		// Lane H 2026-12-25: variant/nested honesty
 		// claims are dropped; normalizeResult forces
 		// the one top-level pair.
-		if honestyPropertyKey(cleanedKey) {
+		if honestyPropertyKey(cleanedKey) ||
+			claimPropertyValue(cleanedKey, properties[key]) {
 			continue
 		}
 		if sensitiveKeyName(cleanedKey) {

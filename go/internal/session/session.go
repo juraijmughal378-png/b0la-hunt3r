@@ -79,10 +79,10 @@ type LoginFlow struct {
 // only — query, fragment and userinfo never ride into a
 // log line via %v.
 func (f LoginFlow) String() string {
-	return "LoginFlow{Label:" + sanitizeForError(f.Label) +
+	return "LoginFlow{Label:" + displaySafe(f.Label) +
 		", LoginURL:" + displayLoginURL(f.LoginURL) +
-		", TokenJSONPath:" + sanitizeForError(f.TokenJSONPath) +
-		", HeaderName:" + sanitizeForError(f.HeaderName) + "}"
+		", TokenJSONPath:" + displaySafe(f.TokenJSONPath) +
+		", HeaderName:" + displaySafe(f.HeaderName) + "}"
 }
 
 // GoString keeps %#v formatting redacted too.
@@ -91,10 +91,10 @@ func (f LoginFlow) GoString() string { return f.String() }
 // LogValue is the structured-logging form: redacted URL.
 func (f LoginFlow) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("label", sanitizeForError(f.Label)),
+		slog.String("label", displaySafe(f.Label)),
 		slog.String("login_url", displayLoginURL(f.LoginURL)),
-		slog.String("token_json_path", sanitizeForError(f.TokenJSONPath)),
-		slog.String("header_name", sanitizeForError(f.HeaderName)),
+		slog.String("token_json_path", displaySafe(f.TokenJSONPath)),
+		slog.String("header_name", displaySafe(f.HeaderName)),
 	)
 }
 
@@ -107,7 +107,7 @@ func (f LoginFlow) LogValue() slog.Value {
 func (f LoginFlow) MarshalJSON() ([]byte, error) {
 	cookies := make([]string, 0, len(f.CookieNames))
 	for _, name := range f.CookieNames {
-		cookies = append(cookies, sanitizeForError(name))
+		cookies = append(cookies, displaySafe(name))
 	}
 	return json.Marshal(struct {
 		Label         string
@@ -117,10 +117,10 @@ func (f LoginFlow) MarshalJSON() ([]byte, error) {
 		BearerPrefix  bool
 		CookieNames   []string
 	}{
-		Label:         sanitizeForError(f.Label),
+		Label:         displaySafe(f.Label),
 		LoginURL:      displayLoginURL(f.LoginURL),
-		TokenJSONPath: sanitizeForError(f.TokenJSONPath),
-		HeaderName:    sanitizeForError(f.HeaderName),
+		TokenJSONPath: displaySafe(f.TokenJSONPath),
+		HeaderName:    displaySafe(f.HeaderName),
 		BearerPrefix:  f.BearerPrefix,
 		CookieNames:   cookies,
 	})
@@ -208,7 +208,7 @@ type Credentials struct {
 func (c Credentials) String() string {
 	// Email is caller-supplied: never let it inject log
 	// lines or terminal escapes via %v (wave5-K).
-	return "Credentials{Email:" + sanitizeForError(c.Email) + ", Password:<redacted>}"
+	return "Credentials{Email:" + displaySafe(c.Email) + ", Password:<redacted>}"
 }
 
 // GoString keeps %#v formatting redacted too.
@@ -222,7 +222,7 @@ func (c Credentials) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
-	}{Email: sanitizeForError(c.Email), Password: "<redacted>"})
+	}{Email: displaySafe(c.Email), Password: "<redacted>"})
 }
 
 // MarshalText renders credentials redacted as a scalar,
@@ -235,7 +235,7 @@ func (c Credentials) MarshalText() ([]byte, error) {
 // LogValue is the structured-logging form: redacted.
 func (c Credentials) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("email", sanitizeForError(c.Email)),
+		slog.String("email", displaySafe(c.Email)),
 		slog.String("password", "<redacted>"),
 	)
 }
@@ -254,7 +254,7 @@ func (e *LoginError) Error() string {
 	// Label/Reason can carry caller- or config-supplied
 	// text: never let control or format characters inject
 	// extra log lines or terminal escapes via an error.
-	label, reason := sanitizeForError(e.Label), sanitizeForError(e.Reason)
+	label, reason := displaySafe(e.Label), displaySafe(e.Reason)
 	if e.Status != 0 {
 		return fmt.Sprintf("login for identity '%s' failed: %s (status %d)", label, reason, e.Status)
 	}
@@ -264,7 +264,8 @@ func (e *LoginError) Error() string {
 // sanitizeForError replaces control/format runes with '?'.
 func sanitizeForError(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' {
 			return '?'
 		}
 		return r
@@ -300,6 +301,7 @@ func validLabel(label string) bool {
 // and the session manager must not be the weaker door.
 func labelFoldKey(label string) string {
 	return strings.Map(func(r rune) rune {
+		r = foldExtraLetter(r)
 		if r >= 0xff01 && r <= 0xff5e {
 			r -= 0xfee0
 		}
@@ -320,7 +322,8 @@ var labelHomoglyphs = map[rune]rune{
 	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
 	'Α': 'a', 'Β': 'b', 'Ε': 'e', 'Η': 'h', 'Ι': 'i', 'Κ': 'k',
 	'Μ': 'm', 'Ν': 'n', 'Ο': 'o', 'Ρ': 'p', 'Τ': 't', 'Χ': 'x',
-	'Ζ': 'z', 'ſ': 's', 'ı': 'i',
+	'Ζ': 'z', 'ſ': 's', 'ı': 'i', 'ա': 'a', 'օ': 'o',
+	'ո': 'n', 'ս': 'u', 'ց': 'g',
 }
 
 // validateCredentials checks credential shape before any
@@ -382,6 +385,25 @@ func (f LoginFlow) Validate() error {
 	// and ";" separators: url.Values drops ";" pairs as
 	// malformed, but plenty of servers split on them, so
 	// "?next=/home;pwd=..." must not slip the check.
+	// Matrix parameters in the path carry credentials the
+	// same way (?next=/home;pwd=... in query form above):
+	// /login;token=... must not slip the check either
+	// (review 2026-12-26).
+	for _, segment := range strings.Split(u.EscapedPath(), "/") {
+		_, matrix, found := strings.Cut(segment, ";")
+		if !found {
+			continue
+		}
+		for _, pair := range strings.Split(matrix, ";") {
+			key, _, _ := strings.Cut(pair, "=")
+			if decoded, derr := url.PathUnescape(key); derr == nil {
+				key = decoded
+			}
+			if credentialQueryParam(key) {
+				return &LoginError{Label: f.Label, Reason: "login flow login URL carries a credential matrix parameter"}
+			}
+		}
+	}
 	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
 		return r == '&' || r == ';'
 	}) {
@@ -454,6 +476,7 @@ func (f LoginFlow) Validate() error {
 func credentialQueryParam(key string) bool {
 	var b strings.Builder
 	for _, r := range strings.ToLower(key) {
+		r = foldExtraLetter(r)
 		if r >= 0xff01 && r <= 0xff5e {
 			r -= 0xfee0 // fullwidth spelling of the same name
 		}
@@ -1251,11 +1274,11 @@ func (m *SessionManager) labels() []string {
 func LoadLoginFlows(path string) ([]LoginFlow, error) {
 	raw, err := readConfigFile(path)
 	if err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("cannot read login flows file %s", path)}
+		return nil, &LoginError{Reason: fmt.Sprintf("cannot read login flows file %s", displayConfigPath(path))}
 	}
 	var data any
 	if err := yaml.Unmarshal(raw, &data); err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("login flows file %s is not valid YAML", path)}
+		return nil, &LoginError{Reason: fmt.Sprintf("login flows file %s is not valid YAML", displayConfigPath(path))}
 	}
 	return ParseLoginFlows(data)
 }
@@ -1374,11 +1397,11 @@ func parseFlowEntry(em map[string]any, where string) (LoginFlow, error) {
 func LoadCredentials(path string) (map[string]Credentials, error) {
 	raw, err := readConfigFile(path)
 	if err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("cannot read credentials file %s", path)}
+		return nil, &LoginError{Reason: fmt.Sprintf("cannot read credentials file %s", displayConfigPath(path))}
 	}
 	var data any
 	if err := yaml.Unmarshal(raw, &data); err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("credentials file %s is not valid YAML", path)}
+		return nil, &LoginError{Reason: fmt.Sprintf("credentials file %s is not valid YAML", displayConfigPath(path))}
 	}
 	return ParseCredentials(data)
 }
@@ -1461,6 +1484,9 @@ func readConfigFile(path string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("config file is not a regular file")
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxLoginBody+1))
 	if err != nil {
 		return nil, err
@@ -1476,9 +1502,16 @@ func readConfigFile(path string) ([]byte, error) {
 // a cookie are the same credential.
 func credentialValue(v string) string {
 	v = strings.TrimSpace(v)
-	if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+	if len(v) > 7 && strings.EqualFold(v[:6], "bearer") &&
+		(v[6] == ' ' || v[6] == '\t') {
 		v = strings.TrimSpace(v[7:])
 	}
+	// Percent-encoded and standard-base64 spellings of
+	// one token are one credential (review 2026-12-26).
+	if decoded, err := url.PathUnescape(v); err == nil {
+		v = decoded
+	}
+	v = strings.NewReplacer("+", "-", "/", "_").Replace(v)
 	// Quoting and base64 padding spellings of one token
 	// are one credential (2026-12-25): "abc==" in a
 	// header and abc in a cookie must not masquerade as
@@ -1525,14 +1558,8 @@ func safeFieldName(key string) string {
 	if key == "" || len(key) > 64 {
 		return "{redacted}"
 	}
-	lower := strings.ToLower(key)
-	for _, prefix := range []string{
-		"sk-", "sk_", "ghp_", "gho_", "github_pat_",
-		"glpat-", "xoxb-", "xoxp-", "akia", "aiza",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			return "{redacted}"
-		}
+	if hasSecretDisplayShape(key) {
+		return "{redacted}"
 	}
 	for _, r := range key {
 		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||

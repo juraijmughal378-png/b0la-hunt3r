@@ -125,6 +125,7 @@ func normalizeFieldNameMode(name string, foldLeet bool) string {
 			break
 		}
 	}
+	name = ligatureFold.Replace(name)
 	runes := []rune(name)
 	var b strings.Builder
 	b.Grow(len(name))
@@ -148,6 +149,12 @@ func normalizeFieldNameMode(name string, foldLeet bool) string {
 				b.WriteRune('s')
 			}
 		default:
+			if folded, ok := extraFoldRune(r); ok {
+				if folded >= 0 {
+					b.WriteRune(folded)
+				}
+				continue
+			}
 			if folded, ok := homoglyphs[r]; ok {
 				r = folded
 			}
@@ -1256,6 +1263,7 @@ type ExposureReport struct {
 // plain form instead of splitting findings or missing the spec
 // operation.
 func normalizeMethod(method string) string {
+	method = foldExtraLetters(method)
 	cleaned := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
@@ -1277,7 +1285,8 @@ func normalizeMethod(method string) string {
 // secretPrefixes are credential shapes that must never print,
 // however they were labelled (the fieldvis/shadow rule).
 var secretPrefixes = []string{
-	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+	"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
+	"ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin",
 }
@@ -1323,6 +1332,9 @@ func containsSecretShape(s string) bool {
 		return r == ' ' || r == '\t' || strings.ContainsRune(`/:\|,;=`, r)
 	}) {
 		if models.IsTokenPathSegment(field) {
+			return true
+		}
+		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
 	}
@@ -1387,8 +1399,8 @@ func redactOperationLabel(label string) string {
 // breaks, which would otherwise inject report lines) collapse,
 // so " alice " and "alice" are one identity.
 func normalizeIdentity(label string) string {
-	label = strings.Join(strings.Fields(label), " ")
-	if containsSecretShape(label) {
+	label = strings.Join(strings.Fields(foldExtraLetters(label)), " ")
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") {
 		return redactedLabel(label)
 	}
 	return label
@@ -1475,6 +1487,9 @@ func isIDSegment(segment string) bool {
 		}
 	}
 	if digits {
+		return true
+	}
+	if idLikeSegmentExposure(segment) {
 		return true
 	}
 	if hex && len(segment) >= 16 {

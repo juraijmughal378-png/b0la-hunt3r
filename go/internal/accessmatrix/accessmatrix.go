@@ -388,6 +388,22 @@ func isObjectIDShape(id string) bool {
 // BuildAccessMatrix; queried with Expected / ExpectationFor.
 type AccessMatrix struct {
 	expectations []models.AccessExpectation
+	// sharedObjects keys (canonical ID + source endpoint)
+	// the objects the ownership map marked shared/public.
+	// Retained because a roster listing only the owner
+	// builds no shared cell, yet the reserved anonymous
+	// identity's expectation still derives from it
+	// (review 2026-12-26).
+	sharedObjects map[string]bool
+}
+
+// isAnonymousLabel reports whether a normalised label is
+// the reserved unauthenticated identity. Anonymous is a
+// class, not a roster member: it is never an owner, so
+// its expectation derives from ownership whether or not
+// the roster listed it.
+func isAnonymousLabel(label string) bool {
+	return strings.EqualFold(label, "anonymous")
 }
 
 // Identities returns every identity label that has at least one
@@ -442,6 +458,64 @@ func (m *AccessMatrix) ExpectationFor(identityLabel string, obj models.OwnedObje
 			}
 		}
 	}
+	if first == nil && isAnonymousLabel(identityLabel) {
+		// No roster cell: derive the anonymous expectation
+		// from the object's own cells and shared marking,
+		// exactly as BuildAccessMatrix would have derived
+		// it had anonymous been listed. A shared marking
+		// beside a denied cell for the same ID/endpoint is
+		// two families disagreeing — genuinely ambiguous,
+		// so no expectation is invented (review
+		// 2026-12-26).
+		known, denied, shared := false, false,
+			m.sharedObjects[canonicalObjectID(obj.ObjectID)+
+				"\x00"+obj.SourceEndpoint]
+		var explicit *models.AccessExpectation
+		for i, exp := range m.expectations {
+			if canonicalObjectID(exp.ObjectID) != canonicalObjectID(obj.ObjectID) ||
+				exp.SourceEndpoint != obj.SourceEndpoint {
+				continue
+			}
+			known = true
+			if isAnonymousLabel(exp.IdentityLabel) {
+				// An explicit anonymous cell (any case
+				// spelling) is the expectation; the
+				// derivation must not override it.
+				if explicit != nil &&
+					explicit.Expected != exp.Expected {
+					return nil
+				}
+				c := m.expectations[i]
+				explicit = &c
+			}
+			if exp.Basis == "non-owner" && exp.Expected == Denied {
+				denied = true
+			}
+			if exp.Basis == "shared" && exp.Expected == Allowed {
+				shared = true
+			}
+		}
+		if explicit != nil {
+			return explicit
+		}
+		if known && !(shared && denied) {
+			expected, basis := Denied, "non-owner"
+			switch {
+			case shared:
+				expected, basis = Allowed, "shared"
+			case isAnonymousLabel(normalizeIdentityLabel(obj.OwnerLabel)):
+				expected, basis = Allowed, "owner"
+			}
+			return &models.AccessExpectation{
+				IdentityLabel:  identityLabel,
+				ObjectID:       obj.ObjectID,
+				SourceEndpoint: obj.SourceEndpoint,
+				Expected:       expected,
+				Basis:          basis,
+			}
+		}
+		return nil
+	}
 	if first != nil {
 		// The cell must agree with the object it is being
 		// applied to: a same-ID/same-endpoint object whose
@@ -488,6 +562,51 @@ func (m *AccessMatrix) Expected(identityLabel, objectID string, endpoint ...stri
 	if len(values) == 1 {
 		for v := range values {
 			return v
+		}
+	}
+	if len(values) == 0 && isAnonymousLabel(identityLabel) {
+		// Mirror ExpectationFor's anonymous derivation so
+		// the two lookups never disagree (review
+		// 2026-12-26).
+		known, denied, shared := false, false, false
+		explicit := ""
+		for _, exp := range m.expectations {
+			if canonicalObjectID(exp.ObjectID) != canonicalObjectID(objectID) {
+				continue
+			}
+			if len(endpoint) > 0 && exp.SourceEndpoint != endpoint[0] {
+				continue
+			}
+			known = true
+			if isAnonymousLabel(exp.IdentityLabel) {
+				if explicit != "" && explicit != exp.Expected {
+					return ""
+				}
+				explicit = exp.Expected
+			}
+			if exp.Basis == "non-owner" && exp.Expected == Denied {
+				denied = true
+			}
+			if exp.Basis == "shared" && exp.Expected == Allowed {
+				shared = true
+			}
+		}
+		for key := range m.sharedObjects {
+			id, ep, _ := strings.Cut(key, "\x00")
+			if id == canonicalObjectID(objectID) &&
+				(len(endpoint) == 0 || ep == endpoint[0]) {
+				shared = true
+			}
+		}
+		switch {
+		case explicit != "":
+			return explicit
+		case known && shared && denied:
+			return ""
+		case known && shared:
+			return Allowed
+		case known:
+			return Denied
 		}
 	}
 	return ""
@@ -576,8 +695,13 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 
 	expectations := []models.AccessExpectation{}
 	seen := map[[5]string]bool{}
+	sharedObjects := map[string]bool{}
 	for _, obj := range objects {
 		shared := isSharedObject(ownership, obj)
+		if shared {
+			sharedObjects[canonicalObjectID(obj.ObjectID)+
+				"\x00"+obj.SourceEndpoint] = true
+		}
 		owner := normalizeIdentityLabel(obj.OwnerLabel)
 		for _, label := range labels {
 			var expected, basis string
@@ -610,7 +734,10 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 			}
 		}
 	}
-	return &AccessMatrix{expectations: expectations}, nil
+	return &AccessMatrix{
+		expectations:  expectations,
+		sharedObjects: sharedObjects,
+	}, nil
 }
 
 // isSharedObject reports whether obj itself is shared/public,
@@ -950,21 +1077,41 @@ func ClassifyAccess(matrix *AccessMatrix, obj models.OwnedObject, identityLabel 
 // particular a sibling collection's 403 must not read as
 // as_expected for the private object.
 func refExplainsObject(family string, ref models.ObjectRef) bool {
+	return refExplainScore(family, ref) > 0
+}
+
+// refExplainScore ranks how directly ref is a sighting of
+// an object from family: the exact family or an
+// element-identity field under it (4) beats the detail
+// path of a list-learned object (3), which beats the
+// collection/detail bridge (2), which beats a
+// collection-named aggregate field (1). Candidate choice
+// in VerdictsForExchange uses the score so a
+// bridge-explained namesake registered first cannot
+// shadow the object the ref directly names (review
+// 2026-12-26).
+func refExplainScore(family string, ref models.ObjectRef) int {
 	if ref.Family == family {
-		return true
+		return 4
+	}
+	if strings.HasPrefix(ref.Family, family+"#") &&
+		isElementIdentityField(ref.Family[len(family)+1:]) {
+		return 4
 	}
 	// Detail path of a list-learned object. A family already
 	// ending in /{id} is a detail family; one more /{id} is a
 	// sub-collection, not this object.
 	if ref.Family == family+"/{id}" && family != "{id}" &&
 		!strings.HasSuffix(family, "/{id}") {
-		return true
+		return 3
 	}
-	if strings.HasPrefix(ref.Family, family+"#") &&
-		isElementIdentityField(ref.Family[len(family)+1:]) {
-		return true
+	if collectionBridge(family, ref) {
+		return 2
 	}
-	return collectionBridge(family, ref) || collectionNamedField(family, ref)
+	if collectionNamedField(family, ref) {
+		return 1
+	}
+	return 0
 }
 
 // hostKey normalises a URL's host for comparison: lower-case
@@ -1042,30 +1189,40 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		if !ok {
 			continue
 		}
-		var obj, fallback *models.OwnedObject
+		// The candidate whose family most directly
+		// explains this ref wins over a bare-ID namesake
+		// from another collection (or one explained only
+		// via the collection bridge); among equally
+		// direct candidates, one learned from the
+		// exchange's own host wins over a same-path
+		// namesake on another host, then first-seen order
+		// decides. When the most direct candidate already
+		// earned a verdict from an earlier ref of this
+		// exchange (path ID plus body ID naming the same
+		// object), a less direct namesake must not take
+		// the ref over and fabricate a second verdict.
+		bestScore := 0
+		for _, candidate := range candidates {
+			family := ownership.EndpointFamily(candidate.SourceEndpoint, candidate.ObjectID)
+			if score := refExplainScore(family, ref); score > bestScore {
+				bestScore = score
+			}
+		}
+		var obj *models.OwnedObject
+		bestHostOK := false
 		for i, candidate := range candidates {
 			if verdicted[objectKey(candidate)] {
 				continue
 			}
 			family := ownership.EndpointFamily(candidate.SourceEndpoint, candidate.ObjectID)
-			// The candidate whose family actually explains
-			// this ref wins over a bare-ID namesake from
-			// another collection; among explained
-			// candidates, one learned from the exchange's
-			// own host wins over a same-path namesake on
-			// another host.
-			if refExplainsObject(family, ref) {
-				if fallback == nil {
-					fallback = &candidates[i]
-				}
-				if !hostsDiffer(candidate, exchange) {
-					obj = &candidates[i]
-					break
-				}
+			if refExplainScore(family, ref) != bestScore || bestScore == 0 {
+				continue
 			}
-		}
-		if obj == nil {
-			obj = fallback
+			hostOK := !hostsDiffer(candidate, exchange)
+			if obj == nil || (hostOK && !bestHostOK) {
+				obj = &candidates[i]
+				bestHostOK = hostOK
+			}
 		}
 		if obj == nil {
 			continue
@@ -1086,7 +1243,11 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			// endpoint says nothing about this object.
 			// Content-bearing responses keep their verdict
 			// above: leaked content is leaked anywhere.
-			if method := strings.ToUpper(strings.TrimSpace(exchange.Method)); method == "OPTIONS" ||
+			if method := strings.ToUpper(strings.TrimFunc(exchange.Method,
+				func(r rune) bool {
+					return unicode.IsControl(r) || unicode.IsSpace(r) ||
+						unicode.Is(unicode.Cf, r)
+				})); method == "OPTIONS" ||
 				method == "TRACE" || method == "CONNECT" {
 				verdict.Verdict = "inconclusive"
 				verdict.Detail = fmt.Sprintf("HTTP %d on a %s request does not test object access", exchange.Status, method)

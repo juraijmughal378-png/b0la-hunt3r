@@ -229,3 +229,11 @@ triage-only.
   lab/unit-proven, not client-proven.
 - `permplan` (CLI 199) rows are planning coverage only:
   no traffic sent, a plan row is not a finding.
+- `perm-coverage` (CLI 200, 2026-12-26) accounts a
+  permplan plan against the executed record: untested
+  rows are explicit, `--require-complete` gates CI,
+  `--emit-untested` emits a labelled plan skeleton, and
+  `client-report --coverage` renders tested-vs-untested.
+  The executed record is operator-supplied; its
+  authenticity is not verified by the accounting, and
+  plan coverage is not app coverage.

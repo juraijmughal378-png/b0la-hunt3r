@@ -22,6 +22,7 @@
 package crawl
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -34,6 +35,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
@@ -103,7 +105,11 @@ func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionMan
 	clone := *client
 	clone.Jar = nil
 	clone.CheckRedirect = nil
-	if clone.Timeout <= 0 {
+	if clone.Timeout <= 0 || clone.Timeout > 2*time.Minute {
+		// Cap like the recorder (review 2026-12-26): a
+		// day-long caller timeout would hang the crawl
+		// on one seed despite the recorder's own cap
+		// being the only thing that saved it.
 		clone.Timeout = 30 * time.Second
 	}
 	if clone.Transport == nil {
@@ -115,11 +121,13 @@ func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionMan
 	if s == nil {
 		s = scope.NewScope() // empty allowlist: refuse all
 	} else {
-		hosts := make(map[string]bool, len(s.AllowedHosts))
-		for host, allowed := range s.AllowedHosts {
-			hosts[host] = allowed
-		}
-		s = &scope.Scope{AllowedHosts: hosts}
+		// Clone, not a verbatim map copy (review
+		// 2026-12-26): the crawler's scope must carry
+		// the same normalised entries the recorder's
+		// snapshot does — a wildcard or percent entry
+		// must not survive in one copy while the other
+		// drops it.
+		s = s.Clone()
 	}
 	return &Crawler{client: client, scope: s, manager: manager}
 }
@@ -178,6 +186,22 @@ func safeLabel(label string) string {
 func scrubErrorText(msg string, rawURLs ...string) string {
 	var b strings.Builder
 	for i := 0; i < len(msg); {
+		// Single-quoted and backtick-quoted spans are
+		// the same server-controlled echo in another
+		// spelling (review 2026-12-26); only a
+		// space-free span of token length counts, so
+		// ordinary apostrophes stay readable.
+		if msg[i] == '\'' || msg[i] == '`' {
+			if j := strings.IndexByte(msg[i+1:], msg[i]); j >= 8 &&
+				!strings.ContainsAny(msg[i+1:i+1+j], " \t\r\n") {
+				b.WriteString("<redacted>")
+				i += j + 2
+				continue
+			}
+			b.WriteByte(msg[i])
+			i++
+			continue
+		}
 		if msg[i] != '"' {
 			b.WriteByte(msg[i])
 			i++
@@ -312,11 +336,138 @@ func seedError(label, seed string, err error) error {
 		return fmt.Errorf("identity '%s': %s: %w",
 			safeLabel(label), urlErr.Op, urlErr.Err)
 	}
+	// A scope refusal names only the refused host —
+	// the operator's diagnostic — and carries no seed
+	// path/query secret, so its quoted host is not
+	// scrubbed like a server-controlled echo.
+	var scopeErr *scope.OutOfScopeError
+	if errors.As(err, &scopeErr) {
+		return fmt.Errorf("identity '%s': %w", safeLabel(label), err)
+	}
 	msg := err.Error()
 	if scrubbed := scrubErrorText(msg, seed); scrubbed != msg {
 		return fmt.Errorf("identity '%s': %s", safeLabel(label), scrubbed)
 	}
 	return fmt.Errorf("identity '%s': %w", safeLabel(label), err)
+}
+
+// seedCarrierUnsafe reports whether a seed URL turns the
+// plain-GET crawl into a write on a server honouring
+// method override or GraphQL-over-HTTP carriers (review
+// 2026-12-26): replay gates both shapes, crawl gated
+// neither, so a discovered _method=DELETE or
+// query=mutation{...} link would execute as the crawling
+// identity. The fragment is never sent and is ignored.
+// Every occurrence is judged — duplicate carriers refuse,
+// as servers disagree on first-vs-last wins. A single
+// GraphQL document is judged by the same strict envelope
+// gate replay uses.
+func seedCarrierUnsafe(seed string) bool {
+	if i := strings.IndexByte(seed, '#'); i >= 0 {
+		seed = seed[:i]
+	}
+	var pairLists []string
+	path := seed
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		pairLists = append(pairLists, path[i+1:])
+		path = path[:i]
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			pairLists = append(pairLists, seg[i+1:])
+		}
+	}
+	var docs, opNames, variables []string
+	for _, list := range pairLists {
+		for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, hasValue := strings.Cut(pair, "=")
+			if !hasValue {
+				continue
+			}
+			if un, err := url.QueryUnescape(name); err == nil {
+				name = un
+			}
+			if un, err := url.QueryUnescape(value); err == nil {
+				value = un
+			}
+			name = strings.TrimSpace(name)
+			if i := strings.IndexByte(name, '['); i >= 0 {
+				name = name[:i]
+			}
+			switch strings.ToLower(name) {
+			case "_method":
+				switch strings.ToUpper(strings.TrimSpace(value)) {
+				case http.MethodGet, http.MethodHead, http.MethodOptions, "QUERY", "":
+				default:
+					return true
+				}
+			case "query":
+				docs = append(docs, value)
+			case "mutation":
+				return true
+			case "operationname":
+				opNames = append(opNames, value)
+			case "variables":
+				variables = append(variables, value)
+			case "documentid", "document_id", "docid", "doc_id":
+				return true
+			case "extensions":
+				flat := strings.NewReplacer("_", "", "-", "").
+					Replace(strings.ToLower(value))
+				if strings.Contains(flat, "persistedquery") {
+					return true
+				}
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return false
+	}
+	if len(docs) > 1 || len(opNames) > 1 || len(variables) > 1 {
+		return true
+	}
+	envelope := map[string]json.RawMessage{}
+	doc, err := json.Marshal(docs[0])
+	if err != nil {
+		return true
+	}
+	envelope["query"] = doc
+	if len(opNames) == 1 {
+		name, err := json.Marshal(opNames[0])
+		if err != nil {
+			return true
+		}
+		envelope["operationName"] = name
+	}
+	if len(variables) == 1 {
+		if !json.Valid([]byte(variables[0])) {
+			return true
+		}
+		envelope["variables"] = json.RawMessage(variables[0])
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return true
+	}
+	return !readbody.IsGraphQLQueryBody(string(raw))
+}
+
+// checkSeeds validates every seed's plain-GET carrier
+// guard before any traffic (review 2026-12-26): one
+// mutation-carrier seed late in the list must not let
+// the earlier seeds send first, and the carrier seed
+// itself must never send from any worker. Scope stays
+// per-seed in the recorder, as before.
+func (c *Crawler) checkSeeds(label string, urls []string) error {
+	for _, seed := range urls {
+		if seedCarrierUnsafe(seed) {
+			return seedError(label, seed, errors.New(
+				"seed carries a method-override or GraphQL mutation carrier: refusing plain-GET crawl"))
+		}
+	}
+	return nil
 }
 
 // Record visits every URL as label's live session and returns the
@@ -342,6 +493,9 @@ func (c *Crawler) Record(label string, urls []string) ([]models.Exchange, error)
 		// could be a pasted secret or carry log-injection
 		// newlines. Exact-match lookup fails closed.
 		return nil, fmt.Errorf("no live session for identity: log in first")
+	}
+	if err := c.checkSeeds(label, urls); err != nil {
+		return nil, err
 	}
 	rec := c.newRecorder(id)
 	recorded := make([]models.Exchange, 0, len(urls))
@@ -459,6 +613,17 @@ func (c *Crawler) RecordParallel(label string, urls []string, workers int) ([]mo
 	id, ok := c.manager.Identity(label)
 	if !ok {
 		return nil, fmt.Errorf("no live session for identity: log in first")
+	}
+	if err := c.checkSeeds(label, urls); err != nil {
+		return nil, err
+	}
+	// Cap concurrency (review 2026-12-26): workers is
+	// caller input, and 500 workers over 500 seeds was
+	// 500 simultaneous authenticated requests — a
+	// self-DoS against the lab and unbounded goroutine/
+	// socket work. 64 already saturates a local target.
+	if workers > 64 {
+		workers = 64
 	}
 	if workers > len(urls) {
 		workers = len(urls)

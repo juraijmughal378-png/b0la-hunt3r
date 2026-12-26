@@ -103,6 +103,18 @@ func isIDShaped(segment string) bool {
 // (ownerId, userID). Lookalikes ending in lowercase
 // "id" (valid, grid, covid) are not ID fields.
 func isIDField(key string) bool {
+	// Disguised spellings judge as the field they imitate:
+	// owner_id<ZW> counted as content and marked identical
+	// shells shared (2026-12-26 review).
+	key = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		return foldDisguisedRune(r)
+	}, key)
 	lowered := strings.ToLower(key)
 	if lowered == "id" || strings.HasSuffix(lowered, "_id") {
 		return true
@@ -119,18 +131,59 @@ func isIDField(key string) bool {
 // first field wins. Case is preserved.
 func normalizeLabel(label string) string {
 	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) {
 			return -1
 		}
 		if unicode.IsControl(r) || unicode.IsSpace(r) {
 			return ' '
 		}
-		return r
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if folded, ok := labelHomoglyphs[r]; ok {
+			return folded
+		}
+		return foldDisguisedRune(r)
 	}, label)
-	if fields := strings.Fields(cleaned); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(cleaned)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	label = fields[0]
+	// A secret/email/comma-forging or oversized label never
+	// prints (2026-12-26 review, sibling precedent): it
+	// redacts with a hash suffix so distinct labels stay
+	// distinct owners.
+	if strings.ContainsAny(label, "@,=") || containsSecretShape(label) ||
+		models.IsTokenPathSegment(label) ||
+		len([]rune(label)) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
+}
+
+var labelHomoglyphs = map[rune]rune{
+	'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ѕ': 's', 'ј': 'j',
+	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M',
+	'Н': 'H', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'І': 'I', 'Ѕ': 'S', 'Ј': 'J',
+}
+
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-",
+		"whsec_", "npm_", "pypi-", "-----begin",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeMethod upper-cases and drops whitespace and
@@ -582,12 +635,21 @@ func EndpointFamily(endpoint, objectID string) string {
 		switch {
 		case segment == objectID && objectID != "" || isIDShaped(segment):
 			parts = append(parts, "{id}")
-		case models.IsTokenPathSegment(segment):
+		case models.IsTokenPathSegment(segment) ||
+			strings.Contains(segment, "@"):
 			parts = append(parts, "{redacted}")
 		case len(segment) >= 20:
 			parts = append(parts, "{id}")
 		default:
-			parts = append(parts, segment)
+			parts = append(parts, models.FoldPathSegment(strings.Map(func(r rune) rune {
+				if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) {
+					return -1
+				}
+				if r >= 0xff01 && r <= 0xff5e {
+					return r - 0xfee0
+				}
+				return foldDisguisedRune(r)
+			}, segment)))
 		}
 	}
 	return strings.Join(parts, "/")
@@ -1028,4 +1090,43 @@ func (m *OwnershipMap) SharedObjects() []models.OwnedObject {
 		}
 	}
 	return out
+}
+
+// foldDisguisedRune folds math-alphanumeric, circled,
+// parenthesised and small-cap letters to the Latin letter
+// they imitate (2026-12-26 review; sibling precedent).
+func foldDisguisedRune(r rune) rune {
+	for _, start := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= start && r < start+52 {
+			if off := r - start; off < 26 {
+				return 'A' + off
+			} else {
+				return 'a' + off - 26
+			}
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c
+	}
+	if folded, ok := smallCapLatin[r]; ok {
+		return folded
+	}
+	return r
+}
+
+var smallCapLatin = map[rune]rune{
+	'ᴀ': 'a', 'ʙ': 'b', 'ᴄ': 'c', 'ᴅ': 'd', 'ᴇ': 'e',
+	'ꜰ': 'f', 'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j',
+	'ᴋ': 'k', 'ʟ': 'l', 'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o',
+	'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r', 'ꜱ': 's', 'ᴛ': 't',
+	'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y', 'ᴢ': 'z',
 }
