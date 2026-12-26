@@ -18,7 +18,7 @@ func TestAnalyzeVerdicts(t *testing.T) {
 	}{
 		{"request_port", "https://app.example.test/x", `<script>navigator.serial.requestPort()</script>`, "serialguard_request_port", false},
 		{"get_ports", "https://app.example.test/x", `<script>navigator.serial.getPorts()</script>`, "serialguard_get_ports", false},
-		{"writer", "https://app.example.test/x", `<script>port.writable.getWriter()</script>`, "serialguard_writer", false},
+		{"writer", "https://app.example.test/x", `<script>const port=await navigator.serial.requestPort();port.writable.getWriter()</script>`, "serialguard_writer", false},
 		{"insecure", "http://app.example.test/x", `<script>navigator.serial.requestPort()</script>`, "serialguard_insecure_context", true},
 	}
 	for _, c := range cases {
@@ -88,7 +88,7 @@ func TestDetailInsecureAndQuiet(t *testing.T) {
 		t.Errorf("loud detail: %s", loud.Detail())
 	}
 	quiet := Entry{Template: "/x", Method: "GET", Verdict: "other", Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
-	if !strings.Contains(quiet.Detail(), "signal only") {
+	if !strings.Contains(quiet.Detail(), "unjudged verdict") { // 2026-12-26: unknown verdict makes no claim
 		t.Errorf("quiet detail: %s", quiet.Detail())
 	}
 }

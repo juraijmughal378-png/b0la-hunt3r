@@ -60,14 +60,23 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
-	if e.Verdict == VerdictInsecureContext {
+	switch e.Verdict {
+	case VerdictInsecureContext:
 		return fmt.Sprintf("%s %s uses Presentation API (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictHTTPReceiver:
+		return fmt.Sprintf("%s %s casts via Presentation API (%s) to a receiver over plain http — cast content crosses the network unencrypted; signal only: a human confirms the receiver is the product's own; fix if confirmed: serve the receiver over https; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictRequest, VerdictDefaultRequest:
+		return fmt.Sprintf("%s %s uses Presentation API (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s Presentation API shape (%s) — verdict not judged from this entry; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
-	return fmt.Sprintf("%s %s uses Presentation API (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 }
 
 // Analyze inventories Presentation API shapes in served responses,
@@ -95,7 +104,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{method, template, verdict, reviewOriginKey(ex.URL)}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -107,7 +116,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if id := normalizeLabel(ex.IdentityLabel); id != "" {
+				g.identities[id] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -418,25 +429,13 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -524,7 +523,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

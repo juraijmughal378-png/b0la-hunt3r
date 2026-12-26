@@ -60,10 +60,20 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewDedupeShapes(e.Shapes), ", ")
+	e.Statuses = reviewCleanStatuses(e.Statuses)
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Generic Sensors (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
+	switch e.Verdict {
+	case VerdictAccelerometer, VerdictGyroscope, VerdictAmbientLight, VerdictMagnetometer:
+	default:
+		return fmt.Sprintf("%s %s inventoried (%s) — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s uses Generic Sensors (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
@@ -94,8 +104,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := reviewMethod(ex.Method)
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -107,7 +117,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := reviewLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -436,7 +448,7 @@ func normalizeMethod(method string) string {
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = strings.TrimSuffix(strings.ToLower(reviewFoldString(host)), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -512,7 +524,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

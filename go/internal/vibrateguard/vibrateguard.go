@@ -53,10 +53,15 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Vibration (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
+	if e.Verdict != VerdictVibrate {
+		return fmt.Sprintf("%s %s Vibration verdict unjudged (%s) — signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 	return fmt.Sprintf("%s %s uses Vibration (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
@@ -87,8 +92,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := reviewMethod(ex.Method)
+			key := strings.Join([]string{method, template, verdict, reviewOriginKey(ex.URL)}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -100,7 +105,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := reviewLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -446,7 +453,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

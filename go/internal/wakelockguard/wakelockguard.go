@@ -28,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -57,8 +56,16 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewShapes(e.Shapes, "navigator.wakeLock", "wakeLock.request", "WakeLockSentinel"), ", ")
+	if e.Verdict != VerdictInsecureContext && e.Verdict != VerdictRequest && e.Verdict != VerdictSentinel {
+		return fmt.Sprintf("%s %s wakelockguard shape could not be judged from the recording; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Screen Wake Lock (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -92,7 +99,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -104,7 +111,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -244,33 +253,9 @@ func parsePage(raw string) (*url.URL, error) {
 // normalizeLabel trims an identity label and drops
 // control characters, so padded spellings aggregate
 // together and a label cannot inject detail lines.
-func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff || r >= 0x202a && r <= 0x202e {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f ||
-			r >= 0x200b && r <= 0x200f || r == 0xfeff ||
-			r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // isLoopbackHost: hosts browsers treat as secure
 // contexts even over http: localhost/*.localhost
@@ -515,7 +500,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

@@ -81,11 +81,11 @@ func TestAggregationAndTemplate(t *testing.T) {
 }
 
 func TestDetailInsecureAndQuiet(t *testing.T) {
-	loud := Entry{Template: "/x", Method: "GET", Verdict: VerdictInsecureContext, Loud: true, Identities: []string{"alice"}, Hits: 2, Statuses: []int{200}, Shapes: []string{"s"}}
+	loud := Entry{Template: "/x", Method: "GET", Verdict: VerdictInsecureContext, Loud: true, Identities: []string{"alice"}, Hits: 2, Statuses: []int{200}, Shapes: []string{"new BroadcastChannel"}}
 	if !strings.Contains(loud.Detail(), "plain http") {
 		t.Errorf("loud detail: %s", loud.Detail())
 	}
-	quiet := Entry{Template: "/x", Method: "GET", Verdict: "other", Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
+	quiet := Entry{Template: "/x", Method: "GET", Verdict: VerdictChannel, Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"new BroadcastChannel"}}
 	if !strings.Contains(quiet.Detail(), "signal only") {
 		t.Errorf("quiet detail: %s", quiet.Detail())
 	}

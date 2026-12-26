@@ -58,10 +58,32 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := cleanDetailField(strings.Join(e.Identities, ", "), 512)
-	shapes := cleanDetailField(strings.Join(e.Shapes, ", "), 256)
-	e.Method = cleanDetailField(e.Method, 64)
-	e.Template = cleanDetailField(e.Template, 512)
+	// Hand-built entries get the same hygiene Analyze
+	// applies (2026-12-26): secret-shaped fields redact,
+	// duplicates and implausible statuses drop, negative
+	// hits clamp, an unknown verdict claims nothing.
+	scrub := func(items []string) []string {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			out = append(out, displayLabel(normalizeLabel(item)))
+		}
+		return dedupeReviewStrings(out)
+	}
+	ids := cleanDetailField(strings.Join(scrub(e.Identities), ", "), 512)
+	shapeItems := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		shapeItems = append(shapeItems, scrubReviewField(shape))
+	}
+	shapes := cleanDetailField(strings.Join(dedupeReviewStrings(shapeItems), ", "), 256)
+	e.Method = cleanDetailField(scrubReviewField(e.Method), 64)
+	e.Template = cleanDetailField(scrubReviewField(e.Template), 512)
+	e.Hits = clampReviewHits(e.Hits)
+	e.Statuses = cleanReviewStatuses(e.Statuses)
+	if e.Verdict != VerdictInsecureContext && e.Verdict != VerdictShare &&
+		e.Verdict != VerdictCanShare {
+		return fmt.Sprintf("%s %s inventoried shape (%s) — unrecognised verdict, no claim made; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Web Share (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -291,6 +313,9 @@ func foldLookalike(r rune) rune {
 	if folded, ok := lookalikes[r]; ok {
 		return folded
 	}
+	if folded, ok := foldExtraLetter(r); ok {
+		return folded
+	}
 	return r
 }
 
@@ -319,10 +344,11 @@ var lookalikes = map[rune]rune{
 // unicode space fold to one ASCII space.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) {
 			return -1
 		}
-		if unicode.IsSpace(r) || r == ',' || r == '|' {
+		if unicode.IsSpace(r) || r == ',' || r == '|' || r == ';' {
 			return ' '
 		}
 		return foldLookalike(r)
@@ -336,7 +362,8 @@ func normalizeLabel(label string) string {
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || unicode.IsControl(r) ||
-			unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+			unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) {
 			return -1
 		}
 		return foldLookalike(r)
@@ -353,6 +380,9 @@ var secretPrefixes = []string{
 }
 
 func containsSecretShape(s string) bool {
+	if reviewSecretShape(s) {
+		return true
+	}
 	s = foldString(s)
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {

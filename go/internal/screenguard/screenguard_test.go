@@ -86,8 +86,14 @@ func TestDetailInsecureAndQuiet(t *testing.T) {
 	if !strings.Contains(loud.Detail(), "plain http") {
 		t.Errorf("loud detail: %s", loud.Detail())
 	}
-	quiet := Entry{Template: "/x", Method: "GET", Verdict: "other", Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
+	quiet := Entry{Template: "/x", Method: "GET", Verdict: VerdictRequest, Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
 	if !strings.Contains(quiet.Detail(), "signal only") {
 		t.Errorf("quiet detail: %s", quiet.Detail())
+	}
+	// Review 2026-12-26: an unknown verdict is unjudged,
+	// never the quiet claim.
+	unknown := Entry{Template: "/x", Method: "GET", Verdict: "other", Identities: []string{"alice"}, Hits: 1, Statuses: []int{200}, Shapes: []string{"s"}}
+	if !strings.Contains(unknown.Detail(), "unjudged") {
+		t.Errorf("unknown detail: %s", unknown.Detail())
 	}
 }

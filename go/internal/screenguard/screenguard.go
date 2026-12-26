@@ -66,28 +66,20 @@ type Entry struct {
 // second identity; Analyze-produced entries render
 // unchanged.
 func (e Entry) Detail() string {
-	method := normalizeMethod(e.Method)
-	template := cleanDetailField(e.Template)
-	identities := []string{}
-	for _, identity := range e.Identities {
-		if identity = normalizeLabel(identity); identity != "" {
-			identities = append(identities, identity)
-		}
-	}
-	ids := strings.Join(identities, ", ")
-	cleanShapes := []string{}
-	for _, shape := range e.Shapes {
-		if shape = cleanDetailField(shape); shape != "" {
-			cleanShapes = append(cleanShapes, shape)
-		}
-	}
-	shapes := strings.Join(cleanShapes, ", ")
-	if e.Verdict == VerdictInsecureContext {
+	e = reviewCleanEntry(e)
+	ids := strings.Join(e.Identities, ", ")
+	shapes := strings.Join(e.Shapes, ", ")
+	switch e.Verdict {
+	case VerdictInsecureContext:
 		return fmt.Sprintf("%s %s uses Fullscreen (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			method, template, shapes, e.Hits, ids, e.Statuses)
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictRequest, VerdictExit, VerdictChangeEvent:
+		return fmt.Sprintf("%s %s uses Fullscreen (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s — unjudged Fullscreen signal; no verdict claim; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	}
-	return fmt.Sprintf("%s %s uses Fullscreen (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		method, template, shapes, e.Hits, ids, e.Statuses)
 }
 
 // cleanDetailField drops control/format runes from a
@@ -129,7 +121,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -405,30 +397,14 @@ func parsePage(raw string) (*url.URL, error) {
 // control/format characters drop, commas and every
 // unicode space fold to one ASCII space.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsSpace(r) || r == ',' {
-			return ' '
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops every
 // whitespace/control/format character inside it, so
 // padded spellings aggregate together.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -540,7 +516,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) || len(seg) > 48 {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

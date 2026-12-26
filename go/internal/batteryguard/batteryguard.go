@@ -29,7 +29,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -59,14 +58,30 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapeList := make([]string, 0, len(e.Shapes))
+	for _, sh := range e.Shapes {
+		if strings.HasPrefix(sh, "BatteryManager.") && reviewScrubShape(strings.TrimPrefix(sh, "BatteryManager.")) != "{redacted}" {
+			shapeList = append(shapeList, sh)
+		} else {
+			shapeList = append(shapeList, reviewShapes([]string{sh}, "navigator.getBattery", "BatteryManager")...)
+		}
+	}
+	shapes := strings.Join(shapeList, ", ")
+	method := reviewMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	hits := reviewClampNonNeg(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Battery Status (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
+	}
+	if e.Verdict != VerdictGetBattery && e.Verdict != VerdictManager && e.Verdict != VerdictChangeEvent {
+		return fmt.Sprintf("%s %s carries an unjudged %s signal (%s) — no verdict is claimed; %d hit(s), identities %s, statuses %v",
+			method, template, "Battery Status", shapes, hits, ids, statuses)
 	}
 	return fmt.Sprintf("%s %s uses Battery Status (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		method, template, shapes, hits, ids, statuses)
 }
 
 // Analyze inventories Battery Status shapes in served responses,
@@ -94,7 +109,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -645,30 +660,14 @@ func parsePage(raw string) (*url.URL, error) {
 // rendered detail: control/format characters drop,
 // every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops every
 // whitespace/control/format character inside it, so
 // padded spellings aggregate together.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // foldHost maps fullwidth ASCII and ideographic /
@@ -843,7 +842,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
