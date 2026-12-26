@@ -91,9 +91,20 @@ func (e Entry) Detail() string {
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 64 {
-		e.Statuses = e.Statuses[:64]
+	seenStatus := map[int]bool{}
+	cleanStatuses := []int{}
+	for _, st := range e.Statuses {
+		if st < 100 || st > 599 || seenStatus[st] {
+			continue
+		}
+		seenStatus[st] = true
+		cleanStatuses = append(cleanStatuses, st)
+		if len(cleanStatuses) == 64 {
+			break
+		}
 	}
+	sort.Ints(cleanStatuses)
+	e.Statuses = cleanStatuses
 	seen := map[string]bool{}
 	cleanIDs := []string{}
 	for _, id := range e.Identities {
@@ -986,7 +997,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -1064,7 +1075,7 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	first := strings.ToLower(fields[0])
-	if containsSecretShape(label) || len([]rune(first)) > 64 {
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") || len([]rune(first)) > 64 {
 		return redactedHash(strings.ToLower(strings.Join(fields, " ")))
 	}
 	return first

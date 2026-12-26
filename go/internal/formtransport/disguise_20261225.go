@@ -140,7 +140,8 @@ func containsSecretShape(s string) bool {
 	s = foldLabelString(s)
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_",
+		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
 		"passwd=", "token=", "secret=", "api_key=", "apikey=",
@@ -149,6 +150,9 @@ func containsSecretShape(s string) bool {
 		if strings.Contains(lower, prefix) {
 			return true
 		}
+	}
+	if strings.ContainsAny(s, ",;") {
+		return true
 	}
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;`, r)
@@ -161,8 +165,38 @@ func containsSecretShape(s string) bool {
 }
 
 func isEmailShaped(s string) bool {
-	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	// Dotless hosts count too (alice@localhost).
+	return strings.Contains(s, "@")
+}
+
+// reviewIDSegment folds ID-suffix segments (usr_41,
+// 42.json, doc-9) to {id} (review 2026-12-26).
+func reviewIDSegment(seg string) (string, bool) {
+	base, ext := seg, ""
+	if i := strings.LastIndex(seg, "."); i > 0 {
+		base, ext = seg[:i], seg[i:]
+	}
+	isDigits := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if isDigits(base) {
+		return "{id}" + ext, true
+	}
+	for _, sep := range []string{"_", "-"} {
+		if i := strings.LastIndex(base, sep); i >= 0 &&
+			isDigits(base[i+1:]) {
+			return "{id}" + ext, true
+		}
+	}
+	return "", false
 }
 
 func redactedHash(s string) string {
@@ -201,6 +235,8 @@ func scrubTemplateDetail(template string) string {
 		}, seg)
 		if len([]rune(seg)) > 128 || containsSecretShape(seg) {
 			seg = "{redacted}"
+		} else if folded, ok := reviewIDSegment(seg); ok {
+			seg = folded
 		} else {
 			seg = models.FoldPathSegment(seg)
 		}
@@ -225,4 +261,107 @@ func originKey(raw string) string {
 		port = ""
 	}
 	return scheme + "|" + canonicalHostname(page.Hostname()) + "|" + port
+}
+
+// Punycode host decoding (review 2026-12-26): a
+// punycode spelling and its unicode spelling are one
+// origin; without decoding the pair fabricates
+// cross-origin.
+// reviewDecodePunycode decodes one xn-- label body
+// (RFC 3492), bounded and total.
+func reviewDecodePunycode(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
+}
+
+func decodePunycodeHosts(host string) string {
+	if !strings.Contains(host, "xn--") {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if strings.HasPrefix(label, "xn--") {
+			if decoded, ok := reviewDecodePunycode(label[4:]); ok {
+				labels[i] = decoded
+			}
+		}
+	}
+	return strings.Join(labels, ".")
 }

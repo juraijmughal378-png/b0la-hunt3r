@@ -125,6 +125,23 @@ func (e Entry) Detail() string {
 	// (hardening 2026-12-19).
 	e.Method = cleanMethod(e.Method)
 	e.Template = scrubTemplate(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	seenStatus := map[int]bool{}
+	cleanStatuses := []int{}
+	for _, st := range e.Statuses {
+		if st < 100 || st > 599 || seenStatus[st] {
+			continue
+		}
+		seenStatus[st] = true
+		cleanStatuses = append(cleanStatuses, st)
+		if len(cleanStatuses) == 64 {
+			break
+		}
+	}
+	sort.Ints(cleanStatuses)
+	e.Statuses = cleanStatuses
 	cleanIDs := make([]string, 0, len(e.Identities))
 	seenID := map[string]bool{}
 	for _, id := range e.Identities {
@@ -845,11 +862,11 @@ func sortedStatuses(m map[int]bool) []int {
 // render redacted with a hash suffix so distinct labels
 // stay distinct (hardening 2026-12-19).
 func cleanIdentity(label string) string {
-	label = strings.Join(strings.Fields(foldLookalikes(label)), " ")
+	label = strings.Join(strings.Fields(foldExtraString(foldLookalikes(label))), " ")
 	if label == "" {
 		return ""
 	}
-	if containsSecretShape(label) {
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") {
 		return "{redacted}~" + shortHash(label)
 	}
 	if utf8.RuneCountInString(label) > 128 {
@@ -864,7 +881,7 @@ func cleanIdentity(label string) string {
 // with non-method characters renders {redacted}
 // (hardening 2026-12-19).
 func cleanMethod(method string) string {
-	method = foldLookalikes(method)
+	method = foldExtraString(foldLookalikes(method))
 	method = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
@@ -991,7 +1008,7 @@ var credentialPairNames = map[string]bool{
 // word pairs (en:us) and route words (password-reset)
 // stay structure.
 func scrubSegment(seg string) string {
-	seg = foldLookalikes(seg)
+	seg = foldExtraString(foldLookalikes(seg))
 	if utf8.RuneCountInString(seg) > 128 {
 		return "{redacted}"
 	}
@@ -1011,10 +1028,12 @@ func scrubSegment(seg string) string {
 	if containsSecretShape(seg) {
 		return "{redacted}"
 	}
-	return seg
+	return foldSegmentReview(seg)
 }
 
 var secretPrefixes = []string{
+	"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "sk_live", "rk_live",
+	"password=", "passwd=", "token=", "secret=", "api_key=",
 	"sk-live-", "sk-proj-", "ghp_", "gho_", "github_pat_",
 	"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
 	"-----begin", "akia", "asia", "aiza",
@@ -1034,9 +1053,8 @@ func containsSecretShape(s string) bool {
 		return r == ' ' || r == '/' || r == ':' || r == '|' ||
 			r == ';' || r == ',' || r == '\t'
 	}) {
-		if strings.Contains(field, "@") &&
-			strings.Contains(field[strings.Index(field, "@"):], ".") {
-			return true
+		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
+			return true // email-shaped, dotless included
 		}
 		if models.IsTokenPathSegment(field) {
 			return true

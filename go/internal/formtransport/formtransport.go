@@ -96,9 +96,18 @@ func (e Entry) Detail() string {
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 64 {
-		e.Statuses = e.Statuses[:64]
+	seenStatus := map[int]bool{}
+	cleanStatuses := []int{}
+	for _, s := range e.Statuses {
+		if s >= 100 && s <= 599 && !seenStatus[s] {
+			seenStatus[s] = true
+			cleanStatuses = append(cleanStatuses, s)
+			if len(cleanStatuses) == 64 {
+				break
+			}
+		}
 	}
+	e.Statuses = cleanStatuses
 	seen := map[string]bool{}
 	cleanIDs := []string{}
 	for _, id := range e.Identities {
@@ -135,8 +144,11 @@ func (e Entry) Detail() string {
 	case VerdictHTTPForm:
 		return signalOnlyDetail(fmt.Sprintf("%s %s carries a plain form over http (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
-	default:
+	case VerdictHTTPSPost:
 		return signalOnlyDetail(fmt.Sprintf("%s %s carries a same-origin https POST form (%s) — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
+	default:
+		return signalOnlyDetail(fmt.Sprintf("%s %s carries an unjudged formtransport verdict (%s) — no form shape is claimed for it; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	}
 }
@@ -673,6 +685,8 @@ func templateOf(raw string) string {
 		}
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
+		} else if folded, ok := reviewIDSegment(seg); ok {
+			parts = append(parts, folded)
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
 		}

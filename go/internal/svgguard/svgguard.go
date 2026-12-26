@@ -142,24 +142,35 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	method := reviewMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapeList := []string{}
+	for _, s := range e.Shapes {
+		shapeList = append(shapeList, reviewScrubShape(s))
+	}
+	shapes := strings.Join(shapeList, ", ")
+	hits := reviewClampNonNeg(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictScriptInSVG:
 		return fmt.Sprintf("%s %s carries SVG (%s) with a <script> element — script in an SVG document or inline SVG runs with the serving origin's privileges; %d hit(s), identities %s, statuses %v — signal only: confirm the SVG is first-party and never user-uploaded; fix if confirmed: strip script from uploaded SVG or serve it from a separate origin with a sandboxing CSP",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictEventHandler:
 		return fmt.Sprintf("%s %s carries SVG (%s) with on* event handlers — handlers in an SVG document or inline SVG run with the serving origin's privileges; %d hit(s), identities %s, statuses %v — signal only: confirm the SVG is first-party and never user-uploaded; fix if confirmed: strip event handlers from uploaded SVG",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictJavaScriptHref:
 		return fmt.Sprintf("%s %s carries SVG (%s) with a javascript: href — clicking it runs script in the serving origin; %d hit(s), identities %s, statuses %v — signal only: confirm the link is intended; fix if confirmed: remove javascript: targets from SVG links",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictForeignObject:
 		return fmt.Sprintf("%s %s carries SVG (%s) with <foreignObject> — embedded HTML inside the SVG, inventoried as injection surface; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapes, hits, ids, statuses)
+	case VerdictCleanSVG:
 		return fmt.Sprintf("%s %s carries clean SVG (%s) with no script, handlers or javascript: links; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries SVG (%s) with an unrecognised verdict — not judged; %d hit(s), identities %s, statuses %v",
+			method, template, shapes, hits, ids, statuses)
 	}
 }
 
@@ -175,7 +186,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		pageURL, _ := url.Parse(ex.URL)
+		origin := ""
+		if pageURL != nil {
+			origin = reviewOrigin(pageURL)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -456,41 +472,13 @@ func asciiUpper(s string) string {
 // (including newlines) and zero-width/bidi dressing
 // cannot split one identity or inject a fake detail
 // line. Only the first field is the identity.
-func normalizeIdentity(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == 0x85 ||
-			r == 0x2028 || r == 0x2029 {
-			return ' '
-		}
-		if r >= 0x200b && r <= 0x200f || r == 0xfeff ||
-			r >= 0x202a && r <= 0x202e ||
-			r >= 0x2060 && r <= 0x2064 {
-			return -1
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeIdentity(label string) string { return reviewLabel(label) }
 
 // normalizeMethod folds a recorded method for grouping:
 // whitespace/control/zero-width dressing vanishes and the
 // token upper-cases, so " post ", "PO\nST" and POST are
 // one method and none can inject a detail line.
-func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || r == 0x85 ||
-			r >= 0x200b && r <= 0x200f || r == 0xfeff ||
-			r >= 0x202a && r <= 0x202e || r == 0x2028 ||
-			r == 0x2029 || r >= 0x2060 && r <= 0x2064 {
-			return -1
-		}
-		return r
-	}, method)
-	return asciiUpper(method)
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 type svgAttr struct{ name, value string }
 
@@ -1347,8 +1335,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts,
-				cleanSegment(models.FoldPathSegment(seg)))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

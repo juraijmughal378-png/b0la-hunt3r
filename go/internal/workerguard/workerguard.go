@@ -91,9 +91,13 @@ type Entry struct {
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
 	// One line, whatever the recorded labels carried.
-	ids := oneLine(strings.Join(e.Identities, ", "))
-	shapes := oneLine(strings.Join(e.Shapes, ", "))
-	method, template := oneLine(e.Method), oneLine(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewShapes(e.Shapes,
+		"worker:http", "worker:cross-origin", "worker:blob", "worker:data", "worker:same-origin",
+		"sharedworker:http", "sharedworker:cross-origin", "sharedworker:blob", "sharedworker:data", "sharedworker:same-origin"), ", ")
+	method, template := reviewMethod(e.Method), reviewScrubTemplate(e.Template)
 	switch e.Verdict {
 	case VerdictHTTPScript:
 		return fmt.Sprintf("%s %s constructs a Web Worker (%s) from an http script URL — worker code over a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the construction is intended; fix if confirmed: serve and construct the worker over https same-origin",
@@ -104,9 +108,12 @@ func (e Entry) Detail() string {
 	case VerdictInlineScript:
 		return fmt.Sprintf("%s %s constructs a Web Worker (%s) from inline blob:/data: code assembled at runtime — the executed code is not a fetchable file; %d hit(s), identities %s, statuses %v",
 			method, template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOriginScript:
 		return fmt.Sprintf("%s %s constructs a same-origin Web Worker (%s); %d hit(s), identities %s, statuses %v",
 			method, template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s workerguard shape could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			method, template, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -124,34 +131,11 @@ func oneLine(s string) string {
 // normalizeLabel folds an identity label to its first
 // field with control/bidi characters stripped, so padding
 // variants aggregate and an empty label is not listed.
-func normalizeLabel(label string) string {
-	fields := strings.Fields(label)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
-			return -1
-		}
-		return r
-	}, fields[0])
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod folds a method to its first field,
 // upper-cased, so padding variants aggregate.
-func normalizeMethod(method string) string {
-	fields := strings.Fields(method)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.ToUpper(strings.Map(func(r rune) rune {
-		if r < 0x21 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, fields[0]))
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // Analyze inventories Web Worker construction shapes in
 // served HTML/JS responses, loud first, then method,
@@ -166,7 +150,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		origin := ""
+		if parsed, err := url.Parse(decodeAuthorityHost(ex.URL)); err == nil {
+			origin = reviewOrigin(parsed)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -918,7 +906,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

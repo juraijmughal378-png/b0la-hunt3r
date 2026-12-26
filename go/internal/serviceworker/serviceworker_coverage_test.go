@@ -192,7 +192,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			t.Fatalf("%s detail leaks URL: %s", verdict, d)
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "same-origin service worker") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unjudged verdict") || // 2026-12-26
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

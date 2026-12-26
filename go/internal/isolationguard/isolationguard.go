@@ -158,6 +158,9 @@ func (e Entry) Detail() string {
 		}
 	}
 	e.Statuses = statuses
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
 	idsJoined := strings.Join(ids, ", ")
 	switch e.Verdict {
 	case VerdictCOOPUnsafeNone:
@@ -178,8 +181,11 @@ func (e Entry) Detail() string {
 	case VerdictFeaturePolicyLegacy:
 		return fmt.Sprintf("%s %s expresses its feature policy only in the legacy Feature-Policy header, which modern browsers ignore; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
-	default:
+	case VerdictIsolated:
 		return fmt.Sprintf("%s %s sends an isolating Cross-Origin-Opener-Policy — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s isolation-policy inventory entry; %d hit(s), identities %s, statuses %v — signal only, verdict unrecognised, no claim made",
 			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
 	}
 }
@@ -247,7 +253,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// cross-origin) must not hide behind a first
 		// isolating value, and isolation is claimed only
 		// when every recorded COOP value isolates.
-		coopPresent := models.HasHeader(resp, "cross-origin-opener-policy")
+		coopPresent := hasHeaderFolded(resp, "cross-origin-opener-policy")
 		coopValues := headerTokens(resp, "cross-origin-opener-policy")
 		coopUnsafe := false
 		coopIsolating := len(coopValues) > 0
@@ -281,8 +287,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 		if corpCrossOrigin && ex.RequestHeaders != nil &&
-			(models.HasHeader(ex.RequestHeaders, "authorization") ||
-				models.HasHeader(ex.RequestHeaders, "cookie")) {
+			(hasHeaderFolded(ex.RequestHeaders, "authorization") ||
+				hasHeaderFolded(ex.RequestHeaders, "cookie")) {
 			add(ex, origin, template, VerdictCORPCrossOriginAuth, true)
 		}
 
@@ -292,12 +298,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// grants to * — Hits counts responses, as for
 		// every other verdict.
 		if features := wildcardFeatures(strings.Join(
-			models.HeaderValues(resp, "permissions-policy"), ",")); len(features) > 0 {
+			headerValuesFolded(resp, "permissions-policy"), ",")); len(features) > 0 {
 			add(ex, origin, template, VerdictPermissionsWildcard, true, features...)
 		}
 
-		if models.HasHeader(resp, "feature-policy") &&
-			!models.HasHeader(resp, "permissions-policy") {
+		if hasHeaderFolded(resp, "feature-policy") &&
+			!hasHeaderFolded(resp, "permissions-policy") {
 			add(ex, origin, template, VerdictFeaturePolicyLegacy, false)
 		}
 	}
@@ -349,7 +355,32 @@ func tokenOf(v string) string {
 	if i := strings.IndexAny(v, ";,"); i >= 0 {
 		v = v[:i]
 	}
-	return strings.ToLower(strings.Trim(v, " \t"))
+	return strings.ToLower(strings.Trim(foldLookalikes(v), " \t"))
+}
+
+// hasHeaderFolded / headerValuesFolded judge recorded
+// header names after lookalike folding, so a fullwidth
+// or math spelling cannot hide a policy header (nor
+// fabricate its absence).
+func hasHeaderFolded(headers []models.HeaderRecord, name string) bool {
+	for _, h := range headers {
+		if h.Present && strings.EqualFold(
+			strings.TrimSpace(foldLookalikes(h.Name)), name) {
+			return true
+		}
+	}
+	return false
+}
+
+func headerValuesFolded(headers []models.HeaderRecord, name string) []string {
+	var out []string
+	for _, h := range headers {
+		if h.Present && h.Value != "" && strings.EqualFold(
+			strings.TrimSpace(foldLookalikes(h.Name)), name) {
+			out = append(out, h.Value)
+		}
+	}
+	return out
 }
 
 // headerTokens returns the first token of every recorded
@@ -357,7 +388,7 @@ func tokenOf(v string) string {
 // means no value was recorded (absent, or present with
 // value unknown) — never a guessed value.
 func headerTokens(headers []models.HeaderRecord, name string) []string {
-	values := models.HeaderValues(headers, name)
+	values := headerValuesFolded(headers, name)
 	tokens := make([]string, 0, len(values))
 	for _, v := range values {
 		tokens = append(tokens, tokenOf(v))
@@ -373,7 +404,7 @@ func headerTokens(headers []models.HeaderRecord, name string) []string {
 // header with no recorded value is judged on presence —
 // never guessed, never dropped.
 func coepIsEmbedderPolicy(headers []models.HeaderRecord) bool {
-	if !models.HasHeader(headers, "cross-origin-embedder-policy") {
+	if !hasHeaderFolded(headers, "cross-origin-embedder-policy") {
 		return false
 	}
 	values := headerTokens(headers, "cross-origin-embedder-policy")
@@ -408,7 +439,8 @@ func isSecureContextHTML(ex models.Exchange) bool {
 	default:
 		return false
 	}
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
+	if cts := headerValuesFolded(ex.ResponseHeaders, "content-type"); len(cts) > 0 {
+		ct := cts[0]
 		essence, _, _ := strings.Cut(ct, ";")
 		essence = strings.ToLower(strings.Trim(essence, " \t"))
 		return essence == "text/html" || essence == "application/xhtml+xml"
@@ -472,7 +504,7 @@ func wildcardFeatures(value string) []string {
 		if !ok {
 			continue
 		}
-		name = strings.ToLower(strings.Trim(name, " \t"))
+		name = strings.ToLower(strings.Trim(foldLookalikes(name), " \t"))
 		if sensitiveFeatures[name] {
 			lastAllow[name] = allow
 		}
@@ -1062,7 +1094,7 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
-		return r
+		return foldExtraRune(r)
 	}, s)
 }
 
@@ -1074,7 +1106,8 @@ func foldLookalikes(s string) string {
 func containsSecretShape(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"sk-live-", "sk-proj-", "sk_live", "rk_live", "whsec_",
+		"hf_", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
 		"xoxs-", "dop_v1_", "npm_", "pypi-", "shpat_", "shpss_",
 		"gocspx-", "-----begin",
@@ -1126,7 +1159,7 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	label = strings.ToLower(fields[0])
-	if containsSecretShape(label) || strings.Contains(label, "@") {
+	if containsSecretShape(label) || strings.ContainsAny(label, "@,;") {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}

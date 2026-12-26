@@ -79,6 +79,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -94,9 +95,12 @@ func (e Entry) Detail() string {
 	case VerdictSelfRefresh:
 		return fmt.Sprintf("%s %s meta-refreshes itself (%s) with no target URL; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOriginTarget:
 		return fmt.Sprintf("%s %s carries a same-origin meta refresh (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s meta refresh could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -111,8 +115,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		method := reviewMethod(ex.Method)
+		key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -124,7 +128,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := reviewLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -231,7 +237,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		return fmt.Sprintf("%v/%d/%v", out[i].Identities, out[i].Hits, out[i].Shapes) <
+			fmt.Sprintf("%v/%d/%v", out[j].Identities, out[j].Hits, out[j].Shapes)
 	})
 	return out
 }
@@ -344,7 +354,7 @@ func attrValue(tag, name string) string {
 func sameHostPort(a, b *url.URL) bool {
 	// Canonical hostnames fold trailing dots and WHATWG
 	// IPv4 spellings (127.1, 0x7f000001) to the same host.
-	return canonicalHostname(a.Hostname()) == canonicalHostname(b.Hostname()) &&
+	return canonicalHostname(reviewHost(a.Hostname())) == canonicalHostname(reviewHost(b.Hostname())) &&
 		normalizedPort(a) == normalizedPort(b)
 }
 
@@ -438,11 +448,7 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
-			parts = append(parts, "{id}")
-		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, reviewSegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"

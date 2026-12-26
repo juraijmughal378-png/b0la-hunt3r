@@ -236,7 +236,8 @@ func normalizeLabel(label string) string {
 	if label == "" {
 		return ""
 	}
-	if containsSecretShape(label) || len([]rune(label)) > 64 {
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") ||
+		len([]rune(label)) > 64 {
 		return redactedHash(label)
 	}
 	return label

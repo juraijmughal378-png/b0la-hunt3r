@@ -110,7 +110,8 @@ func TestCoverageOversizeSortTemplate(t *testing.T) {
 		isIDShaped("home") || isAllDigits("") {
 		t.Fatalf("template/id mismatch")
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "good shape") {
+	// 2026-12-26: a zero/unknown verdict claims nothing.
+	if d := (Entry{}).Detail(); !strings.Contains(d, "no claim made") {
 		t.Fatalf("zero detail = %q", d)
 	}
 }

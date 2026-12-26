@@ -78,9 +78,7 @@ func (e Entry) Detail() string {
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 64 {
-		e.Statuses = e.Statuses[:64]
-	}
+	e.Statuses = cleanStatuses(e.Statuses)
 	seen := map[string]bool{}
 	cleanIDs := []string{}
 	for _, id := range e.Identities {
@@ -108,10 +106,63 @@ func (e Entry) Detail() string {
 	case VerdictPassiveHTTP:
 		return signalOnlyDetail(fmt.Sprintf("%s %s is https but loads passive subresources over http (%s) — request leaks and content can be swapped in transit; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: serve media over https",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
-	default:
+	case VerdictHTTPSSubresource:
 		return signalOnlyDetail(fmt.Sprintf("%s %s loads subresources over https (%s) — the good shape; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
+	default:
+		return signalOnlyDetail(fmt.Sprintf("%s %s mixed-content inventory entry (%s); %d hit(s), identities %s, statuses %v — verdict unrecognised, no claim made",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	}
+}
+
+// cleanStatuses dedupes, drops out-of-range statuses and
+// bounds the list (wave-10 review).
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, st := range statuses {
+		if st >= 100 && st <= 599 && !seen[st] {
+			seen[st] = true
+			out = append(out, st)
+			if len(out) == 64 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// prefixedIDSegment recognises usr_41 / doc-9 / 42.json /
+// -42 object-ID segments (wave-10 review).
+func prefixedIDSegment(seg string) bool {
+	if strings.HasPrefix(seg, "-") && isAllDigits(seg[1:]) {
+		return true
+	}
+	if i := strings.LastIndex(seg, "."); i > 0 && isAllDigits(seg[:i]) {
+		return true
+	}
+	for _, sep := range []string{"_", "-"} {
+		i := strings.LastIndex(seg, sep)
+		if i <= 0 || !isAllDigits(seg[i+1:]) {
+			continue
+		}
+		head := seg[:i]
+		if !(head[0] >= 'a' && head[0] <= 'z' ||
+			head[0] >= 'A' && head[0] <= 'Z') {
+			continue
+		}
+		if strings.EqualFold(head, "page") ||
+			strings.EqualFold(head, "pagination") {
+			continue
+		}
+		if strings.IndexFunc(head, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '-' || r == '_')
+		}) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Analyze inventories mixed-content shapes in served
@@ -412,7 +463,7 @@ func templateOf(raw string) string {
 }
 
 func isIDShaped(seg string) bool {
-	if isAllDigits(seg) {
+	if isAllDigits(seg) || prefixedIDSegment(seg) {
 		return true
 	}
 	if len(seg) == 36 && seg[8] == '-' && seg[13] == '-' &&

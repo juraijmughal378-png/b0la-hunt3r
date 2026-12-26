@@ -418,7 +418,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			[]string{"chunked (Transfer-Encoding only)", "inventoried"},
 			[]string{"signal only", "fix:"}},
 		{"smuggleguard_unknown_future_verdict",
-			[]string{"chunked (Transfer-Encoding only)"},
+			[]string{"unjudged verdict"}, // 2026-12-26: unknown makes no chunked claim
 			nil},
 	}
 	for _, tc := range cases {
@@ -442,7 +442,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 	}
 
 	// Zero-value entry still renders without panicking.
-	if d := (Entry{}).Detail(); !strings.Contains(d, "chunked") {
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unjudged verdict") {
 		t.Fatalf("zero detail = %q", d)
 	}
 }

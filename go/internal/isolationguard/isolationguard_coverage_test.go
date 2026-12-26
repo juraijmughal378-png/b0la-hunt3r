@@ -375,11 +375,12 @@ func TestCoverageDetailVariantsContent(t *testing.T) {
 			}
 		}
 	}
-	// An unrecognised verdict falls through to the default
-	// (isolated) sentence rather than rendering empty.
+	// An unrecognised verdict renders neutral, never the
+	// isolated/good-shape claim (wave-10 review).
 	e := base
 	e.Verdict = "isolationguard_something_new"
-	if d := e.Detail(); !strings.Contains(d, "the good shape") {
+	if d := e.Detail(); strings.Contains(d, "the good shape") ||
+		!strings.Contains(d, "no claim made") {
 		t.Fatalf("unknown-verdict detail = %q", d)
 	}
 	// Zero-value entry still renders a sentence.

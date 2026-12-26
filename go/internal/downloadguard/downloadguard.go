@@ -113,27 +113,34 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := reviewDetailIDs(e.Identities)
+	shapes := strings.Join(reviewScrubNames(e.Shapes), ", ")
+	method := normalizeMethod(e.Method)
+	template := reviewScrubTemplate(e.Template)
+	hits := reviewClampHits(e.Hits)
+	statuses := reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictDangerousSchemeDownload:
 		return fmt.Sprintf("%s %s carries a download link with a dangerous href scheme (%s) — never a file download; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: link the real file over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictDownloadDowngrade:
 		return fmt.Sprintf("%s %s carries a download link that downgrades https to http (%s) — the file transfers in cleartext and can be swapped in transit; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: serve downloads over https",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictAttachmentNoDisposition:
 		return fmt.Sprintf("%s %s served an attachment-like content type (%s) with no Content-Disposition — the browser sniffs and decides inline-vs-save itself; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: send Content-Disposition: attachment with a safe filename",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictCrossOriginDownload:
 		return fmt.Sprintf("%s %s carries a download attribute on a cross-origin href (%s) — browsers ignore it and navigate instead of downloading; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	case VerdictDispositionPresent:
 		return fmt.Sprintf("%s %s served a response with Content-Disposition present (%s) — presence only is recorded, attachment-vs-inline cannot be told from the recording; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapes, hits, ids, statuses)
+	case VerdictSameOriginDownload:
 		return fmt.Sprintf("%s %s carries a same-origin download link (%s); %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries a download shape (%s); %d hit(s), identities %s, statuses %v — verdict not recognised, cannot be judged from the recording alone",
+			method, template, shapes, hits, ids, statuses)
 	}
 }
 
@@ -150,7 +157,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{method, reviewOriginKey(ex.URL), template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -365,8 +372,10 @@ func templateOf(raw string) string {
 		}
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
+		} else if folded, ok := reviewSegment(seg); ok {
+			parts = append(parts, folded)
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, models.FoldPathSegment(folded))
 		}
 	}
 	if len(parts) == 0 {

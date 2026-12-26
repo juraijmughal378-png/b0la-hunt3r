@@ -142,7 +142,7 @@ func containsSecretShape(s string) bool {
 	s = foldLabelString(s)
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
+		"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
 		"passwd=", "token=", "secret=", "api_key=", "apikey=",
@@ -163,8 +163,34 @@ func containsSecretShape(s string) bool {
 }
 
 func isEmailShaped(s string) bool {
+	// Dotless forms (alice@localhost) leak the same
+	// identity (wave-9 review 2026-12-26).
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
+}
+
+// foldSegmentReview collapses ID-suffix segments
+// (usr_41, doc-9, 42.json, -42); ordinary names survive.
+func foldSegmentReview(seg string) string {
+	if seg == "" || seg == "{id}" || seg == "{redacted}" {
+		return seg
+	}
+	if containsSecretShape(seg) || len([]rune(seg)) > 128 {
+		return "{redacted}"
+	}
+	base := seg
+	if i := strings.LastIndex(base, "."); i > 0 {
+		base = base[:i]
+	}
+	if isAllDigits(base) {
+		return "{id}"
+	}
+	trimmed := strings.TrimLeft(base, "-_")
+	if i := strings.LastIndexAny(trimmed, "-_"); i > 0 &&
+		isAllDigits(trimmed[i+1:]) {
+		return "{id}"
+	}
+	return models.FoldPathSegment(seg)
 }
 
 func redactedHash(s string) string {
@@ -201,11 +227,7 @@ func scrubTemplateDetail(template string) string {
 			}
 			return r
 		}, seg)
-		if len([]rune(seg)) > 128 || containsSecretShape(seg) {
-			seg = "{redacted}"
-		} else {
-			seg = models.FoldPathSegment(seg)
-		}
+		seg = foldSegmentReview(seg)
 		parts[i] = seg
 	}
 	return strings.Join(parts, "/")

@@ -212,7 +212,7 @@ func isASCIIAlnum(c byte) bool {
 // trailing dot dropped, and IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
 func canonicalHostname(host string) string {
-	host = strings.TrimRight(strings.ToLower(foldHostIDNA(host)), ".")
+	host = decodePunycodeHosts(strings.TrimRight(strings.ToLower(foldHostIDNA(host)), "."))
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = strings.TrimRight(strings.ToLower(foldHostIDNA(decoded)), ".")
 	}

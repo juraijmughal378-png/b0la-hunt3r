@@ -84,24 +84,35 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	// One entry, one line: control characters must not
-	// inject fake detail lines (wave 38).
-	ids := cleanLabel(strings.Join(e.Identities, ", "))
-	shapes := cleanLabel(strings.Join(e.Shapes, ", "))
-	e.Method, e.Template = cleanLabel(e.Method), cleanLabel(e.Template)
+	ids := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		ids = append(ids, scrubLabelReview(cleanLabel(id)))
+	}
+	ids = dedupeReview(ids)
+	shapes := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		shapes = append(shapes, scrubShapeReview(shape))
+	}
+	shapes = dedupeReview(shapes)
+	method, template := normalizeMethodReview(e.Method), scrubTemplateReview(e.Template)
+	hits, statuses := clampHitsReview(e.Hits), cleanStatusesReview(e.Statuses)
+	idsJoined, shapesJoined := strings.Join(ids, ", "), strings.Join(shapes, ", ")
 	switch e.Verdict {
 	case VerdictSensitiveViaGet:
 		return fmt.Sprintf("%s %s carries a sensitive field (%s) in a GET form — its value lands in the URL, history and logs; %d hit(s), identities %s, statuses %v — signal only: script may intercept submission; fix if confirmed: submit sensitive fields by POST only",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	case VerdictGenericAutocomplete:
 		return fmt.Sprintf("%s %s carries a sensitive field (%s) with generic/missing autocomplete — browsers and managers have no safe bucket for it; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: use the proper token (cc-number, cc-csc, one-time-code) or autocomplete=\"off\" where no token exists",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	case VerdictOneTimeCodeMisuse:
 		return fmt.Sprintf("%s %s misuses one-time-code autocomplete (%s) — code autofill is defeated or a non-code value is misfiled as a code; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+			method, template, shapesJoined, hits, idsJoined, statuses)
+	case VerdictProperAutocomplete:
 		return fmt.Sprintf("%s %s carries a sensitive field (%s) with proper autocomplete; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapesJoined, hits, idsJoined, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged autocomplete signal (%s); %d hit(s), identities %s, statuses %v",
+			method, template, shapesJoined, hits, idsJoined, statuses)
 	}
 }
 
@@ -111,18 +122,21 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(cleanLabel(ex.Method))
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		method := normalizeMethodReview(ex.Method)
+		origin := originKeyReview(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -130,7 +144,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		if label := cleanLabel(ex.IdentityLabel); label != "" {
+		if label := scrubLabelReview(cleanLabel(ex.IdentityLabel)); label != "" {
 			g.identities[label] = true
 		}
 		g.statuses[ex.Status] = true
@@ -211,25 +225,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -449,6 +475,7 @@ func nameHintCategory(input string) string {
 // hintSegments splits a name/id into lower-case alphanumeric
 // segments, breaking camelCase transitions too.
 func hintSegments(s string) []string {
+	s = foldExtraString(s)
 	var out []string
 	var cur []rune
 	prevLower := false
@@ -579,7 +606,7 @@ func stripNonExecutable(body string) string {
 // cleanLabel collapses whitespace/control runs so a label
 // cannot split aggregation by padding or inject lines.
 func cleanLabel(s string) string {
-	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+	return strings.Join(strings.FieldsFunc(foldExtraString(s), func(r rune) bool {
 		return r <= ' ' || r == 0x7f || unicode.IsSpace(r) ||
 			unicode.Is(unicode.Cf, r)
 	}), " ")
@@ -746,7 +773,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {

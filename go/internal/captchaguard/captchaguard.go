@@ -129,8 +129,10 @@ func (e Entry) Detail() string {
 			ids = append(ids, label)
 		}
 	}
+	ids = dedupeReview(ids)
 	method := normalizeMethod(e.Method)
 	template := displayTemplate(e.Template)
+	hits, statuses := clampHitsReview(e.Hits), cleanStatusesReview(e.Statuses)
 	fields := make([]string, 0, len(e.Fields))
 	for _, field := range e.Fields {
 		if canonical := canonicalTokenField(field); canonical != "" {
@@ -139,16 +141,20 @@ func (e Entry) Detail() string {
 			fields = append(fields, "{redacted}")
 		}
 	}
+	fields = dedupeReview(fields)
 	switch e.Verdict {
 	case VerdictSensitiveNoCaptcha:
 		return fmt.Sprintf("%s %s is a sensitive flow served with no captcha marker — credential-stuffing / card-testing runs look for exactly this frictionless shape; %d hit(s), identities %s, statuses %v — signal only: rate limiting, MFA or a WAF may be the real control and leave no marker; fix if nothing else throttles it: add a captcha challenge (or equivalent friction) and server-side attempt limits",
-			method, template, e.Hits, strings.Join(ids, ", "), e.Statuses)
+			method, template, hits, strings.Join(ids, ", "), statuses)
 	case VerdictTokenReplayedShape:
 		return fmt.Sprintf("%s %s submitted the same captcha token value (%s) in %d recorded request(s) — tokens are single-use, so reuse means replay is not checked server-side and one solved challenge can be recycled; identities %s, statuses %v — signal only: confirm the provider verify call enforces single-use/expiry; fix: verify every token server-side and reject reuse (token value never recorded here)",
-			method, template, strings.Join(fields, ", "), e.Hits, strings.Join(ids, ", "), e.Statuses)
-	default:
+			method, template, strings.Join(fields, ", "), hits, strings.Join(ids, ", "), statuses)
+	case VerdictSensitiveWithCaptcha:
 		return fmt.Sprintf("%s %s is a sensitive flow with a captcha marker present — the expected shape; %d hit(s), identities %s, statuses %v",
-			method, template, e.Hits, strings.Join(ids, ", "), e.Statuses)
+			method, template, hits, strings.Join(ids, ", "), statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged captcha signal; %d hit(s), identities %s, statuses %v",
+			method, template, hits, strings.Join(ids, ", "), statuses)
 	}
 }
 
@@ -1099,8 +1105,49 @@ func canonicalOrigin(rawURL string) string {
 		return ""
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.ToLower(foldLookalikes(parsed.Hostname()))
-	host = strings.TrimRight(host, ".")
+	rawHost := parsed.Hostname()
+	if decoded, err := url.PathUnescape(rawHost); err == nil {
+		rawHost = decoded
+	}
+	// Go's parser surfaces a unicode host as its UTF-8
+	// bytes read as latin-1 runes; reinterpret when the
+	// byte form is valid UTF-8.
+	if raw := []byte(rawHost); utf8.Valid(raw) {
+		latin := true
+		for _, r := range rawHost {
+			if r > 0xff {
+				latin = false
+			}
+		}
+		if latin {
+			buf := make([]byte, 0, len(rawHost))
+			for _, r := range rawHost {
+				buf = append(buf, byte(r))
+			}
+			if utf8.Valid(buf) {
+				rawHost = string(buf)
+			}
+		}
+	}
+	host := strings.TrimRight(strings.ToLower(strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if r == 0x3002 || r == 0xff0e || r == 0xff61 {
+			return '.'
+		}
+		return r
+	}, rawHost)), ".")
+	if labels := strings.Split(host, "."); len(labels) > 1 {
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeReview(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -1221,7 +1268,7 @@ func displaySegment(seg string) string {
 			}
 		}
 	}
-	return models.FoldPathSegment(seg)
+	return foldSegmentReview(seg)
 }
 
 // displayTemplate scrubs a (possibly hand-built) template
@@ -1257,7 +1304,7 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
-		return r
+		return foldExtraRune(r)
 	}, s)
 }
 
@@ -1273,8 +1320,13 @@ var homoglyphs = map[rune]rune{
 // containsSecretShape reports credential prefixes glued
 // anywhere or a token-shaped field (shadow precedent).
 func containsSecretShape(s string) bool {
-	lower := strings.ToLower(s)
+	lower := strings.ToLower(foldExtraString(s))
+	if strings.ContainsAny(lower, ",;") {
+		return true
+	}
 	for _, prefix := range []string{
+		"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "rk_live",
+		"password=", "passwd=", "token=", "secret=", "api_key=",
 		"sk-live-", "sk_live_", "ghp_", "gho_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-",
 		"akia", "asia", "aiza", "-----begin",

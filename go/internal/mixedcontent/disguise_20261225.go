@@ -141,7 +141,8 @@ func containsSecretShape(s string) bool {
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
-		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
+		"xoxa-", "xoxr-", "xoxs-", "-----begin", "whsec_",
+		"hf_", "npm_", "pypi-", "xoxe-", "password=",
 		"passwd=", "token=", "secret=", "api_key=", "apikey=",
 		"access_token=", "session=", "credential=",
 	} {
@@ -161,7 +162,7 @@ func containsSecretShape(s string) bool {
 
 func isEmailShaped(s string) bool {
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".")
+	return at > 0 && at < len(s)-1
 }
 
 func redactedHash(s string) string {

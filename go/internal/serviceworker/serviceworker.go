@@ -86,8 +86,12 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	e.Method = reviewMethod(e.Method)
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	ids := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapes := strings.Join(reviewDedupeShapes(e.Shapes), ", ")
+	e.Statuses = reviewCleanStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictHTTPScript:
 		return fmt.Sprintf("%s %s registers a service worker (%s) from an http script URL — worker code over a network-writable channel, refused by browsers outside loopback; %d hit(s), identities %s, statuses %v — signal only: confirm the registration is intended; fix if confirmed: serve and register the worker over https same-origin",
@@ -98,8 +102,11 @@ func (e Entry) Detail() string {
 	case VerdictBroadScope:
 		return fmt.Sprintf("%s %s registers a service worker (%s) with root scope '/' — the worker proxies every path on the origin; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOriginScript:
 		return fmt.Sprintf("%s %s registers a same-origin service worker (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s inventoried (%s) — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -116,8 +123,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		method := reviewMethod(ex.Method)
+		origin := ""
+		if page, err := url.Parse(decodePercentHost(ex.URL)); err == nil {
+			origin = reviewOrigin(page)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -129,7 +140,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+		if label := reviewLabel(ex.IdentityLabel); label != "" {
 			g.identities[label] = true
 		}
 		g.statuses[ex.Status] = true
@@ -522,7 +533,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

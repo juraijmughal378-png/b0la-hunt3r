@@ -211,7 +211,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "same-origin Web Worker") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "could not be judged") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

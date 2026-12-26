@@ -77,14 +77,11 @@ func (e Entry) Detail() string {
 	// One entry, one line: control characters in a label,
 	// method or template must not inject fake detail
 	// lines (wave 38).
-	ids := cleanLabel(strings.Join(capStrings(scrubLabels(e.Identities), 64), ", "))
-	shapes := cleanLabel(strings.Join(capStrings(scrubLabels(e.Shapes), 64), ", "))
+	ids := cleanLabel(strings.Join(dedupeReview(scrubLabels(e.Identities)), ", "))
+	shapes := cleanLabel(strings.Join(dedupeReview(scrubLabels(e.Shapes)), ", "))
 	method, template := normalizeMethod(e.Method), scrubTemplate(e.Template)
 	e.Method, e.Template = method, template
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
-	}
+	statuses := cleanStatusesReview(e.Statuses)
 	hits := e.Hits
 	if hits < 0 {
 		hits = 0
@@ -96,8 +93,11 @@ func (e Entry) Detail() string {
 	case VerdictHTTPBase:
 		return fmt.Sprintf("%s %s is https but its <base href> (%s) is http — every relative URL on the page downgrades to a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the base is intended; fix if confirmed: use the https base and set CSP base-uri 'self'",
 			e.Method, e.Template, shapes, hits, ids, statuses)
-	default:
+	case VerdictSameOriginBase:
 		return fmt.Sprintf("%s %s carries a same-origin <base href> (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, hits, ids, statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged <base href> signal (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, hits, ids, statuses)
 	}
 }
@@ -107,6 +107,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -114,11 +115,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		origin := originKeyReview(ex.URL)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     origin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -193,25 +196,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			add(ex, template, VerdictSameOriginBase, false, shape)
 		}
 	}
-	out := []Entry{}
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := []row{}
 	for _, g := range groups {
 		g.entry.Identities = capStrings(sortedKeys(g.identities), 64)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -941,7 +956,7 @@ func scrubTemplate(template string) string {
 		} else if secretShaped(seg) {
 			seg = "{redacted}"
 		} else {
-			seg = models.FoldPathSegment(seg)
+			seg = foldSegmentReview(seg)
 		}
 		parts[i] = capLabel(seg, 128)
 	}
@@ -959,8 +974,12 @@ func credentialSegmentName(name string) bool {
 }
 
 func secretShaped(s string) bool {
-	lower := strings.ToLower(s)
+	lower := strings.ToLower(foldExtraString(s))
+	if strings.ContainsAny(lower, ",;") {
+		return true
+	}
 	for _, prefix := range []string{
+		"whsec_", "npm_", "hf_", "pypi-", "xoxe-", "rk_live",
 		"sk-live-", "sk_live_", "sk-test-", "ghp_", "gho_", "ghu_",
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxs-", "akia", "asia", "aiza", "-----begin",
@@ -979,8 +998,7 @@ func secretShaped(s string) bool {
 		if models.IsTokenPathSegment(field) {
 			return true
 		}
-		if at := strings.Index(field, "@"); at > 0 &&
-			strings.Contains(field[at+1:], ".") && !strings.HasSuffix(field, ".") {
+		if at := strings.Index(field, "@"); at > 0 {
 			return true
 		}
 	}
@@ -1099,6 +1117,7 @@ func foldLookalikesMode(s string, dot, homoglyph bool) string {
 			if folded, ok := homoglyphs[r]; ok {
 				return folded
 			}
+			return foldExtraRune(r)
 		}
 		return r
 	}, s)
@@ -1312,7 +1331,7 @@ func templateOf(raw string) string {
 		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {

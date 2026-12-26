@@ -99,37 +99,12 @@ func cleanLabel(s string) string {
 // normalizeLabel folds an identity label to its first
 // field, dropping format characters and blanking
 // controls, so padded spellings aggregate together.
-func normalizeLabel(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(cleaned); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
-}
+func normalizeLabel(label string) string { return reviewLabel(label) }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace/controls anywhere in it; digits and hyphens
 // survive so GET2 never merges into GET.
-func normalizeMethod(method string) string {
-	var b strings.Builder
-	for _, r := range method {
-		switch {
-		case r >= 'a' && r <= 'z':
-			b.WriteRune(r - ('a' - 'A'))
-		case r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-':
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
+func normalizeMethod(method string) string { return reviewMethod(method) }
 
 // cleanSegment strips control/format characters from a
 // decoded path segment so %0A-style spellings cannot
@@ -146,18 +121,15 @@ func cleanSegment(seg string) string {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	e.Template = cleanLabel(e.Template)
-	e.Method = cleanLabel(e.Method)
-	ids := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		ids[i] = cleanLabel(id)
-	}
-	shapes := make([]string, len(e.Shapes))
-	for i, shape := range e.Shapes {
-		shapes[i] = cleanLabel(shape)
-	}
-	idsJoined := strings.Join(ids, ", ")
-	shapesJoined := strings.Join(shapes, ", ")
+	e.Template = reviewScrubTemplate(e.Template)
+	e.Method = reviewMethod(e.Method)
+	e.Hits = reviewClampNonNeg(e.Hits)
+	e.Statuses = reviewCleanStatuses(e.Statuses)
+	idsJoined := strings.Join(reviewDedupeLabels(e.Identities), ", ")
+	shapesJoined := strings.Join(reviewShapes(e.Shapes,
+		"link:http", "link:same-origin", "link:cross-origin",
+		"start_url:http", "start_url:same-origin", "start_url:cross-origin",
+		"scope:http", "scope:same-origin", "scope:cross-origin"), ", ")
 	switch e.Verdict {
 	case VerdictHTTPLink:
 		return fmt.Sprintf("%s %s is https but links its web app manifest (%s) over http — the launch/scope trust decision travels a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the manifest URL is intended; fix if confirmed: link the manifest over https same-origin",
@@ -174,9 +146,12 @@ func (e Entry) Detail() string {
 	case VerdictHTTPScope:
 		return fmt.Sprintf("%s %s serves an https manifest (%s) whose scope is http — claimed app URLs downgrade to a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the scope is intended; fix if confirmed: use the https scope",
 			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
-	default:
+	case VerdictSameOrigin:
 		return fmt.Sprintf("%s %s carries a same-origin web app manifest shape (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapesJoined, e.Hits, idsJoined, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s webmanifest shape could not be judged from the recording; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, e.Hits, idsJoined, e.Statuses)
 	}
 }
 
@@ -193,7 +168,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		origin := ""
+		if parsed, err := url.Parse(decodePercentHost(ex.URL)); err == nil {
+			origin = reviewOrigin(parsed)
+		}
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -817,7 +796,7 @@ func templateOfURL(u *url.URL) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

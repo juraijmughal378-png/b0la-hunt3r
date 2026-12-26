@@ -232,7 +232,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			}
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "clean SVG") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unrecognised verdict") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

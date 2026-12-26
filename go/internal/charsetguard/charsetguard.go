@@ -87,8 +87,40 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub every rendered field (wave-9 review
+	// 2026-12-26): a hand-built entry must not leak a
+	// secret-shaped method/template/identity/shape or
+	// inflate counts.
+	e.Method = normalizeMethod(e.Method)
+	e.Template = scrubTemplateReview(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	e.Statuses = cleanStatusesReview(e.Statuses)
+	seenID := map[string]bool{}
+	cleanIDs := []string{}
+	for _, id := range e.Identities {
+		if c := normalizeLabel(id); c != "" && !seenID[c] {
+			seenID[c] = true
+			cleanIDs = append(cleanIDs, c)
+			if len(cleanIDs) == 64 {
+				break
+			}
+		}
+	}
+	cleanShapes := []string{}
+	seenShape := map[string]bool{}
+	for _, shape := range e.Shapes {
+		if c := scrubShapeReview(shape); !seenShape[c] {
+			seenShape[c] = true
+			cleanShapes = append(cleanShapes, c)
+			if len(cleanShapes) == 64 {
+				break
+			}
+		}
+	}
+	ids := strings.Join(cleanIDs, ", ")
+	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictDangerousCharset:
 		return fmt.Sprintf("%s %s declares a dangerous charset (%s) — UTF-7/x-user-defined decoding turns inert text into markup in sniffing browsers; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: declare charset=utf-8 in the Content-Type header",
@@ -124,7 +156,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{originKeyReview(ex.URL), method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -642,7 +674,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, foldSegmentReview(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -709,22 +741,38 @@ func normalizeLabel(label string) string {
 		if r >= 0x200b && r <= 0x200d || r == 0xfeff {
 			return -1
 		}
-		return r
+		return foldExtraRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+	fields := strings.Fields(label)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	if secretShapeReview(label) || len([]rune(fields[0])) > 64 {
+		return redactedHashReview(strings.Join(fields, " "))
+	}
+	return fields[0]
 }
 
 func normalizeMethod(method string) string {
+	if secretShapeReview(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || isSeparatorRune(r) {
 			return -1
 		}
-		return r
+		return foldExtraRune(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 func stripControls(s string) string {

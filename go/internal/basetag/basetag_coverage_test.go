@@ -192,7 +192,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			t.Fatalf("%s detail leaks URL: %s", verdict, d)
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "same-origin <base href>") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "unjudged <base href> signal") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}

@@ -65,8 +65,22 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Hand-built entries get the same hygiene Analyze
+	// applies (2026-12-26).
+	idItems := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		idItems = append(idItems, reviewDisplayLabel(id))
+	}
+	ids := strings.Join(dedupeReviewStrings(idItems), ", ")
+	shapeItems := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		shapeItems = append(shapeItems, scrubReviewField(shape))
+	}
+	shapes := strings.Join(dedupeReviewStrings(shapeItems), ", ")
+	e.Method = scrubReviewField(e.Method)
+	e.Template = scrubReviewField(e.Template)
+	e.Hits = clampReviewHits(e.Hits)
+	e.Statuses = cleanReviewStatuses(e.Statuses)
 	switch e.Verdict {
 	case VerdictCrossOriginNoRel:
 		return fmt.Sprintf("%s %s opens cross-origin links with target=\"_blank\" and no noopener/noreferrer (%s) — reverse-tabnabbing shape on older browsers; %d hit(s), identities %s, statuses %v — signal only: modern browsers imply noopener; fix if confirmed: add rel=\"noopener noreferrer\"",
@@ -74,8 +88,11 @@ func (e Entry) Detail() string {
 	case VerdictSameOriginNoRel:
 		return fmt.Sprintf("%s %s opens same-origin links with target=\"_blank\" and no noopener/noreferrer (%s); %d hit(s), identities %s, statuses %v — signal only; fix: add rel=\"noopener\"",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictProtected:
 		return fmt.Sprintf("%s %s opens _blank links with noopener/noreferrer (%s) — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s inventoried _blank link shape (%s) — unrecognised verdict, no claim made; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -92,7 +109,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := normalizeMethod(ex.Method)
+		method := reviewDisplayMethod(ex.Method)
 		key := strings.Join([]string{method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -105,7 +122,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+		if label := reviewDisplayLabel(ex.IdentityLabel); label != "" {
 			g.identities[label] = true
 		}
 		g.statuses[ex.Status] = true
@@ -283,7 +300,9 @@ func templateOf(raw string) string {
 		if seg == "" {
 			continue
 		}
-		if isIDShaped(seg) {
+		if folded, ok := reviewTemplateSegment(seg); ok {
+			parts = append(parts, folded)
+		} else if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
@@ -796,7 +815,7 @@ func originRelation(page, ref *url.URL) string {
 // spellings compressed (an IPv4-mapped address stays
 // distinct from the plain IPv4 origin).
 func canonicalHostname(host string) string {
-	host = strings.ToLower(host)
+	host = foldHostIDNA(strings.ToLower(host))
 	if strings.HasSuffix(host, "..") {
 		// A double trailing dot is a distinct domain,
 		// not the IPv4 or single-dot origin.

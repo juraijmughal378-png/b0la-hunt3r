@@ -222,13 +222,22 @@ func isHTMLSpace(b byte) bool {
 // characters, so padded spellings aggregate together and a
 // label cannot inject lines into a rendered detail.
 func normalizeLabel(label string) string {
+	// Controls drop (pinned: " alice\nFAKE" aggregates
+	// with "aliceFAKE"); padding trims.
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, label)
-	return strings.TrimSpace(label)
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return ""
+	}
+	if reviewLabelShaped(label) {
+		return "{redacted}~" + reviewHashSuffix(label)
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops whitespace
@@ -238,9 +247,21 @@ func normalizeMethod(method string) string {
 		if r <= 0x20 || r == 0x7f {
 			return -1
 		}
-		return r
+		return foldExtraLetter(r)
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if method == "" {
+		return ""
+	}
+	if reviewSecretShaped(method) || len(method) > 32 {
+		return "{redacted}"
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return "{redacted}"
+		}
+	}
+	return method
 }
 
 // parsePage parses a recorded page or reference URL.
@@ -313,6 +334,7 @@ func canonicalHost(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
+	host = decodePunycodeHosts(host)
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
 	}

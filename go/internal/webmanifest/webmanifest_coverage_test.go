@@ -179,9 +179,9 @@ func TestCoverageDetailVariants(t *testing.T) {
 	for _, verdict := range []string{VerdictHTTPLink, VerdictCrossOriginStartURL, VerdictCrossOriginScope, VerdictHTTPStartURL, VerdictHTTPScope, VerdictSameOrigin} {
 		e := Entry{Template: "/page", Method: "GET", Verdict: verdict,
 			Identities: []string{"alice", "bob"}, Hits: 3,
-			Statuses: []int{200, 201}, Shapes: []string{"shape:one"}}
+			Statuses: []int{200, 201}, Shapes: []string{"link:http"}}
 		d := e.Detail()
-		for _, frag := range []string{"GET /page", "shape:one",
+		for _, frag := range []string{"GET /page", "link:http",
 			"3 hit(s)", "alice, bob", "[200 201]"} {
 			if !strings.Contains(d, frag) {
 				t.Fatalf("%s detail %q missing %q", verdict, d, frag)
@@ -192,7 +192,7 @@ func TestCoverageDetailVariants(t *testing.T) {
 			t.Fatalf("%s detail leaks URL: %s", verdict, d)
 		}
 	}
-	if d := (Entry{}).Detail(); !strings.Contains(d, "same-origin web app manifest shape") ||
+	if d := (Entry{}).Detail(); !strings.Contains(d, "could not be judged") ||
 		!strings.Contains(d, "0 hit(s)") {
 		t.Fatalf("zero detail = %q", d)
 	}
