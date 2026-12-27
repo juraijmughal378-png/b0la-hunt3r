@@ -237,3 +237,13 @@ triage-only.
   The executed record is operator-supplied; its
   authenticity is not verified by the accounting, and
   plan coverage is not app coverage.
+- `perm-diff` (CLI 201, 2026-12-27) diffs two
+  perm-coverage snapshots (baseline vs current) as the
+  retest/CI regression artefact: new confirmed rows,
+  coverage loss, added-untested and removed rows, and
+  plan drift are stated per row and never netted.
+  Offline accounting; no traffic, no finding. Both
+  records are operator-supplied and authenticity is not
+  verified by the diff; a removed row is not evidence
+  of a fix, and no regression is not a clean bill of
+  health.

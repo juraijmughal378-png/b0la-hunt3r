@@ -15,7 +15,11 @@ the counts above remain the 2026-12-23 recount, not
 re-run in this docs lane. Update 2026-12-25: CLI 199
 (`permplan`, planning only, menu [9]), 216 internal
 packages, 8,950 Go test functions (counts dated
-2026-12-25, per that day's `CHANGELOG.md` entry). This is a
+2026-12-25, per that day's `CHANGELOG.md` entry). Update
+2026-12-26: CLI 200 (`perm-coverage`, menu [10]).
+Update 2026-12-27: CLI 201 (`perm-diff`, menu [11]),
+218 internal packages; final test counts in that day's
+`CHANGELOG.md` entry. This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
 is a claim that any unchecked item is done. Signals are
@@ -209,9 +213,10 @@ has run.
 
 ## Demo & docs — partial
 
-- [x] README quickstart, CLI catalogue (200 named
-      subcommands — `perm-coverage` (CLI 200, coverage
-      accounting) added 2026-12-26; `permplan`
+- [x] README quickstart, CLI catalogue (201 named
+      subcommands — `perm-diff` (CLI 201, coverage-diff
+      regression gate) added 2026-12-27; `perm-coverage`
+      (CLI 200, coverage accounting) added 2026-12-26; `permplan`
       (CLI 199, planning only) added 2026-12-25; `menu` (CLI 198) added 2026-12-23
       evening, registered 2026-12-24; `round2-plan`
       (CLI 197) added 2026-12-23 —

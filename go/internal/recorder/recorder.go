@@ -242,6 +242,22 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		req.Header.Set(name, r.identity.AuthHeaders[name])
 	}
 	for _, name := range sortedKeys(headers) {
+		// Per-request headers must not override the
+		// identity's auth or routing (review
+		// 2026-12-27): recorded evidence is labelled
+		// with this identity, so another credential
+		// riding under it manufactures cross-identity
+		// proof.
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "authorization", "cookie", "proxy-authorization",
+			"x-original-url", "x-rewrite-url", "x-forwarded-host",
+			"x-forwarded-for", "forwarded", "x-http-method-override",
+			"x-method-override", "x-original-method", "host":
+			continue
+		}
+		if _, isAuth := r.identity.AuthHeaders[name]; isAuth {
+			continue
+		}
 		req.Header.Set(name, headers[name])
 	}
 	for _, name := range sortedKeys(r.identity.Cookies) {

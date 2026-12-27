@@ -1,4 +1,4 @@
-# Week 4 (Oracle) — gap audit, 2026-12-22; updated 2026-12-26
+# Week 4 (Oracle) — gap audit, 2026-12-22; updated 2026-12-27
 
 Week 4 in `PLAN.md` (23–29 Dec) asks for three things:
 
@@ -565,6 +565,68 @@ shared-declaration / systematic-refusal recognisers.
 `replay.sh` multi-leg, pack signing, BFLA/GraphQL
 second-run binding and per-run timestamps landed
 2026-12-24 (update section at top).
+
+## Update 2026-12-27 — coverage diff / regression gate
+
+Research steering: OWASP WSTG/API1 BOLA testing spans
+methods, GraphQL paths and bulk access, and current
+tool comparisons note no verified BOLA detection-rate
+benchmark exists — so recorded tested surface must be
+accountable over time, not just in one snapshot.
+`perm-coverage` (CLI 200) accounts one snapshot; today
+adds the comparison:
+
+- **`perm-diff` (CLI 201, `internal/permdiff`, menu
+  [11])**: baseline-vs-current diff of two perm-coverage
+  reports. Both snapshots strictly parsed and
+  arithmetic-validated (`ParseReport`/`ValidateReport`)
+  before diffing; tuple identity with plan-drift
+  incomparability; transitions never netted;
+  confirmed->untested and confirmed weakening are
+  regressions, never fixes; removed rows and drift trip
+  the regression gate; unknown-reason and untestable
+  movement stated, not netted. Gates:
+  `--fail-on-regression`, `--fail-on-new-untested`,
+  `--fail-on-new-confirmed`, `--min-coverage`,
+  `--max-change-percent` volatility ceiling;
+  `--emit-worklist` skeleton for added-untested +
+  coverage-lost rows; `client-report --coverage-diff`
+  section (MD+HTML) from validated diff JSON.
+- **Adversarial review lane** found and closed gate
+  bypasses before close: drift hiding a new confirmed,
+  matched-row coverage loss passing new-untested,
+  confirmed weakening passing every gate, unknown/
+  untestable identity swaps netting to zero, conflicting
+  CONFIRMED legs, verdict-set changes, sort
+  nondeterminism under scrub ties, gate-line log
+  spoofing, token-as-key echo, unbounded input read.
+- **Further adversarial waves same day**: oracle
+  private-value substring proof, refusal beside a failed
+  owner baseline, snowflake-ID canonical-hash collapse,
+  org-visibility downgrade, markerless-delete key
+  reorder; stateverify equal-path GraphQL/collection
+  binding and credential carriers in query/body; bfla
+  substring proof and 206/soft-error verify read-backs;
+  evidence stray-file allowlist at verify time, empty
+  report/replay refusal, credential shapes in proof
+  free text; permplan/planlint mutating GET actions;
+  client-report gate/percent cross-checks. A
+  pre-existing importmapguard zero-verdict test failure
+  was found by the full suite and fixed. Later waves:
+  replay/crawl destructive-GET and credential-carrier
+  gates, mutation post-swap reclassification, recorder
+  identity-auth override refusal, ownership refused-
+  touch claim gate, tenantid outcome-gated verdict,
+  accessmatrix canary-echo control, signals panic
+  isolation, full-label identity keys in enumeration/
+  graphql, and verb-list parity across permplan/
+  gqlpaths.
+- Honesty unchanged: both records operator-supplied,
+  authenticity not verified, plan coverage is not app
+  coverage, removed != fixed, no regression != safe.
+  Still open, unchanged: real DVGA, real Autorize
+  benchmark, first client. No live third-party target
+  was touched today; unit/lab proof only.
 
 ## Update 2026-12-26 — coverage accounting + adversarial lanes
 

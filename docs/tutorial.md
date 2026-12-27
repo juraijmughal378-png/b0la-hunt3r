@@ -1394,11 +1394,15 @@ for operators who do not remember subcommand names:
 /tmp/b0la-hunt3r menu
 ```
 
-It prints options `[1]`–`[9]` plus `[0]` Exit, reads
+It prints options `[1]`–`[11]` plus `[0]` Exit, reads
 one choice from stdin, and routes it: `[1]` Analyze
 recordings, `[2]` Validate config and `[9]`
 Permutation plan (`permplan`, §29) prompt for a file
-path and run that command; `[3]` Replay cross-identity,
+path and run that command; `[10]` Permutation coverage
+(`perm-coverage`, §30, added 2026-12-26) prompts for
+plan + executed-record files and `[11]` Permutation
+diff (`perm-diff`, §31, added 2026-12-27) prompts for
+baseline + current coverage reports; `[3]` Replay cross-identity,
 `[4]` Report (`client-report`), `[5]` Coverage,
 `[6]` Exposure and `[7]` Signals print that
 subcommand's usage (there is no bare `report`
@@ -1407,13 +1411,13 @@ subcommand, so `[4]` shows the `client-report` usage);
 not loop — after the routed command finishes, the
 process exits with that command's exit code. An
 unrecognised choice prints `Invalid choice. Please
-enter 1 to 9 (0 to exit).` and exits 1.
+enter 1 to 11 (0 to exit).` and exits 1.
 `menu` takes no arguments: any extra arg (including
 `--help`) is a usage error, `usage: b0la-hunt3r menu`
 on stderr, exit 2, and the menu does not start. EOF
 on stdin does not hang or re-prompt: EOF at the choice
 prompt is an empty (invalid) choice, exit 1; EOF at a
-`[1]`/`[2]`/`[9]` file prompt hands an empty path to the
+`[1]`/`[2]`/`[9]`/`[10]`/`[11]` file prompt hands an empty path to the
 routed command, which exits 2; a choice typed without
 a trailing newline still works. For scripts and CI,
 call the subcommands directly — `menu` is a launcher,
@@ -1529,6 +1533,34 @@ authz-matrix plan skeleton for the untested rows
 `client-report --coverage <perm-coverage.json>`
 renders the tested-vs-untested section in the client
 report. See `docs/perm-coverage.md`.
+
+## 31. Coverage regression gate: `perm-diff` (2026-12-27)
+
+`perm-diff` (CLI 201) compares two `perm-coverage
+--json` snapshots — baseline vs current — so change in
+the recorded tested surface is accounted instead of
+eyeballed. Offline; no traffic is sent and no finding
+is created.
+
+```sh
+/tmp/b0la-hunt3r perm-diff examples/perm-diff-baseline.json examples/perm-diff-current.json
+/tmp/b0la-hunt3r perm-diff --fail-on-regression examples/perm-diff-baseline.json examples/perm-diff-current.json; echo $?
+```
+
+Expected for the bundled pair (verified 2026-12-27):
+`planned rows: 36 -> 36 (+0)`, `executed rows: 4 -> 6
+(+2)`, `coverage: 11.1% -> 16.7%`, `regressions: 1`,
+`new confirmed: 1` — the confirmed count is unchanged
+but a different row confirmed, and transitions are
+never netted. The plain form exits 0; the
+`--fail-on-regression` form exits 1 (CI gate); input
+errors exit 2. Both records are operator-supplied and
+their authenticity is not verified by the diff —
+evidence packs carry the proof — a row leaving the
+plan is not evidence it was fixed, and no regression
+is not a clean bill of health. Hand-edited snapshot
+arithmetic is refused before diffing. See
+`docs/perm-diff.md`.
 
 ## Where next
 

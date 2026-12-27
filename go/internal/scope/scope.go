@@ -41,7 +41,12 @@ func (e *OutOfScopeError) Error() string {
 	)
 }
 
-// Scope enforces the target allowlist.
+// Scope enforces the target allowlist. It is
+// HOST-only (review 2026-12-27): any port on an
+// allowlisted host passes, and a host:port entry is
+// dropped rather than narrowing — operators must not
+// treat scope as port confinement for a lab host that
+// also runs admin services.
 type Scope struct {
 	AllowedHosts map[string]bool
 }

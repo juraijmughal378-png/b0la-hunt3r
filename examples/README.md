@@ -617,3 +617,11 @@ alice's thing 42 content).
   `perm-coverage-report.json` is the `--json` output for
   that pair, ready to feed a client report:
   `b0la-hunt3r client-report --coverage examples/perm-coverage-report.json examples/client-report-sample-pack.json`
+- `perm-diff-baseline.json` + `perm-diff-current.json`
+  — the `perm-diff` subcommand (CLI 201, 2026-12-27)
+  baseline-vs-current coverage diff: baseline 36 planned
+  / 4 executed / 1 confirmed, current 36 / 6 / still 1
+  confirmed but a different row, so the diff reports
+  `regressions: 1` with confirmed delta 0 (no netting).
+  Offline accounting; no traffic, no finding.
+  `b0la-hunt3r perm-diff examples/perm-diff-baseline.json examples/perm-diff-current.json`

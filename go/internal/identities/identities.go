@@ -550,7 +550,12 @@ func principalHeaderName(lower string) bool {
 		"cookie", "cookie2", "token", "auth", "jwt",
 		"bearer", "x-auth", "x-jwt", "x-session",
 		"x-session-id", "session", "session-id",
-		"sid", "access", "refresh":
+		"sid", "access", "refresh",
+		// Identity-assertion and API-key headers carry
+		// the principal too (review 2026-12-27).
+		"x-user-id", "x-userid", "x-forwarded-user",
+		"x-remote-user", "x-on-behalf-of", "x-impersonate",
+		"x-auth-token":
 		return true
 	}
 	return strings.HasSuffix(name, "-token") ||
@@ -576,11 +581,16 @@ func principalCookieName(name string) bool {
 	// Metadata about a credential is not the
 	// credential: token_type=Bearer or an auth hint
 	// shared beside distinct sessions is legitimate.
+	// Metadata exclusion only as an exact suffix
+	// (review 2026-12-27): session_hint carrying the
+	// real session must stay principal.
 	for _, meta := range []string{
-		"type", "hint", "expiry", "expires", "scope",
-		"issuer", "audience", "algorithm",
+		"_type", "-type", "_hint", "-hint", "_expiry",
+		"_expires", "_scope", "_issuer", "_audience",
+		"_algorithm",
 	} {
-		if strings.Contains(lower, meta) {
+		if strings.HasSuffix(lower, meta) &&
+			!strings.Contains(lower, "session") {
 			return false
 		}
 	}
@@ -713,13 +723,26 @@ func emptyPrincipal(id models.Identity) bool {
 	return false
 }
 
-// hasUsableCredential reports whether any canonical
-// pair carries a non-empty value.
+// hasUsableCredential reports whether a principal-
+// bearing pair carries a non-empty value. Preference
+// material alone (theme cookie, User-Agent) is
+// anonymous traffic wearing a label (review 2026-12-27).
 func hasUsableCredential(id models.Identity) bool {
 	for _, p := range canonicalCredentialPairs(id) {
-		parts := strings.SplitN(p, "\x00", 3)
-		if len(parts) == 3 && strings.TrimSpace(parts[2]) != "" {
+		if _, value, ok := principalPair(p); ok &&
+			strings.TrimSpace(value) != "" {
 			return true
+		}
+		// An API-key header alone can be the credential
+		// (per-user keys); shared app keys beside a
+		// session stay non-principal for distinctness.
+		parts := strings.SplitN(p, "\x00", 3)
+		if len(parts) == 3 && parts[0] == "h" &&
+			strings.TrimSpace(parts[2]) != "" {
+			switch parts[1] {
+			case "x-api-key", "api-key", "apikey":
+				return true
+			}
 		}
 	}
 	return false

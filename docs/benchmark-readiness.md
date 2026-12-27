@@ -272,10 +272,10 @@ the package test suite.
    2026-12-22, they exit 2 as unrecognised), and no Go
    toolchain was on PATH in the checking shell.
    Source dispatch has all three
-   (`go/cmd/b0la-hunt3r/main.go`; 200 named
-   subcommands in total since `perm-coverage`
-   (CLI 200, added 2026-12-26; `permplan` was
-   CLI 199), pinned by
+   (`go/cmd/b0la-hunt3r/main.go`; 201 named
+   subcommands in total since `perm-diff`
+   (CLI 201, added 2026-12-27; `perm-coverage` was
+   CLI 200), pinned by
    `TestUsageListsEveryCommand`); the operator must
    rebuild from the frozen commit before any run:
    `cd go && go build -o /tmp/b0la-hunt3r ./cmd/b0la-hunt3r`.

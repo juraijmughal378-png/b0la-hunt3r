@@ -618,7 +618,9 @@ func sensitiveHeaderName(name string) bool {
 			"session", "sessionid", "jsessionid", "phpsessid",
 			"apikey", "auth", "private",
 			"credential", "credentials", "bearer", "jwt",
-			"key", "keys":
+			"key", "keys", "signature", "csrf", "xsrf",
+			"otp", "hmac", "digest", "authz", "cert",
+			"pin", "verification", "code":
 			return true
 		}
 	}

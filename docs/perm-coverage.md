@@ -98,3 +98,15 @@ refused. Menu [10] routes to perm-coverage.
   shrinking the denominator must not inflate coverage.
 - Credential fields in either input are rejected, not
   carried; errors never echo values.
+
+## Snapshots feed `perm-diff`
+
+`perm-coverage --json` output is the input to
+[`perm-diff`](perm-diff.md) (CLI 201): keep a baseline
+snapshot per release or agreed audit scope, diff the
+current snapshot against it, and gate CI on regression
+(coverage drop, executed row becoming untested, new
+confirmed row, denominator shrink). The JSON shape is
+therefore a consumed interface — hand-edited arithmetic
+is refused by the diff's validator, and schema changes
+need versioning.

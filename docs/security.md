@@ -700,3 +700,21 @@ above, wearing a field name.
     (untestable-by-swap operations sit outside it).
     Never present plan coverage as proof the traffic
     happened — evidence packs carry that proof.
+12b. Coverage *change* claims need the diff, not two
+    screenshots (2026-12-27): `perm-diff` compares two
+    perm-coverage snapshots only after strictly parsing
+    and arithmetic-validating both, so a hand-edited
+    summary cannot manufacture coverage or hide a
+    confirmed row. Transitions are never netted and
+    plan drift is incomparable, never scored. The diff
+    still authenticates nothing: both records are
+    operator-supplied, a removed row is not evidence of
+    a fix, and "no regression" must never be presented
+    as proof the application is safe.
+12c. Destructive actions and credential carriers are
+    gated at the sending engine (2026-12-27): a safe
+    verb naming delete/approve/toggle/update in path or
+    action query is a write and needs the write opt-in,
+    in replay and crawl alike; recorded credential
+    material in URL query/matrix or body is refused
+    rather than replayed as the other identity.
