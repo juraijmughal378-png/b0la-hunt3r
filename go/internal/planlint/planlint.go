@@ -807,6 +807,12 @@ var destructiveWords = map[string]bool{
 	"lock": true, "unlock": true, "kill": true,
 	"terminate": true, "truncate": true,
 	"unpublish": true, "deprovision": true, "expire": true,
+	// Review 2026-12-27: mutating GET actions.
+	"update": true, "edit": true, "toggle": true,
+	"mark": true, "set": true, "change": true,
+	"modify": true, "assign": true, "move": true,
+	"increment": true, "decrement": true, "like": true,
+	"subscribe": true, "unsubscribe": true,
 }
 
 // actionWords splits s into lower-cased words on every

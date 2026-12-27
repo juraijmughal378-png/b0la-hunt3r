@@ -336,7 +336,14 @@ func visibilityDecl(word string) (public, publicWrite bool) {
 		// for read: B receiving it is by design, not
 		// BOLA. It grants no write (review 2026-12-26).
 		"authenticated", "allusers", "registeredusers",
-		"loggedinusers", "anyauthenticateduser":
+		"loggedinusers", "anyauthenticateduser",
+		// Org/team-scoped visibility (review
+		// 2026-12-27): membership cannot be proven or
+		// refuted from the body, so it downgrades like
+		// authenticated visibility instead of confirming.
+		"organization", "organisation", "org", "team",
+		"workspace", "internal", "members", "teammembers",
+		"organizationmembers", "organisationmembers":
 		return true, false
 	case "public", "anyone", "everyone", "link",
 		"anyonewithlink", "anyonewiththelink",

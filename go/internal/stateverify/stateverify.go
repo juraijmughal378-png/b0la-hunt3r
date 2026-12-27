@@ -160,6 +160,27 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		legs = append(legs, *in.Restore)
 	}
 	for _, leg := range legs {
+		// Review 2026-12-27: credential carriers in the
+		// URL query or body replay as the other identity
+		// just as recorded auth headers do.
+		if u, err := url.Parse(leg.URL); err == nil {
+			if u.User != nil {
+				return Result{}, fmt.Errorf("stateverify: recorded leg URL carries userinfo credentials; identities supply auth")
+			}
+			for name, values := range u.Query() {
+				if !authShaped(name) {
+					continue
+				}
+				for _, v := range values {
+					if v != "" {
+						return Result{}, fmt.Errorf("stateverify: recorded leg URL query parameter %q carries credential material; identities supply auth", name)
+					}
+				}
+			}
+		}
+		if bodyCarriesCredential(leg.RequestBody) {
+			return Result{}, fmt.Errorf("stateverify: recorded leg body carries credential material; identities supply auth")
+		}
 		for _, h := range leg.RequestHeaders {
 			if h.Present && authShaped(h.Name) {
 				return Result{}, fmt.Errorf("stateverify: recorded header %q carries auth material; identities supply auth, recorded requests must not", h.Name)
@@ -194,11 +215,13 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	}
 	if !sameObjectTarget(in.Read.URL, in.Write.URL) &&
 		!nestedSwapTarget(in.Read.URL, in.Write.URL) &&
-		!bodyAddressesObject(in.Read.URL, in.Write) {
+		!bodyAddressesObject(in.Read.URL, in.Write) &&
+		!graphqlEqualPathBinding(in.Read, in.Write) {
 		return Result{}, fmt.Errorf("stateverify: write URL does not address the canary object read URL addresses; refusing an unbound write target")
 	}
 	if in.Restore != nil && !sameObjectTarget(in.Read.URL, in.Restore.URL) &&
-		!bodyAddressesObject(in.Read.URL, *in.Restore) {
+		!bodyAddressesObject(in.Read.URL, *in.Restore) &&
+		!graphqlEqualPathBinding(in.Read, *in.Restore) {
 		return Result{}, fmt.Errorf("stateverify: restore URL does not address the canary object read URL addresses; refusing")
 	}
 
@@ -785,7 +808,31 @@ func sameObjectTarget(a, b string) bool {
 		return false
 	}
 	if pa == pb {
-		return true
+		// Review 2026-12-27: equal paths alone bound a
+		// GraphQL mutation / collection delete at an
+		// unproven object (read POST /graphql, write
+		// mutation deleteDocument(id:999)). The equal
+		// path must itself name the object: id-like last
+		// segment, or an id query parameter.
+		parts := strings.Split(strings.Trim(pa, "/"), "/")
+		if idLikeSegment(parts[len(parts)-1]) {
+			return true
+		}
+		// Identity objects are named by username:
+		// /users/alice is an object, /notes is not.
+		if len(parts) >= 2 {
+			switch strings.ToLower(parts[len(parts)-2]) {
+			case "users", "user", "accounts", "account", "profiles", "members":
+				return true
+			}
+		}
+		q := ua.Query()
+		for _, key := range []string{"id", "object_id", "objectId"} {
+			if q.Get(key) != "" {
+				return true
+			}
+		}
+		return false
 	}
 	if !strings.HasPrefix(pb, pa+"/") {
 		return false
@@ -834,6 +881,16 @@ func bodyAddressesObject(readURL string, leg models.Exchange) bool {
 	}
 	id := parts[len(parts)-1]
 	if len(id) < 2 || !idLikeSegment(id) {
+		return false
+	}
+	// Review 2026-12-27: the canary id appearing as an
+	// unrelated field beside a mutation aimed at another
+	// id ({"query":"mutation{deleteDocument(id:999)}",
+	// "variables":{"ref":"42"}}) bound a destructive
+	// write to an unproven object. Any id-shaped field
+	// or GraphQL id argument naming a different id
+	// refuses the binding outright.
+	if bodyNamesForeignID(leg.RequestBody, id) {
 		return false
 	}
 	isIDChar := func(c byte) bool {
@@ -950,4 +1007,123 @@ func nestedSwapTarget(readURL, writeURL string) bool {
 		differingIDs++
 	}
 	return differingIDs == 1
+}
+
+// bodyNamesForeignID reports whether body carries an
+// id-shaped field/argument naming an id other than want.
+func bodyNamesForeignID(body, want string) bool {
+	lower := strings.ToLower(body)
+	for _, key := range []string{`"id"`, `"objectid"`, `"object_id"`, "id:", "id =", `"noteid"`, `"documentid"`} {
+		for from := 0; ; {
+			idx := strings.Index(lower[from:], key)
+			if idx < 0 {
+				break
+			}
+			rest := body[from+idx+len(key):]
+			rest = strings.TrimLeft(rest, " \t\r\n:\"")
+			end := 0
+			for end < len(rest) {
+				c := rest[end]
+				if c == '-' || c == '_' || c == '.' ||
+					(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+					(c >= 'A' && c <= 'Z') {
+					end++
+					continue
+				}
+				break
+			}
+			if end > 0 && rest[:end] != want {
+				return true
+			}
+			from += idx + len(key)
+		}
+	}
+	return false
+}
+
+// bodyCarriesCredential spots credential-shaped JSON/form
+// fields with non-empty values in a recorded body.
+func bodyCarriesCredential(body string) bool {
+	lower := strings.ToLower(body)
+	for _, key := range []string{
+		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
+		`"access_token"`, `"token"`, `"password"`, `"secret"`,
+		`"authorization"`, `"cookie"`, `"sessionid"`,
+		"api_key=", "apikey=", "access_token=", "password=",
+	} {
+		idx := strings.Index(lower, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
+		if rest != "" && !strings.HasPrefix(rest, "}") &&
+			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
+			return true
+		}
+	}
+	return false
+}
+
+// graphqlEqualPathBinding binds the GraphQL shape where
+// read and write share one endpoint path: the write body
+// must name exactly one id value, and the read body (when
+// it names ids) must name the same one. A read naming
+// id:42 beside a write mutation at id:999 refuses; a
+// collection DELETE with no body id refuses.
+func graphqlEqualPathBinding(read, write models.Exchange) bool {
+	ua, errA := url.Parse(read.URL)
+	ub, errB := url.Parse(write.URL)
+	if errA != nil || errB != nil ||
+		!strings.EqualFold(ua.Scheme, ub.Scheme) ||
+		!strings.EqualFold(ua.Host, ub.Host) ||
+		ua.Path != ub.Path || ua.RawQuery != "" || ub.RawQuery != "" {
+		return false
+	}
+	writeIDs := bodyIDValues(write.RequestBody)
+	if len(writeIDs) != 1 {
+		return false
+	}
+	for id := range bodyIDValues(read.RequestBody) {
+		if !writeIDs[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func bodyIDValues(body string) map[string]bool {
+	out := map[string]bool{}
+	lower := strings.ToLower(body)
+	for _, key := range []string{`"id"`, "id:", "id ="} {
+		for from := 0; ; {
+			idx := strings.Index(lower[from:], key)
+			if idx < 0 {
+				break
+			}
+			rest := strings.TrimLeft(body[from+idx+len(key):], " \t\r\n:\"")
+			end := 0
+			for end < len(rest) {
+				c := rest[end]
+				if c == '-' || c == '_' || c == '.' ||
+					(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+					(c >= 'A' && c <= 'Z') {
+					end++
+					continue
+				}
+				break
+			}
+			if end > 0 {
+				v := rest[:end]
+				// GraphQL variable declarations
+				// ($id: ID!) name a type, not an object.
+				switch v {
+				case "ID", "String", "Int", "Float", "Boolean":
+				default:
+					out[v] = true
+				}
+			}
+			from += idx + len(key)
+		}
+	}
+	return out
 }

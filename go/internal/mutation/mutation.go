@@ -201,6 +201,19 @@ func MutateWithOptions(ex models.Exchange, ownerID, otherID string, opts Options
 	labelDestructive := base.SafetyClass == SafetyDestructive
 	origAdd := add
 	add = func(m Mutation) {
+		// Reclassify the finished mutation (review
+		// 2026-12-27): the swapped-in value can itself
+		// create the destructive carrier
+		// (?action=42 -> ?action=delete).
+		if cls, req, judge := safetyForEntry(PlanEntry{
+			Method: m.Method, URL: m.URL, Body: m.Body,
+			Headers: m.Headers,
+		}); cls == SafetyDestructive {
+			m.SafetyClass, m.RequiresAllowWrites, m.OracleJudge = cls, req, judge
+			if !strings.Contains(m.Description, "destructive") {
+				m.Description += " (destructive, requires allow-writes, write oracle)"
+			}
+		}
 		if labelDestructive &&
 			!strings.Contains(m.Description, "destructive") {
 			m.Description += " (destructive, requires allow-writes, write oracle)"

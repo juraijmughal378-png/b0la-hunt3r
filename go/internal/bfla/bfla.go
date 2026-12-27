@@ -521,6 +521,26 @@ func (in Input) validate() error {
 	if err := recordedURLCredential(in.Request.URL); err != nil {
 		return err
 	}
+	// Review 2026-12-27: verify/restore URLs and every
+	// recorded body get the same credential bar.
+	for _, u := range []string{in.VerifyURL} {
+		if u != "" {
+			if err := recordedURLCredential(u); err != nil {
+				return err
+			}
+		}
+	}
+	if in.Restore != nil {
+		if err := recordedURLCredential(in.Restore.URL); err != nil {
+			return err
+		}
+		if bodyCarriesCredential(in.Restore.RequestBody) {
+			return fmt.Errorf("%w: recorded restore body carries credential material; identities supply auth", ErrInvalidInput)
+		}
+	}
+	if bodyCarriesCredential(in.Request.RequestBody) {
+		return fmt.Errorf("%w: recorded request body carries credential material; identities supply auth", ErrInvalidInput)
+	}
 	// Scope pre-check for every leg URL, before traffic.
 	urls := []string{in.Request.URL}
 	if in.VerifyURL != "" {
@@ -1268,7 +1288,7 @@ func (p *probe) runLeg(ctx context.Context, name string, identity models.Identit
 	}
 	obs.Status = res.Exchange.Status
 	obs.TransportErr = res.TransportErr
-	if proof != "" && res.TransportErr == "" && strings.Contains(res.Exchange.ResponseBody, proof) {
+	if proof != "" && res.TransportErr == "" && oracle.ValuePresent(res.Exchange.ResponseBody, proof) {
 		obs.ProofPresent = true
 		// Shared-by-design (lane AL): a proof object
 		// declaring itself public or shared with the
@@ -1397,7 +1417,7 @@ func verifyPresence(res replay.Result, proof string) (present, readable bool) {
 		return false, false
 	}
 	status := res.Exchange.Status
-	present = proof != "" && strings.Contains(res.Exchange.ResponseBody, proof)
+	present = proof != "" && oracle.ValuePresent(res.Exchange.ResponseBody, proof)
 	switch {
 	case status >= 200 && status < 300:
 		return present, true
@@ -2010,6 +2030,33 @@ func isRefusal(status int, baselineOK bool) bool {
 		return true
 	case 400, 405, 406, 409, 410, 422:
 		return baselineOK
+	}
+	return false
+}
+
+// bodyCarriesCredential mirrors stateverify's recorded-
+// body credential bar.
+func bodyCarriesCredential(body string) bool {
+	lower := strings.ToLower(body)
+	for _, key := range []string{
+		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
+		`"access_token"`, `"token"`, `"password"`, `"secret"`,
+		`"authorization"`, `"cookie"`, `"sessionid"`,
+		"api_key=", "apikey=", "access_token=", "password=",
+	} {
+		idx := strings.Index(lower, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
+		if rest != "" && !strings.HasPrefix(rest, "}") &&
+			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
+			// A {{marker}} plant is the canary, not a credential.
+			if strings.HasPrefix(rest, "{{marker}}") {
+				continue
+			}
+			return true
+		}
 	}
 	return false
 }

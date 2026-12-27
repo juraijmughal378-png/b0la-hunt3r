@@ -262,5 +262,19 @@ func writeURLBindsToken(writeURL, token string) bool {
 		return false
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	return len(parts) > 0 && parts[len(parts)-1] == id
+	if len(parts) == 0 || parts[len(parts)-1] != id {
+		return false
+	}
+	// Review 2026-12-27: an admin collection path
+	// (/api/admin/users/12) reusing the token id aims
+	// the DELETE at an unproven object class. The
+	// markerless shape is a peer collection item, never
+	// an admin surface.
+	for _, seg := range parts[:len(parts)-1] {
+		switch strings.ToLower(seg) {
+		case "admin", "administrator", "manage", "management":
+			return false
+		}
+	}
+	return true
 }

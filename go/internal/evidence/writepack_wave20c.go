@@ -1,6 +1,7 @@
 package evidence
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,13 @@ func WritePack(dir string, pack Pack) error {
 	// the error.
 	if res := proofcontract.Validate(pack.Contract); !res.Valid {
 		return fmt.Errorf("evidence: refusing to write a pack that fails the proof contract (problems withheld)")
+	}
+	if len(bytes.TrimSpace([]byte(pack.Markdown))) == 0 ||
+		len(bytes.TrimSpace([]byte(pack.ReplayScript))) == 0 {
+		// Review 2026-12-27: an empty report/replay was
+		// sealed successfully into a pack its own
+		// verifier then rejects.
+		return fmt.Errorf("evidence: refusing to write a pack with an empty report or replay script")
 	}
 	parsed, err := proofcontract.Parse(pack.ContractJSON)
 	canonical, marshalErr := json.Marshal(pack.Contract)

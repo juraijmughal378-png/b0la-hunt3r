@@ -223,6 +223,12 @@ func Validate(r Recipe) []string {
 		} else {
 			createOrigin = originOf(u)
 			createPath = strings.TrimRight(u.Path, "/")
+			if createPath == "" {
+				// Root create disables object binding
+				// (review 2026-12-27).
+				problems = append(problems,
+					"create URL template must name a collection path, not the origin root")
+			}
 		}
 	}
 	if !strings.Contains(r.CreateBodyTemplate, "{{marker}}") {

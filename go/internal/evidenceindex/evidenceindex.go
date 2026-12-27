@@ -212,8 +212,10 @@ func Scan(root string) ([]Entry, error) {
 	}
 	truncated := false
 	for _, de := range dirEntries {
-		if strings.HasPrefix(de.Name(), ".") {
-			continue // .git and friends are not packs
+		if isVCSName(de.Name()) {
+			continue // .git and friends are not packs;
+			// other dot-dirs may hold packs and must
+			// not hide from the index (2026-12-27)
 		}
 		if !de.IsDir() {
 			// Plain files, and symlinks (including
@@ -329,7 +331,7 @@ func packGrandchildren(sub string) (packs, others []string, truncated bool) {
 		return nil, nil, false
 	}
 	for _, de := range entries {
-		if strings.HasPrefix(de.Name(), ".") || !de.IsDir() {
+		if isVCSName(de.Name()) || !de.IsDir() {
 			continue
 		}
 		gc := filepath.Join(sub, de.Name())
@@ -1907,4 +1909,15 @@ func escapeCellCap(s string, maxBytes int) string {
 		"`", "\\`",
 	)
 	return replacer.Replace(s)
+}
+
+// isVCSName names tooling directories that are never
+// packs. Any other dot-directory is scanned like a
+// normal one: a hidden pack must not hide.
+func isVCSName(name string) bool {
+	switch strings.ToLower(name) {
+	case ".git", ".hg", ".svn", ".idea", ".vscode", "__pycache__":
+		return true
+	}
+	return false
 }
