@@ -997,6 +997,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		maxRepeat := 0
 		repeatIdentities := []string{}
 		for ident, n := range a.perIdent {
+			if ident == "" {
+				continue // unlabelled hits are not one identity
+			}
 			if n > maxRepeat {
 				maxRepeat = n
 				repeatIdentities = []string{ident}

@@ -1566,6 +1566,10 @@ func Collect(exchanges []models.Exchange, spec map[string]any) []Signal {
 
 	slots := make([][]Signal, len(tasks))
 	run := func(i int) {
+		// Panic isolation (review 2026-12-27): one
+		// module panicking on a hostile recording
+		// shape drops its slot, never the roll-up.
+		defer func() { _ = recover() }()
 		add := func(module, verdict, subject, detail string, loud bool) {
 			slots[i] = append(slots[i],
 				makeSignal(module, verdict, subject, detail, loud))

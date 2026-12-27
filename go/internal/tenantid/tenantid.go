@@ -1017,7 +1017,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				entry.MaxDistinct = len(values)
 			}
 		}
-		if entry.MaxDistinct >= 2 {
+		// Outcome gate (review 2026-12-27): all-refused
+		// variation is a defended check, not acceptance.
+		if entry.MaxDistinct >= 2 && entry.Successes > 0 {
 			entry.Verdict = VerdictVaries
 		} else {
 			entry.Verdict = VerdictClientSupplied

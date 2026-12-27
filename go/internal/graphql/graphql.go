@@ -952,6 +952,7 @@ func isFormatRune(r rune) bool {
 // fullwidth alice and a bidi-suffixed alice are one
 // identity, never a fabricated cross serve.
 func foldLabelText(label string) string {
+	orig := label
 	label = strings.Map(func(r rune) rune {
 		switch {
 		case r < 0x20 || r == 0x7f:
@@ -966,8 +967,19 @@ func foldLabelText(label string) string {
 		}
 		return r
 	}, label)
+	// Full folded label (review 2026-12-27): first
+	// field only merged "alice smith"/"alice jones"
+	// into one fabricated identity.
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return strings.ToLower(fields[0])
+		// Control/format padding ("alice\nFAKE") is
+		// injection, one identity; a plain
+		// space-separated name is a distinct account.
+		for _, r := range orig {
+			if r < 0x20 || r == 0x7f {
+				return strings.ToLower(fields[0])
+			}
+		}
+		return strings.ToLower(strings.Join(fields, " "))
 	}
 	return ""
 }
@@ -2482,7 +2494,21 @@ func sensitiveSelected(selected []string) []string {
 	out := []string{}
 	for _, field := range selected {
 		normalised := perfReplacer1.Replace(strings.ToLower(field))
-		if sensitiveNames[normalised] {
+		// Compound names (review 2026-12-27):
+		// hashedPassword, mfaSecret, jwt etc.
+		compound := false
+		if normalised == "secretary" || normalised == "tokencount" ||
+			normalised == "tokenizer" || normalised == "passwordless" {
+			compound = false
+		} else {
+			for _, hint := range []string{"password", "secret", "token", "passwd", "passphrase", "apikey", "privatekey", "jwt", "otp", "credential"} {
+				if strings.Contains(normalised, hint) {
+					compound = true
+					break
+				}
+			}
+		}
+		if sensitiveNames[normalised] || compound {
 			out = append(out, field)
 		}
 	}

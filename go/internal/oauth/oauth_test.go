@@ -62,7 +62,7 @@ func TestImplicitNotServedIsRefused(t *testing.T) {
 	e = only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "https://auth.example.test/oauth/authorize?response_type=token", 302),
 	}))
-	if e.Verdict != VerdictOAuthServed {
+	if e.Verdict != VerdictImplicitFlowServed {
 		t.Fatalf("302 verdict = %s", e.Verdict)
 	}
 }
@@ -103,12 +103,12 @@ func TestPKCEPresentServedIsOAuthServed(t *testing.T) {
 			t.Fatalf("%s verdict = %s", query, e.Verdict)
 		}
 	}
-	// A code flow only redirected (3xx) is not
-	// pkce_missing_served, which requires a 2xx serve.
+	// Review 2026-12-27: 302 is issuance, so a code
+	// flow redirected without PKCE is pkce_missing.
 	e = only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "https://auth.example.test/oauth/authorize?response_type=code", 302),
 	}))
-	if e.Verdict != VerdictOAuthServed {
+	if e.Verdict != VerdictPKCEMissingServed {
 		t.Fatalf("302 verdict = %s", e.Verdict)
 	}
 }

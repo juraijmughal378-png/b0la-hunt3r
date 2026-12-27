@@ -766,10 +766,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		served2xx := ex.Status >= 200 && ex.Status < 300
 		served3xx := ex.Status == 301 || ex.Status == 302 || ex.Status == 303 || ex.Status == 307 || ex.Status == 308
-		if served2xx && (params.responseTypes["token"] || params.responseTypes["id_token"]) {
+		// 302 is issuance (review 2026-12-27).
+		if (served2xx || served3xx) && (params.responseTypes["token"] || params.responseTypes["id_token"]) {
 			agg.implicit = true
 		}
-		if served2xx && len(params.responseTypes) == 1 && params.responseTypes["code"] && !params.codeChallenge {
+		if (served2xx || served3xx) && len(params.responseTypes) == 1 && params.responseTypes["code"] && !params.codeChallenge {
 			agg.pkceMissing = true
 		}
 		if (served2xx || served3xx) && params.redirectCategories[RedirectExternal] {

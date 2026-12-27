@@ -254,14 +254,15 @@ func TestHardeningThresholdBoundaries(t *testing.T) {
 		len(hardeningFind(got, VerdictRepeatedUse)) != 0 {
 		t.Fatalf("4+1x4 shape wrong: %+v", got)
 	}
-	// Empty identity label is its own identity.
+	// Review 2026-12-27: empty label is unlabelled,
+	// not one identity.
 	exchanges = []models.Exchange{}
 	for i := 0; i < 5; i++ {
 		exchanges = append(exchanges,
 			ex("", "POST", "https://shop.example.test/api/coupon/redeem", 200, `{}`))
 	}
-	if len(hardeningFind(Analyze(exchanges), VerdictRepeatedUse)) != 1 {
-		t.Fatalf("empty identity repeats missed")
+	if len(hardeningFind(Analyze(exchanges), VerdictRepeatedUse)) != 0 {
+		t.Fatalf("empty identity repeats fabricated")
 	}
 }
 

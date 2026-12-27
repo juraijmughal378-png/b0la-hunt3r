@@ -156,14 +156,18 @@ func TestHardeningMultiValueQueryInOneRequest(t *testing.T) {
 	// One identity sending two distinct values in a single
 	// request is still two distinct values for that identity.
 	e := only(t, Analyze([]models.Exchange{
-		ex("alice", "GET", "http://lab/api/projects?tenant_id=1&tenant_id=2", 403, ""),
+		ex("alice", "GET", "http://lab/api/projects?tenant_id=1&tenant_id=2", 200, ""),
 	}))
 	if e.Hits != 2 || e.MaxDistinct != 2 || e.Verdict != VerdictVaries {
 		t.Fatalf("entry = %+v, want 2 hits and varies verdict", e)
 	}
-	// Outcomes are counted per recorded occurrence.
-	if e.Refusals != 2 || e.Successes != 0 {
-		t.Fatalf("entry = %+v, want 2 refusals", e)
+	// Review 2026-12-27: all-refused variation is not
+	// acceptance.
+	e = only(t, Analyze([]models.Exchange{
+		ex("alice", "GET", "http://lab/api/projects?tenant_id=1&tenant_id=2", 403, ""),
+	}))
+	if e.Refusals != 2 || e.Successes != 0 || e.Verdict == VerdictVaries {
+		t.Fatalf("entry = %+v, want 2 refusals, not varies", e)
 	}
 }
 

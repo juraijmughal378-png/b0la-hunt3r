@@ -1019,6 +1019,12 @@ func Validate(pack Pack) Result {
 		if containsRawMarker(value) {
 			add("%s must not contain a raw canary marker (hash only)", field)
 		}
+		// Review 2026-12-27: free text was scanned for
+		// markers only, so "Authorization: Bearer <live
+		// token>" in oracle.detail validated and shipped.
+		if containsCredentialShape(value) {
+			add("%s must not contain credential material (redact before sealing)", field)
+		}
 	}
 
 	sort.Strings(problems)
@@ -1306,4 +1312,49 @@ func dedupeSorted(sorted []string) []string {
 		}
 	}
 	return out
+}
+
+// containsCredentialShape spots credential values by
+// shape: bearer/basic auth values, JWTs, and common
+// provider token prefixes. Mentioning a header name in
+// remediation text is fine; carrying its value is not.
+func containsCredentialShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"bearer ", "basic ", "ghp_", "github_pat_", "gho_",
+		"sk-", "xoxb-", "xoxp-", "akia",
+	} {
+		idx := strings.Index(lower, prefix)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(s[idx+len(prefix):])
+		// A value must follow: at least 8 token chars.
+		n := 0
+		for n < len(rest) {
+			c := rest[n]
+			if c == '-' || c == '_' || c == '.' || c == '+' || c == '/' || c == '=' ||
+				(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+				(c >= 'A' && c <= 'Z') {
+				n++
+				continue
+			}
+			break
+		}
+		if n >= 8 {
+			return true
+		}
+	}
+	// JWT: eyJ... . ... . ...
+	for from := 0; ; {
+		idx := strings.Index(s[from:], "eyJ")
+		if idx < 0 {
+			return false
+		}
+		rest := s[from+idx:]
+		if strings.Count(rest, ".") >= 2 && len(rest) >= 24 {
+			return true
+		}
+		from += idx + 3
+	}
 }

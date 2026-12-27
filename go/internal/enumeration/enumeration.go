@@ -506,8 +506,19 @@ func normalizeLabel(raw string) string {
 		}
 		return foldLookalike(r)
 	}, raw)
+	// Full folded label (review 2026-12-27): first
+	// field only merged "alice smith"/"alice jones"
+	// into one fabricated identity.
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return strings.ToLower(fields[0])
+		// Control/format padding ("alice\nFAKE") is
+		// injection, one identity; a plain
+		// space-separated name is a distinct account.
+		for _, r := range raw {
+			if r < 0x20 || r == 0x7f {
+				return strings.ToLower(fields[0])
+			}
+		}
+		return strings.ToLower(strings.Join(fields, " "))
 	}
 	return ""
 }

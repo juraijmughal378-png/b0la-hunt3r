@@ -69,10 +69,15 @@ type Args struct {
 func ParseArgs(argv []string) (Args, error) {
 	args := Args{Iterations: DefaultIterations}
 	seenExports := map[string]bool{}
+	seenIter, seenSpec := false, false
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch {
 		case arg == "--iterations":
+			if seenIter {
+				return Args{}, errors.New("duplicate --iterations flag")
+			}
+			seenIter = true
 			if i+1 >= len(argv) {
 				return Args{}, errors.New("--iterations needs a value")
 			}
@@ -83,12 +88,20 @@ func ParseArgs(argv []string) (Args, error) {
 			}
 			args.Iterations = n
 		case strings.HasPrefix(arg, "--iterations="):
+			if seenIter {
+				return Args{}, errors.New("duplicate --iterations flag")
+			}
+			seenIter = true
 			n, err := parseIterations(strings.TrimPrefix(arg, "--iterations="))
 			if err != nil {
 				return Args{}, err
 			}
 			args.Iterations = n
 		case arg == "--spec":
+			if seenSpec {
+				return Args{}, errors.New("duplicate --spec flag")
+			}
+			seenSpec = true
 			if i+1 >= len(argv) {
 				return Args{}, errors.New("--spec needs a value")
 			}
@@ -98,6 +111,10 @@ func ParseArgs(argv []string) (Args, error) {
 			}
 			args.SpecPath = argv[i]
 		case strings.HasPrefix(arg, "--spec="):
+			if seenSpec {
+				return Args{}, errors.New("duplicate --spec flag")
+			}
+			seenSpec = true
 			path := strings.TrimPrefix(arg, "--spec=")
 			if strings.TrimSpace(path) == "" {
 				return Args{}, errors.New("--spec needs a value")

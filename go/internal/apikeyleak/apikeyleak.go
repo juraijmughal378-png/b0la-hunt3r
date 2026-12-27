@@ -562,6 +562,11 @@ func classify(ex models.Exchange, occ occurrence, sentBy, served map[string]bool
 	if realSender {
 		return VerdictCrossIdentityServed
 	}
+	// Public/anonymous surface wins over own-echo
+	// (review 2026-12-27).
+	if isAnonymousIdentity(recipient) {
+		return VerdictPublicExposure
+	}
 	if sentBy[recipient] && recipient != "" {
 		return VerdictOwnKeyEcho
 	}

@@ -123,11 +123,15 @@ func TestWave28IterationSpellingsAndBoundaries(t *testing.T) {
 			t.Errorf("iterations %q accepted", text)
 		}
 	}
-	args, err := ParseArgs([]string{"--iterations", "2", "b.json",
-		"--iterations", "3", "--spec", "one.json", "--spec=two.json", "a.json"})
-	if err != nil || args.Iterations != 3 || args.SpecPath != "two.json" ||
-		!reflect.DeepEqual(args.Exports, []string{"b.json", "a.json"}) {
-		t.Fatalf("duplicate flags = %+v, %v", args, err)
+	// Review 2026-12-27: duplicate flags refuse, never
+	// silently last-win.
+	if _, err := ParseArgs([]string{"--iterations", "2", "b.json",
+		"--iterations", "3", "a.json"}); err == nil {
+		t.Fatalf("duplicate --iterations accepted")
+	}
+	if _, err := ParseArgs([]string{"--spec", "one.json",
+		"--spec=two.json", "a.json"}); err == nil {
+		t.Fatalf("duplicate --spec accepted")
 	}
 }
 
