@@ -342,7 +342,7 @@ func validatePlan(plan permplan.Plan) error {
 			return fmt.Errorf("permcoverage: plan row %d duplicates a method/path/owner/accessed-as tuple", i)
 		}
 		tuples[k] = true
-		if row.Owner == row.AccessedAs {
+		if strings.EqualFold(strings.TrimSpace(row.Owner), strings.TrimSpace(row.AccessedAs)) {
 			return fmt.Errorf("permcoverage: plan row %d is a self-pair baseline, not a cross-identity row", i)
 		}
 		if strings.TrimSpace(row.Method) == "" || strings.TrimSpace(row.Path) == "" ||

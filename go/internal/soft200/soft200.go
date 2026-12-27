@@ -241,6 +241,21 @@ func JudgeEnforcement(in Input) Result {
 	// private body has leaked it. (Generic bodies prove
 	// nothing; see distinctiveBody.)
 	if identicalPrivateBody(in.Owner.Body, in.Cross.Body) {
+		// Review 2026-12-27: a public/shared/org-visible
+		// object is identical by design, and a body
+		// beside 204/304/3xx/5xx is not a served object.
+		if declaredSharedOrPublic(in.Cross.Body) ||
+			declaredSharedOrPublic(in.Owner.Body) {
+			return Result{Inconclusive, RuleUnproven2xx,
+				"identical body declares itself public, shared or org-visible; legitimate access cannot be excluded", false}
+		}
+		if in.Cross.Status == 204 || in.Cross.Status == 205 ||
+			in.Cross.Status == 304 ||
+			(in.Cross.Status >= 300 && in.Cross.Status < 400) ||
+			in.Cross.Status >= 500 || in.Cross.Status < 200 {
+			return Result{Inconclusive, RuleUnproven2xx,
+				"identical body beside a status that does not serve an object; inconsistent evidence record", false}
+		}
 		return Result{Bypassed, RuleIdenticalBody,
 			"cross-identity body is identical to the owner's after masking rotating fields", false}
 	}
@@ -3026,4 +3041,36 @@ func unescapeJSONEscapes(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// declaredSharedOrPublic spots visibility/sharing
+// declarations in a JSON body (conservative text scan of
+// the declaration shapes oracle recognises).
+func declaredSharedOrPublic(body string) bool {
+	lower := strings.ToLower(body)
+	for _, shape := range []string{
+		`"visibility":"public"`, `"visibility": "public"`,
+		`"visibility":"organization"`, `"visibility": "organization"`,
+		`"visibility":"organisation"`, `"visibility":"team"`,
+		`"visibility":"internal"`, `"visibility":"members"`,
+		`"visibility":"authenticated"`, `"is_public":true`,
+		`"ispublic":true`, `"public":true`,
+	} {
+		if strings.Contains(lower, shape) {
+			return true
+		}
+	}
+	for _, key := range []string{`"shared_with"`, `"sharedwith"`, `"sharees"`} {
+		idx := strings.Index(lower, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(lower[idx+len(key):])
+		rest = strings.TrimPrefix(rest, ":")
+		rest = strings.TrimSpace(rest)
+		if strings.HasPrefix(rest, "[") && !strings.HasPrefix(rest, "[]") {
+			return true
+		}
+	}
+	return false
 }

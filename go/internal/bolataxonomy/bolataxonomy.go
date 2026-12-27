@@ -825,7 +825,10 @@ func countsAsShared(c Classification) bool {
 			return true
 		}
 	}
-	return !hasNonConfirmingSignal(c)
+	// Legacy bare downgrade only (review 2026-12-27):
+	// any reason code at all means the row was refused
+	// for a named reason, not shared by design.
+	return len(c.ReasonCodes) == 0 && !hasNonConfirmingSignal(c)
 }
 
 // hasNonConfirmingSignal reports whether a classification

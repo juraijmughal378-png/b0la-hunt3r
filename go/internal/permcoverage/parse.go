@@ -102,14 +102,30 @@ func unknownFieldName(err error) (string, bool) {
 
 // fieldEcho echoes a field name only when it looks like
 // one, so a secret pasted as a key is not leaked.
+// fieldEcho echoes only known schema or credential
+// field names: a raw token pasted as a JSON key must
+// never land in stderr or CI logs.
+var echoableFields = map[string]bool{
+	"notice": true, "summary": true, "rows": true,
+	"untested_rows": true, "unknown_executions": true,
+	"untestable_operations": true, "results": true,
+	"operations": true, "identities": true, "object_refs": true,
+	"options": true, "method": true, "path": true,
+	"operation_id": true, "label": true, "privilege": true,
+	"role": true, "anonymous": true, "location": true,
+	"name": true, "owner": true, "accessed_as": true,
+	"verdict": true, "class": true, "rule": true, "state": true,
+	"token": true, "password": true, "secret": true,
+	"authorization": true, "cookie": true, "api_key": true,
+	"apikey": true, "access_token": true, "refresh_token": true,
+	"private_key": true, "credentials": true, "auth": true,
+	"session": true, "jwt": true, "bearer": true,
+	"auth_headers": true,
+}
+
 func fieldEcho(name string) string {
-	if name == "" || len(name) > 64 || secretShaped(name) {
+	if !echoableFields[strings.ToLower(name)] {
 		return "(redacted)"
-	}
-	for _, r := range name {
-		if !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-') {
-			return "(redacted)"
-		}
 	}
 	return fmt.Sprintf("%q", name)
 }
@@ -183,4 +199,84 @@ func foldKey(s string) string {
 		}
 		return unicode.ToLower(r)
 	}, s)
+}
+
+// ParseReport decodes a perm-coverage report (the --json
+// output of this package) strictly, then validates its
+// internal arithmetic. A hand-edited report whose summary
+// disagrees with its rows is refused: shrinking the
+// denominator or relabelling a state must not manufacture
+// coverage, hide a confirmed row, or fake completeness.
+// Unknown fields (credential material) and duplicate keys
+// are rejected by strictDecode; errors never echo values.
+func ParseReport(raw []byte) (Report, error) {
+	if len(raw) > maxInputBytes {
+		return Report{}, fmt.Errorf("permcoverage: coverage report exceeds the %d-byte bound", maxInputBytes)
+	}
+	if err := requireReportShape(raw); err != nil {
+		return Report{}, err
+	}
+	var rep Report
+	if err := strictDecode(raw, &rep, "coverage report"); err != nil {
+		return Report{}, err
+	}
+	if err := ValidateReport(rep); err != nil {
+		return Report{}, err
+	}
+	return rep, nil
+}
+
+// requireReportShape rejects null/missing top-level and
+// summary members before decoding: genuine Account output
+// always emits every member (empty arrays/maps, never
+// null), and a null rows/summary must not silently become
+// a valid empty report that a diff gate waves through.
+// Key spellings must be canonical too — encoding/json
+// would otherwise accept "Summary"/"ROWS" case-variants.
+func requireReportShape(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil // strictDecode reports the syntax error
+	}
+	for _, key := range []string{"notice", "summary", "rows",
+		"untested_rows", "unknown_executions", "untestable_operations"} {
+		v, ok := top[key]
+		if !ok {
+			return fmt.Errorf("permcoverage: coverage report is missing its %s member", key)
+		}
+		if string(v) == "null" {
+			return fmt.Errorf("permcoverage: coverage report %s member is null", key)
+		}
+	}
+	for key := range top {
+		switch key {
+		case "notice", "summary", "rows", "untested_rows",
+			"unknown_executions", "untestable_operations":
+		default:
+			// Unknown or case-variant key: strictDecode
+			// rejects unknown fields; a case-variant of a
+			// known key reaches here only when the exact
+			// key is also present (duplicate-fold) or the
+			// exact-key check above already failed.
+			return fmt.Errorf("permcoverage: coverage report has a non-canonical top-level key %s", fieldEcho(key))
+		}
+	}
+	var summary map[string]json.RawMessage
+	if err := json.Unmarshal(top["summary"], &summary); err != nil {
+		return nil
+	}
+	for _, key := range []string{"planned", "executed_rows", "untested",
+		"coverage_percent", "confirmed", "candidate", "not_confirmed",
+		"inconclusive", "demoted", "conflicting", "expected_access",
+		"duplicate_rows", "unknown_executions", "untestable_operations",
+		"by_class", "by_relation", "by_tier", "complete"} {
+		v, ok := summary[key]
+		if !ok {
+			return fmt.Errorf("permcoverage: coverage summary is missing its %s member", key)
+		}
+		if string(v) == "null" {
+			return fmt.Errorf("permcoverage: coverage summary %s member is null", key)
+		}
+	}
+	return nil
 }

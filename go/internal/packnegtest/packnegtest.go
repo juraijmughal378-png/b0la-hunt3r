@@ -304,6 +304,13 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 	}
 	if len(distinctAccessed) == 1 {
 		ex := distinctAccessed[0]
+		if ex.Status == 0 || (ex.Status >= 300 && ex.Status < 400) || ex.Status >= 500 {
+			// Implausible proof status (review
+			// 2026-12-27): redirect/5xx/unrecorded
+			// cannot pin a confirmed regression test.
+			f.invalid = "inconsistent pack: the accessed exchange status is a redirect, server error or unrecorded, so it cannot pin a confirmed finding"
+			return f
+		}
 		f.Method = ex.Method
 		f.URL = ex.URL
 		if strings.TrimSpace(ex.Identity) != strings.TrimSpace(pack.Identities.AccessedAs) {
@@ -340,6 +347,11 @@ func FromContract(pack proofcontract.Pack) PackFinding {
 			// an accessed 200 beside a reproduction 403
 			// converted on the counters' claim alone,
 			// though the second run was refused.
+			if ex.RequestSHA256 != "" && rep.RequestSHA256 != "" &&
+				ex.RequestSHA256 != rep.RequestSHA256 {
+				f.invalid = "inconsistent pack: the reproduction request hash differs from the accessed request hash, so a different request was reproduced"
+				return f
+			}
 			if rep.Status != ex.Status {
 				f.invalid = "inconsistent pack: the reproduction exchange answered a different status than the accessed exchange, so the finding was not reproduced"
 				return f

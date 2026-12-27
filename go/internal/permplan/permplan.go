@@ -1117,7 +1117,7 @@ func (p Plan) Verify() error {
 	seen := map[string]bool{}
 	seenTuple := map[string]bool{}
 	for _, row := range p.Rows {
-		if row.Owner == row.AccessedAs {
+		if strings.EqualFold(strings.TrimSpace(row.Owner), strings.TrimSpace(row.AccessedAs)) {
 			return fmt.Errorf("permplan: row %s is a self-pair", row.ID)
 		}
 		if !validLabel(row.Owner) || !validLabel(row.AccessedAs) {
@@ -2134,6 +2134,20 @@ var mutatingWords = map[string]bool{
 	"impersonate": true, "elevate": true, "execute": true,
 	"trigger": true, "retry": true, "pause": true,
 	"resume": true, "complete": true,
+	// Review 2026-12-27: mutating GET actions that
+	// planned as harmless reads.
+	"update": true, "edit": true, "toggle": true,
+	"mark": true, "set": true, "change": true,
+	"modify": true, "assign": true, "move": true,
+	"increment": true, "decrement": true, "star": true,
+	"pin": true, "like": true, "subscribe": true,
+	"unsubscribe": true, "add": true,
+	"refund": true, "charge": true, "claim": true,
+	"withdraw": true, "close": true, "kill": true,
+	"finalize": true, "redeem": true, "capture": true,
+	"ship": true, "expire": true, "invalidate": true,
+	"unlink": true, "detach": true, "process": true,
+	"block": true, "book": true,
 }
 
 // destructiveSegment returns the most destructive action

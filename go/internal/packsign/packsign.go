@@ -238,6 +238,10 @@ func SignChainHash(privateKey ed25519.PrivateKey, chainHashHex string, signedAt 
 		return Signature{}, fmt.Errorf("%w: signed_at year out of range", ErrMalformed)
 	}
 	pub := privateKey.Public().(ed25519.PublicKey)
+	// Producer success must be verifiable (2026-12-27).
+	if err := checkPublicKey(pub); err != nil {
+		return Signature{}, err
+	}
 	fp, err := Fingerprint(pub)
 	if err != nil {
 		return Signature{}, err

@@ -74,7 +74,7 @@ func TestReviewUnknownRecordSecretsScrubbed(t *testing.T) {
 	rep, err := Account(testPlan(), []Executed{
 		{RowID: "nope", Name: "check ghp_abcdefghijklmnopqrstuvwxyz0123456789",
 			Method: "GET", Path: "/api/notes/1?access_token=supersecretvalue",
-			Owner: "sk_"+"live_abcdefghijklmnopqrstuvwxyz", AccessedAs: "bob",
+			Owner: "sk_" + "live_abcdefghijklmnopqrstuvwxyz", AccessedAs: "bob",
 			Verdict: "CONFIRMED", Rule: "whsec_abcdefghijklmnopqrstuvwxyz"},
 	})
 	if err != nil {

@@ -66,6 +66,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -330,6 +331,40 @@ func Generate(findings []Finding, opts Options) (Suite, error) {
 		}
 		if a.Attacker != b.Attacker {
 			return a.Attacker < b.Attacker
+		}
+		// Total order (review 2026-12-27): body and
+		// every remaining identity field break ties,
+		// else artefacts depend on input order.
+		if a.RequestBody != b.RequestBody {
+			return a.RequestBody < b.RequestBody
+		}
+		if a.ContentType != b.ContentType {
+			return a.ContentType < b.ContentType
+		}
+		if a.CanaryEnv != b.CanaryEnv {
+			return a.CanaryEnv < b.CanaryEnv
+		}
+		if a.OwnerTokenEnv != b.OwnerTokenEnv {
+			return a.OwnerTokenEnv < b.OwnerTokenEnv
+		}
+		if a.AttackerTokenEnv != b.AttackerTokenEnv {
+			return a.AttackerTokenEnv < b.AttackerTokenEnv
+		}
+		join := func(xs []int) string {
+			parts := make([]string, len(xs))
+			for i, x := range xs {
+				parts[i] = strconv.Itoa(x)
+			}
+			return strings.Join(parts, ",")
+		}
+		if x, y := join(a.EnforcedStatuses), join(b.EnforcedStatuses); x != y {
+			return x < y
+		}
+		if x, y := join(a.UnauthenticatedStatuses), join(b.UnauthenticatedStatuses); x != y {
+			return x < y
+		}
+		if x, y := join(a.OwnerStatuses), join(b.OwnerStatuses); x != y {
+			return x < y
 		}
 		return a.ID < b.ID
 	})

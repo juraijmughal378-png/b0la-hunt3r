@@ -718,6 +718,23 @@ func VerifyDir(dir string) Result {
 	// no replay and no report. evidence-pack.json needs
 	// no such check — an empty one fails the contract
 	// parse above.
+	// Artefact allowlist (review 2026-12-27): sealing
+	// refuses stray files, but verification accepted a
+	// resealed pack carrying extra covered files (a
+	// secret-bearing notes.txt verified clean). Count
+	// only — stray names are attacker-chosen.
+	stray := 0
+	for name := range files {
+		switch name {
+		case PackFile, ReplayFile, ReportFile, "report.html", "report.sarif":
+		default:
+			stray++
+		}
+	}
+	if stray > 0 {
+		problems = append(problems, fmt.Sprintf("pack carries %d stray file(s) outside the artefact allowlist", stray))
+	}
+
 	for _, req := range []string{ReplayFile, ReportFile} {
 		if raw, ok := files[req]; ok && len(bytes.TrimSpace(raw)) == 0 {
 			problems = append(problems, req+" is empty; a pack must carry a real replay/report, not a placeholder")

@@ -52,7 +52,8 @@ func TestScoreVerdictsReconcilesWithBenchManifest(t *testing.T) {
 	m := benchmanifest.Manifest{
 		Version: "1", Protocol: "docs/autorize-benchmark-protocol.md",
 		ProtocolHash: strings.Repeat("a", 64),
-		SealedAt:     "2026-12-20T10:00:00+05:00", Cases: cases,
+		LabVersions:  "lab v1", ToolVersions: "tool v1",
+		SealedAt: "2026-12-20T10:00:00+05:00", Cases: cases,
 	}
 	ext, err := m.ScoreExternal(res.Map())
 	if err != nil {
