@@ -1211,7 +1211,9 @@ func Analyze(exchanges []models.Exchange) []Family {
 			status:   ex.Status,
 		})
 		collections[familyKey] = collection
-		if identity != "" && !isRefusal(ex.Status) {
+		// Touch must succeed (review 2026-12-27): a
+		// 500/302/400 touch is not ownership evidence.
+		if identity != "" && ex.Status >= 200 && ex.Status < 300 {
 			if objectIdentities[key] == nil {
 				objectIdentities[key] = map[string]bool{}
 			}

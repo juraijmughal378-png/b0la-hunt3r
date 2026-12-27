@@ -47,7 +47,7 @@ func TestHardeningClassifyAccessStatusBoundaries(t *testing.T) {
 		{"denied 199 with content", "bob", 199, true, Denied, "inconclusive"},
 		{"denied 200 with content", "bob", 200, true, Denied, "policy_violation"},
 		{"denied 201 with content", "bob", 201, true, Denied, "policy_violation"},
-		{"denied 204 with content", "bob", 204, true, Denied, "policy_violation"},
+		{"denied 204 with content", "bob", 204, true, Denied, "inconclusive"}, // 204 carries no body (2026-12-27)
 		{"denied 299 with content", "bob", 299, true, Denied, "policy_violation"},
 		{"denied 300 with content", "bob", 300, true, Denied, "inconclusive"},
 		{"denied 301 with content", "bob", 301, true, Denied, "inconclusive"},
@@ -64,7 +64,7 @@ func TestHardeningClassifyAccessStatusBoundaries(t *testing.T) {
 		// Expected allowed (alice on her own object).
 		{"allowed 199 with content", "alice", 199, true, Allowed, "inconclusive"},
 		{"allowed 200 with content", "alice", 200, true, Allowed, "as_expected"},
-		{"allowed 204 with content", "alice", 204, true, Allowed, "as_expected"},
+		{"allowed 204 with content", "alice", 204, true, Allowed, "inconclusive"},
 		{"allowed 299 with content", "alice", 299, true, Allowed, "as_expected"},
 		{"allowed 300 with content", "alice", 300, true, Allowed, "inconclusive"},
 		{"allowed 200 without content", "alice", 200, false, Allowed, "inconclusive"},

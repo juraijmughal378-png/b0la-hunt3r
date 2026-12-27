@@ -65,13 +65,14 @@ func TestWave3RefusedTouchDoesNotFabricateCross(t *testing.T) {
 		f.Verdict != VerdictCrossWriteRefused {
 		t.Fatalf("refused attacker + owner write = %+v, want refused verdict", f)
 	}
-	// An inconclusive (non-refusal) other touch still crosses.
+	// Review 2026-12-27: an inconclusive 500 touch is
+	// not ownership evidence and no longer crosses.
 	f = wave3Only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "http://lab/api/documents/9", 500),
 		ex("bob", "PUT", "http://lab/api/documents/9", 200),
 	}))
-	if f.Verdict != VerdictCrossWriteSucceeded {
-		t.Fatalf("inconclusive other touch = %+v, want cross succeeded", f)
+	if f.Verdict == VerdictCrossWriteSucceeded {
+		t.Fatalf("inconclusive other touch = %+v, want not cross succeeded", f)
 	}
 }
 

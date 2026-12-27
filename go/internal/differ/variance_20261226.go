@@ -196,6 +196,10 @@ var privateKeyHints = []string{
 	"user", "uid", "greeting", "display", "tenant",
 	"customer", "member", "profile", "identity",
 	"principal", "subject", "actor", "creator",
+	// Content fields (review 2026-12-27): learning
+	// title/body as volatile erases identity proof.
+	"title", "body", "content", "note", "description",
+	"message", "text", "comment", "bio", "summary",
 	"author", "assignee", "recipient", "sender",
 }
 

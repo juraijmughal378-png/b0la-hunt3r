@@ -795,7 +795,20 @@ func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 // rather than a violation in ClassifyAccess.
 func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bool {
 	if usableCanary(obj.CanaryMarker) {
-		return strings.Contains(exchange.ResponseBody, canaryNeedle(obj.CanaryMarker))
+		needle := canaryNeedle(obj.CanaryMarker)
+		// Reflection control (review 2026-12-27): a
+		// marker arriving via the request itself proves
+		// echo, not access.
+		if strings.Contains(exchange.URL, needle) ||
+			strings.Contains(exchange.RequestBody, needle) {
+			return false
+		}
+		for _, h := range exchange.RequestHeaders {
+			if strings.Contains(h.Value, needle) {
+				return false
+			}
+		}
+		return strings.Contains(exchange.ResponseBody, needle)
 	}
 	if exchange.ResponseBody == "" {
 		return false
@@ -989,7 +1002,7 @@ func ClassifyAccess(matrix *AccessMatrix, obj models.OwnedObject, identityLabel 
 			Detail:        "the matrix has no expectation for this pair",
 		}
 	}
-	success := status >= 200 && status < 300
+	success := status >= 200 && status < 300 && status != 204 && status != 205 && status != 206
 	if expectation.Expected == Denied {
 		if success && contentReturned {
 			return models.AccessVerdict{
@@ -1263,6 +1276,12 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			continue
 		}
 		if !strings.Contains(exchange.ResponseBody, canaryNeedle(obj.CanaryMarker)) {
+			continue
+		}
+		// Reflection control (review 2026-12-27): an
+		// echoed marker the request itself carried is
+		// not access.
+		if !ResponseContainsObject(obj, exchange) {
 			continue
 		}
 		verdicted[objectKey(obj)] = true

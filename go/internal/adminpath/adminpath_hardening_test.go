@@ -224,8 +224,10 @@ func TestHardeningWriteSuccesses(t *testing.T) {
 	if got := strings.Join(r.Methods, ","); got != "DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT" {
 		t.Fatalf("methods = %s", got)
 	}
-	if r.Verdict != VerdictRefused {
-		t.Fatalf("verdict = %s, want refused (one 403)", r.Verdict)
+	// Review 2026-12-27: write successes are not
+	// masked by a refusal on another leg.
+	if r.Verdict != VerdictOpen {
+		t.Fatalf("verdict = %s, want open (write successes beside one 403)", r.Verdict)
 	}
 }
 

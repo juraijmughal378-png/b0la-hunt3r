@@ -758,7 +758,11 @@ func Analyze(exchanges []models.Exchange) []Route {
 		route.Identities = sortedKeys(agg.identities)
 		route.Methods = sortedKeys(agg.methods)
 		switch {
-		case route.Successes > 0 && route.Refusals == 0:
+		case route.WriteSuccesses > 0 || (route.Successes > 0 && route.Refusals == 0):
+			// Served wins (review 2026-12-27): a
+			// refusal on another method/identity must
+			// not mask a write success — read guarded,
+			// write open is the BFLA shape.
 			route.Verdict = VerdictOpen
 		case route.Refusals > 0:
 			route.Verdict = VerdictRefused

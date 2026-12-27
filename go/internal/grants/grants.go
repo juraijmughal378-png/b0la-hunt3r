@@ -987,6 +987,12 @@ func idString(value any) (string, bool) {
 // never matched by bare substring: a body like
 // {"count": 3} must not count as delivery of object "3".
 func responseDeliversInfo(info *exchangeInfo, objectID string) bool {
+	// Delivery needs content (review 2026-12-27): a
+	// 204/empty body naming the object in its own URL
+	// delivered nothing.
+	if strings.TrimSpace(info.ex.ResponseBody) == "" {
+		return false
+	}
 	for _, seg := range info.segments {
 		if sameID(seg, objectID) {
 			return true

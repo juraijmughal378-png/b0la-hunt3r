@@ -37,6 +37,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/session"
 )
@@ -363,6 +364,10 @@ func seedError(label, seed string, err error) error {
 // GraphQL document is judged by the same strict envelope
 // gate replay uses.
 func seedCarrierUnsafe(seed string) bool {
+	// Destructive-action GET seeds (2026-12-27).
+	if replay.DestructiveActionShape(seed) {
+		return true
+	}
 	if i := strings.IndexByte(seed, '#'); i >= 0 {
 		seed = seed[:i]
 	}

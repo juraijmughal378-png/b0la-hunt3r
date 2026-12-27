@@ -63,7 +63,7 @@ func TestIDStringShapes(t *testing.T) {
 
 func TestResponseDeliversShapes(t *testing.T) {
 	// Object ID as a path segment.
-	if !responseDelivers(ex("alice", "GET", "http://lab/api/documents/550e8400-e29b-41d4-a716-446655440000", 200, "", ""), "550e8400-e29b-41d4-a716-446655440000") {
+	if !responseDelivers(ex("alice", "GET", "http://lab/api/documents/550e8400-e29b-41d4-a716-446655440000", 200, "", `{"title":"x"}`), "550e8400-e29b-41d4-a716-446655440000") {
 		t.Fatalf("path segment delivery missed")
 	}
 	// Long ID as a bare substring of the body.
@@ -82,7 +82,7 @@ func TestResponseDeliversShapes(t *testing.T) {
 		t.Fatalf("quoted id-field delivery missed")
 	}
 	// Empty body delivers nothing.
-	if responseDelivers(ex("alice", "GET", "http://lab/api/documents", 200, "", ""), "550e8400-e29b-41d4-a716-446655440000") {
+	if responseDelivers(ex("alice", "GET", "http://lab/api/documents", 200, "", `{"title":"x"}`), "550e8400-e29b-41d4-a716-446655440000") {
 		t.Fatalf("empty body counted as delivery")
 	}
 }

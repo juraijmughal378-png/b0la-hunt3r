@@ -332,7 +332,9 @@ func TestHardeningDeliveryAfterRevocation(t *testing.T) {
 			ex("alice", "GET", "/api/digest", 201, "", `{"items": [{"document_id": 123}]}`),
 		}, VerdictOutlivesRevocation},
 		{"exact path segment delivers", []models.Exchange{create, revoke,
-			ex("alice", "GET", "/api/documents/123", 200, "", ""),
+			// Body required since review 2026-12-27:
+			// empty 204-style delivery proves nothing.
+			ex("alice", "GET", "/api/documents/123", 200, "", `{"title":"x"}`),
 		}, VerdictOutlivesRevocation},
 		{"longer path segment does not", []models.Exchange{create, revoke,
 			ex("alice", "GET", "/api/documents/1234", 200, "", ""),
