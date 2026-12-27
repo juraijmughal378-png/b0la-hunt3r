@@ -799,14 +799,16 @@ func classifyField(name string) fieldKind {
 // legitimate strata, so they live here, field-only.
 func isCredentialFieldName(normalised string) bool {
 	switch normalised {
-	case "pwd", "sid", "otp", "pin", "authz", "connectsid":
+	case "pwd", "sid", "otp", "pin", "authz", "connectsid",
+		"private", "key", "refresh", "signature":
 		return true
 	}
 	for _, frag := range []string{
 		"jwt", "csrf", "xsrf", "accesskey", "signingkey",
 		"authheader", "passphrase", "passcode", "totp",
 		"sessiondata", "sessionvalue", "sessionkey",
-		"sessionid", "sessid",
+		"sessionid", "sessid", "signature", "otpcode",
+		"verificationcode",
 	} {
 		if strings.Contains(normalised, frag) {
 			return true

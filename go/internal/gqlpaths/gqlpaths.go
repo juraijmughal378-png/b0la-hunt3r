@@ -70,7 +70,7 @@ type Probe struct {
 // segment: prefix (deleteInvoice, DELETE_INVOICE),
 // embedded camelCase (softDeleteInvoice,
 // invoiceDeleteById), snake segment (invoice_delete,
-// my_delete_check) or suffix (invoiceRemove). The
+// my_delete_check) or suffix (invoiceRemove|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book). The
 // boundary after the verb must be uppercase, "_" or
 // end-of-name, so past-tense/noun listings
 // (deletedInvoices, archivedPosts, destroyerInfo)
@@ -93,9 +93,9 @@ var deleteLikeRe = regexp.MustCompile(
 // cancelledInvoices, paymentMethods, settings and
 // address stay reads.
 var writeLikeRe = regexp.MustCompile(
-	`^(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move)([A-Z_]|$)` +
-		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge|Share|Grant|Invite|Merge|Rename|Lock|Unlock|Clear|Confirm|Accept|Decline|Execute|Trigger|Import|Move)([A-Z_]|$)` +
-		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move)(_|$)`)
+	`^(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book)([A-Z_]|$)` +
+		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge|Share|Grant|Invite|Merge|Rename|Lock|Unlock|Clear|Confirm|Accept|Decline|Execute|Trigger|Import|Move|Toggle|Mark|Reset|Claim|Withdraw|Vote|Follow|Block|Close|Process|Redeem|Rotate|Kill|Finalize|Book)([A-Z_]|$)` +
+		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book)(_|$)`)
 
 func isWriteLike(field string) bool {
 	// changeLog is a read listing, not a write verb

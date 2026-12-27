@@ -95,6 +95,11 @@ type Input struct {
 	// coverage section (tested vs untested, CLI 200
 	// accounting). Nil renders no section.
 	Coverage *CoverageSummary
+	// CoverageDiff, when non-nil, renders the
+	// baseline-vs-current coverage change section
+	// (perm-diff CLI 201 accounting). Nil renders no
+	// section.
+	CoverageDiff *CoverageDiffSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -274,6 +279,7 @@ type Report struct {
 	// finding-taxonomy section over Findings.
 	IncludeTaxonomy bool
 	Coverage        *CoverageSummary
+	CoverageDiff    *CoverageDiffSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -326,6 +332,7 @@ func Build(in Input) (Report, error) {
 		Matrix:          sanitizeMatrix(in.Matrix),
 		MLRanking:       copyMLRanking(in.MLRanking),
 		Coverage:        copyCoverage(in.Coverage),
+		CoverageDiff:    copyCoverageDiff(in.CoverageDiff),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -339,6 +346,9 @@ func Build(in Input) (Report, error) {
 		}
 	}
 	if err := r.Coverage.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.CoverageDiff.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -1520,6 +1530,9 @@ func Markdown(r Report) string {
 
 	if r.Coverage != nil {
 		b.WriteString(renderCoverageMD(r.Coverage))
+	}
+	if r.CoverageDiff != nil {
+		b.WriteString(renderCoverageDiffMD(r.CoverageDiff))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

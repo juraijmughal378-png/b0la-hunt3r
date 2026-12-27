@@ -274,6 +274,12 @@ func TestHardeningStrataBoundaries(t *testing.T) {
 	// version merely containing the word is not.
 	skel := hStrataManifest(10, []string{"read"})
 	skel.Version = "corpus-skeleton-1"
+	// Exact offline shape only (review 2026-12-27).
+	skel.ProtocolHash = strings.Repeat("0", 64)
+	skel.SealedAt = "1970-01-01T00:00:00Z"
+	for i := range skel.Cases {
+		skel.Cases[i].Lab = "offline-corpus"
+	}
 	if probs := skel.Validate(); len(probs) != 0 {
 		t.Fatalf("skeleton problems: %v", probs)
 	}

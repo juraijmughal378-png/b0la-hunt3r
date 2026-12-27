@@ -56,7 +56,11 @@ func ConformalThreshold(scores []float64, labels []int, alpha float64) float64 {
 	sort.Float64s(nc)
 	k := int(math.Ceil(float64(len(nc)+1) * (1 - alpha)))
 	if k > len(nc) {
-		k = len(nc)
+		// Calibration set too small for alpha
+		// (review 2026-12-27): honest qhat is the
+		// full set, never a clamped quantile
+		// quoting coverage the maths cannot give.
+		return 1
 	}
 	if k < 1 {
 		k = 1

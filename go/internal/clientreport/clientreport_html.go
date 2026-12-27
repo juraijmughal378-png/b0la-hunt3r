@@ -287,6 +287,9 @@ func HTML(r Report) string {
 	if r.Coverage != nil {
 		b.WriteString(renderCoverageHTML(r.Coverage))
 	}
+	if r.CoverageDiff != nil {
+		b.WriteString(renderCoverageDiffHTML(r.CoverageDiff))
+	}
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}

@@ -71,7 +71,7 @@ func (c *CoverageSummary) validate() error {
 	}
 	if c.Planned > 0 {
 		want := float64(c.ExecutedRows) * 100 / float64(c.Planned)
-		if diff := c.CoveragePercent - want; diff > 0.05 || diff < -0.05 {
+		if diff := c.CoveragePercent - want; diff > 1e-9 || diff < -1e-9 {
 			return fmt.Errorf("coverage percent %.1f does not match %d/%d", c.CoveragePercent, c.ExecutedRows, c.Planned)
 		}
 	} else if c.CoveragePercent != 0 {
@@ -91,8 +91,20 @@ func (c *CoverageSummary) validate() error {
 		}
 		seenRows[row] = true
 	}
-	if c.Complete && (c.Untested > 0 || c.Conflicting > 0 || c.UnknownExecs > 0 || c.Planned == 0 || len(c.UntestedRows) > 0) {
-		return fmt.Errorf("coverage summary claims complete with untested/conflicting/unknown rows")
+	wantComplete := c.Untested == 0 && c.Conflicting == 0 && c.UnknownExecs == 0 && c.Planned > 0
+	if c.Complete != wantComplete {
+		return fmt.Errorf("coverage summary complete flag disagrees with its counts")
+	}
+	for name, v := range map[string]int{
+		"planned": c.Planned, "executed": c.ExecutedRows,
+		"confirmed": c.Confirmed, "candidate": c.Candidate,
+		"not_confirmed": c.NotConfirmed, "inconclusive": c.Inconclusive,
+		"demoted": c.Demoted, "conflicting": c.Conflicting,
+		"expected_access": c.ExpectedAccess,
+	} {
+		if v > 1000000 {
+			return fmt.Errorf("coverage summary %s exceeds the accepted bound", name)
+		}
 	}
 	return nil
 }
@@ -174,7 +186,7 @@ func renderCoverageHTML(c *CoverageSummary) string {
 	if len(c.UntestedRows) > 0 {
 		b.WriteString("<p>Untested planned rows (priority order):</p>\n<ul>\n")
 		for _, row := range c.UntestedRows {
-			fmt.Fprintf(&b, "<li>%s</li>\n", html.EscapeString(row))
+			fmt.Fprintf(&b, "<li>%s</li>\n", esc(row))
 		}
 		b.WriteString("</ul>\n")
 	}

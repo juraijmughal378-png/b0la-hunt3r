@@ -268,6 +268,15 @@ func (m Manifest) Validate() []string {
 		// bake the padding into the seal.
 		problems = append(problems, "protocol_hash is not a sha256 hex digest (64 hex chars)")
 	}
+	if !strings.HasPrefix(m.Version, "corpus-skeleton") {
+		if m.ProtocolHash == strings.Repeat("0", 64) {
+			problems = append(problems, "protocol_hash is the all-zero placeholder")
+		}
+		if sealed, err := time.Parse(time.RFC3339, m.SealedAt); err == nil &&
+			(sealed.Year() < 2020 || sealed.After(time.Now().Add(24*time.Hour))) {
+			problems = append(problems, "sealed_at is a placeholder or future timestamp")
+		}
+	}
 	if strings.TrimSpace(m.SealedAt) == "" {
 		problems = append(problems, "sealed_at is empty: ground truth must be sealed before either tool runs")
 	} else if _, err := time.Parse(time.RFC3339, m.SealedAt); err != nil {
@@ -371,7 +380,22 @@ func (m Manifest) Validate() []string {
 		}
 		strata[c.AccessType]++
 	}
-	if len(m.Cases) >= 10 && !strings.HasPrefix(m.Version, "corpus-skeleton") {
+	// Strata exemption only for the exact offline
+	// skeleton shape (review 2026-12-27): a live
+	// manifest renaming itself corpus-skeleton-* must
+	// not opt out of strata validation.
+	isSkeleton := m.Version == "corpus-skeleton-1" &&
+		m.ProtocolHash == strings.Repeat("0", 64) &&
+		m.SealedAt == "1970-01-01T00:00:00Z"
+	if isSkeleton {
+		for _, c := range m.Cases {
+			if c.Lab != "offline-corpus" {
+				isSkeleton = false
+				break
+			}
+		}
+	}
+	if len(m.Cases) >= 10 && !isSkeleton {
 		for _, access := range []string{"read", "write", "delete", "list-leak", "function-level"} {
 			if strata[access] == 0 {
 				problems = append(problems, fmt.Sprintf(
