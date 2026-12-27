@@ -223,7 +223,7 @@ func TestAnalyzeSampleExport(t *testing.T) {
 		"objects: 8",
 		"alice: 6 objects",
 		"bob: 2 objects",
-		"true conflicts: 4 (1 on shared/public objects — not BOLA targets)",
+		"true conflicts: 3 (1 on shared/public objects — not BOLA targets)",
 		"object 42: owner alice kept, also claimed by bob",
 		"shared-object conflicts (public content, not BOLA targets):",
 		"object 7: owner alice kept, also claimed by bob",
@@ -2041,9 +2041,9 @@ func TestSSRFCommand(t *testing.T) {
 // dispatch table in main.go, the printed usage, the
 // package header comment, docs/cli-catalogue.md and the
 // docs/architecture.md command-group table: all five
-// must name exactly the same subcommands (200 named
+// must name exactly the same subcommands (201 named
 // subcommands plus the bare <target-url> usage line,
-// counted 2026-12-26; perm-coverage is CLI 200). The catalogue usage block
+// counted 2026-12-27; perm-diff is CLI 201). The catalogue usage block
 // must equal the printed usage line for line, in order,
 // so a flag added to a parser but not to the usage (or
 // vice versa) fails here instead of drifting in docs.
@@ -2080,8 +2080,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 200 {
-		t.Errorf("dispatch table has %d named subcommands, want 200: %v",
+	if len(dispatch) != 201 {
+		t.Errorf("dispatch table has %d named subcommands, want 201: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2098,7 +2098,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		}
 	}
 	// Catalogue usage block == printed usage, line for
-	// line and in order (200 lines incl. <target-url>).
+	// line and in order (202 lines incl. <target-url>).
 	usageLines := func(text string) []string {
 		var lines []string
 		for _, line := range strings.Split(text, "\n") {
@@ -2109,8 +2109,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		return lines
 	}
 	printed, listed := usageLines(out), usageLines(string(catalogue))
-	if len(printed) != 201 || len(listed) != 201 {
-		t.Errorf("usage lines printed=%d catalogue=%d, want 201 each",
+	if len(printed) != 202 || len(listed) != 202 {
+		t.Errorf("usage lines printed=%d catalogue=%d, want 202 each",
 			len(printed), len(listed))
 	}
 	for i := range printed {
@@ -2121,7 +2121,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	}
 	// Architecture command-group table: each row's count
 	// cell equals the commands it lists, the rows cover
-	// exactly the dispatch set, and the total is 200.
+	// exactly the dispatch set, and the total is 201.
 	arch, err := os.ReadFile("../../../docs/architecture.md")
 	if err != nil {
 		t.Fatal(err)
@@ -2147,8 +2147,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		total += want
 	}
 	sort.Strings(archCmds)
-	if total != 200 || strings.Join(archCmds, ",") != strings.Join(dispatch, ",") {
-		t.Errorf("architecture groups total=%d cmds=%v, want 200 = dispatch",
+	if total != 201 || strings.Join(archCmds, ",") != strings.Join(dispatch, ",") {
+		t.Errorf("architecture groups total=%d cmds=%v, want 201 = dispatch",
 			total, archCmds)
 	}
 	// Docs index lists every docs/*.md page.
@@ -2211,7 +2211,9 @@ func TestCacheDeceptionCommand(t *testing.T) {
 
 func TestOAuthCommand(t *testing.T) {
 	code, out, _ := runCLI("oauth", "../../../examples/oauth-sample-export.json")
-	if code != 0 || !strings.Contains(out, "external_redirect_uri_served") {
+	// Review 2026-12-27: 302 implicit issuance is the
+	// loudest verdict, ahead of external redirect.
+	if code != 0 || !strings.Contains(out, "implicit_flow_served") {
 		t.Fatalf("exit=%d out=%s", code, out)
 	}
 	if strings.Contains(out, "evil.example.test") {

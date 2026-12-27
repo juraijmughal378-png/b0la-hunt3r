@@ -60,6 +60,8 @@ func TestMenuBannerAndOptions(t *testing.T) {
 		"[7] Signals",
 		"[8] About",
 		"[9] Permutation plan (permplan)",
+		"[10] Permutation coverage (perm-coverage)",
+		"[11] Permutation diff (perm-diff)",
 		"[0] Exit",
 		"Enter your choice: ",
 	} {
@@ -92,12 +94,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"11\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"12\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 10 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 11 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -311,5 +313,32 @@ func TestMenuPermCoverage(t *testing.T) {
 	code, _, _ = runMenuTimeout(t, "10\n")
 	if code != 2 {
 		t.Fatalf("[10] then EOF exit = %d, want 2", code)
+	}
+}
+
+// [11] routes to perm-diff (CLI 201) with baseline +
+// current coverage report prompts.
+func TestMenuPermDiff(t *testing.T) {
+	code, out, errOut := runMenu("11\n../../../examples/perm-diff-baseline.json\n../../../examples/perm-diff-current.json\n")
+	if code != 0 {
+		t.Fatalf("[11] exit = %d, stderr: %s\n%s", code, errOut, out)
+	}
+	for _, want := range []string{
+		"[11] Permutation diff (perm-diff)",
+		"Baseline coverage report file: ",
+		"Current coverage report file: ",
+		"regressions: 1",
+		"authenticity is not verified",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("menu [11] output missing %q:\n%s", want, out)
+		}
+	}
+	// EOF at either prompt is an input error, not a hang.
+	if code, _, _ := runMenuTimeout(t, "11\n"); code != 2 {
+		t.Fatalf("[11] then EOF exit = %d, want 2", code)
+	}
+	if code, _, _ := runMenuTimeout(t, "11\n../../../examples/perm-diff-baseline.json\n"); code != 2 {
+		t.Fatalf("[11] baseline then EOF exit = %d, want 2", code)
 	}
 }

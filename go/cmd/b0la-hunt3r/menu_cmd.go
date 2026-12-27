@@ -20,7 +20,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[10] menu, reads one choice from stdin, and routes it. It is
+// [1]-[11] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -47,6 +47,7 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[4] Report                   [8] About"+reset)
 	fmt.Fprintln(stdout, cyan+"[9] Permutation plan (permplan)"+reset)
 	fmt.Fprintln(stdout, cyan+"[10] Permutation coverage (perm-coverage)"+reset)
+	fmt.Fprintln(stdout, cyan+"[11] Permutation diff (perm-diff)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
@@ -87,10 +88,16 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 		plan := ask("Plan file (permplan --json output): ")
 		executed := ask("Executed record file: ")
 		return cmdPermCoverage([]string{plan, executed}, stdout, stderr)
+	case "11":
+		// perm-diff (CLI 201) offline regression gate:
+		// prompt for baseline and current coverage reports.
+		baseline := ask("Baseline coverage report file: ")
+		current := ask("Current coverage report file: ")
+		return cmdPermDiff([]string{baseline, current}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 10 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 11 (0 to exit)."+reset)
 		return 1
 	}
 }

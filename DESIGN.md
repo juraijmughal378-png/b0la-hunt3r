@@ -3434,3 +3434,40 @@ owner/accessed_as/path so real runs feed it directly;
 `client-report --coverage` renders the section with
 the same labels. `--require-complete` exits 1 on any
 untested/conflicting/unknown row (CI gate).
+
+## 2026-12-27 — Coverage diff / regression gate (CLI 201)
+
+`perm-diff` (CLI 201, `go/internal/permdiff`, menu [11])
+diffs two `perm-coverage --json` snapshots (baseline vs
+current) so change in the recorded tested surface is
+accounted instead of eyeballed. Contract: offline, no
+traffic, no finding created. Both snapshots are strictly
+parsed and arithmetic-validated first
+(`permcoverage.ParseReport`/`ValidateReport`: exact
+honesty notice, summary recount against rows, untested
+list equality, breakdown recomputation, canonical
+class/relation/tier/expectation, state/verdict/
+expectation consistency) — a hand-edited summary cannot
+manufacture coverage or hide a confirmed row. Rows match
+by method/path/owner/accessed-as tuple; same tuple with
+changed class/relation/expectation/privilege/tier/
+priority/refs/ID is plan drift, incomparable and never
+scored. Transitions are never netted (one fixed + one
+new confirmed still regresses); anything -> confirmed
+and anything -> untested are regressions;
+confirmed -> candidate/demoted/inconclusive is a
+regression, never a resolution; removed confirmed rows
+regress. Gates: `--fail-on-regression`,
+`--fail-on-new-untested`, `--fail-on-new-confirmed`,
+`--min-coverage`, `--max-change-percent` (volatility:
+mass mutation signals snapshot corruption or policy
+reset); exit 0 informational/pass, 1 tripped, 2 input
+error. `--emit-worklist` emits an authz-matrix skeleton
+for added-untested + coverage-lost rows only.
+`client-report --coverage-diff` renders the section
+(MD+HTML) from validated `perm-diff --json`. Honesty on
+the face: both records operator-supplied, authenticity
+not verified, plan coverage is not app coverage, a
+removed row is not evidence of a fix, no regression is
+not a clean bill of health; pin the baseline in trusted
+storage.

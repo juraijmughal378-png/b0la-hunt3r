@@ -1,5 +1,74 @@
 # Changelog
 
+## 2026-12-27 (Week 4 Oracle day 5, local-only) — coverage diff regression gate, adversarial waves
+
+- **perm-diff (CLI 201)**: baseline-vs-current diff of two
+  `perm-coverage --json` snapshots. Transitions are never
+  netted (a new confirmed row beside a resolved one still
+  counts as a regression), removed/drift rows are
+  incomparable rather than fixes, and CI gates
+  (`--fail-on-regression`, `--fail-on-new-untested`,
+  `--fail-on-new-confirmed`, `--min-coverage`,
+  `--max-change-percent`) exit 1 when tripped, 2 on input
+  error. `--emit-worklist` emits an authz-matrix skeleton
+  for added-untested and coverage-lost rows only. Offline;
+  both records are operator-supplied and authenticity is
+  not verified — evidence packs carry the proof, removed
+  is not fixed, and no regression is not a clean bill of
+  health. Menu [11] routes to it; client-report gained a
+  coverage-change section (`--coverage-diff`) with the
+  same honesty text. Coverage reports are now strictly
+  validated (recount, arithmetic, canonical spellings)
+  before diffing, so hand-edited snapshot arithmetic is
+  refused.
+- **Adversarial waves**: oracle (private-value substring
+  proof, refusal beside failed owner baseline, snowflake
+  ID hash collapse, org-visibility downgrade, markerless
+  delete key-reorder), stateverify (foreign-id body
+  binding, admin-path markerless delete), evidence/
+  packverify/proofcontract (stray-file allowlist at
+  verify time, empty report/replay refusal, credential
+  shapes in free text), clientreport (gate/percent
+  cross-checks, gate-name scrubbing), permplan/planlint
+  (mutating GET actions), importmapguard (zero verdict
+  no longer renders as the good shape), replay/crawl
+  (destructive-action GETs and recorded credential
+  carriers refused at the engine), soft200 (public/
+  shared identical bodies and non-serving statuses no
+  longer confirm), differ (content fields never learned
+  as volatile), evidenceindex (hidden pack directories
+  indexed), packsign (producer self-check),
+  specsecurity/accessmatrix/benchmanifest/identities
+  (per-type scheme fields, canary reflection control,
+  skeleton-only strata exemption, principal-bearing
+  credential required), mutation (finished mutations
+  reclassified — a swap can create the destructive
+  carrier), labplan (root create URL refused, object
+  binding cannot be disabled), models (signature/CSRF/
+  OTP header values withheld), negtest (total sort,
+  input-order-independent artefacts), packnegtest
+  (reproduction hash binding, implausible proof status
+  refused), bolataxonomy (refused rows never counted as
+  shared-by-design), scope (host-only, any-port limit
+  documented), gqlpaths (write-verb parity),
+  graphql/enumeration (full identity label, compound
+  sensitive fields), mlrank (conformal small-sample
+  honesty), recorder (per-request headers cannot
+  override identity auth), exposure (metadata-token
+  laundering), adminpath (write success not masked by
+  refusal), actionlevel (failed touch is not ownership
+  evidence), bizflow (unlabelled hits are not one
+  identity), bench (duplicate flags refuse),
+  accessmatrix (canary echo is not access), signals
+  (per-module panic isolation), permplan (money/state
+  mutating GET verbs), ownership (refused touch
+  claims nothing), tenantid (outcome-gated verdict),
+  oauth (302 issuance verdicts), massassign
+  (cross-origin re-read refused before auth leaves),
+  apikeyleak (anonymous recipient wins over own-echo).
+  Full Go suite PASS on the finished tree (219
+  packages ok); 9,605 Go tests, CLI 201, menu [1]-[11].
+
 ## 2026-12-26 (Week 4 Oracle day 4, local-only) — permutation coverage accounting, learned variance, adversarial waves
 
 - **perm-coverage (CLI 200)**: executed-results record vs
