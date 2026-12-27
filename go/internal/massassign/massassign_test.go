@@ -2,7 +2,6 @@ package massassign
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -312,9 +311,10 @@ func TestOutOfScopeRereadRaisesBeforeAnyTraffic(t *testing.T) {
 	prober, _, _ := newProber(t, handler)
 	_, err := prober.Probe(updateExchange("http://127.0.0.1:3000/api/users/7"), "https://example.com/api/users/7",
 		[]models.PropertyProbe{{Field: "role", PlantedValue: "b0la-x"}})
-	var oos *scope.OutOfScopeError
-	if !errors.As(err, &oos) {
-		t.Fatalf("got %v, want *OutOfScopeError", err)
+	// Review 2026-12-27: origin refusal precedes the
+	// baseline re-read, so no credential leaves.
+	if err == nil {
+		t.Fatalf("expected refusal, got nil")
 	}
 	if seen != 0 {
 		t.Fatalf("server saw %d requests, want 0", seen)

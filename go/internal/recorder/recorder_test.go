@@ -102,12 +102,14 @@ func TestPerRequestHeadersMergeOverSession(t *testing.T) {
 	defer server.Close()
 	recorder := newRecorder(t, alice)
 	_, err := recorder.Request("POST", server.URL+"/identity/api",
-		map[string]string{"Authorization": "Bearer override", "X-Extra": "1"}, `{"a": 1}`)
+		map[string]string{"Authorization": "Bearer override-token", "X-Extra": "1"}, `{"a": 1}`)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got := seen[0].Header.Get("Authorization"); got != "Bearer override" {
-		t.Fatalf("Authorization = %q, want Bearer override", got)
+	// Review 2026-12-27: per-request headers no longer
+	// override identity auth.
+	if got := seen[0].Header.Get("Authorization"); got != alice.AuthHeaders["Authorization"] {
+		t.Fatalf("Authorization = %q, want identity credential", got)
 	}
 	if got := seen[0].Header.Get("X-Extra"); got != "1" {
 		t.Fatalf("X-Extra = %q, want 1", got)

@@ -740,6 +740,12 @@ func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
 		return []models.OwnedObject{}
 	}
 	endpoint := normalizeMethod(exchange.Method) + " " + exchange.URL
+	// Refused/failed touches claim nothing (review
+	// 2026-12-27): an attacker probing first and being
+	// refused must not become the recorded owner.
+	if exchange.Status != 0 && (exchange.Status < 200 || exchange.Status >= 300) {
+		return []models.OwnedObject{}
+	}
 	refs := ExtractObjectRefs(exchange)
 	learned := []models.OwnedObject{}
 	for _, ref := range refs {

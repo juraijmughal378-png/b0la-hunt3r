@@ -815,9 +815,25 @@ func validSchemeDefinition(spec map[string]any, def any) bool {
 	if !ok {
 		return false
 	}
+	// Per-type required fields (review 2026-12-27): a
+	// scheme that cannot be applied declares nothing.
+	str := func(key string) string {
+		s, _ := resolved[key].(string)
+		return strings.TrimSpace(s)
+	}
 	switch strings.TrimSpace(kind) {
-	case "apiKey", "http", "mutualTLS", "oauth2", "openIdConnect",
-		"basic": // Swagger 2.0
+	case "apiKey":
+		in := str("in")
+		return str("name") != "" &&
+			(in == "query" || in == "header" || in == "cookie")
+	case "http":
+		return str("scheme") != ""
+	case "oauth2":
+		flows, ok := resolved["flows"].(map[string]any)
+		return ok && len(flows) > 0
+	case "openIdConnect":
+		return str("openIdConnectUrl") != ""
+	case "mutualTLS", "basic": // Swagger 2.0 basic
 		return true
 	}
 	return false

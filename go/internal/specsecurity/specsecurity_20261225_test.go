@@ -44,7 +44,7 @@ func TestLaneL20261225InvalidSchemeDefinitionsAreDangling(t *testing.T) {
 	for name, def := range map[string]any{
 		"http":          map[string]any{"type": "http", "scheme": "bearer"},
 		"apiKey":        map[string]any{"type": "apiKey", "in": "header", "name": "X-Api-Key"},
-		"oauth2":        map[string]any{"type": "oauth2", "flows": map[string]any{}},
+		"oauth2":        map[string]any{"type": "oauth2", "flows": map[string]any{"implicit": map[string]any{}}},
 		"mutualTLS":     map[string]any{"type": "mutualTLS"},
 		"openIdConnect": map[string]any{"type": "openIdConnect", "openIdConnectUrl": "https://lab.test/.well-known"},
 	} {

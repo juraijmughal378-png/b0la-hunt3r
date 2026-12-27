@@ -444,8 +444,21 @@ func sensitiveMaterial(name string, value any) bool {
 	if len(tokens) > 1 && tokens[0] == "has" {
 		return false
 	}
-	for _, tok := range tokens {
-		if metadataTokens[tok] {
+	for i, tok := range tokens {
+		if !metadataTokens[tok] {
+			continue
+		}
+		// Metadata must describe, not launder
+		// (review 2026-12-27): passwordChangedValue
+		// carries a value; passwordChangedAt does not.
+		rest := tokens[i+1:]
+		descriptive := true
+		for _, r := range rest {
+			if r != "at" && r != "on" && r != "date" && r != "time" {
+				descriptive = false
+			}
+		}
+		if descriptive {
 			return false
 		}
 	}

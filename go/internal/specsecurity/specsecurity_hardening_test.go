@@ -170,7 +170,7 @@ func TestHardeningDanglingAllAlternatives(t *testing.T) {
 	})
 	spec["security"] = []any{map[string]any{"globalMissing": []any{}, "defined": []any{}}}
 	spec["components"] = map[string]any{"securitySchemes": map[string]any{
-		"defined": map[string]any{"type": "oauth2"},
+		"defined": map[string]any{"type": "oauth2", "flows": map[string]any{"implicit": map[string]any{}}},
 	}}
 	want := []string{"Defined", "globalMissing", "missingA", "missingB"}
 	for i := 0; i < 25; i++ {

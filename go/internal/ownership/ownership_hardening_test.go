@@ -132,9 +132,13 @@ func TestHardeningSharedMarkingStatusBoundaries(t *testing.T) {
 			if got := omap.IsShared("5"); got != tc.shared {
 				t.Fatalf("is_shared(5) = %v, want %v", got, tc.shared)
 			}
-			want := [][3]string{{"5", "alice", "bob"}}
-			if got := omap.Conflicts(); !reflect.DeepEqual(got, want) {
-				t.Fatalf("conflicts = %v, want %v", got, want)
+			// Review 2026-12-27: refused/failed touches
+			// claim nothing, so no conflict either.
+			if tc.alice >= 200 && tc.alice < 300 && tc.bob >= 200 && tc.bob < 300 {
+				want := [][3]string{{"5", "alice", "bob"}}
+				if got := omap.Conflicts(); !reflect.DeepEqual(got, want) {
+					t.Fatalf("conflicts = %v, want %v", got, want)
+				}
 			}
 		})
 	}

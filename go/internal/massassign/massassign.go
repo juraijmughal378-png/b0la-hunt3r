@@ -570,19 +570,16 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	if probes == nil {
 		probes = DefaultProbes(NewRunMarker())
 	}
-	// Baseline first: an out-of-scope re-read must raise
-	// *OutOfScopeError from the Recorder before any
-	// traffic (pinned), and the Recorder exposes no scope
-	// pre-check this package could call instead. The
-	// origin check below still runs before any update
-	// traffic, so a cross-origin object can never confirm
-	// a verdict (wave 41 note).
+	// Origin first (review 2026-12-27): baseline re-read
+	// carries identity auth, so a cross-origin re-read
+	// must be refused before any traffic, not after
+	// disclosing the credential to the other origin.
+	if !sameOrigin(update.URL, rereadURL) {
+		return nil, fmt.Errorf("Re-read URL is a different origin from the update URL; it cannot verify this object.")
+	}
 	baseline, err := p.reread(rereadURL)
 	if err != nil {
 		return nil, err
-	}
-	if !sameOrigin(update.URL, rereadURL) {
-		return nil, fmt.Errorf("Re-read URL is a different origin from the update URL; it cannot verify this object.")
 	}
 	results := make([]models.PropertyProbeResult, 0, len(probes))
 	seenProbes := map[string]bool{}
