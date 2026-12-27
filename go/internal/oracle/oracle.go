@@ -424,6 +424,13 @@ func Judge(in Input) Decision {
 		// in such a body already confirmed above.
 		d.Verdict, d.Rule = Inconclusive, RuleSystematicRefusal
 		d.Reason = fmt.Sprintf("status %d response is a systematic refusal shape (session/token expiry, throttling, login bounce or auth challenge); authorization was never judged — re-authenticate/retry and re-run", status)
+	case (status == 403 || status == 404) && in.OwnerStatus != 0 &&
+		(in.OwnerStatus < 200 || in.OwnerStatus >= 300):
+		// Review 2026-12-27: a refusal beside a failed
+		// owner baseline proves nothing — the object may
+		// be gone for everyone, or the owner session dead.
+		d.Verdict, d.Rule = Inconclusive, RuleControlFailed
+		d.Reason = fmt.Sprintf("owner baseline did not succeed (status %d), so cross-identity refusal %d cannot be judged as enforcement", in.OwnerStatus, status)
 	case status == 403 || status == 404:
 		d.Verdict, d.Rule = NotConfirmed, RuleRefused
 		d.Reason = fmt.Sprintf("access refused with status %d and no private data in body", status)
@@ -540,7 +547,10 @@ func ConfirmTwice(first, second Decision) Decision {
 	default:
 		out.Reportable = false
 		out.Reproductions = 0
-		if first.Verdict == NotConfirmed && second.Verdict == NotConfirmed {
+		if first.Verdict == NotConfirmed && second.Verdict == NotConfirmed &&
+			strings.TrimSpace(first.OwnerLabel) == strings.TrimSpace(second.OwnerLabel) &&
+			strings.TrimSpace(first.AccessedAs) == strings.TrimSpace(second.AccessedAs) &&
+			distinctIdentities(first.OwnerLabel, first.AccessedAs) {
 			out.Verdict, out.Rule = NotConfirmed, first.Rule
 			out.Reason = first.Reason + "; confirmed enforced on second run"
 		} else if first.Verdict == Inconclusive && second.Verdict == Inconclusive &&
@@ -1113,7 +1123,28 @@ func quotedPrintableDecode(s string) string {
 // once instead of per haystack (perf sweep 2026-12-23).
 func valueOccursShape(haystack, needle string, email bool) bool {
 	if !email {
-		return strings.Contains(haystack, needle)
+		// Review 2026-12-27: bare substring matching
+		// confirmed "Alice Smith" inside "Alice
+		// Smithson" and "12 Rose Street" inside "112
+		// Rose Street" — a different person/address.
+		// An occurrence glued to an alphanumeric on a
+		// side where the needle itself ends alphanumeric
+		// is a longer value, not this one.
+		for from := 0; from+len(needle) <= len(haystack); {
+			i := strings.Index(haystack[from:], needle)
+			if i < 0 {
+				return false
+			}
+			i += from
+			leftGlued := i > 0 && isAlnumByte(needle[0]) && isAlnumByte(haystack[i-1])
+			rightGlued := i+len(needle) < len(haystack) &&
+				isAlnumByte(needle[len(needle)-1]) && isAlnumByte(haystack[i+len(needle)])
+			if !leftGlued && !rightGlued {
+				return true
+			}
+			from = i + 1
+		}
+		return false
 	}
 	for from := 0; from+len(needle) <= len(haystack); {
 		i := strings.Index(haystack[from:], needle)
@@ -1713,4 +1744,15 @@ func ClassifyCache(plain, fresh Decision) Decision {
 		return out
 	}
 	return plain
+}
+
+// ValuePresent reports whether proof occurs in body as a
+// whole value, not glued inside a longer one (review
+// 2026-12-27: bfla substring matching confirmed "Alice
+// Smith" inside "Alice Smithson").
+func ValuePresent(body, proof string) bool {
+	if proof == "" {
+		return false
+	}
+	return containsValue(body, proof)
 }

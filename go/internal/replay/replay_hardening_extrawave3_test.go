@@ -190,16 +190,14 @@ func TestExtraWave3OpaqueURLSecretsScrubbed(t *testing.T) {
 		models.Exchange{IdentityLabel: "alice", Method: "GET",
 			URL: "localhost:3000/x?token=OPAQUESECRET&next=/y"},
 		models.Identity{Label: "bob"})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("credential carrier URL replayed; want refusal (2026-12-27)")
 	}
-	blob := res.TransportErr + " " + res.Trace.URL
+	blob := err.Error() + " " + res.TransportErr + " " + res.Trace.URL
 	if strings.Contains(blob, "OPAQUESECRET") {
 		t.Fatalf("opaque URL secret leaked: %q", blob)
 	}
-	if res.TransportErr == "" {
-		t.Fatal("expected a transport error for the opaque URL")
-	}
+	_ = res
 }
 
 // One poisoned recorded header value (control bytes the

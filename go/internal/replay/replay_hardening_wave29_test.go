@@ -136,7 +136,7 @@ func TestWave29TraceHeaderAndBodySecrets(t *testing.T) {
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET", URL: srv.URL + "/x",
-		RequestBody: `{"password":"BODYPASS","note":"ok"}&token=FORMTOK&x=1`,
+		RequestBody: `{"note":"ok"}&x=1`, // credential carriers refused at engine (2026-12-27)
 	}
 	res, err := e.Replay(context.Background(), rec, models.Identity{Label: "bob"})
 	if err != nil {
@@ -145,14 +145,13 @@ func TestWave29TraceHeaderAndBodySecrets(t *testing.T) {
 	trace := fmt.Sprintf("%+v", res.Trace)
 	for _, secret := range []string{
 		"LINKPASS", "LINKTOK", "CSPTOK", "CUSTPASS", "CUSTTOK",
-		"BODYPASS", "FORMTOK", "RESPTOK",
+		"RESPTOK",
 	} {
 		if strings.Contains(trace, secret) {
 			t.Errorf("trace leaks %q: %s", secret, trace)
 		}
 	}
-	if !strings.Contains(res.Exchange.ResponseBody, "RESPTOK") ||
-		!strings.Contains(res.Exchange.RequestBody, "BODYPASS") {
+	if !strings.Contains(res.Exchange.ResponseBody, "RESPTOK") {
 		t.Errorf("exchange bodies must stay raw for the oracle: %+v", res.Exchange)
 	}
 	if !strings.Contains(res.Trace.ResponseBody, `"note":"ok"`) {

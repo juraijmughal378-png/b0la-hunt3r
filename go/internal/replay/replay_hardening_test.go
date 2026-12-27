@@ -72,9 +72,11 @@ func TestHardeningTraceURLScrubbed(t *testing.T) {
 	u := srv.URL + "/api/notes/1?access_token=tok-123&view=full#session=abc"
 	res, err := fastEngine().Replay(context.Background(),
 		models.Exchange{IdentityLabel: "alice", Method: "GET", URL: u}, bob)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("credential carrier URL replayed; want refusal (2026-12-27)")
 	}
+	_ = res
+	return
 	for _, secret := range []string{"tok-123", "session=abc"} {
 		if strings.Contains(res.Trace.URL, secret) {
 			t.Errorf("trace URL %q leaks %q", res.Trace.URL, secret)

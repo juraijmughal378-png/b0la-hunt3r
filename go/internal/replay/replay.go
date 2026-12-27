@@ -767,6 +767,19 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 			return Result{}, fmt.Errorf("%w: %s tunnelled via %s header", ErrMethodNotAllowed, safeVerbEcho(v), safeMaterialName(name))
 		}
 	}
+	// Review 2026-12-27: destructive-action GETs and
+	// recorded credential carriers at the engine choke
+	// point. A safe verb naming delete/approve/toggle in
+	// path or query is a write without the opt-in, and a
+	// recorded api_key/token in URL or body replays the
+	// owner's credential as the other identity.
+	if !e.allowWrites && NonDestructive(method) &&
+		destructiveActionShape(recorded.URL) {
+		return Result{}, fmt.Errorf("%w: %s read leg names a destructive action (opt in with AllowStateChanging)", ErrMethodNotAllowed, safeVerbEcho(method))
+	}
+	if recordedCredentialCarrier(recorded.URL, recorded.RequestBody) {
+		return Result{}, fmt.Errorf("%w: recorded request carries credential material in URL or body; identities supply auth", ErrMethodNotAllowed)
+	}
 	if _, err := e.scope.Check(recorded.URL); err != nil {
 		return Result{}, err
 	}
@@ -2778,4 +2791,115 @@ func validCookieValue(value string) bool {
 		}
 	}
 	return true
+}
+
+var destructiveActionWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true,
+	"approve": true, "reject": true, "toggle": true,
+	"archive": true, "publish": true, "unpublish": true,
+	"transfer": true, "grant": true, "revoke": true,
+	"reset": true, "share": true, "restore": true,
+	"update": true, "edit": true, "mark": true,
+	"activate": true, "deactivate": true, "disable": true,
+	"enable": true, "cancel": true, "void": true,
+	"promote": true, "demote": true, "ban": true,
+	"suspend": true, "lock": true, "unlock": true,
+}
+
+// destructiveActionShape reports whether a URL path
+// segment or action query value names a destructive
+// action as a whole word.
+// DestructiveActionShape is the exported form for crawl
+// seed gating.
+func DestructiveActionShape(rawURL string) bool {
+	return destructiveActionShape(rawURL)
+}
+
+func destructiveActionShape(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	words := func(s string) []string {
+		return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		})
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		for _, w := range words(seg) {
+			if destructiveActionWords[w] {
+				return true
+			}
+		}
+	}
+	for name, values := range u.Query() {
+		lname := strings.ToLower(name)
+		if destructiveActionWords[lname] {
+			return true
+		}
+		if lname == "action" || lname == "op" || lname == "operation" {
+			for _, v := range values {
+				for _, w := range words(v) {
+					if destructiveActionWords[w] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// recordedCredentialCarrier spots credential-shaped
+// query/matrix parameters and body fields with values.
+func recordedCredentialCarrier(rawURL, body string) bool {
+	if u, err := url.Parse(rawURL); err == nil {
+		if u.User != nil {
+			return true
+		}
+		for name, values := range u.Query() {
+			ln := strings.ToLower(name)
+			for _, hint := range []string{"api_key", "apikey", "api-key",
+				"access_token", "accesstoken", "token", "password",
+				"secret", "sessionid", "auth"} {
+				if ln == hint {
+					for _, v := range values {
+						if v != "" {
+							return true
+						}
+					}
+				}
+			}
+		}
+		for _, seg := range strings.Split(u.EscapedPath(), "/") {
+			for _, param := range strings.Split(seg, ";")[1:] {
+				name, value, ok := strings.Cut(param, "=")
+				if ok && value != "" {
+					switch strings.ToLower(name) {
+					case "api_key", "apikey", "access_token", "token",
+						"password", "secret", "sessionid", "jsessionid":
+						return true
+					}
+				}
+			}
+		}
+	}
+	lower := strings.ToLower(body)
+	for _, key := range []string{
+		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
+		`"access_token"`, `"token"`, `"password"`, `"secret"`,
+		`"authorization"`, `"cookie"`, `"sessionid"`,
+		"api_key=", "apikey=", "access_token=", "password=",
+	} {
+		idx := strings.Index(lower, key)
+		if idx < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
+		if rest != "" && !strings.HasPrefix(rest, "}") &&
+			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
+			return true
+		}
+	}
+	return false
 }

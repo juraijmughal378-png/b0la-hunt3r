@@ -54,7 +54,7 @@ func TestWave54CamelCaseAuthNotCarriedOrTraced(t *testing.T) {
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x?accessToken=QUERYSECRET&sessionId=SIDSECRET&clientSecret=CSSECRET",
+		URL: srv.URL + "/x", // credential query carriers now refused at the engine (2026-12-27)
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "AuthToken", Present: true, Value: "OWNERSECRET"},
 			{Name: "SessionId", Present: true, Value: "OWNERSESSION"},
@@ -70,7 +70,7 @@ func TestWave54CamelCaseAuthNotCarriedOrTraced(t *testing.T) {
 		t.Fatalf("owner material carried: authToken=%q session=%q method=%q", gotAuthToken, gotSession, gotMethod)
 	}
 	trace := fmt.Sprintf("%+v", res.Trace)
-	for _, secret := range []string{"OWNERSECRET", "OWNERSESSION", "QUERYSECRET", "SIDSECRET", "CSSECRET",
+	for _, secret := range []string{"OWNERSECRET", "OWNERSESSION",
 		"b0la-canary-0123456789abcdef0123456789abcdef"} {
 		if strings.Contains(trace, secret) {
 			t.Fatalf("trace leaks %q: %s", secret, trace)

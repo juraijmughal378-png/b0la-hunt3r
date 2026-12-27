@@ -308,7 +308,12 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 // not an alteration.
 func CanonicalHash(body string) string {
 	var v any
-	if err := json.Unmarshal([]byte(body), &v); err == nil {
+	// UseNumber (review 2026-12-27): float64 collapses
+	// snowflake IDs above 2^53, so swapping an object for
+	// its neighbour hashed identical.
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err == nil && !dec.More() {
 		raw, err := json.Marshal(stripVolatile(v))
 		if err == nil {
 			sum := sha256.Sum256([]byte(maskMarkerSpellings(string(raw))))
@@ -467,6 +472,18 @@ func stripVolatile(v any) any {
 			out[i] = stripVolatile(e)
 		}
 		return out
+	case json.Number:
+		// Integer spellings keep exact digits (snowflake
+		// IDs); other numbers keep the float64 canonical
+		// form hashes already used (1.0 == 1, 1e21 stable).
+		s := t.String()
+		if !strings.ContainsAny(s, ".eE") {
+			return json.RawMessage(s)
+		}
+		if f, err := t.Float64(); err == nil {
+			return f
+		}
+		return json.RawMessage(s)
 	default:
 		return v
 	}
@@ -1024,6 +1041,10 @@ func ambiguousNull(body string) bool {
 // {"error":...}, {"success":false}, {"ok":false}, in
 // string/boolean spellings. An object representation
 // carrying "error":null is not a soft error.
+// SoftErrorEnvelope is the exported soft-error check for
+// sibling judges (bfla verify read-backs).
+func SoftErrorEnvelope(body string) bool { return softErrorEnvelope(body) }
+
 func softErrorEnvelope(body string) bool {
 	var v map[string]any
 	if err := json.Unmarshal([]byte(body), &v); err != nil {

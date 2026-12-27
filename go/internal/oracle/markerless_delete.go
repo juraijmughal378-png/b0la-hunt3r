@@ -3,6 +3,7 @@ package oracle
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -97,7 +98,91 @@ func tokenOccurrences(body, token string) []int {
 }
 
 func tokenPresent(body, token string) bool {
-	return len(tokenOccurrences(body, token)) > 0
+	return tokenCount(body, token) > 0
+}
+
+var tokenFieldRe = regexp.MustCompile(`"([^"]+)"\s*:\s*("[^"]*"|-?[0-9]+(?:\.[0-9]+)?|true|false)`)
+
+// semanticTokenCount counts JSON objects in body carrying
+// every field the token names, whatever the key order or
+// extra fields between them (review 2026-12-27: a key
+// reorder broke the contiguous fragment and a live object
+// read as deleted). -1 when the token/body do not parse
+// into fields/JSON, so callers fall back to text matching.
+func semanticTokenCount(body, token string) int {
+	matches := tokenFieldRe.FindAllStringSubmatch(token, -1)
+	if len(matches) < 2 {
+		return -1
+	}
+	// Identity fields only when at least two are named:
+	// mutable fields (quantity/status/price) changing
+	// must not read as deletion, and key order must not
+	// matter. With fewer than two identity fields the
+	// semantic match would be too weak — text fallback.
+	want := map[string]string{}
+	for _, m := range matches {
+		k := m[1]
+		lk := strings.ToLower(k)
+		if lk == "id" || lk == "uuid" || strings.HasSuffix(lk, "id") ||
+			strings.HasSuffix(lk, "_id") {
+			want[k] = strings.Trim(m[2], `"`)
+		}
+	}
+	if len(want) < 2 {
+		return -1
+	}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return -1
+	}
+	count := 0
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			ok := true
+			for k, wv := range want {
+				got, present := t[k]
+				if !present {
+					ok = false
+					break
+				}
+				var gs string
+				switch g := got.(type) {
+				case string:
+					gs = g
+				case json.Number:
+					gs = g.String()
+				case bool:
+					if g {
+						gs = "true"
+					} else {
+						gs = "false"
+					}
+				default:
+					ok = false
+				}
+				if !ok || gs != wv {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				count++
+			}
+			for _, child := range t {
+				walk(child)
+			}
+		case []any:
+			for _, child := range t {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return count
 }
 
 func strongObjectToken(token string) bool {
@@ -312,5 +397,9 @@ func TokenPresent(body, token string) bool { return tokenPresent(body, token) }
 // fragments count twice, so an ambiguous pre-state with
 // two copies of the object token cannot judge.
 func tokenCount(body, token string) int {
-	return len(tokenOccurrences(body, token))
+	textual := len(tokenOccurrences(body, token))
+	if semantic := semanticTokenCount(body, token); semantic > textual {
+		return semantic
+	}
+	return textual
 }

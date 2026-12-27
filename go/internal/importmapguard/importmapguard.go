@@ -101,8 +101,14 @@ func (e Entry) Detail() string {
 	case VerdictMalformed:
 		return fmt.Sprintf("%s %s carries a malformed import map (%s) — browsers ignore it, so bare-specifier imports may fail or fall back unexpectedly; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSameOriginTarget:
 		return fmt.Sprintf("%s %s carries an import map (%s) with same-origin targets — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		// An empty/unknown verdict must not render as
+		// the good shape (2026-12-27): a zero Entry
+		// claimed same-origin safety it never measured.
+		return fmt.Sprintf("%s %s carries an import map (%s) with an unrecognised verdict; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
