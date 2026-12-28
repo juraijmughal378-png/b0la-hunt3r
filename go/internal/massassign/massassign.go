@@ -591,6 +591,11 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	// a mirrored plant from the earlier probe reads as
 	// this probe's storage (2026-12-23).
 	baselineStale := false
+	// A stored probe changes the object's privilege/
+	// ownership state (review 2026-12-28): later probes
+	// would be judged from the escalated state, not the
+	// original role, so they are inconclusive unsent.
+	contaminated := false
 	for _, probe := range probes {
 		probe.Field = normalizeField(probe.Field)
 		probeKey := strings.ToLower(probe.Field) + "\x00" + fmt.Sprintf("%#v", probe.PlantedValue)
@@ -610,6 +615,14 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			continue
 		}
 		seenProbes[probeKey] = true
+		if contaminated {
+			results = append(results, models.PropertyProbeResult{
+				Field: probe.Field, PlantedValue: probe.PlantedValue,
+				Verdict: "inconclusive",
+				Detail:  "An earlier probe stored its planted value; the object's privilege/ownership state may have changed, so this probe was not sent. Re-run it alone from the original state.",
+			})
+			continue
+		}
 		result, after, stale, err := p.probeOne(update, baseBody, rereadURL, baseline, baselineStale, probe)
 		if err != nil {
 			return nil, err
@@ -624,6 +637,9 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			baseline = after
 		}
 		baselineStale = stale
+		if result.Verdict == "stored" {
+			contaminated = true
+		}
 		results = append(results, result)
 	}
 	return results, nil

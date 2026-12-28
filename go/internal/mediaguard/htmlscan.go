@@ -26,12 +26,18 @@ type htmlTag struct {
 	name    string
 	attrs   map[string]string
 	content string
+	// mediaHasSrc: nearest open video/audio ancestor
+	// carries a src attribute (source children are then
+	// ignored by resource selection).
+	mediaHasSrc bool
 }
 
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
 	"noembed": true, "noframes": true,
+	// With scripting on, noscript content is text.
+	"noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments
@@ -39,6 +45,7 @@ var rawTextElements = map[string]bool{
 func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
+	var stack []foreignFrame
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -97,6 +104,9 @@ func scanTags(body string, fn func(htmlTag)) {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if templateDepth == 0 {
+				stack = popFrame(stack, name)
+			}
 			continue
 		}
 		if name == "plaintext" {
@@ -128,7 +138,23 @@ func scanTags(body string, fn func(htmlTag)) {
 			templateDepth = 1
 			continue
 		}
-		fn(htmlTag{name: name, attrs: attrs, content: content})
+		stack = popBreakout(stack, name)
+		emit := !inForeign(stack)
+		mediaHasSrc := false
+		for j := len(stack) - 1; j >= 0; j-- {
+			if stack[j].name == "video" || stack[j].name == "audio" {
+				mediaHasSrc = stack[j].hasSrc
+				break
+			}
+		}
+		if !rawTextElements[name] {
+			selfClosing := end >= 2 && body[end-2:end] == "/>"
+			stack = pushFrame(stack, name, attrs, selfClosing)
+		}
+		if emit {
+			fn(htmlTag{name: name, attrs: attrs, content: content,
+				mediaHasSrc: mediaHasSrc})
+		}
 	}
 }
 
@@ -260,10 +286,12 @@ func urlSchemeOf(raw string) string {
 
 // canonicalHostname folds a hostname the way WHATWG URL
 // parsing does for origin comparison: lower case, one
-// trailing dot dropped, and IPv4 spellings (127.1,
-// 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal.
+// trailing dot dropped, fullwidth/ideographic-dot and
+// punycode spellings folded (reviewHost), and IPv4
+// spellings (127.1, 0x7f000001, 0177.0.0.1, 2130706433)
+// in dotted decimal.
 func canonicalHostname(host string) string {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = reviewHost(host)
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
 	}
@@ -339,4 +367,85 @@ func asciiLower(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// Foreign content (third pass 2026-12-28): inside SVG
+// or MathML, elements are foreign elements, not HTML
+// ones, until an integration point (foreignObject,
+// annotation-xml with an HTML encoding, MathML text
+// integration points) or a breakout element pops back
+// to HTML content. Only HTML-context tags are scanned.
+type foreignFrame struct {
+	name    string
+	foreign bool // children are foreign content
+	hasSrc  bool // video/audio src attribute present
+}
+
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "meta": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+var voidElements = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true,
+	"embed": true, "hr": true, "img": true, "input": true,
+	"link": true, "meta": true, "param": true, "source": true,
+	"track": true, "wbr": true,
+}
+
+func integrationPoint(name string, attrs map[string]string) bool {
+	switch name {
+	case "foreignobject", "mi", "mo", "mn", "ms", "mtext":
+		return true
+	case "annotation-xml":
+		enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
+		return enc == "text/html" || enc == "application/xhtml+xml"
+	}
+	return false
+}
+
+// foreignContext reports whether the open-element stack
+// is currently inside foreign content, applying the
+// breakout rule for a start tag named name.
+func popBreakout(stack []foreignFrame, name string) []foreignFrame {
+	if !breakoutElements[name] {
+		return stack
+	}
+	for len(stack) > 0 && stack[len(stack)-1].foreign {
+		stack = stack[:len(stack)-1]
+	}
+	return stack
+}
+
+func inForeign(stack []foreignFrame) bool {
+	return len(stack) > 0 && stack[len(stack)-1].foreign
+}
+
+func pushFrame(stack []foreignFrame, name string,
+	attrs map[string]string, selfClosing bool) []foreignFrame {
+	if selfClosing || voidElements[name] {
+		return stack
+	}
+	foreign := name == "svg" || name == "math" ||
+		(inForeign(stack) && !integrationPoint(name, attrs))
+	_, hasSrc := attrs["src"]
+	return append(stack, foreignFrame{name, foreign, hasSrc})
+}
+
+func popFrame(stack []foreignFrame, name string) []foreignFrame {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].name == name {
+			return stack[:i]
+		}
+	}
+	return stack
 }

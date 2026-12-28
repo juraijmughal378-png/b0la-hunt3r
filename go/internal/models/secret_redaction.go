@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -74,7 +75,35 @@ func scrubSecretValues(s string, secrets ...string) string {
 // material whoever minted it (review 2026-12-26).
 // Ordinary words, routes and allowlisted header values
 // ("application/json") stay readable.
+// credentialPhrase matches a sensitive key naming its
+// value in prose or JSON — password: hunter2,
+// "token": "abc123", Authorization: Bearer abc123 —
+// the space-separated shape the run scanner below
+// judged in isolation and leaked (review 2026-12-28).
+var credentialPhrase = regexp.MustCompile(
+	`(?i)(\b(?:password|passwd|pwd|passcode|passphrase|secret|token|api[_-]?key|authorization|auth|session|cookie|bearer|credential)s?"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})`)
+
+var bearerPhrase = regexp.MustCompile(
+	`(?i)(\bbearer\s+)([^\s"',;}\]]{6,})`)
+
+// scrubCredentialPhrases masks key: value credential
+// phrases and Bearer tokens. Bearer runs first so
+// "Authorization: Bearer <token>" masks the token,
+// not the scheme word.
+func scrubCredentialPhrases(s string) string {
+	s = bearerPhrase.ReplaceAllString(s, "${1}<redacted>")
+	return credentialPhrase.ReplaceAllStringFunc(s, func(m string) string {
+		sub := credentialPhrase.FindStringSubmatch(m)
+		if strings.EqualFold(sub[2], "bearer") ||
+			strings.EqualFold(sub[2], "basic") {
+			return m
+		}
+		return sub[1] + "<redacted>"
+	})
+}
+
 func scrubTokenShapes(s string) string {
+	s = scrubCredentialPhrases(s)
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		if !tokenRunByte(s[i]) {
@@ -86,7 +115,11 @@ func scrubTokenShapes(s string) string {
 		for j < len(s) && tokenRunByte(s[j]) {
 			j++
 		}
-		if run := s[i:j]; !strings.HasPrefix(run, "canary-sha256:") &&
+		// Only a genuine canary-sha256:<64-hex> hash is
+		// exempt: the bare prefix glued to a JWT or a
+		// password= pair rode through unscrubbed
+		// (review 2026-12-28).
+		if run := s[i:j]; !isCanaryHashRun(run) &&
 			(IsTokenPathSegment(run) ||
 				credentialGluedSegment(run)) {
 			b.WriteString("<redacted>")
@@ -96,6 +129,28 @@ func scrubTokenShapes(s string) string {
 		i = j
 	}
 	return b.String()
+}
+
+// isCanaryHashRun reports whether run is exactly a
+// canary marker hash spelling, the one token-shaped
+// run that is safe to print.
+func isCanaryHashRun(run string) bool {
+	rest, ok := strings.CutPrefix(run, "canary-sha256:")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSuffix(rest, ".")
+	if len(rest) != 64 {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' ||
+			c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func tokenRunByte(c byte) bool {

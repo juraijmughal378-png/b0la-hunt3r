@@ -84,6 +84,7 @@ func foldControls(s string) string {
 			(r >= 0xe0100 && r <= 0xe01ef) ||
 			r == 0x115f || r == 0x1160 ||
 			r == 0x17b4 || r == 0x17b5 || r == 0xffa0 ||
+			r == 0x3164 || r == 0x034f || r == 0xfffc ||
 			r == utf8.RuneError {
 			r = ' '
 		}
@@ -620,7 +621,10 @@ func sensitiveHeaderName(name string) bool {
 			"credential", "credentials", "bearer", "jwt",
 			"key", "keys", "signature", "csrf", "xsrf",
 			"otp", "hmac", "digest", "authz", "cert",
-			"pin", "verification", "code":
+			"pin", "verification", "code",
+			// Review 2026-12-28: passcode/totp/nonce
+			// headers leaked verbatim.
+			"passcode", "passkey", "totp", "mfa", "nonce":
 			return true
 		}
 	}
@@ -628,11 +632,39 @@ func sensitiveHeaderName(name string) bool {
 	// a separator-spliced authori-zation) join to a
 	// credential marker even when no single part matches.
 	joined := strings.Join(parts, "")
+	// Word-boundary exception (review 2026-12-28 wave
+	// AM): a marker that is only a substring of a
+	// different ordinary word is not a credential name —
+	// "token" in tokenizer, "secret" in secretary,
+	// "session" in obsession. Strip those benign words
+	// and scan the remainder, so a credential marker
+	// glued onto one (tokenizerToken, secretary-secret
+	// via the part check above) still counts; only the
+	// benign word itself is excused, nothing around it.
+	for _, benign := range []string{
+		"tokenization", "tokenisation",
+		"tokenizer", "tokeniser",
+		"tokenizing", "tokenising",
+		"tokenize", "tokenise",
+		"secretarial", "secretariat",
+		"secretaries", "secretary",
+		"obsession", "possession", "sessional",
+	} {
+		joined = strings.ReplaceAll(joined, benign, "")
+	}
 	for _, marker := range []string{
 		"authorization", "authentication", "apikey",
 		"accesstoken", "refreshtoken", "sessiontoken",
 		"authtoken", "clientsecret", "privatekey",
 		"setcookie", "sessionid",
+		// Review 2026-12-28: concatenated spellings.
+		"secretkey", "appsecret", "bearertoken", "password",
+		// Review 2026-12-28 second pass: camelCase
+		// names glue to secrettoken/idtoken/
+		// sessioncookie/apisecret — no part matches,
+		// so the joined form must carry the family.
+		"token", "secret", "cookie", "session",
+		"credential", "bearer", "csrf", "xsrf", "jwt",
 	} {
 		if strings.Contains(joined, marker) {
 			return true

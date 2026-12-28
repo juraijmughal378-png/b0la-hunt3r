@@ -56,6 +56,27 @@ func extractJS(body string) []string {
 			sawMarkup = true
 			continue
 		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			// Doctype or bogus comment (<?...>): browsers
+			// skip to the first >, markup inside is inert.
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
+		if i+2 < len(body) && body[i+1] == '/' &&
+			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
 		// Tag name.
 		k := i + 1
 		if k < len(body) && body[k] == '/' {
@@ -91,7 +112,18 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
-		if name == "script" && body[i+1] != '/' {
+		opening := body[i+1] != '/'
+		if opening {
+			// Only opening-tag handlers run (closing-tag
+			// attributes are dropped), including a script
+			// element's own onload/onerror.
+			for attr, value := range attrs {
+				if isEventHandlerAttr(attr) {
+					out = append(out, value)
+				}
+			}
+		}
+		if name == "script" && opening {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
 			var content string
@@ -112,12 +144,6 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if isEventHandlerAttr(attr) {
-				out = append(out, value)
-			}
-		}
-		opening := body[i+1] != '/'
 		i = end + 1
 		if opening {
 			// Content of raw-text/RCDATA elements, template
@@ -420,6 +446,7 @@ func lexJS(src string) (string, []string) {
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	prevWord := ""
 	// lineStart tracks "only whitespace since the last line
 	// terminator" for the Annex B HTML-like comments:
 	// <!-- opens a line comment anywhere, --> only at the
@@ -429,6 +456,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
 		lineStart = false
 	}
 	for i := 0; i < len(src); {
@@ -440,6 +468,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				i++
 			}
 			out.WriteByte(' ')
+			prevWord = ""
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' {
 				i++
@@ -463,11 +492,13 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			prevWord = ""
 			lineStart = false
-		case c == '/' && regexAllowed(prevSignificant):
+		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
 			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			lineStart = false
@@ -477,6 +508,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
 					prevSignificant = 'a'
+					prevWord += decoded
 				} else {
 					out.WriteByte(' ')
 				}
@@ -495,6 +527,7 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				prevWord = "\x00"
 				lineStart = false
 			}
 			i += size
@@ -505,16 +538,31 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
 				lineStart = false
+				if isASCIIAlnum(c) || c == '_' || c == '$' {
+					if len(prevWord) < 16 {
+						prevWord += string(c)
+					}
+				} else {
+					prevWord = ""
+				}
 			}
 			i++
 		}
 	}
 }
 
-func regexAllowed(prev byte) bool {
+func regexAllowed(prev byte, prevWord string) bool {
 	switch prev {
 	case 0, '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';',
 		'+', '-', '*', '%', '<', '>', '^', '~':
+		return true
+	}
+	// After a keyword a slash opens a regex literal,
+	// not division: return /re/, throw /re/.
+	switch prevWord {
+	case "return", "typeof", "case", "delete", "void",
+		"in", "of", "instanceof", "new", "throw",
+		"yield", "await", "else", "do":
 		return true
 	}
 	return false

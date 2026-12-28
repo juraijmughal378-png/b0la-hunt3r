@@ -57,8 +57,15 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
+	if !(e.Verdict == VerdictInsecureContext ||
+		e.Verdict == VerdictRecorder ||
+		e.Verdict == VerdictIsTypeSupported) {
+		return fmt.Sprintf("%s %s carries an unjudged mediarecorderguard verdict (%s) — no shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses MediaRecorder (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -72,6 +79,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -92,11 +100,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -112,25 +121,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		scan(body, page, add)
 	}
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -178,6 +199,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
 		// A locally declared MediaRecorder shadows the
 		// global: only global-qualified shapes count.
 		shadowed := shadowedName(code, "MediaRecorder", recorderRealAssignRe)
@@ -347,25 +369,13 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -453,7 +463,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -522,6 +532,9 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		return false
 	}
 	q := regexp.QuoteMeta(name)
+	if importBindsName(code, name) {
+		return true
+	}
 	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
 	}
@@ -590,4 +603,59 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	return true
+}
+
+// importBindsName reports whether a static import binds
+// name locally (default, namespace or named binding), so
+// a bare use is the imported value, not the global.
+// Importing under another name (MediaRecorder as MR)
+// leaves the global live; a side-effect or dynamic
+// import binds nothing. The module specifier is a
+// literal placeholder in lexed code.
+func importBindsName(code, name string) bool {
+	clauseRe := regexp.MustCompile(
+		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
+	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
+		clause := strings.TrimSpace(m[1])
+		if i := strings.Index(clause, "{"); i >= 0 {
+			head := strings.TrimSpace(
+				strings.TrimSuffix(strings.TrimSpace(clause[:i]), ","))
+			if head == name {
+				return true
+			}
+			end := strings.LastIndex(clause, "}")
+			if end < i {
+				continue
+			}
+			for _, entry := range strings.Split(clause[i+1:end], ",") {
+				fields := strings.Fields(entry)
+				if len(fields) > 1 && fields[0] == "type" &&
+					fields[1] != "as" {
+					fields = fields[1:]
+				}
+				binding := ""
+				if len(fields) == 1 {
+					binding = fields[0]
+				} else if len(fields) == 3 && fields[1] == "as" {
+					binding = fields[2]
+				}
+				if binding == name {
+					return true
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(clause)
+		if len(fields) == 1 && fields[0] == name {
+			return true
+		}
+		if len(fields) == 3 && fields[0] == "*" &&
+			fields[1] == "as" && fields[2] == name {
+			return true
+		}
+		if len(fields) > 0 && strings.TrimSuffix(fields[0], ",") == name {
+			return true
+		}
+	}
+	return false
 }

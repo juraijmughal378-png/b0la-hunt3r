@@ -426,7 +426,13 @@ func ExtractCandidates(exchanges []Exchange, owner, other string) ([]Candidate, 
 		}
 		tmpl, _, _ := pathTemplate(u.Path)
 		key := foldMethod(ex.Method) + " " + tmpl
-		if ex.IdentityLabel == owner && !seen[key] {
+		// Fold exactly as Extract does (review
+		// 2026-12-28): an owner recorded as "ALICE"
+		// groups as the owner view there, so an exact
+		// comparison here dropped its template and the
+		// counts mismatched.
+		if proofcontract.FoldIdentityLabel(ex.IdentityLabel) ==
+			proofcontract.FoldIdentityLabel(owner) && !seen[key] {
 			seen[key] = true
 			keys = append(keys, key)
 			byKey[key] = Candidate{

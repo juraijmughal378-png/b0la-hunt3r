@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
@@ -124,15 +125,45 @@ func nonConfirmingRule(rule string) bool {
 	// fullwidth spelling slipped a known downgrade rule
 	// past the demotion and counted as a finding. Fold
 	// those disguises to plain separators first.
-	rule = strings.Map(func(r rune) rune {
-		switch r {
-		case '/', '\\', ':', ';', ',', '|':
-			return ' '
+	check := func(v string) bool {
+		v = strings.Map(func(r rune) rune {
+			switch r {
+			case '/', '\\', ':', ';', ',', '|':
+				return ' '
+			}
+			return r
+		}, foldDisguise(v))
+		return proofcontract.IsNonConfirmingRule(
+			proofcontract.NormalizeRuleName(v))
+	}
+	if check(rule) {
+		return true
+	}
+	// Second reading (review 2026-12-28 second pass):
+	// an invisible rune inside a word stands for
+	// nothing, not a separator — "acce\u200bss_refused"
+	// reads access_refused, and separator-folding alone
+	// split it into an unknown rule that counted as a
+	// finding, the hole sibling surfaces fixed first.
+	dropped := strings.Map(func(r rune) rune {
+		if isInvisibleRune(r) {
+			return -1
 		}
 		return r
-	}, foldDisguise(rule))
-	return proofcontract.IsNonConfirmingRule(
-		proofcontract.NormalizeRuleName(rule))
+	}, rule)
+	return dropped != rule && check(dropped)
+}
+
+// isInvisibleRune reports whether r renders as nothing:
+// format characters (zero-width, soft hyphen, bidi
+// controls, BOM, tag characters), the invisible specials,
+// and blank fillers (Hangul fillers, braille blank) that
+// are letters/symbols by category, not Cf.
+func isInvisibleRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= '\ufff0' && r <= '\ufff8') || r == '\u180e' ||
+		r == '\u115f' || r == '\u1160' || r == '\u3164' ||
+		r == '\uffa0' || r == '\u2800'
 }
 
 // foldDisguise canonicalises lookalike spellings of a
@@ -150,9 +181,7 @@ func foldDisguise(s string) string {
 			(r >= '\u2000' && r <= '\u200A') ||
 			r == '\u202F' || r == '\u205F':
 			return ' '
-		case (r >= '\u200B' && r <= '\u200F') ||
-			(r >= '\u202A' && r <= '\u202E') ||
-			(r >= '\u2066' && r <= '\u2069') || r == '\uFEFF':
+		case isInvisibleRune(r):
 			// A separator, not a deletion: dropping it
 			// would join "cache\u200bleak" into the
 			// unknown "cacheleak" instead of cache_leak.
@@ -505,6 +534,11 @@ func inline(s string) string {
 }
 
 var markdownEscaper = strings.NewReplacer(
+	// '&' first in intent (the replacer is simultaneous):
+	// an unescaped entity in row text ("&#61;", "&Tab;")
+	// decodes when the Markdown renders, spoofing the
+	// literal text the report meant to show (2026-12-28).
+	"&", "&amp;",
 	`\`, `\\`,
 	"`", "\\`",
 	"*", `\*`,
@@ -524,16 +558,20 @@ var (
 	// Authorization/Cookie header values run to end of
 	// line so "Basic <b64>" and "session=a; theme=b"
 	// cannot leak past the first token.
-	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)[^\r\n]+`)
-	bearerRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)([^\r\n]+)`)
+	bearerRe = regexp.MustCompile(`(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
 	basicRe  = regexp.MustCompile(`(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})`)
 	jwtRe    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 	// Labelled secrets with an explicit separator, or a
 	// quoted value: password=..., "api_key": "...",
-	// client_secret: ... Ordinary prose ("password
-	// reset required") has neither and is left alone.
+	// client_secret: ... The separator may be entity- or
+	// percent-encoded ("password&#61;...", "api_key%3D...",
+	// 2026-12-28): the value is just as readable, and the
+	// entity form renders as a literal '=' in Markdown.
+	// Ordinary prose ("password reset required") has
+	// neither and is left alone.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*[:=]\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -543,6 +581,118 @@ var (
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 )
+
+// lookalikeLatin maps Cyrillic/Greek letters that display
+// as Latin to the letter they display as, for secret-label
+// detection only (review 2026-12-28 third pass): a label
+// spelled "pаssword" (Cyrillic а) reads as password to a
+// reviewer but matched no ASCII label, so its value
+// reached the report. Detection runs on a folded copy;
+// the rendered text keeps its original spelling, so
+// ordinary non-Latin prose is never mangled.
+var lookalikeLatin = map[rune]rune{
+	'А': 'A', 'В': 'B', 'Е': 'E', 'Н': 'H', 'К': 'K',
+	'М': 'M', 'О': 'O', 'Р': 'P', 'С': 'C', 'Т': 'T',
+	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
+	'с': 'c', 'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j',
+	'ѕ': 's', 'һ': 'h', 'к': 'k', 'н': 'h', 'т': 't',
+	'в': 'b', 'ӏ': 'l', 'Α': 'A', 'Β': 'B', 'Ε': 'E',
+	'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N',
+	'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'α': 'a',
+	'ε': 'e', 'ι': 'i', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'χ': 'x', 'κ': 'k', 'ν': 'v', 'υ': 'u', 'ω': 'w',
+}
+
+// redactLookalikeLabels runs re over a lookalike-folded
+// copy of s (fullwidth Latin and homoglyph letters fold
+// rune-for-rune to ASCII) and replaces the value group's
+// span in the original text with [redacted]. accept, when
+// given, vets the folded submatches (the prose guards).
+// Text with no lookalikes is returned untouched; the
+// plain passes in scrubText handle it.
+func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
+	accept func(sub []string) bool) string {
+	foldedRunes := []rune(s)
+	changed := false
+	for i, r := range foldedRunes {
+		switch {
+		case r >= '\uFF01' && r <= '\uFF5E':
+			foldedRunes[i] = r - 0xFEE0
+			changed = true
+		case r == '\u3000':
+			foldedRunes[i] = ' '
+			changed = true
+		default:
+			if latin, ok := lookalikeLatin[r]; ok {
+				foldedRunes[i] = latin
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return s
+	}
+	folded := string(foldedRunes)
+	matches := re.FindAllStringSubmatchIndex(folded, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	// Byte offset in folded -> rune index (the fold is
+	// rune-for-rune, so indices address s too).
+	runeAt := make(map[int]int, len(foldedRunes)+1)
+	n := 0
+	for i := range folded {
+		runeAt[i] = n
+		n++
+	}
+	runeAt[len(folded)] = n
+	orig := []rune(s)
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		vs, ve := m[2*valueGroup], m[2*valueGroup+1]
+		if vs < 0 {
+			continue
+		}
+		if accept != nil {
+			sub := make([]string, len(m)/2)
+			for i := range sub {
+				if m[2*i] >= 0 {
+					sub[i] = folded[m[2*i]:m[2*i+1]]
+				}
+			}
+			if !accept(sub) {
+				continue
+			}
+		}
+		rs, reEnd := runeAt[vs], runeAt[ve]
+		if rs < last {
+			continue
+		}
+		b.WriteString(string(orig[last:rs]))
+		b.WriteString("[redacted]")
+		last = reEnd
+	}
+	b.WriteString(string(orig[last:]))
+	return b.String()
+}
+
+// labelledSepAccept reports whether a labelledRe match's
+// separator/value shape is a labelled secret rather than
+// prose: an explicit (or entity/percent-encoded)
+// separator, "password is <value>" (wave3 lane P
+// 2026-12-25), or a quoted value. Plain prose after a
+// label word ("password reset required") stays.
+func labelledSepAccept(sep, val string) bool {
+	lowerSep := strings.ToLower(sep)
+	return strings.ContainsAny(sep, ":=") ||
+		strings.Contains(lowerSep, "is") ||
+		strings.Contains(sep, "&#") ||
+		strings.Contains(sep, "%") ||
+		strings.Contains(lowerSep, "&equals;") ||
+		strings.Contains(lowerSep, "&colon;") ||
+		strings.HasPrefix(val, "\"") || strings.HasPrefix(val, "'")
+}
 
 // scrubText masks raw canary markers and secret-shaped
 // values in operator- or target-influenced text before
@@ -560,8 +710,13 @@ func scrubText(s string) string {
 		case r == '\u2028' || r == '\u2029' || r == '\u0085':
 			return '\n'
 		case (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f ||
-			(r >= 0x200b && r <= 0x200f) || (r >= 0x202a && r <= 0x202e) ||
-			(r >= 0x2066 && r <= 0x2069) || r == 0xfeff:
+			isInvisibleRune(r):
+			// Every invisible rune, not an enumerated
+			// subset: a soft hyphen / word joiner / tag
+			// character inside a secret label otherwise
+			// hid the label from labelledRe and the
+			// value reached the report (review
+			// 2026-12-28 second pass).
 			return -1
 		}
 		return r
@@ -575,6 +730,18 @@ func scrubText(s string) string {
 	// keeps the hash form.
 	s = canary.MaskMarkers(s)
 	s = privateKeyRe.ReplaceAllString(s, "[redacted-private-key]")
+	// Lookalike-spelled labels ("pаssword=…", fullwidth
+	// "ｐａｓｓｗｏｒｄ＝…") first, on a folded copy; the
+	// plain passes below remain the backstop (review
+	// 2026-12-28 third pass).
+	s = redactLookalikeLabels(s, headerRe, 3, nil)
+	s = redactLookalikeLabels(s, bearerRe, 2, nil)
+	s = redactLookalikeLabels(s, basicRe, 1, func(sub []string) bool {
+		return strings.ContainsAny(sub[1], "0123456789+/=")
+	})
+	s = redactLookalikeLabels(s, labelledRe, 4, func(sub []string) bool {
+		return labelledSepAccept(sub[3], sub[4])
+	})
 	s = headerRe.ReplaceAllString(s, "$1$2[redacted]")
 	s = bearerRe.ReplaceAllString(s, "Bearer [redacted]")
 	s = basicRe.ReplaceAllStringFunc(s, func(m string) string {
@@ -597,12 +764,7 @@ func scrubText(s string) string {
 			return m
 		}
 		sep, val := sub[3], sub[4]
-		// "password is <value>" is a labelled secret too
-		// (wave3 lane P 2026-12-25); plain prose after a
-		// label word still stays.
-		if !strings.ContainsAny(sep, ":=") &&
-			!strings.Contains(strings.ToLower(sep), "is") &&
-			!strings.HasPrefix(val, "\"") && !strings.HasPrefix(val, "'") {
+		if !labelledSepAccept(sep, val) {
 			return m
 		}
 		return sub[1] + sub[2] + sep + "[redacted]"

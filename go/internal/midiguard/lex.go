@@ -36,7 +36,7 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -90,6 +90,21 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
+		// Only real event-handler content attributes are
+		// executable; lookalikes (once=, onbanana=) are
+		// inert data attributes, and attributes on a
+		// closing tag are ignored. A script element's
+		// own handler is live. Sorted for determinism.
+		names := make([]string, 0, len(attrs))
+		for attr := range attrs {
+			names = append(names, attr)
+		}
+		sort.Strings(names)
+		for _, attr := range names {
+			if !isClose && eventHandlerAttrs[attr] {
+				out = append(out, attrs[attr])
+			}
+		}
 		if name == "script" && !isClose {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
@@ -110,19 +125,6 @@ func extractJS(body string) []string {
 				out = append(out, content)
 			}
 			continue
-		}
-		// Only real event-handler content attributes are
-		// executable; lookalikes (once=, onbanana=) are
-		// inert data attributes. Sorted for determinism.
-		names := make([]string, 0, len(attrs))
-		for attr := range attrs {
-			names = append(names, attr)
-		}
-		sort.Strings(names)
-		for _, attr := range names {
-			if !isClose && eventHandlerAttrs[attr] {
-				out = append(out, attrs[attr])
-			}
 		}
 		i = end + 1
 		// Raw-text / RCDATA / inert-container content is
@@ -195,6 +197,30 @@ func skipInertContent(body, lower string, from int, name string) int {
 			return len(body)
 		}
 		i += j
+		if strings.HasPrefix(body[i:], "<!--") {
+			// A close tag quoted in a comment does not
+			// end the template; abrupt closes end the
+			// comment immediately.
+			if strings.HasPrefix(body[i:], "<!-->") {
+				i += 5
+				continue
+			}
+			if strings.HasPrefix(body[i:], "<!--->") {
+				i += 6
+				continue
+			}
+			end := strings.Index(body[i+4:], "-->")
+			bang := strings.Index(body[i+4:], "--!>")
+			if bang >= 0 && (end < 0 || bang < end) {
+				i += 4 + bang + 4
+				continue
+			}
+			if end < 0 {
+				return len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
 		k := i + 1
 		closing := false
 		if k < len(body) && body[k] == '/' {
@@ -292,7 +318,10 @@ func init() {
 		onstalled onstorage onsubmit onsuspend ontimeupdate ontoggle ontouchcancel
 		ontouchend ontouchmove ontouchstart ontransitioncancel ontransitionend
 		ontransitionrun ontransitionstart onunhandledrejection onunload
-		onvisibilitychange onvolumechange onwaiting onwheel`) {
+		onvisibilitychange onvolumechange onwaiting onwheel onbeforexrselect
+	onfullscreenchange onorientationchange onpointerlockchange
+	onpointerlockerror onprerenderingchange onresume
+	onwebkitfullscreenchange`) {
 		eventHandlerAttrs[name] = true
 	}
 }
@@ -536,6 +565,20 @@ func regexAfterKeyword(word string) bool {
 		return true
 	}
 	return false
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets (strings.ToLower shifts them on Kelvin-sign /
+// dotted-I input, misaligning every index into body and
+// panicking on a short body).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func scanRegex(src string, i int) int {

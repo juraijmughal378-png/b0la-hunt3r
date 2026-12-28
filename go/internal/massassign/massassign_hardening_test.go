@@ -341,11 +341,13 @@ func TestHardeningProbeIsolationAndImmutability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Probe error: %v", err)
 	}
-	if len(api.received) != 2 {
-		t.Fatalf("server received %d updates, want 2", len(api.received))
+	// Review 2026-12-28: role stored, so the plan probe
+	// is not sent from the changed state at all.
+	if len(api.received) != 1 {
+		t.Fatalf("server received %d updates, want 1", len(api.received))
 	}
-	if _, ok := api.received[1]["role"]; ok {
-		t.Fatalf("second probe body contaminated with first planted field: %v", api.received[1])
+	if results[1].Verdict != "inconclusive" {
+		t.Fatalf("second verdict = %+v, want inconclusive after stored role", results[1])
 	}
 	if update.RequestBody != `{"name": "Alice"}` || probes[0].Field != "role" {
 		t.Fatalf("inputs mutated: %+v %+v", update, probes)

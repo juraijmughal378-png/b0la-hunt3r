@@ -712,7 +712,7 @@ func isAlphanumericByte(c byte) bool {
 // second field or a log line.
 func (o OwnedObject) String() string {
 	return "OwnedObject{ObjectID:" +
-		strconv.Quote(foldControls(scrubMarkerField(o.ObjectID, o.CanaryMarker))) +
+		strconv.Quote(foldControls(scrubObjectID(scrubMarkerField(o.ObjectID, o.CanaryMarker)))) +
 		", OwnerLabel:" +
 		strconv.Quote(foldControls(scrubTokenShapes(scrubMarkerField(o.OwnerLabel, o.CanaryMarker)))) +
 		", SourceEndpoint:" +
@@ -733,7 +733,7 @@ func (o OwnedObject) MarshalJSON() ([]byte, error) {
 		SourceEndpoint string `json:"source_endpoint"`
 		MarkerSHA256   string `json:"marker_sha256,omitempty"`
 	}{
-		ObjectID:       scrubMarkerField(o.ObjectID, o.CanaryMarker),
+		ObjectID:       scrubObjectID(scrubMarkerField(o.ObjectID, o.CanaryMarker)),
 		OwnerLabel:     scrubTokenShapes(scrubMarkerField(o.OwnerLabel, o.CanaryMarker)),
 		SourceEndpoint: safeEndpointField(o.SourceEndpoint, o.CanaryMarker),
 		MarkerSHA256:   markerHash(o.CanaryMarker),
@@ -751,7 +751,7 @@ func (o OwnedObject) MarshalText() ([]byte, error) {
 // with binding fields scrubbed.
 func (o OwnedObject) LogValue() slog.Value {
 	return slog.GroupValue(
-		slog.String("object_id", scrubMarkerField(o.ObjectID, o.CanaryMarker)),
+		slog.String("object_id", scrubObjectID(scrubMarkerField(o.ObjectID, o.CanaryMarker))),
 		slog.String("owner_label", scrubTokenShapes(scrubMarkerField(o.OwnerLabel, o.CanaryMarker))),
 		slog.String("source_endpoint", safeEndpointField(o.SourceEndpoint, o.CanaryMarker)),
 		slog.String("marker_sha256", markerHash(o.CanaryMarker)),
@@ -816,4 +816,69 @@ func (f Finding) LogValue() slog.Value {
 		slog.String("marker_sha256", markerHash(f.CanaryMarker)),
 		slog.Int("reproductions", f.Reproductions),
 	)
+}
+
+// scrubObjectID masks credential material smuggled as
+// an object id — a JWT, a password= pair, an email —
+// while ordinary ids (numeric, UUID, bare hex, a
+// canary hash form) stay printable (review
+// 2026-12-28: ObjectID was marker-scrubbed only, so a
+// token grabbed as an id printed verbatim; the full
+// token-shape scrub would mangle benign hex ids).
+func scrubObjectID(s string) string {
+	s = scrubCredentialPhrases(s)
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if !tokenRunByte(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && tokenRunByte(s[j]) {
+			j++
+		}
+		run := s[i:j]
+		if isCanaryHashRun(run) ||
+			strings.Contains(run, "/canary-sha256:") &&
+				isCanaryHashRun(run[strings.LastIndex(run, "/")+1:]) {
+			b.WriteString(run)
+		} else if credentialGluedSegment(run) || jwtShaped(run) ||
+			emailShaped(run) {
+			b.WriteString("<redacted>")
+		} else {
+			b.WriteString(run)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// jwtShaped reports a three-segment dotted token.
+func jwtShaped(run string) bool {
+	parts := strings.Split(run, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) < 4 {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// emailShaped reports a bare user@host.tld run: an
+// email address is identity material, not an object id
+// worth printing.
+func emailShaped(run string) bool {
+	at := strings.Index(run, "@")
+	return at > 0 && strings.Contains(run[at:], ".")
 }

@@ -205,9 +205,13 @@ func Validate(r Recipe) []string {
 	// Notes are documentation and may mention {{id}} /
 	// {{marker}} by name (the shipped recipes do).
 	if strings.ContainsFunc(r.Notes, func(r rune) bool {
-		return unicode.Is(unicode.Cf, r)
+		// ANSI/other C0 controls forge rendered text
+		// exactly like format characters (second
+		// pass); plain newline/tab stay documentation.
+		return unicode.Is(unicode.Cf, r) ||
+			(unicode.IsControl(r) && r != '\n' && r != '\t')
 	}) {
-		problems = append(problems, "notes contain a format character")
+		problems = append(problems, "notes contain a control or format character")
 	}
 	if r.CreateMethod != "POST" {
 		problems = append(problems, fmt.Sprintf("create method %q is not POST", r.CreateMethod))
@@ -293,6 +297,12 @@ func Validate(r Recipe) []string {
 			}
 			seenNames[key] = true
 		}
+		// Review 2026-12-28 second pass: lab/name
+		// placeholders were policed, a write-check
+		// name was not — {{marker}} there leaks the
+		// canary into every rendered label.
+		problems = append(problems,
+			checkPlaceholders(label+" name", wc.Name, nil)...)
 		legKey := wc.Method + " " + wc.URLTemplate
 		if seenLegs[legKey] {
 			problems = append(problems, label+": duplicate write check leg (same method and URL as an earlier check)")
@@ -464,17 +474,34 @@ func sensitiveBodyField(name string) bool {
 	joined := strings.Join(words, "")
 	switch joined {
 	case "apikey", "accesskey", "privatekey", "secretkey",
-		"isadmin", "issuperuser", "clientsecret":
+		"isadmin", "issuperuser", "clientsecret",
+		// Review 2026-12-28: camelCase splits passWord
+		// into pass+word, and glued/privilege spellings
+		// (sessionid, is_staff, access_level, owner_id)
+		// matched neither list — all validated clean.
+		"password", "passphrase", "sessionid",
+		"jsessionid", "accesstoken", "authtoken",
+		"isstaff", "accesslevel", "ownerid", "userid",
+		"accountid", "authorization",
+		// Review 2026-12-28 second pass: superUser
+		// splits super+user, tenant_id/group_id glue
+		// to forms no word list matched.
+		"superuser", "tenantid", "groupid":
 		return true
 	}
 	for _, w := range words {
 		switch w {
 		case "password", "passwd", "pwd", "passcode",
+			"passphrase", "authorization",
 			"secret", "token", "tokens", "credential",
 			"credentials", "auth", "cookie", "session",
+			"sessionid", "jsessionid",
 			"otp", "role", "roles", "admin", "superuser",
 			"permission", "permissions", "privilege",
-			"privileges":
+			"privileges", "groups",
+			// Plain owner/tenant/staff assignment is
+			// the same privilege move spelled short.
+			"owner", "tenant", "staff":
 			return true
 		}
 	}
@@ -541,6 +568,16 @@ func parseTemplateURL(label, raw string) (*url.URL, []string) {
 	}
 	if u.Fragment != "" {
 		problems = append(problems, label+" must not contain a fragment")
+	}
+	// Review 2026-12-28: a matrix parameter
+	// (/posts;session=...) rides every rendered leg
+	// exactly like a query credential; planlint already
+	// refuses this shape, labplan never inspected it.
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if strings.Contains(seg, ";") {
+			problems = append(problems, label+" must not contain matrix parameters")
+			break
+		}
 	}
 	// Review 2026-12-26: out-of-range ports, backslash
 	// or dot-segment path escapes, encoded separators

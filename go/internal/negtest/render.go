@@ -498,7 +498,12 @@ neg_request() {
 	# -s without -S (wave3A): curl error messages echo the
 	# URL, and the base URL comes from a secret; the FAIL
 	# line with status 000 already reports the failure.
-	set -- -s --globoff --max-time 15 -o "$NEG_BODY_FILE" -w '%{http_code}'
+	# --max-filesize matches the Go suite's 64 MiB canary
+	# scan bound (review 2026-12-28): without it a target
+	# streaming a huge body fills the CI disk within the
+	# timeout. curl exits non-zero past the bound, which
+	# the status handling below turns into a loud FAIL.
+	set -- -s --globoff --max-time 15 --max-filesize 67108864 -o "$NEG_BODY_FILE" -w '%{http_code}'
 	if [ "$_rq_method" = "HEAD" ]; then
 		set -- "$@" --head
 	else

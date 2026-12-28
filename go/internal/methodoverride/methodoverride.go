@@ -98,6 +98,11 @@ var overrideHeaders = []string{
 	"http-method-override",
 	"x-override-method",
 	"override-method",
+	// Spellings the replay engine, stateverify and bfla
+	// already honour as override headers
+	// (review 2026-12-28, second pass).
+	"x-original-method",
+	"x-method",
 }
 
 var mutatingVerbs = map[string]bool{
@@ -623,7 +628,11 @@ func methodParamTargets(ex models.Exchange) []string {
 	isCarrierField := func(name string) bool {
 		switch strings.ToLower(name) {
 		case "_method", "http_method_override",
-			"x_http_method_override", "x-http-method-override":
+			"x_http_method_override", "x-http-method-override",
+			// method_override is a carrier sibling
+			// inventories already honour as the
+			// effective verb (review 2026-12-28).
+			"method_override", "_method_override":
 			return true
 		}
 		return false
@@ -790,7 +799,8 @@ func jsonMethodTargets(body string) []string {
 		}
 		switch strings.ToLower(key) {
 		case "_method", "http_method_override",
-			"x_http_method_override", "x-http-method-override":
+			"x_http_method_override", "x-http-method-override",
+			"method_override", "_method_override":
 			if text, ok := value.(string); ok {
 				out = append(out, text)
 			}

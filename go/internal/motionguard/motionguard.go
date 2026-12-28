@@ -149,7 +149,7 @@ var (
 	// element/document listeners stay inert via the
 	// boundary check, as these events fire at the window.
 	motionEventRe = regexp.MustCompile(globalQualifier +
-		`addEventListener\s*\(\s*\(?\s*` +
+		`addEventListener\s*\(\s*(?:\.\.\.\s*\[\s*)?\(?\s*` +
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	motionHandlerRe = regexp.MustCompile(globalQualifier +
 		`on(devicemotion|deviceorientationabsolute|deviceorientation)\s*=`)
@@ -183,10 +183,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// Keyword prefilter before lexing: every shape names
 		// a device* identifier/event or an escape spelling.
 		lower := strings.ToLower(snippet)
-		if !strings.Contains(lower, "devic") && !strings.Contains(snippet, `\u`) && !strings.Contains(snippet, `\x`) {
+		if !strings.Contains(lower, "devic") && !strings.Contains(snippet, `\u`) && !strings.Contains(snippet, `\x`) &&
+			!strings.Contains(lower, "eval") && !strings.Contains(lower, "function") &&
+			!strings.Contains(lower, "settimeout") && !strings.Contains(lower, "setinterval") {
 			continue
 		}
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		for _, m := range motionPermRe.FindAllStringIndex(code, -1) {
 			// A feature-check reference counts; a lookalike
 			// member (requestPermission2) does not.

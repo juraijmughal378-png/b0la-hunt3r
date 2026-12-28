@@ -223,15 +223,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
-		for _, scanned := range scanTags(body) {
+		scannedTags := scanTags(body)
+		base := documentBase(scannedTags, page)
+		for _, scanned := range scannedTags {
 			tag := scanned.name
-			switch tag {
-			case "script", "link", "img", "iframe", "form", "video",
-				"audio", "source", "track", "object", "embed",
-				"input", "button":
-			default:
-				continue
-			}
 			attrs := scanned.attrs
 			type candidate struct {
 				shapeTag string
@@ -240,16 +235,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			var candidates []candidate
 			// Primary subresource attribute per element.
-			attr := "src"
+			attr := ""
 			switch tag {
+			case "script", "img", "iframe", "video", "audio",
+				"source", "track", "embed", "input":
+				attr = "src"
 			case "link":
 				attr = "href"
 			case "form":
 				attr = "action"
 			case "object":
 				attr = "data"
-			case "button":
-				attr = "" // only formaction loads/submits
 			}
 			inputType := strings.ToLower(strings.TrimSpace(attrs["type"]))
 			if attr != "" && !(tag == "input" && inputType != "image") {
@@ -285,6 +281,72 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					candidates = append(candidates, candidate{"link-imagesrcset", raw, false})
 				}
 			}
+			// Secondary loads (wave-AU review): an
+			// <a>/<area> ping beacon list and the
+			// obsolete background attribute fetch over
+			// the network exactly like an img src;
+			// SVG href/xlink:href loads script
+			// (active) and image/use/feImage (passive).
+			// Plain navigation/citation hrefs load
+			// nothing and stay uninventoried.
+			if tag == "a" || tag == "area" {
+				for _, raw := range strings.Fields(attrs["ping"]) {
+					candidates = append(candidates,
+						candidate{tag + "-ping", raw, false})
+				}
+			}
+			switch tag {
+			case "body", "table", "thead", "tbody", "tfoot",
+				"tr", "td", "th":
+				if raw, ok := attrs["background"]; ok {
+					candidates = append(candidates,
+						candidate{tag + "-background", raw, false})
+				}
+			case "image", "use", "feimage":
+				raw, ok := attrs["href"]
+				if !ok {
+					raw, ok = attrs["xlink:href"]
+				}
+				if ok {
+					candidates = append(candidates,
+						candidate{tag + "-href", raw, false})
+				}
+			case "script":
+				if _, hasSrc := attrs["src"]; !hasSrc {
+					raw, ok := attrs["href"]
+					if !ok {
+						raw, ok = attrs["xlink:href"]
+					}
+					if ok {
+						candidates = append(candidates,
+							candidate{"script-href", raw, true})
+					}
+				}
+			}
+			// CSS loads (wave-O review): @import in a
+			// style element is active, url() anywhere
+			// in CSS is passive. A non-CSS style type
+			// is inert data.
+			if tag == "style" {
+				styleType := strings.ToLower(strings.TrimSpace(
+					strings.Split(attrs["type"], ";")[0]))
+				if styleType == "" || styleType == "text/css" {
+					for _, c := range cssCandidates(scanned.content, true) {
+						shape := "style-url"
+						if c.active {
+							shape = "style-import"
+						}
+						candidates = append(candidates,
+							candidate{shape, c.raw, c.active})
+					}
+				}
+			}
+			if styleAttr, ok := attrs["style"]; ok {
+				for _, c := range cssCandidates(styleAttr, false) {
+					candidates = append(candidates,
+						candidate{"style-attr-url", c.raw, false})
+				}
+			}
 			for _, cand := range candidates {
 				raw := normalizeRef(cand.raw)
 				if raw == "" || strings.HasPrefix(raw, "#") {
@@ -303,11 +365,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// relative ref inherits https and is not
 				// inventoried, protocol-relative keeps its
 				// own shape label.
-				resolved, err := resolveRef(page, cand.raw)
+				resolved, err := resolveRef(base, cand.raw)
 				if err != nil {
 					continue
 				}
 				relation := originRelation(page, resolved)
+				if scheme == "" &&
+					strings.EqualFold(resolved.Scheme, "http") {
+					// Relative or protocol-relative ref
+					// under an http <base>: downgraded
+					// exactly like an absolute http URL.
+					scheme = "http"
+				}
 				if scheme == "http" && isLoopbackHost(resolved.Hostname()) {
 					// Loopback http is a secure context, not
 					// mixed content: never loud, inventoried
@@ -318,8 +387,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				if scheme == "https" {
 					scheme = strings.ToLower(resolved.Scheme)
-					if canonicalHost(resolved.Hostname()) ==
-						canonicalHost(page.Hostname()) &&
+					if strings.EqualFold(base.Scheme, "https") &&
+						canonicalHost(resolved.Hostname()) ==
+							canonicalHost(page.Hostname()) &&
 						!strings.Contains(raw, "//") {
 						// https:host/path on an https page is a
 						// relative path, judged same-origin.

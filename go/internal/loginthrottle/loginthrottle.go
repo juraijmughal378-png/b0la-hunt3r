@@ -113,6 +113,9 @@ var authSegments = map[string]bool{
 	"sign-in": true, "log-in": true, "logon": true,
 	"sign_in": true, "log_in": true,
 	"authenticate": true,
+	// WordPress login surface (2026-12-28 wave AN):
+	// wp-login.php strips to wp-login.
+	"wp-login": true,
 }
 
 // authSegmentPairs are the consecutive segment pairs that
@@ -121,6 +124,10 @@ var authSegmentPairs = map[[2]string]bool{
 	{"auth", "token"}:   true,
 	{"oauth", "token"}:  true,
 	{"oauth2", "token"}: true,
+	// IdentityServer and NextAuth credential posts
+	// (2026-12-28 wave AN).
+	{"connect", "token"}:        true,
+	{"callback", "credentials"}: true,
 }
 
 // lockoutPhrases are the response-body phrases that mark

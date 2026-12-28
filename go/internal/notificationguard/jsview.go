@@ -28,9 +28,35 @@ func precededByMember(body string, start int) bool {
 		return false
 	}
 	c := body[start-1]
-	return c == '.' || c == '$' || c == '_' ||
+	if c == '.' {
+		return true
+	}
+	if !(c == '$' || c == '_' ||
 		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
-		('0' <= c && c <= '9') || c >= 0x80
+		('0' <= c && c <= '9') || c >= 0x80) {
+		return false
+	}
+	// A keyword operator/statement word before the name
+	// (void/typeof/await/return/... Notification) is not a
+	// member access — wave-O review (2026-12-28). Any other
+	// preceding identifier word keeps the lookalike inert.
+	end := start
+	for start > 0 {
+		c = body[start-1]
+		if !(c == '$' || c == '_' ||
+			('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+			('0' <= c && c <= '9')) {
+			break
+		}
+		start--
+	}
+	switch body[start:end] {
+	case "void", "typeof", "await", "yield", "delete",
+		"return", "throw", "case", "do", "else", "in",
+		"of", "instanceof", "new", "extends":
+		return false
+	}
+	return true
 }
 
 // canonicalHost folds a host the way a browser's origin

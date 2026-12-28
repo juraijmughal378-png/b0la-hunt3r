@@ -22,6 +22,9 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
+	bracketConcatRe = regexp.MustCompile(
+		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	bracketMemberRe   = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
 	optionalBracketRe = regexp.MustCompile(`\?\.\[`)
 	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
@@ -30,7 +33,7 @@ var (
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -106,6 +109,9 @@ func extractJS(body string) []string {
 		}
 		if name == "plaintext" && !closing {
 			break
+		}
+		if body[i+1] != '/' {
+			out = appendExecutableURLAttrs(out, name, attrs, depth)
 		}
 		if rawTextElements[name] && !closing {
 			close := elementClose(lower, name, end+1)
@@ -203,6 +209,14 @@ func parseAttrs(s string) map[string]string {
 		if i >= len(s) {
 			break
 		}
+		if s[i] == '>' {
+			// Stray '>' in attribute text (quote desync
+			// between the tag-end scan and this parser):
+			// skip it — an empty name here would loop
+			// forever (wave-O review 2026-12-28).
+			i++
+			continue
+		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
@@ -266,6 +280,16 @@ func lexJS(src string) (string, []string) {
 	code = optionalBracketRe.ReplaceAllString(code, "[")
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		name := ""
+		for _, p := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
+			name += literalValue(literals, p[1])
+		}
+		if !identRe.MatchString(name) {
+			return m
+		}
+		return "." + name
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -559,6 +583,7 @@ var windowHandlerAttrs = map[string]bool{
 
 var handlerAttrs = map[string]bool{
 	"onclick": true, "ondblclick": true, "onload": true,
+	"onbegin": true, "onplay": true,
 	"onerror": true, "onsubmit": true, "onchange": true,
 	"oninput": true, "onfocus": true, "onblur": true,
 	"onkeydown": true, "onkeyup": true, "onkeypress": true,

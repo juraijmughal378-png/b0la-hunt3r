@@ -58,8 +58,16 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
+	if !(e.Verdict == VerdictInsecureContext ||
+		e.Verdict == VerdictLock ||
+		e.Verdict == VerdictUnlock ||
+		e.Verdict == VerdictLayoutMap) {
+		return fmt.Sprintf("%s %s carries an unjudged keyboardguard verdict (%s) — no shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Keyboard Lock (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -73,6 +81,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -93,11 +102,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -113,36 +123,58 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		scan(body, page, add)
 	}
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
 var (
+	// Groups: 1-3 qualifier (parenthesised-whole,
+	// parenthesised-navigator, plain), 4 method. The
+	// paren is part of the match so foo(navigator)
+	// stays inert via the boundary check.
 	keyboardDirectRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard\s*\.\s*(lock|unlock|getLayoutMap)\s*\(`)
+		`(?:\(\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard\s*\)` +
+			`|\(\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\)\s*\.\s*keyboard` +
+			`|((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard)` +
+			`\s*\.\s*(lock|unlock|getLayoutMap)\s*` +
+			`(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 	// keyboardAliasRe tracks `const kb = navigator.keyboard`
 	// so a later `kb.lock()` still inventories, while an
 	// untracked `kb.lock()` stays inert.
 	keyboardAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*keyboard\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\)?\s*\.\s*keyboard\b\s*\)?`)
+	keyboardCopyRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[;,\])}]|$)`)
 	keyboardDestructureRe = regexp.MustCompile(
 		`\{\s*keyboard(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:,[^}]*)?\}\s*=\s*((?:window|globalThis|self)\s*\.\s*)?navigator\b`)
 	keyboardRealAssignRe = regexp.MustCompile(
@@ -172,16 +204,26 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
 		// A locally declared navigator shadows the global:
 		// only global-qualified shapes count.
 		shadowed := shadowedName(code, "navigator", keyboardRealAssignRe)
+		qualShadowed := func(m []int, groups ...int) bool {
+			for _, g := range groups {
+				if m[g] >= 0 {
+					qual := strings.Trim(code[m[g]:m[g+1]], " \t\n\r.")
+					return shadowedGlobal(code, qual)
+				}
+			}
+			return shadowed
+		}
 		for _, m := range keyboardDirectRe.FindAllStringSubmatchIndex(code, -1) {
-			if shadowed && m[2] < 0 {
+			if qualShadowed(m, 2, 4, 6) {
 				continue
 			}
 			if boundaryBefore(code, m[0]) {
-				emitMethod(code[m[4]:m[5]])
+				emitMethod(code[m[8]:m[9]])
 			}
 		}
 		// Aliases count only after their definition and
@@ -189,7 +231,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// (foo.kb = ...) binds no local.
 		aliasDefs := map[string][]int{}
 		for _, m := range keyboardAliasRe.FindAllStringSubmatchIndex(code, -1) {
-			if !boundaryBefore(code, m[2]) || shadowed && m[4] < 0 {
+			if !boundaryBefore(code, m[2]) || qualShadowed(m, 4) {
 				continue
 			}
 			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
@@ -199,7 +241,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			aliasDefs[alias] = append(aliasDefs[alias], m[1])
 		}
 		for _, m := range keyboardDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-			if shadowed && m[4] < 0 {
+			if qualShadowed(m, 4) {
 				continue
 			}
 			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
@@ -211,9 +253,35 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			aliasDefs[alias] = append(aliasDefs[alias], m[1])
 		}
+		// Alias copies (const kb2 = kb) chain, provided
+		// the source still holds the keyboard object at
+		// the copy point.
+		for changed := true; changed; {
+			changed = false
+			for _, m := range keyboardCopyRe.FindAllStringSubmatchIndex(code, -1) {
+				target, source := code[m[2]:m[3]], code[m[4]:m[5]]
+				if !boundaryBefore(code, m[2]) || target == source {
+					continue
+				}
+				for _, defEnd := range aliasDefs[source] {
+					if defEnd > m[0] || !aliasUseValid(code, source, defEnd, m[0]) {
+						continue
+					}
+					known := false
+					for _, end := range aliasDefs[target] {
+						known = known || end == m[1]
+					}
+					if !known {
+						aliasDefs[target] = append(aliasDefs[target], m[1])
+						changed = true
+					}
+				}
+			}
+		}
 		for alias, defEnds := range aliasDefs {
 			aliasRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
-				`\s*\.\s*(lock|unlock|getLayoutMap)\s*\(`)
+				`\s*\.\s*(lock|unlock|getLayoutMap)\s*` +
+				`(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 			for _, m := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) {
 					continue
@@ -226,6 +294,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 		}
+		reviewCBoundAliases(code, func(qual string) bool {
+			if qual != "" {
+				return !shadowedGlobal(code, strings.Trim(qual, " \t\n\r."))
+			}
+			return !shadowed
+		}, emitMethod)
 	}
 }
 
@@ -289,25 +363,13 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -395,7 +457,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -463,6 +525,9 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 	if !strings.Contains(code, name) {
 		return false
 	}
+	if importBindsName(code, name) {
+		return true
+	}
 	q := regexp.QuoteMeta(name)
 	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
@@ -473,9 +538,12 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
 		return true
 	}
+	// [^()] not [^)]: a call argument list containing
+	// the name and a later arrow (call(navigator, ()=>{}))
+	// is not a parameter list.
 	paramRe := regexp.MustCompile(
-		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
-			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
+			`|\([^()]*\b` + q + `\b[^()]*\)\s*=>`)
 	if paramRe.MatchString(code) {
 		return true
 	}
@@ -532,4 +600,78 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	return true
+}
+
+// shadowedGlobal reports whether a global qualifier
+// (window/globalThis/self) is locally shadowed; a
+// declaration initialised from another real global
+// (const window = globalThis) is not a shadow.
+func shadowedGlobal(code, name string) bool {
+	var real *regexp.Regexp
+	switch name {
+	case "window":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+window\s*=\s*(?:globalThis|self)\b`)
+	case "globalThis":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+globalThis\s*=\s*(?:window|self)\b`)
+	case "self":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+self\s*=\s*(?:window|globalThis)\b`)
+	default:
+		return false
+	}
+	return shadowedName(code, name, real)
+}
+
+// importBindsName reports whether a static import binds
+// name locally (default, namespace or named binding), so
+// a bare use is the imported value, not the global.
+// Importing under another name (MediaRecorder as MR)
+// leaves the global live; a side-effect or dynamic
+// import binds nothing. The module specifier is a
+// literal placeholder in lexed code.
+func importBindsName(code, name string) bool {
+	clauseRe := regexp.MustCompile(
+		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
+	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
+		clause := strings.TrimSpace(m[1])
+		if i := strings.Index(clause, "{"); i >= 0 {
+			head := strings.TrimSpace(
+				strings.TrimSuffix(strings.TrimSpace(clause[:i]), ","))
+			if head == name {
+				return true
+			}
+			end := strings.LastIndex(clause, "}")
+			if end < i {
+				continue
+			}
+			for _, entry := range strings.Split(clause[i+1:end], ",") {
+				fields := strings.Fields(entry)
+				if len(fields) > 1 && fields[0] == "type" &&
+					fields[1] != "as" {
+					fields = fields[1:]
+				}
+				binding := ""
+				if len(fields) == 1 {
+					binding = fields[0]
+				} else if len(fields) == 3 && fields[1] == "as" {
+					binding = fields[2]
+				}
+				if binding == name {
+					return true
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(clause)
+		if len(fields) == 1 && fields[0] == name {
+			return true
+		}
+		if len(fields) == 3 && fields[0] == "*" &&
+			fields[1] == "as" && fields[2] == name {
+			return true
+		}
+		if len(fields) > 0 && strings.TrimSuffix(fields[0], ",") == name {
+			return true
+		}
+	}
+	return false
 }

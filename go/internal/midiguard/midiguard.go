@@ -32,7 +32,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -62,8 +61,16 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
+	if !(e.Verdict == VerdictInsecureContext ||
+		e.Verdict == VerdictRequestAccess ||
+		e.Verdict == VerdictSysex ||
+		e.Verdict == VerdictStateChange) {
+		return fmt.Sprintf("%s %s carries an unjudged midiguard verdict (%s) — no shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Web MIDI (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -77,6 +84,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -97,11 +105,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -117,31 +126,43 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		scan(body, page, add)
 	}
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
 var (
 	midiRequestRe = regexp.MustCompile(
-		navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*\(`)
+		navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	midiFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:(?:window|globalThis|self)\\s*\\.\\s*)?navigator\\b")
 	// midiSysexRe matches a sysex key (identifier or
@@ -155,7 +176,7 @@ var (
 	// MIDIAccess, so their statechange shape counts
 	// while a generic onstatechange stays inert.
 	midiInstanceRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` + navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*\(`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` + navigatorQualifier + `\s*\.\s*requestMIDIAccess\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	// midiFnAliasRe / midiDestructureRe track the request
 	// function taken off navigator, so a later bare call
@@ -164,6 +185,21 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*requestMIDIAccess\b`)
 	midiDestructureRe = regexp.MustCompile(
 		`\{\s*requestMIDIAccess(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
+	// Qualified-only variants, used when a local
+	// navigator shadows the global: only
+	// window/globalThis/self.navigator is the API.
+	midiRequestQualifiedRe = regexp.MustCompile(
+		qualifiedNavigator + `\s*\.\s*requestMIDIAccess\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	midiFeatureQualifiedRe = regexp.MustCompile(
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self)\\s*\\.\\s*navigator\\b")
+	midiInstanceQualifiedRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:await\s*)?\(?\s*` + qualifiedNavigator + `\s*\.\s*requestMIDIAccess\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	midiFnAliasQualifiedRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + qualifiedNavigator + `\s*\.\s*requestMIDIAccess\b`)
+	midiDestructureQualifiedRe = regexp.MustCompile(
+		`\{\s*requestMIDIAccess(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*` + qualifiedNavigator + `\b`)
+	navigatorRealAssignRe = regexp.MustCompile(
+		`^(?:var|let|const)\s+navigator\s*=\s*(?:window|globalThis|self)\s*\.\s*navigator\b`)
 )
 
 // scan inventories one body: executable snippets only,
@@ -183,7 +219,20 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
-		for _, m := range midiRequestRe.FindAllStringIndex(code, -1) {
+		code = reviewCNormalize(code, literals)
+		// A locally declared navigator shadows the
+		// global: only global-qualified shapes count.
+		requestRe, featureRe := midiRequestRe, midiFeatureRe
+		navQualifierForAlias := navigatorQualifier
+		fnAliasRe, destructureRe := midiFnAliasRe, midiDestructureRe
+		instanceRe := midiInstanceRe
+		if shadowedName(code, "navigator", navigatorRealAssignRe) {
+			requestRe, featureRe = midiRequestQualifiedRe, midiFeatureQualifiedRe
+			fnAliasRe, destructureRe = midiFnAliasQualifiedRe, midiDestructureQualifiedRe
+			instanceRe = midiInstanceQualifiedRe
+			navQualifierForAlias = qualifiedNavigator
+		}
+		for _, m := range requestRe.FindAllStringIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
@@ -192,7 +241,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictSysex, "sysex:true", true)
 			}
 		}
-		for _, m := range midiFeatureRe.FindAllStringSubmatchIndex(code, -1) {
+		for _, m := range featureRe.FindAllStringSubmatchIndex(code, -1) {
 			name := ""
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
@@ -202,8 +251,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictRequestAccess, "requestMIDIAccess", false)
 			}
 		}
-		fnAliases := map[string]bool{}
-		for _, m := range midiFnAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		fnAliases := map[string][]int{}
+		for _, m := range fnAliasRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
@@ -211,9 +260,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				strings.HasPrefix(rest, ".") || strings.HasPrefix(rest, "[") {
 				continue
 			}
-			fnAliases[code[m[2]:m[3]]] = true
+			alias := code[m[2]:m[3]]
+			fnAliases[alias] = append(fnAliases[alias], m[1])
 		}
-		for _, m := range midiDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
 			if !receiverEndsHere(code, m[1]) {
 				continue
 			}
@@ -235,12 +285,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if m[2] >= 0 {
 				alias = code[m[2]:m[3]]
 			}
-			fnAliases[alias] = true
+			fnAliases[alias] = append(fnAliases[alias], m[1])
 		}
-		for alias := range fnAliases {
+		for alias, defEnds := range fnAliases {
 			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
 			for _, m := range callRe.FindAllStringIndex(code, -1) {
-				if !boundaryBefore(code, m[0]) {
+				if !boundaryBefore(code, m[0]) ||
+					!aliasUseValidAny(code, alias, defEnds, m[0]) {
 					continue
 				}
 				emit(VerdictRequestAccess, "requestMIDIAccess", false)
@@ -249,20 +300,55 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 		}
-		instances := map[string]bool{}
-		for _, m := range midiInstanceRe.FindAllStringSubmatchIndex(code, -1) {
-			if boundaryBefore(code, m[0]) && !memberAfterCall(code, m[1]-1) {
-				instances[code[m[2]:m[3]]] = true
+		// A navigator alias (const n = navigator, including
+		// the array-destructured spelling folded by
+		// reviewCNormalize) is the same object.
+		navAliasRe := regexp.MustCompile(
+			`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navQualifierForAlias + `\b`)
+		navAliases := map[string][]int{}
+		for _, m := range navAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") ||
+				strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+				continue
+			}
+			alias := code[m[2]:m[3]]
+			if alias != "navigator" {
+				navAliases[alias] = append(navAliases[alias], m[1])
 			}
 		}
-		for instance := range instances {
+		for alias, defEnds := range navAliases {
+			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+				`\s*\.\s*requestMIDIAccess\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+			for _, m := range callRe.FindAllStringIndex(code, -1) {
+				if !boundaryBefore(code, m[0]) ||
+					!aliasUseValidAny(code, alias, defEnds, m[0]) {
+					continue
+				}
+				emit(VerdictRequestAccess, "requestMIDIAccess", false)
+				if sysexRequested(code[m[1]:], literals) {
+					emit(VerdictSysex, "sysex:true", true)
+				}
+			}
+		}
+		instances := map[string][]int{}
+		for _, m := range instanceRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && !memberAfterCall(code, m[1]-1) {
+				instance := code[m[2]:m[3]]
+				instances[instance] = append(instances[instance], m[1])
+			}
+		}
+		for instance, defEnds := range instances {
 			handlerRe := regexp.MustCompile(regexp.QuoteMeta(instance) + `\s*\.\s*onstatechange\s*=`)
 			for _, hm := range handlerRe.FindAllStringIndex(code, -1) {
 				// Assignment only: == and => are not.
 				if hm[1] < len(code) && (code[hm[1]] == '=' || code[hm[1]] == '>') {
 					continue
 				}
-				if boundaryBefore(code, hm[0]) {
+				if boundaryBefore(code, hm[0]) &&
+					aliasUseValidAny(code, instance, defEnds, hm[0]) {
 					emit(VerdictStateChange, "MIDIAccess.statechange", false)
 				}
 			}
@@ -270,7 +356,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				`\s*\.\s*addEventListener\s*\(\s*` +
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, lm := range listenerRe.FindAllStringSubmatchIndex(code, -1) {
-				if !boundaryBefore(code, lm[0]) {
+				if !boundaryBefore(code, lm[0]) ||
+					!aliasUseValidAny(code, instance, defEnds, lm[0]) {
 					continue
 				}
 				name := ""
@@ -391,6 +478,10 @@ func spreadAfter(args string, i int) bool {
 // bracket access is normalised to dot form by lexJS.
 const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
 
+// qualifiedNavigator is navigator reached through the
+// global object, past any local shadow.
+const qualifiedNavigator = `(?:window|globalThis|self)\s*\.\s*navigator`
+
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
 // identifiers and member expressions (foo.Name) stay inert.
@@ -452,30 +543,14 @@ func parsePage(raw string) (*url.URL, error) {
 // rendered detail: control/format characters drop,
 // every unicode space folds to one ASCII space.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	return strings.Join(strings.Fields(label), " ")
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops every
 // whitespace/control/format character inside it, so
 // padded spellings aggregate together.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
-			unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // foldHost maps fullwidth ASCII and ideographic /
@@ -633,7 +708,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -686,4 +761,157 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// shadowedName reports whether name is locally declared
+// in the snippet (import, class/function/var/let/const,
+// parameter, catch binding or destructuring binding), so
+// a bare use is the local value, not the browser global.
+// A declaration initialised from the real global
+// (matched by realAssign, anchored at the declaration)
+// is not a shadow. Snippet-level: a parameter shadow
+// suppresses bare uses snippet-wide, preferring a missed
+// quiet signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	if !strings.Contains(code, name) {
+		return false
+	}
+	q := regexp.QuoteMeta(name)
+	if importBindsName(code, name) {
+		return true
+	}
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
+			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// importBindsName reports whether a static import binds
+// name locally (default, namespace or named binding), so
+// a bare use is the imported value, not the global.
+// Importing under another name leaves the global live; a
+// side-effect or dynamic import binds nothing. The
+// module specifier is a literal placeholder in lexed
+// code.
+func importBindsName(code, name string) bool {
+	clauseRe := regexp.MustCompile(
+		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
+	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
+		clause := strings.TrimSpace(m[1])
+		if i := strings.Index(clause, "{"); i >= 0 {
+			head := strings.TrimSpace(
+				strings.TrimSuffix(strings.TrimSpace(clause[:i]), ","))
+			if head == name {
+				return true
+			}
+			end := strings.LastIndex(clause, "}")
+			if end < i {
+				continue
+			}
+			for _, entry := range strings.Split(clause[i+1:end], ",") {
+				fields := strings.Fields(entry)
+				if len(fields) > 1 && fields[0] == "type" &&
+					fields[1] != "as" {
+					fields = fields[1:]
+				}
+				binding := ""
+				if len(fields) == 1 {
+					binding = fields[0]
+				} else if len(fields) == 3 && fields[1] == "as" {
+					binding = fields[2]
+				}
+				if binding == name {
+					return true
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(clause)
+		if len(fields) == 1 && fields[0] == name {
+			return true
+		}
+		if len(fields) == 3 && fields[0] == "*" &&
+			fields[1] == "as" && fields[2] == name {
+			return true
+		}
+		if len(fields) > 0 && strings.TrimSuffix(fields[0], ",") == name {
+			return true
+		}
+	}
+	return false
+}
+
+// aliasUseValidAny reports whether a use at useStart can
+// still hold the value bound at any of defEnds.
+func aliasUseValidAny(code, alias string, defEnds []int, useStart int) bool {
+	for _, defEnd := range defEnds {
+		if aliasUseValid(code, alias, defEnd, useStart) {
+			return true
+		}
+	}
+	return false
+}
+
+// aliasUseValid reports whether an alias use at useStart
+// can still hold the value bound at defEnd: the use must
+// follow the definition and no reassignment of the alias
+// may intervene.
+func aliasUseValid(code, alias string, defEnd, useStart int) bool {
+	if useStart < defEnd {
+		return false
+	}
+	q := regexp.QuoteMeta(alias)
+	reassignRe := regexp.MustCompile(
+		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
+			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
+	segment := code[defEnd:useStart]
+	for _, m := range reassignRe.FindAllStringSubmatchIndex(segment, -1) {
+		if m[0] > 0 && segment[m[0]-1] == '.' {
+			continue // member assignment, not the local alias
+		}
+		if m[2] >= 0 && segment[m[2]:m[3]] == "=" && m[1] < len(segment) &&
+			(segment[m[1]] == '=' || segment[m[1]] == '>') {
+			continue // comparison or arrow parameter
+		}
+		return false
+	}
+	return true
 }

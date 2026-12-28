@@ -70,6 +70,27 @@ func extractJS(body, contentType string) []string {
 			sawMarkup = true
 			continue
 		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			// Doctype or bogus comment (<?...>): browsers
+			// skip to the first >, markup inside is inert.
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
+		if i+2 < len(body) && body[i+1] == '/' &&
+			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
+			sawMarkup = true
+			continue
+		}
 		// Tag name.
 		k := i + 1
 		if k < len(body) && body[k] == '/' {
@@ -105,7 +126,18 @@ func extractJS(body, contentType string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
-		if name == "script" && body[i+1] != '/' {
+		opening := body[i+1] != '/'
+		if opening {
+			// Only opening-tag handlers run (closing-tag
+			// attributes are dropped), including a script
+			// element's own onload/onerror.
+			for attr, value := range attrs {
+				if eventHandlerAttrs[attr] {
+					out = append(out, value)
+				}
+			}
+		}
+		if name == "script" && opening {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
 			var content string
@@ -126,16 +158,15 @@ func extractJS(body, contentType string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if eventHandlerAttrs[attr] {
-				out = append(out, value)
-			}
-		}
 		i = end + 1
-		if body[i-1] == '>' && name == "plaintext" {
+		if opening && name == "plaintext" {
 			break
 		}
-		if rawTextElements[name] && (i < 2 || body[i-2] != '/') {
+		// Raw-text content starts at an opening tag only;
+		// a stray closing tag skips nothing, and a
+		// self-closing slash on a raw-text element is
+		// ignored by the HTML parser.
+		if opening && rawTextElements[name] {
 			// Raw-text/template content is not markup:
 			// a script quoted inside it never runs.
 			close := rawTextClose(lower, i, name)
@@ -285,14 +316,26 @@ func lexJS(src string) (string, []string) {
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
 	prevWord := ""
+	lineStart := true
 	emitLiteral := func(value string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
+		lineStart = false
 	}
 	for i := 0; i < len(src); {
 		c := src[i]
 		switch {
+		case strings.HasPrefix(src[i:], "<!--") ||
+			lineStart && strings.HasPrefix(src[i:], "-->"):
+			// Annex B HTML-like comment: to end of line
+			// (--> only at the start of a line).
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			out.WriteByte(' ')
+			prevWord = ""
 		case c == '/' && i+1 < len(src) && src[i+1] == '/':
 			for i < len(src) && src[i] != '\n' && src[i] != '\r' &&
 				!strings.HasPrefix(src[i:], "\u2028") &&
@@ -316,10 +359,14 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			prevWord = ""
+			lineStart = false
 		case c == '/' && regexAllowed(prevSignificant, prevWord):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
+			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			// Unicode-escaped identifier character.
 			if decoded, next, ok := decodeUnicodeEscape(src, i); ok {
@@ -346,8 +393,11 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			i += size
 		default:
 			out.WriteByte(c)
-			if !isHTMLSpace(c) && c != '\v' {
+			if c == '\n' || c == '\r' {
+				lineStart = true
+			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				lineStart = false
 			}
 			if isIdentByte(c) {
 				prevWord += string(c)
@@ -362,7 +412,8 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 func regexAllowed(prev byte, prevWord string) bool {
 	switch prevWord {
 	case "return", "typeof", "case", "delete", "void", "in",
-		"of", "new", "yield", "await", "else", "do":
+		"of", "instanceof", "new", "throw", "yield", "await",
+		"else", "do":
 		return true
 	}
 	switch prev {

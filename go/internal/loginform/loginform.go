@@ -64,6 +64,10 @@ const (
 	VerdictActionDowngrade   = "loginform_action_downgrade"
 	VerdictCrossOriginAction = "loginform_cross_origin_action"
 	VerdictScriptAction      = "loginform_script_action"
+	// VerdictActionCredentials: password form whose
+	// action URL carries userinfo credentials
+	// (2026-12-28); the value is never recorded.
+	VerdictActionCredentials = "loginform_action_credentials"
 	VerdictAutocompleteOn    = "loginform_autocomplete_on"
 	VerdictPasswordForm      = "loginform_password_form"
 )
@@ -129,6 +133,8 @@ func (e Entry) Detail() string {
 	case VerdictScriptAction:
 		return fmt.Sprintf("%s %s carries a password form whose action is a non-http(s) URI — submission hands credentials to a handler or another protocol instead of posting to the page origin; %d hit(s), identities %s, statuses %v — signal only: confirm the handler is first-party; fix if confirmed: post to an https endpoint and bind handlers in script",
 			method, template, e.Hits, idsJoined, e.Statuses)
+	case VerdictActionCredentials:
+		return fmt.Sprintf("%s %s carries a password form whose action URL embeds userinfo credentials (%s) — passwords in URLs land in logs and history; %d hit(s), identities %s, statuses %v — signal only: fix if confirmed: remove credentials from the action URL", method, template, hostsJoined, e.Hits, idsJoined, e.Statuses)
 	case VerdictAutocompleteOn:
 		return fmt.Sprintf("%s %s has a password field without autocomplete restrictions; %d hit(s), identities %s, statuses %v",
 			method, template, e.Hits, idsJoined, e.Statuses)
@@ -248,7 +254,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if _, disabled := input.attrs["disabled"]; disabled {
 					continue
 				}
-				if !strings.EqualFold(input.attrs["type"], "password") {
+				if !strings.EqualFold(input.attrs["type"], "password") &&
+					!textCredentialField(input.attrs) {
 					continue
 				}
 				hasPassword = true
@@ -301,6 +308,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if method == "GET" {
 					mark(VerdictPasswordViaGET, actionHost)
 				}
+				// Only an explicitly written action:
+				// a missing action resolves to the page
+				// URL, whose userinfo is the recording's
+				// shape, not the form's.
+				if action.User != nil &&
+					strings.TrimSpace(sub.action) != "" {
+					mark(VerdictActionCredentials, actionHost)
+				}
 				if (scheme == "http" || scheme == "https") &&
 					action.Host != "" && crossOrigin(page, action) {
 					mark(VerdictCrossOriginAction, actionHost)
@@ -320,7 +335,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			for _, verdict := range []string{
 				VerdictPasswordOverHTTP, VerdictPasswordViaGET,
 				VerdictActionDowngrade, VerdictCrossOriginAction,
-				VerdictScriptAction,
+				VerdictScriptAction, VerdictActionCredentials,
 			} {
 				if hosts, ok := verdicts[verdict]; ok {
 					add(ex, template, verdict, true, sortedKeys(hosts)...)
@@ -505,6 +520,25 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
+}
+
+// textCredentialField reports a credential field
+// rendered as plain text (type missing/text) but marked
+// autocomplete=current/new-password: it still submits
+// the password (2026-12-28b).
+func textCredentialField(attrs map[string]string) bool {
+	switch strings.ToLower(attrs["type"]) {
+	case "", "text":
+	default:
+		return false
+	}
+	for _, tok := range strings.Fields(
+		strings.ToLower(attrs["autocomplete"])) {
+		if tok == "current-password" || tok == "new-password" {
+			return true
+		}
+	}
+	return false
 }
 
 // autocompleteRestricted reports whether the password

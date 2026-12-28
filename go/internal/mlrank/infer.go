@@ -32,6 +32,14 @@ type node struct {
 // feature list must match the frozen schema exactly —
 // a silent mismatch would rank on wrong features.
 func LoadModel(data []byte) (*Model, error) {
+	// Duplicate keys silently keep the last value in
+	// Go's decoder (review 2026-12-28): a reviewed
+	// "trees"/"leaf_value" could be replaced by a
+	// second one scoring the opposite way. Same rule
+	// ParseExport already applies to exports.
+	if err := rejectDuplicateKeys(data); err != nil {
+		return nil, fmt.Errorf("mlrank: parse weights: %w", err)
+	}
 	var m Model
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("mlrank: parse weights: %w", err)
@@ -139,6 +147,13 @@ func (n *node) eval(features []float64) float64 {
 // Score returns ranking priority in (0,1): sigmoid of
 // summed leaf values (LightGBM binary objective).
 func (m *Model) Score(features []float64) (float64, error) {
+	if m == nil || len(m.Trees) == 0 {
+		// A zero/hand-built model never passed
+		// LoadModel's treeless-weights rejection;
+		// scoring it returned exactly 0.5 for every
+		// row — a plausible priority from no model.
+		return 0, fmt.Errorf("mlrank: model has no trees")
+	}
 	if len(features) != len(FeatureNames) {
 		return 0, fmt.Errorf("mlrank: %d features, schema %d",
 			len(features), len(FeatureNames))

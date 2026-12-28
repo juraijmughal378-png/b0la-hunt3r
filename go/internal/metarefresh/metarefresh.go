@@ -54,6 +54,9 @@ const (
 	VerdictSameOriginTarget  = "metarefresh_same_origin_target"
 	VerdictZeroDelay         = "metarefresh_zero_delay"
 	VerdictSelfRefresh       = "metarefresh_self_refresh"
+	// VerdictCredentialTarget: target URL carries
+	// userinfo credentials (2026-12-28b).
+	VerdictCredentialTarget = "metarefresh_credential_target"
 )
 
 // maxBodyScan bounds the HTML scanned per response.
@@ -61,7 +64,10 @@ const maxBodyScan = 256 * 1024
 
 // Refresh grammar: integer or fractional delay, then a
 // ';' or ',' separator before the optional target.
-var contentRe = regexp.MustCompile(`(?is)^\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(?:[;,]\s*(?:url\s*=\s*)?(.*?)\s*)?$`)
+// The ';'/',' separator is optional in the HTML
+// refresh grammar: "0 url=https://…" and "0url=…"
+// navigate too (2026-12-28).
+var contentRe = regexp.MustCompile(`(?is)^\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*(?:[;,]?\s*(?:url\s*=\s*)?(.*?)\s*)?$`)
 
 // Entry is one aggregated metarefresh signal. Shapes carries
 // "delay=N:cross-origin" style shapes only — never target
@@ -88,6 +94,9 @@ func (e Entry) Detail() string {
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictHTTPTarget:
 		return fmt.Sprintf("%s %s is https but meta-refreshes (%s) to an http target — session downgraded to a network-readable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the target is intended; fix if confirmed: refresh to the https URL",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictCredentialTarget:
+		return fmt.Sprintf("%s %s meta-refreshes (%s) to a target URL carrying userinfo credentials — a password in the URL, exposed to logs and history; %d hit(s), identities %s, statuses %v — signal only: confirm the target is intended; fix if confirmed: drop credentials from the URL",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictZeroDelay:
 		return fmt.Sprintf("%s %s carries a zero-delay meta refresh (%s) — an instant unclicked redirect; %d hit(s), identities %s, statuses %v",
@@ -189,7 +198,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 					return
 				}
-				_, cross, downgrade, ok := classifyAgainst(page, baseHref, target)
+				resolved, cross, downgrade, ok := classifyAgainst(page, baseHref, target)
 				if !ok {
 					return // non-http(s) scheme: not inventoried
 				}
@@ -208,6 +217,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				if downgrade {
 					add(ex, template, VerdictHTTPTarget, true, shape)
+					loud = true
+				}
+				if resolved.User != nil {
+					add(ex, template, VerdictCredentialTarget, true, shape)
 					loud = true
 				}
 				if !loud {

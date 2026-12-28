@@ -65,12 +65,18 @@ func TestHTTPTrackLoudAnyPage(t *testing.T) {
 		page("http://app.example.test/watch",
 			`<video src="/v.mp4"><track src="http://media.example.test/c.vtt"></video>`),
 	})
-	e, ok := verdicts(entries)[VerdictHTTPTrack]
-	if !ok || !e.Loud || e.Hits != 2 {
+	// review 2026-12-28: https and http pages are distinct
+	// origins, so their hits no longer pool into one entry.
+	if len(entries) != 2 {
 		t.Fatalf("entries = %+v", entries)
 	}
-	if len(e.Shapes) != 1 || e.Shapes[0] != "track:http-source" {
-		t.Fatalf("shapes = %v", e.Shapes)
+	for _, e := range entries {
+		if e.Verdict != VerdictHTTPTrack || !e.Loud || e.Hits != 1 {
+			t.Fatalf("entries = %+v", entries)
+		}
+		if len(e.Shapes) != 1 || e.Shapes[0] != "track:http-source" {
+			t.Fatalf("shapes = %v", e.Shapes)
+		}
 	}
 }
 

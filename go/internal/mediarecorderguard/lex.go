@@ -3,6 +3,7 @@ package mediarecorderguard
 import (
 	"html"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -38,7 +39,7 @@ func extractJS(body string) []string {
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	lower := asciiLower(body)
 	var out []string
 	sawMarkup := false
 	for i := 0; i < len(body); {
@@ -91,7 +92,23 @@ func extractJS(body string) []string {
 		}
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
-		if name == "script" && body[i+1] != '/' {
+		opening := body[i+1] != '/'
+		if opening {
+			// Event-handler attributes execute on any
+			// element, script included; attributes on a
+			// closing tag are ignored by the parser.
+			names := make([]string, 0, len(attrs))
+			for attr := range attrs {
+				names = append(names, attr)
+			}
+			sort.Strings(names)
+			for _, attr := range names {
+				if isEventHandlerAttr(attr) {
+					out = append(out, attrs[attr])
+				}
+			}
+		}
+		if name == "script" && opening {
 			contentStart := end + 1
 			close := scriptClose(lower, contentStart)
 			var content string
@@ -112,12 +129,6 @@ func extractJS(body string) []string {
 			}
 			continue
 		}
-		for attr, value := range attrs {
-			if isEventHandlerAttr(attr) {
-				out = append(out, value)
-			}
-		}
-		opening := body[i+1] != '/'
 		i = end + 1
 		if opening {
 			// Content of raw-text/RCDATA elements, template
@@ -292,7 +303,10 @@ func init() {
 			"visibilitychange volumechange waiting webkitfullscreenchange " +
 			"mozfullscreenchange msfullscreenchange wheel " +
 			"pointerrawupdate beforexrselect prerenderingchange " +
-			"contentvisibilityautostatechange") {
+			"contentvisibilityautostatechange " +
+			"freeze resume mousewheel pagereveal pageswap " +
+			"scrollsnapchange scrollsnapchanging " +
+			"selectionchange selectstart") {
 		eventHandlerAttrs["on"+name] = true
 	}
 }
@@ -420,6 +434,12 @@ func lexJS(src string) (string, []string) {
 
 func lexInto(src string, out *strings.Builder, literals *[]string) {
 	prevSignificant := byte(0)
+	// prevWord is the identifier immediately before the
+	// cursor (property names after a dot excluded), so a
+	// slash after a keyword lexes as a regex literal,
+	// not division: return /re/ is a literal.
+	prevWord := ""
+	afterDot := false
 	// lineStart tracks "only whitespace since the last line
 	// terminator" for the Annex B HTML-like comments:
 	// <!-- opens a line comment anywhere, --> only at the
@@ -429,6 +449,8 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		out.WriteString("\x01" + strconv.Itoa(len(*literals)) + "\x02")
 		*literals = append(*literals, value)
 		prevSignificant = '"'
+		prevWord = ""
+		afterDot = false
 		lineStart = false
 	}
 	for i := 0; i < len(src); {
@@ -463,11 +485,15 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 		case c == '`':
 			i = scanTemplate(src, i, out, literals, emitLiteral)
 			prevSignificant = '"'
+			prevWord = ""
+			afterDot = false
 			lineStart = false
-		case c == '/' && regexAllowed(prevSignificant):
+		case c == '/' && (regexAllowed(prevSignificant) || regexAfterKeyword(prevWord)):
 			i = scanRegex(src, i)
 			out.WriteString("0")
 			prevSignificant = '0'
+			prevWord = ""
+			afterDot = false
 			lineStart = false
 		case c == '\\' && i+1 < len(src) && src[i+1] == 'u':
 			lineStart = false
@@ -477,8 +503,15 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 					len(decoded) == 1 && isASCIIAlnum(decoded[0]) {
 					out.WriteString(decoded)
 					prevSignificant = 'a'
+					if !afterDot {
+						prevWord += decoded
+					}
 				} else {
 					out.WriteByte(' ')
+					if decoded != " " {
+						prevWord = ""
+						afterDot = decoded == "."
+					}
 				}
 				i = next
 			} else {
@@ -491,10 +524,12 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 				out.WriteByte(' ')
 				if r == '\u2028' || r == '\u2029' {
 					lineStart = true
+					prevWord = ""
 				}
 			} else {
 				out.WriteString(src[i : i+size])
 				prevSignificant = 'a'
+				prevWord = ""
 				lineStart = false
 			}
 			i += size
@@ -502,8 +537,17 @@ func lexInto(src string, out *strings.Builder, literals *[]string) {
 			out.WriteByte(c)
 			if c == '\n' || c == '\r' {
 				lineStart = true
+				prevWord = ""
+			} else if isIdentByte(c) {
+				if !afterDot {
+					prevWord += string(c)
+				}
+				prevSignificant = c
+				lineStart = false
 			} else if !isHTMLSpace(c) && c != '\v' {
 				prevSignificant = c
+				prevWord = ""
+				afterDot = c == '.'
 				lineStart = false
 			}
 			i++
@@ -518,6 +562,33 @@ func regexAllowed(prev byte) bool {
 		return true
 	}
 	return false
+}
+
+// regexAfterKeyword reports whether a slash after this
+// word starts a regex literal, not division (return /re/).
+// Property names after a dot never reach here as words.
+func regexAfterKeyword(word string) bool {
+	switch word {
+	case "return", "typeof", "case", "delete", "void", "in",
+		"instanceof", "new", "yield", "await", "else", "do",
+		"throw":
+		return true
+	}
+	return false
+}
+
+// asciiLower lower-cases ASCII only, preserving byte
+// offsets (strings.ToLower shifts them on Kelvin-sign /
+// dotted-I input, misaligning every index into body and
+// panicking on a short body).
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 func scanRegex(src string, i int) int {

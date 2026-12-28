@@ -51,9 +51,11 @@ package methodmix
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -94,7 +96,10 @@ func templateOf(rawURL string) string {
 		return ""
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	// A backslash spelling is the same route browsers and
+	// frameworks normalise to slashes (review 2026-12-28).
+	for _, seg := range strings.Split(
+		strings.ReplaceAll(parsed.Path, `\`, "/"), "/") {
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -173,6 +178,74 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
+}
+
+// canonicalHost pools IP spellings of one host for
+// origin grouping: loopback spellings (localhost,
+// *.localhost, 127.0.0.0/8, ::1 and inet_aton forms such
+// as 2130706433 or 0177.0.0.1) are one origin, matching
+// the methodoverride inventory — splitting them hid verb
+// asymmetry across spellings of the same surface
+// (review 2026-12-28, second pass). Non-loopback IPs
+// render canonically; names pass through.
+func canonicalHost(host string) string {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "localhost"
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	if n, ok := parseAtonIPv4(host); ok {
+		ip := net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		if ip.IsLoopback() {
+			return "localhost"
+		}
+		return ip.String()
+	}
+	return host
+}
+
+// parseAtonIPv4 parses inet_aton IPv4 spellings (1-4
+// parts, decimal/octal/hex) to a 32-bit address.
+func parseAtonIPv4(s string) (uint32, bool) {
+	parts := strings.Split(s, ".")
+	if len(parts) > 4 {
+		return 0, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			// ParseUint base 0 rejects leading-zero
+			// decimal with 8/9; some stacks still read
+			// plain digits as decimal.
+			v, err = strconv.ParseUint(part, 10, 32)
+			if err != nil {
+				return 0, false
+			}
+		}
+		vals[i] = v
+	}
+	last := vals[len(vals)-1]
+	remaining := 4 - (len(vals) - 1)
+	if last >= 1<<(8*remaining) {
+		return 0, false
+	}
+	var addr uint32
+	for i := 0; i < len(vals)-1; i++ {
+		if vals[i] > 255 {
+			return 0, false
+		}
+		addr |= uint32(vals[i]) << (24 - 8*i)
+	}
+	addr |= uint32(last)
+	return addr, true
 }
 
 func stripControl(s string) string {
@@ -345,7 +418,8 @@ func displayMethod(method string) string {
 // a report through a hand-built Entry.
 func scrubTemplate(template string) string {
 	segments := []string{}
-	for _, seg := range strings.Split(template, "/") {
+	for _, seg := range strings.Split(
+		strings.ReplaceAll(template, `\`, "/"), "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
@@ -444,7 +518,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		origin := ""
 		if parsed, err := url.Parse(ex.URL); err == nil {
 			origin = strings.ToLower(parsed.Scheme) + "://" +
-				reviewHost(parsed.Hostname()) +
+				canonicalHost(reviewHost(parsed.Hostname())) +
 				":" + effectivePort(parsed)
 		}
 		groupKey := origin + "\x00" + template

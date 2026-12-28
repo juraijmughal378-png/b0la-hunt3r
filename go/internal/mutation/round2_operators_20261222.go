@@ -50,6 +50,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 )
 
 // Round 2 operator kinds.
@@ -786,6 +787,57 @@ func bodyActionDestructive(e PlanEntry) bool {
 	return pairActionDestructive(body)
 }
 
+// graphQLMutationCarrier reports whether the entry
+// carries a GraphQL mutation operation in its body or
+// URL query, whatever the carrier verb (review
+// 2026-12-28): a QUERY/GET tunnelling
+// mutation { deleteUser } was labelled safe/read.
+// A GraphQL-shaped body that is not a strict query
+// envelope, or a query= parameter whose document is
+// not a plain query, fails closed as destructive.
+func graphQLMutationCarrier(e PlanEntry) bool {
+	body := strings.TrimSpace(strings.TrimPrefix(e.Body, "\ufeff"))
+	if body != "" && readbody.IsGraphQLShaped(body) &&
+		!readbody.IsGraphQLQueryBody(body) {
+		return true
+	}
+	if i := strings.IndexByte(e.URL, '?'); i >= 0 {
+		for _, pair := range strings.FieldsFunc(e.URL[i+1:], func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			if decoded, err := url.QueryUnescape(name); err == nil {
+				name = decoded
+			}
+			if decoded, err := url.QueryUnescape(value); err == nil {
+				value = decoded
+			}
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "mutation":
+				return true
+			case "query":
+				doc := strings.TrimSpace(value)
+				// Strip leading comments/strings crudely:
+				// an operation keyword mutation anywhere
+				// as a word in the document head counts.
+				head := doc
+				if len(head) > 512 {
+					head = head[:512]
+				}
+				for _, w := range fieldWords(head) {
+					if w == "mutation" || w == "subscription" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // safetyForEntry classifies an entry by every verb that
 // could act on replay: the carrier Method, the
 // TargetMethod, and any embedded override payload. The
@@ -812,7 +864,8 @@ func safetyForEmbedded(e PlanEntry, embedded []string) (class string, requiresAl
 			return SafetyDestructive, true, JudgeWrite
 		}
 	}
-	if urlDestructiveAction(e.URL) || bodyActionDestructive(e) {
+	if urlDestructiveAction(e.URL) || bodyActionDestructive(e) ||
+		graphQLMutationCarrier(e) {
 		return SafetyDestructive, true, JudgeWrite
 	}
 	return SafetySafe, false, JudgeRead
@@ -1379,6 +1432,7 @@ func paramCarriesValue(pairs, name, value string) bool {
 // left to Mutate.
 func (c *planCollector) addTypeFlips(ex models.Exchange, original, ownerID, otherID string) {
 	body := ex.RequestBody
+	credSpans := credentialJSONSpans(body)
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') ||
 		!json.Valid([]byte(trimmed)) {
@@ -1394,7 +1448,8 @@ func (c *planCollector) addTypeFlips(ex models.Exchange, original, ownerID, othe
 			if end < 0 {
 				return
 			}
-			if !isJSONKey(body, end) && validJSONNumber(otherID) {
+			if !isJSONKey(body, end) && validJSONNumber(otherID) &&
+				!inSpans(i+1, end-1, credSpans) {
 				var value string
 				if err := json.Unmarshal([]byte(body[i:end]), &value); err == nil &&
 					value == ownerID {
@@ -1410,7 +1465,8 @@ func (c *planCollector) addTypeFlips(ex models.Exchange, original, ownerID, othe
 			i = end
 		case ch == '-' || ('0' <= ch && ch <= '9'):
 			end := scanJSONNumber(body, i)
-			if end > i && numericEqual(body[i:end], ownerID) {
+			if end > i && numericEqual(body[i:end], ownerID) &&
+				!inSpans(i, end, credSpans) {
 				e := operatorEntry(ex, original, KindIDSwapTypeFlip, original)
 				e.Body = replaceAt(body, i, end,
 					`"`+jsonStringInner(otherID, false)+`"`)

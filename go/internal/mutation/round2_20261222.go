@@ -398,12 +398,14 @@ func jsonIDFields(body string) []idField {
 		}
 		switch v := valTok.(type) {
 		case string:
-			if isIDFieldName(name) {
+			if isIDFieldName(name) && !credentialFieldName(name) {
 				fields = append(fields, idField{name, v})
 			}
 		case json.Number:
 			// Numbers keep their JSON literal.
-			if isIDFieldName(name) {
+			// Credential-named fields are never carried
+			// into a re-encoded plan (2026-12-28).
+			if isIDFieldName(name) && !credentialFieldName(name) {
 				fields = append(fields, idField{name, v.String()})
 			}
 		case json.Delim:

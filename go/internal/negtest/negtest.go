@@ -422,6 +422,9 @@ func foldRuleDisguise(rule string) string {
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return -1
 		}
+		if isInvisibleRune(r) {
+			return ' '
+		}
 		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
 			isEnclosedLetter(r) {
 			return r
@@ -449,6 +452,79 @@ func isEnclosedLetter(r rune) bool {
 	return false
 }
 
+// isInvisibleRune reports whether r renders as nothing:
+// format characters (zero-width space/joiner, soft hyphen,
+// bidi controls, BOM, tag characters) and the invisible
+// specials.
+func isInvisibleRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= '\ufff0' && r <= '\ufff8') || r == '\u180e' ||
+		// Blank fillers render with no glyph but are
+		// letters/symbols by category, not Cf: Hangul
+		// fillers and the braille blank (review
+		// 2026-12-28 second pass).
+		r == '\u115f' || r == '\u1160' || r == '\u3164' ||
+		r == '\uffa0' || r == '\u2800'
+}
+
+// foldRuleDisguiseDroppingInvisible is foldRuleDisguise
+// with invisible runes dropped instead of separator-folded:
+// the other reading of a disguised name. Between words an
+// invisible rune stands where a separator belongs
+// ("shared\u200bbaseline"); inside a word it stands for
+// nothing ("acce\u200bss_refused" reads access_refused).
+// Separator-folding alone split the second spelling into
+// an unknown name, generating a suite for a downgraded
+// finding (review 2026-12-28). Visible punctuation still
+// folds to a separator in both readings, so free-text
+// prose binds nothing.
+func foldRuleDisguiseDroppingInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isInvisibleRune(r) {
+			return -1
+		}
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			isEnclosedLetter(r) {
+			return r
+		}
+		return ' '
+	}, s)
+}
+
+// normalisedRule is the canonical form the non-confirming
+// guard compares against. Both readings of an invisible
+// rune are tried (separator and dropped); a name that
+// reads as a known rule under either binds, with a
+// non-confirming reading winning over a confirming one.
+// An unknown name returns the separator reading, as
+// before.
+func normalisedRule(s string) string {
+	sep := proofcontract.NormalizeRuleName(foldRuleDisguise(s))
+	dropped := proofcontract.NormalizeRuleName(
+		foldRuleDisguiseDroppingInvisible(s))
+	if dropped == sep {
+		return sep
+	}
+	known := func(name string) bool {
+		return proofcontract.IsConfirmingRule(name) ||
+			proofcontract.IsNonConfirmingRule(name)
+	}
+	if proofcontract.IsNonConfirmingRule(dropped) &&
+		!proofcontract.IsNonConfirmingRule(sep) {
+		return dropped
+	}
+	if known(sep) {
+		return sep
+	}
+	if known(dropped) {
+		return dropped
+	}
+	return sep
+}
+
 func normalize(f Finding, unauthDefault []int) (Case, error) {
 	c := Case{
 		ID:          strings.TrimSpace(f.ID),
@@ -465,7 +541,7 @@ func normalize(f Finding, unauthDefault []int) (Case, error) {
 		verdict != proofcontract.VerdictConfirmed {
 		return Case{}, fmt.Errorf("verdict is not confirmed: only confirmed findings belong in a negative authorization suite")
 	}
-	if rule := proofcontract.NormalizeRuleName(foldRuleDisguise(f.Rule)); rule != "" &&
+	if rule := normalisedRule(f.Rule); rule != "" &&
 		proofcontract.IsNonConfirmingRule(rule) {
 		return Case{}, fmt.Errorf("oracle rule %s does not confirm a finding: only confirmed findings belong in a negative authorization suite", rule)
 	}
