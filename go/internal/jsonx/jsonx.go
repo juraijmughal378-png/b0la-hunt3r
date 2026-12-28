@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
 	"sort"
 	"unicode/utf8"
 )
@@ -345,6 +346,9 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 		}
 		buf.WriteByte(']')
 	default:
+		if norm, ok := normalizeTyped(v, depth); ok {
+			return writeCanonical(buf, norm, depth+1)
+		}
 		var tmp bytes.Buffer
 		enc := json.NewEncoder(&tmp)
 		enc.SetEscapeHTML(false)
@@ -354,6 +358,55 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 		buf.Write(bytes.TrimRight(tmp.Bytes(), "\n"))
 	}
 	return nil
+}
+
+// normalizeTyped converts a typed slice/array/map
+// container (e.g. []*Object, map[string]*Object) into
+// []any / map[string]any so nested *Object values render
+// as objects, not exported struct fields (2026-12-28b).
+// ok is false for non-containers, []byte (base64 in
+// encoding/json) and non-string-keyed maps.
+func normalizeTyped(value any, depth int) (any, bool) {
+	if depth > maxRenderDepth {
+		return nil, false
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			return nil, false
+		}
+		if rv.Kind() == reflect.Slice && rv.IsNil() {
+			return nil, true
+		}
+		out := make([]any, rv.Len())
+		for i := range out {
+			item := rv.Index(i).Interface()
+			if norm, ok := normalizeTyped(item, depth+1); ok {
+				item = norm
+			}
+			out[i] = item
+		}
+		return out, true
+	case reflect.Map:
+		if rv.Type().Key().Kind() != reflect.String {
+			return nil, false
+		}
+		if rv.IsNil() {
+			return nil, true
+		}
+		out := make(map[string]any, rv.Len())
+		iter := rv.MapRange()
+		for iter.Next() {
+			item := iter.Value().Interface()
+			if norm, ok := normalizeTyped(item, depth+1); ok {
+				item = norm
+			}
+			out[iter.Key().String()] = item
+		}
+		return out, true
+	}
+	return nil, false
 }
 
 // writeJSONString renders s exactly as encoding/json:
@@ -488,6 +541,30 @@ func writePythonJSON(buf *bytes.Buffer, value any, depth int) {
 			writePythonJSON(buf, v.Values[key], depth+1)
 		}
 		buf.WriteByte('}')
+	case map[string]any:
+		// Plain maps (Canonical already handles them)
+		// render with Python separators and sorted keys
+		// for determinism, not compact Marshal output
+		// (2026-12-28).
+		if v == nil {
+			buf.WriteString("null")
+			return
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeJSONString(buf, k, true)
+			buf.WriteString(": ")
+			writePythonJSON(buf, v[k], depth+1)
+		}
+		buf.WriteByte('}')
 	case []any:
 		buf.WriteByte('[')
 		for i, item := range v {
@@ -500,8 +577,20 @@ func writePythonJSON(buf *bytes.Buffer, value any, depth int) {
 	default:
 		// NaN/Inf/func/chan cannot be JSON: null, never
 		// an empty hole that invalidates the document.
+		// Typed containers ([]string, map[string]int)
+		// re-render through Parse so they carry Python
+		// separators, not compact Marshal output
+		// (2026-12-28).
+		if norm, ok := normalizeTyped(v, depth); ok {
+			writePythonJSON(buf, norm, depth+1)
+			return
+		}
 		if raw, err := json.Marshal(v); err == nil {
-			buf.Write(raw)
+			if parsed, perr := Parse(raw); perr == nil {
+				writePythonJSON(buf, parsed, depth+1)
+			} else {
+				buf.Write(raw)
+			}
 		} else {
 			buf.WriteString("null")
 		}

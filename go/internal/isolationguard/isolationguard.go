@@ -106,9 +106,19 @@ var sensitiveFeatures = map[string]bool{
 	// grant hands motion/orientation data, same-origin
 	// document.domain relaxation or synchronous XHR to
 	// every embedded origin.
-	"accelerometer": true, "gyroscope": true,
+	// 2026-12-28: credential creation and federated /
+	// digital credential surfaces.
+	"publickey-credentials-create": true,
+	"identity-credentials-get":     true,
+	"digital-credentials-get":      true,
+	"clipboard-write":              true,
+	"accelerometer":                true, "gyroscope": true,
 	"magnetometer": true, "ambient-light-sensor": true,
 	"document-domain": true, "sync-xhr": true,
+	// 2026-12-28b: storage/screen/speaker/surface.
+	"storage-access": true, "all-screens-capture": true,
+	"speaker-selection":        true,
+	"captured-surface-control": true,
 }
 
 // Entry is one aggregated isolationguard signal.

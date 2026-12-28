@@ -508,13 +508,26 @@ func parseExchange(ex models.Exchange) []operation {
 		// operation skips never executes and must not be
 		// judged served or refused (2026-12-26).
 		boolVars := boolVariableDefaults(env.Query, env.OperationName)
+		// A supplied non-Boolean (explicit null included)
+		// overrides any default and fails coercion for
+		// @skip/@include(if: Boolean!): the gated field
+		// does not execute (2026-12-28). The default
+		// applies only when the variable is not provided.
+		nonBoolVars := map[string]bool{}
 		for name, v := range env.Variables {
 			if b, ok := v.(bool); ok {
 				boolVars[name] = b
+			} else {
+				nonBoolVars[name] = true
+				delete(boolVars, name)
 			}
 		}
 		skippedByDirective := func(dirs []directiveUse) bool {
 			for _, d := range dirs {
+				if d.condVar != "" && nonBoolVars[d.condVar] &&
+					(d.name == "skip" || d.name == "include") {
+					return true
+				}
 				cond, known := d.cond, d.condKnown
 				if d.condVar != "" {
 					cond, known = boolVars[d.condVar]
@@ -529,7 +542,7 @@ func parseExchange(ex models.Exchange) []operation {
 			}
 			return false
 		}
-		typ, roots, selected, aliases, rootVars, segments := parseDocumentSegments(env.Query, env.OperationName, skippedByDirective)
+		typ, roots, selected, aliases, rootVars, segments, skippedOnlyVars := parseDocumentSegments(env.Query, env.OperationName, skippedByDirective)
 		if typ == "" || len(roots) == 0 {
 			continue
 		}
@@ -540,6 +553,12 @@ func parseExchange(ex models.Exchange) []operation {
 			}
 		}
 		roots = keptRoots
+		// skippedOnlyVars (from parseDocumentSegments):
+		// variables used only inside directive-skipped
+		// fields bind nothing that executed; without it
+		// the sole-kept-root shortcut below lent a skipped
+		// sibling's $id to the remaining root and
+		// fabricated a cross-serve (2026-12-28).
 		if len(roots) == 0 {
 			continue
 		}
@@ -581,6 +600,9 @@ func parseExchange(ex models.Exchange) []operation {
 			}
 		}
 		attributed := func(top string, root rootField) bool {
+			if skippedOnlyVars[top] {
+				return false
+			}
 			return len(roots) == 1 || rootVars[root.key][top]
 		}
 		// Global IDs are harvested by VALUE, not variable
@@ -666,7 +688,7 @@ func parseExchange(ex models.Exchange) []operation {
 		// unspread fragment, or a same-field sibling alias
 		// must not lend its ID to a served root (lane N:
 		// each fabricated a cross-identity serve).
-		inlineIDs, inlineGlobals := harvestInlineIDs(segments)
+		inlineIDs, inlineGlobals := harvestInlineIDs(segments, skippedByDirective)
 		sensitive := sensitiveSelected(selected)
 		// Sensitive verdict requires presence under this
 		// root's own data subtree (field name or response
@@ -1520,7 +1542,7 @@ var (
 // response key to the top-level variables used in that
 // root's subtree (wave 18B attribution).
 func parseDocumentNamed(query, opName string) (string, []rootField, []string, map[string][]string, map[string]map[string]bool) {
-	typ, roots, selected, aliases, rootVars, _ := parseDocumentSegments(query, opName, nil)
+	typ, roots, selected, aliases, rootVars, _, _ := parseDocumentSegments(query, opName, nil)
 	return typ, roots, selected, aliases, rootVars
 }
 
@@ -1542,7 +1564,7 @@ type docSegment struct {
 // executing selection sets, so inline argument harvesting
 // can be confined to what runs and attributed per root
 // response key (lane N).
-func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool) (string, []rootField, []string, map[string][]string, map[string]map[string]bool, []docSegment) {
+func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool) (string, []rootField, []string, map[string][]string, map[string]map[string]bool, []docSegment, map[string]bool) {
 	masked := maskStringsAndComments(query)
 	type def struct {
 		typ, name  string
@@ -1587,7 +1609,7 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 			start, end := span(strings.Index(masked, "{"))
 			defs = append(defs, def{"query", "", start, end})
 		} else {
-			return "", nil, nil, nil, nil, nil
+			return "", nil, nil, nil, nil, nil, nil
 		}
 	}
 	chosen := defs[0]
@@ -1601,7 +1623,7 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 			}
 		}
 		if !found {
-			return "", nil, nil, nil, nil, nil
+			return "", nil, nil, nil, nil, nil, nil
 		}
 	}
 	segments := []docSegment{{
@@ -1609,7 +1631,7 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 		orig:   query[chosen.start:chosen.end],
 		atRoot: true,
 	}}
-	roots, selected, aliases, spreads, rootVars := walkSelection(segments[0].masked)
+	roots, selected, aliases, spreads, rootVars, skippedVars := walkSelection(segments[0].masked, skip)
 	// Only fragments actually spread (transitively) from
 	// the chosen operation count as selected; a root-level
 	// spread contributes its root fields. An unspread
@@ -1680,7 +1702,10 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 			rootKey: enclosing,
 		}
 		segments = append(segments, seg)
-		fragRoots, fragSel, fragAliases, fragSpreads, fragRootVars := walkSelection(seg.masked)
+		fragRoots, fragSel, fragAliases, fragSpreads, fragRootVars, fragSkipped := walkSelection(seg.masked, skip)
+		for v := range fragSkipped {
+			skippedVars[v] = true
+		}
 		for _, f := range fragSel {
 			if !seen[f] {
 				seen[f] = true
@@ -1734,9 +1759,15 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 		}
 	}
 	if len(roots) == 0 {
-		return "", nil, nil, nil, nil, nil
+		return "", nil, nil, nil, nil, nil, nil
 	}
-	return chosen.typ, roots, selected, aliases, rootVars, segments
+	// A variable executed anywhere is not skipped-only.
+	for _, vars := range rootVars {
+		for v := range vars {
+			delete(skippedVars, v)
+		}
+	}
+	return chosen.typ, roots, selected, aliases, rootVars, segments, skippedVars
 }
 
 // maskStringsAndComments blanks string, block-string and
@@ -1860,7 +1891,7 @@ var varUseRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
 // ... @directive, or bare ... — all valid GraphQL)
 // contribute fields at the depth they appear, so a root
 // field reached only through one is still a root field.
-func walkSelection(body string) ([]rootField, []string, map[string][]string, []spreadRef, map[string]map[string]bool) {
+func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []string, map[string][]string, []spreadRef, map[string]map[string]bool, map[string]bool) {
 	roots := []rootField{}
 	seenRoot := map[string]bool{}
 	selected := []string{}
@@ -1869,16 +1900,74 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 	spreads := []spreadRef{}
 	rootVars := map[string]map[string]bool{}
 	currentRoot := ""
+	// Variable uses are recorded per field frame so a
+	// use inside a directive-skipped field (root or
+	// nested) never attributes to the enclosing root:
+	// me { invoice(id:$id) @skip(if:true) } fabricated
+	// a cross-serve on me (2026-12-28). rootVars holds
+	// executed uses only; skippedVars the rest.
+	type varFrame struct {
+		depth  int
+		root   string
+		parent int
+		dirs   []directiveUse
+		vars   map[string]bool
+	}
+	var varFrames []varFrame
+	var activeFrames []int
+	// Variables used only inside directive arguments
+	// bind no object (inline directive IDs are skipped
+	// in harvestInlineIDs for the same reason): me
+	// @tag(id:$id) served to two identities fabricated
+	// a cross-serve on me (2026-12-28 second pass).
+	// They join skippedVars unless a field argument
+	// also uses them (rootVars deletion in finish).
+	directiveVars := map[string]bool{}
 	noteVars := func(text string) {
-		if currentRoot == "" {
-			return
-		}
 		for _, m := range varUseRe.FindAllStringSubmatch(text, -1) {
-			if rootVars[currentRoot] == nil {
-				rootVars[currentRoot] = map[string]bool{}
+			if len(activeFrames) > 0 {
+				fr := &varFrames[activeFrames[len(activeFrames)-1]]
+				if fr.vars == nil {
+					fr.vars = map[string]bool{}
+				}
+				fr.vars[m[1]] = true
+			} else if currentRoot != "" {
+				if rootVars[currentRoot] == nil {
+					rootVars[currentRoot] = map[string]bool{}
+				}
+				rootVars[currentRoot][m[1]] = true
 			}
-			rootVars[currentRoot][m[1]] = true
 		}
+	}
+	finish := func() ([]rootField, []string, map[string][]string, []spreadRef, map[string]map[string]bool, map[string]bool) {
+		skippedVars := map[string]bool{}
+		executes := make([]bool, len(varFrames))
+		for idx, fr := range varFrames {
+			ok := skip == nil || !skip(fr.dirs)
+			if ok && fr.parent >= 0 {
+				ok = executes[fr.parent]
+			}
+			executes[idx] = ok
+			for v := range fr.vars {
+				if ok && fr.root != "" {
+					if rootVars[fr.root] == nil {
+						rootVars[fr.root] = map[string]bool{}
+					}
+					rootVars[fr.root][v] = true
+				} else if !ok {
+					skippedVars[v] = true
+				}
+			}
+		}
+		for v := range directiveVars {
+			skippedVars[v] = true
+		}
+		for _, vars := range rootVars {
+			for v := range vars {
+				delete(skippedVars, v)
+			}
+		}
+		return roots, selected, aliases, spreads, rootVars, skippedVars
 	}
 	// Brace stack: counted selection braces carry no
 	// directives; inline-fragment braces (same depth)
@@ -1925,7 +2014,7 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 			}
 			i++
 			if depth == 0 && len(stack) == 0 {
-				return roots, selected, aliases, spreads, rootVars
+				return finish()
 			}
 		case c == '(':
 			start := i
@@ -1978,7 +2067,9 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 					j++
 				}
 				args := body[start:j]
-				noteVars(args)
+				for _, m := range varUseRe.FindAllStringSubmatch(args, -1) {
+					directiveVars[m[1]] = true
+				}
 				if m := directiveIfRe.FindStringSubmatch(args); m != nil {
 					if m[1] != "" {
 						dir.condVar = m[1]
@@ -1987,6 +2078,10 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 					}
 				}
 				i = j
+			}
+			if !pendingInline && lastSpread < 0 && len(activeFrames) > 0 {
+				fr := &varFrames[activeFrames[len(activeFrames)-1]]
+				fr.dirs = append(fr.dirs, dir)
 			}
 			switch {
 			case pendingInline:
@@ -2029,6 +2124,10 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 				}
 				pendingInline = true
 			} else {
+				for len(activeFrames) > 0 &&
+					varFrames[activeFrames[len(activeFrames)-1]].depth >= depth {
+					activeFrames = activeFrames[:len(activeFrames)-1]
+				}
 				spreads = append(spreads, spreadRef{name: name,
 					depth: depth, rootKey: currentRoot,
 					directives: frameDirs()})
@@ -2073,11 +2172,25 @@ func walkSelection(body string) ([]rootField, []string, map[string][]string, []s
 						key: key, directives: frameDirs()})
 				}
 			}
+			if depth >= 1 {
+				for len(activeFrames) > 0 &&
+					varFrames[activeFrames[len(activeFrames)-1]].depth >= depth {
+					activeFrames = activeFrames[:len(activeFrames)-1]
+				}
+				parent := -1
+				if len(activeFrames) > 0 {
+					parent = activeFrames[len(activeFrames)-1]
+				}
+				varFrames = append(varFrames, varFrame{
+					depth: depth, root: currentRoot,
+					parent: parent, dirs: frameDirs()})
+				activeFrames = append(activeFrames, len(varFrames)-1)
+			}
 		default:
 			i++
 		}
 	}
-	return roots, selected, aliases, spreads, rootVars
+	return finish()
 }
 
 func isIdentStart(c byte) bool {
@@ -2253,7 +2366,7 @@ func stripComments(query string) string {
 // not object references and are skipped. A string value
 // that decodes as a global ID counts under any argument
 // name, mirroring the variable harvest.
-func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, map[string][]globalid.GlobalID) {
+func harvestInlineIDs(segments []docSegment, skip func([]directiveUse) bool) (map[string]map[string][]string, map[string][]globalid.GlobalID) {
 	ids := map[string]map[string][]string{}
 	globals := map[string][]globalid.GlobalID{}
 	addID := func(root, name, value string) {
@@ -2279,7 +2392,22 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 			globals[root] = append(globals[root], g)
 		}
 	}
-	harvestArgs := func(root, args string) {
+	// Inline IDs are buffered per field frame and only
+	// flushed when the field (and its ancestors)
+	// execute: a skipped nested field's literal ID
+	// lent itself to the enclosing root exactly like a
+	// skipped $variable did (2026-12-28).
+	type pendingID struct {
+		name, value string
+		named       bool
+	}
+	type idFrame struct {
+		depth, parent int
+		root          string
+		dirs          []directiveUse
+		pending       []pendingID
+	}
+	harvestArgs := func(args string, sink func(name, value string, named bool)) {
 		args = stripComments(args)
 		spans := stringSpans(args)
 		insideString := func(pos int) bool {
@@ -2297,7 +2425,7 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 			}
 			named := idListNameRe.MatchString(name) || idNameRe.MatchString(name)
 			for _, v := range inlineStringRe.FindAllStringSubmatch(args[a[4]:a[5]], -1) {
-				addValue(root, name, inlineStringValue(v), named)
+				sink(name, inlineStringValue(v), named)
 			}
 		}
 		for _, a := range inlineIDRe.FindAllStringSubmatchIndex(args, -1) {
@@ -2313,34 +2441,49 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 			} else if a[8] >= 0 {
 				value = args[a[8]:a[9]]
 			}
-			addValue(root, name, value, idNameRe.MatchString(name))
+			sink(name, value, idNameRe.MatchString(name))
 		}
 	}
 	for _, seg := range segments {
 		body, orig := seg.masked, seg.orig
 		currentRoot := seg.rootKey
-		var stack []bool
+		type braceFrame struct {
+			counted bool
+			dirs    []directiveUse
+		}
+		var stack []braceFrame
+		var frames []idFrame
+		var active []int
 		depth := 0
 		pendingInline := false
-		pendingDirective := false
+		var pendingInlineDirs []directiveUse
+		lastSpread := false
+		frameDirs := func() []directiveUse {
+			var dirs []directiveUse
+			for _, fr := range stack {
+				dirs = append(dirs, fr.dirs...)
+			}
+			return dirs
+		}
 		i := 0
 		for i < len(body) {
 			c := body[i]
 			switch {
 			case c == '{':
-				pendingDirective = false
+				lastSpread = false
 				if pendingInline {
-					stack = append(stack, false)
+					stack = append(stack, braceFrame{dirs: pendingInlineDirs})
 					pendingInline = false
+					pendingInlineDirs = nil
 				} else {
-					stack = append(stack, true)
+					stack = append(stack, braceFrame{counted: true})
 					depth++
 				}
 				i++
 			case c == '}':
-				pendingDirective = false
+				lastSpread = false
 				if len(stack) > 0 {
-					if stack[len(stack)-1] {
+					if stack[len(stack)-1].counted {
 						depth--
 					}
 					stack = stack[:len(stack)-1]
@@ -2361,16 +2504,68 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 					}
 					i++
 				}
-				if pendingDirective {
-					pendingDirective = false
-				} else if i-start >= 2 {
-					harvestArgs(currentRoot, orig[start+1:i-1])
+				if i-start >= 2 {
+					root := currentRoot
+					if len(active) > 0 {
+						idx := active[len(active)-1]
+						harvestArgs(orig[start+1:i-1],
+							func(name, value string, named bool) {
+								frames[idx].pending = append(
+									frames[idx].pending,
+									pendingID{name, value, named})
+							})
+					} else {
+						harvestArgs(orig[start+1:i-1],
+							func(name, value string, named bool) {
+								addValue(root, name, value, named)
+							})
+					}
 				}
 			case c == '@':
-				pendingDirective = true
 				i++
+				dir := directiveUse{}
 				if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
+					dir.name = body[i : i+loc[1]]
 					i += loc[1]
+				}
+				j := i
+				for j < len(body) && (body[j] == ' ' || body[j] == '\t' ||
+					body[j] == '\n' || body[j] == '\r') {
+					j++
+				}
+				if j < len(body) && body[j] == '(' {
+					start := j
+					level := 0
+					for j < len(body) {
+						if body[j] == '(' {
+							level++
+						} else if body[j] == ')' {
+							level--
+							if level == 0 {
+								j++
+								break
+							}
+						}
+						j++
+					}
+					if m := directiveIfRe.FindStringSubmatch(body[start:j]); m != nil {
+						if m[1] != "" {
+							dir.condVar = m[1]
+						} else {
+							dir.cond, dir.condKnown = m[2] == "true", true
+						}
+					}
+					i = j
+				}
+				switch {
+				case pendingInline:
+					pendingInlineDirs = append(pendingInlineDirs, dir)
+				case lastSpread:
+					// Spread gating already decided
+					// whether its segment exists.
+				case len(active) > 0:
+					fr := &frames[active[len(active)-1]]
+					fr.dirs = append(fr.dirs, dir)
 				}
 			case c == '$':
 				i++
@@ -2378,7 +2573,7 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 					i += loc[1]
 				}
 			case c == '.':
-				pendingDirective = false
+				lastSpread = false
 				for i < len(body) && body[i] == '.' {
 					i++
 				}
@@ -2398,14 +2593,21 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 						i += loc2[1]
 					}
 					pendingInline = true
-				} else if seg.atRoot && depth == 1 {
-					// The spread's own segment carries its
-					// roots; nothing here owns later args
-					// until the next root field.
-					currentRoot = ""
+				} else {
+					lastSpread = true
+					for len(active) > 0 &&
+						frames[active[len(active)-1]].depth >= depth {
+						active = active[:len(active)-1]
+					}
+					if seg.atRoot && depth == 1 {
+						// The spread's own segment carries its
+						// roots; nothing here owns later args
+						// until the next root field.
+						currentRoot = ""
+					}
 				}
 			case isIdentStart(c):
-				pendingDirective = false
+				lastSpread = false
 				loc := identRe.FindStringIndex(body[i:])
 				name := body[i : i+loc[1]]
 				key := name
@@ -2428,8 +2630,35 @@ func harvestInlineIDs(segments []docSegment) (map[string]map[string][]string, ma
 					currentRoot = key
 				}
 				_ = name
+				if depth >= 1 {
+					for len(active) > 0 &&
+						frames[active[len(active)-1]].depth >= depth {
+						active = active[:len(active)-1]
+					}
+					parent := -1
+					if len(active) > 0 {
+						parent = active[len(active)-1]
+					}
+					frames = append(frames, idFrame{
+						depth: depth, parent: parent,
+						root: currentRoot, dirs: frameDirs()})
+					active = append(active, len(frames)-1)
+				}
 			default:
 				i++
+			}
+		}
+		executes := make([]bool, len(frames))
+		for idx, fr := range frames {
+			ok := skip == nil || !skip(fr.dirs)
+			if ok && fr.parent >= 0 {
+				ok = executes[fr.parent]
+			}
+			executes[idx] = ok
+			if ok {
+				for _, pend := range fr.pending {
+					addValue(fr.root, pend.name, pend.value, pend.named)
+				}
 			}
 		}
 	}

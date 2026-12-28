@@ -265,12 +265,35 @@ func cleanRecordedURL(rawURL string) string {
 	rawURL = strings.TrimFunc(rawURL, func(r rune) bool {
 		return r <= 0x20 || r == 0x7f
 	})
-	return strings.Map(func(r rune) rune {
+	rawURL = strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\r' || r == '\n' {
 			return -1
 		}
 		return r
 	}, rawURL)
+	// WHATWG special schemes: backslash is a slash and
+	// the authority slashes may be missing or single
+	// (https:\\host\path, https:host/path are the
+	// https://host/path a browser navigated to), so
+	// HSTS/CORS/templating judge that origin, not an
+	// opaque path (2026-12-28 second pass). Only the
+	// part before any query/fragment is rewritten; a
+	// percent-encoded %5C stays segment data.
+	lower := strings.ToLower(rawURL)
+	for _, scheme := range []string{"https", "http", "wss", "ws"} {
+		if !strings.HasPrefix(lower, scheme+":") {
+			continue
+		}
+		rest := rawURL[len(scheme)+1:]
+		head, tail := rest, ""
+		if i := strings.IndexAny(rest, "?#"); i >= 0 {
+			head, tail = rest[:i], rest[i:]
+		}
+		head = strings.TrimLeft(
+			strings.ReplaceAll(head, `\`, "/"), "/")
+		return scheme + "://" + head + tail
+	}
+	return rawURL
 }
 
 func templateOf(rawURL string) string {
@@ -302,9 +325,9 @@ func templateOf(rawURL string) string {
 		// (2026-12-23 review); secret shape is judged
 		// before the ID fold so a token renders
 		// {redacted}, not {id} (2026-12-26 wave-7).
-		if containsSecretShape(seg) || looksLikeEmail(seg) {
+		if segmentLeakShape(seg) {
 			segments = append(segments, "{redacted}")
-		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || shortIDSegment(seg) {
+		} else if numericRe.MatchString(seg) || uuidRe.MatchString(seg) || objectIDRe.MatchString(seg) || segmentIDShape(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, escapeSegment(models.FoldPathSegment(seg)))
@@ -430,7 +453,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// (public, s-maxage) still count in any
 			// spelling: some cache will honour them.
 			noStoreVal, hasNoStore := d["no-store"]
-			noStore := hasNoStore && noStoreVal == ""
+			// RFC 9111 section 5.2.2.3: a cache that
+			// understands the status code SHOULD ignore
+			// the no-store accompanying must-understand,
+			// so that pairing does not suppress a
+			// public/s-maxage shared-storage verdict
+			// (2026-12-28 second pass). must-understand
+			// alone still authorises nothing.
+			_, mustUnderstand := d["must-understand"]
+			noStore := hasNoStore && noStoreVal == "" && !mustUnderstand
 			// Field-qualified private/no-cache
 			// (private="Set-Cookie") restricts only
 			// those fields; the rest stays
@@ -564,7 +595,9 @@ func canonicalScheme(scheme string) string {
 // canonicalAuthority renders scheme-default-port-folded
 // host:port with the hostname canonicalised.
 func canonicalAuthority(u *url.URL) string {
-	scheme := strings.ToLower(u.Scheme)
+	// ws/wss name the http/https origin, default port
+	// included (2026-12-28): ws://host:80 is http://host.
+	scheme := canonicalScheme(u.Scheme)
 	host := canonicalHostname(u.Hostname())
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
@@ -763,7 +796,7 @@ func hardeningVerdicts(ex models.Exchange) []string {
 			continue
 		}
 		// Judge the flag in any recorded case (wave 43).
-		sameSite := strings.ToLower(strings.TrimSpace(c.SameSite))
+		sameSite := strings.ToLower(strings.TrimSpace(foldSegmentSpelling(c.SameSite)))
 		if sameSite == "none" && !c.Secure {
 			add(VerdictSessionCookieNoneNoSec)
 		} else if !c.Secure {
@@ -965,7 +998,7 @@ func looksLikeEmail(s string) bool {
 // so distinct labels stay distinct records
 // (2026-12-19 hardening).
 func normalizeLabel(label string) string {
-	label = foldDisguiseRunes(stripFormat(label))
+	label = foldDisguiseRunes(stripFormat(decodeEncodedLabel(label)))
 	label = strings.Map(func(r rune) rune {
 		if folded, ok := homoglyphLetters[r]; ok {
 			return folded
@@ -988,7 +1021,12 @@ func normalizeLabel(label string) string {
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
 	if runes := []rune(label); len(runes) > 128 {
-		label = string(runes[:128])
+		// Distinct over-long labels sharing a prefix are
+		// distinct identities, not one pooled label
+		// (2026-12-28): keep a hash suffix, as secret
+		// labels already do.
+		sum := sha256.Sum256([]byte(label))
+		label = string(runes[:119]) + "~" + hex.EncodeToString(sum[:4])
 	}
 	return label
 }
@@ -998,6 +1036,12 @@ func normalizeLabel(label string) string {
 // renders redacted rather than printing verbatim.
 func normalizeMethod(method string) string {
 	method = foldDisguiseRunes(stripFormat(method))
+	method = strings.Map(func(r rune) rune {
+		if folded, ok := homoglyphLetters[r]; ok {
+			return folded
+		}
+		return r
+	}, method)
 	method = strings.Map(func(r rune) rune {
 		if r <= 0x20 || r == 0x7f {
 			return -1
@@ -1032,11 +1076,10 @@ func displayEndpoint(endpoint string) string {
 		seg = stripFormat(seg)
 		switch {
 		case seg == "{id}" || seg == "{redacted}":
-		case shortIDSegment(seg):
-			seg = "{id}"
-		case len([]rune(seg)) > 128 || containsSecretShape(seg) ||
-			looksLikeEmail(seg):
+		case len([]rune(seg)) > 128 || segmentLeakShape(seg):
 			seg = "{redacted}"
+		case segmentIDShape(seg):
+			seg = "{id}"
 		default:
 			seg = escapeSegment(models.FoldPathSegment(seg))
 		}
@@ -1178,6 +1221,7 @@ func positiveDeltaSeconds(raw string) bool {
 // percent-decoded authority so a browser-resolved
 // percent-encoded host still parses (wave 43).
 func parseURLLoose(rawURL string) (*url.URL, error) {
+	rawURL = cleanRecordedURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err == nil {
 		return parsed, nil

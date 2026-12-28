@@ -531,12 +531,42 @@ var principalKeys = map[string]bool{
 	"sender": true, "author": true,
 }
 
+// explicitObjectID reports whether an ID key names the
+// granted object itself (document_id, documentId,
+// document[id]) rather than the subscription record: a
+// bare id, data[id] or subscription_id may name the
+// record, so it never contradicts a grant's object
+// (review 2026-12-28 second pass).
+func explicitObjectID(key, lowered, parent string) bool {
+	if principalKeys[parent] {
+		return false
+	}
+	if lowered == "id" {
+		switch parent {
+		case "", "data", "result", "item", "record":
+			return false
+		}
+		_, isGrantNoun := grantWords[normalizeWord(parent)]
+		return !isGrantNoun
+	}
+	base := strings.TrimSuffix(lowered, "_id")
+	if base == lowered && (strings.HasSuffix(key, "Id") ||
+		strings.HasSuffix(key, "ID")) {
+		base = strings.TrimSuffix(base, "id")
+	}
+	_, isGrantNoun := grantWords[normalizeWord(base)]
+	return !isGrantNoun
+}
+
 // collectBodyIDs walks a parsed JSON value in document
 // order and appends ID values found under id/*_id keys
 // (string or integer values), plus bare UUIDs by shape.
-// Principal-side IDs go to the second bucket. A string ID
-// carrying whitespace or controls is not an ID candidate.
-func collectBodyIDs(value any, parentKey string, primary, principal *[]string) {
+// Principal-side IDs go to the second bucket, and IDs
+// explicitly naming the granted object also go to the
+// third (nil when the caller does not need them). A
+// string ID carrying whitespace or controls is not an
+// ID candidate.
+func collectBodyIDs(value any, parentKey string, primary, principal, explicit *[]string) {
 	add := func(bucket *[]string, id string) {
 		if id == "" {
 			return
@@ -559,14 +589,18 @@ func collectBodyIDs(value any, parentKey string, primary, principal *[]string) {
 						add(principal, s)
 					} else {
 						add(primary, s)
+						if explicit != nil &&
+							explicitObjectID(key, lowered, parentKey) {
+							add(explicit, s)
+						}
 					}
 				}
 			}
-			collectBodyIDs(item, lowered, primary, principal)
+			collectBodyIDs(item, lowered, primary, principal, explicit)
 		}
 	case []any:
 		for _, item := range v {
-			collectBodyIDs(item, parentKey, primary, principal)
+			collectBodyIDs(item, parentKey, primary, principal, explicit)
 		}
 	case string:
 		if uuidRe.MatchString(v) {
@@ -617,20 +651,26 @@ func mergeIDs(buckets ...[]string) []string {
 // returning its normalised action/type value and its ID
 // buckets. A non-object or malformed body yields neither.
 func parseRequestBody(body string) (action string, primary, principal []string) {
-	action, _, primary, principal = parseRequestBodyFull(body)
+	action, _, primary, principal, _ = parseRequestBodyFull(body)
 	return action, primary, principal
 }
 
 // parseRequestBodyFull also returns a body-carried method
 // override (_method / method_override), the Rails/Laravel
-// tunnelling spelling.
-func parseRequestBodyFull(body string) (action, override string, primary, principal []string) {
+// tunnelling spelling, and the IDs explicitly naming the
+// granted object (see explicitObjectID).
+func parseRequestBodyFull(body string) (action, override string, primary, principal, explicit []string) {
 	if body == "" {
-		return "", "", nil, nil
+		return "", "", nil, nil, nil
 	}
 	parsed, err := jsonx.Parse([]byte(body))
 	if err != nil {
-		return "", "", nil, nil
+		// A form-encoded body is the same grant in the
+		// other spelling frameworks bind
+		// (action=follow&document_id=123); only JSON was
+		// read, so the grant was invisible
+		// (review 2026-12-28).
+		return parseFormBody(body)
 	}
 	if obj, ok := parsed.(*jsonx.Object); ok {
 		// `action` is the precise field, `type` the
@@ -659,8 +699,94 @@ func parseRequestBodyFull(body string) (action, override string, primary, princi
 			}
 		}
 	}
-	collectBodyIDs(parsed, "", &primary, &principal)
-	return action, override, primary, principal
+	collectBodyIDs(parsed, "", &primary, &principal, &explicit)
+	return action, override, primary, principal, explicit
+}
+
+// parseFormBody reads a form-encoded request body: every
+// &-chunk must be a name=value pair with a field-shaped
+// name and no raw whitespace, so prose mentioning the
+// pair shape creates nothing. action is the precise
+// field, type the fallback, as in the JSON spelling;
+// document[id] binds like document_id, and principal-side
+// IDs bucket last.
+func parseFormBody(body string) (action, override string, primary, principal, explicit []string) {
+	body = strings.TrimSpace(body)
+	if body == "" || strings.ContainsAny(body, " \t\r\n") {
+		return "", "", nil, nil, nil
+	}
+	var typeAction string
+	recognised := false
+	for _, pair := range strings.Split(body, "&") {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok || name == "" {
+			return "", "", nil, nil, nil
+		}
+		decodedName, err := url.QueryUnescape(name)
+		if err != nil {
+			return "", "", nil, nil, nil
+		}
+		for _, r := range decodedName {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || r == '_' || r == '-' ||
+				r == '.' || r == '[' || r == ']') {
+				return "", "", nil, nil, nil
+			}
+		}
+		decodedValue, err := url.QueryUnescape(value)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(decodedName) {
+		case "action":
+			recognised = true
+			if action == "" {
+				action = normalizeWord(strings.TrimSpace(decodedValue))
+			}
+			continue
+		case "type":
+			recognised = true
+			if typeAction == "" {
+				typeAction = normalizeWord(strings.TrimSpace(decodedValue))
+			}
+			continue
+		case "_method", "method_override":
+			recognised = true
+			override = normalizeMethod(decodedValue)
+			continue
+		}
+		// document[id] binds like document_id; a
+		// principal parent (user[id]) buckets last.
+		key, parent := decodedName, ""
+		if i := strings.Index(decodedName, "["); i > 0 &&
+			strings.HasSuffix(decodedName, "]") {
+			parent = strings.ToLower(decodedName[:i])
+			key = decodedName[i+1 : len(decodedName)-1]
+		}
+		if isID, isPrincipal := idKeyKind(key, strings.ToLower(key)); isID {
+			recognised = true
+			if decodedValue == "" ||
+				strings.ContainsAny(decodedValue, " \t\r\n") {
+				continue
+			}
+			if isPrincipal || principalKeys[parent] ||
+				principalKeys[strings.ToLower(key)] {
+				principal = append(principal, decodedValue)
+			} else {
+				primary = append(primary, decodedValue)
+				if explicitObjectID(key, strings.ToLower(key), parent) {
+					explicit = append(explicit, decodedValue)
+				}
+			}
+		}
+	}
+	if !recognised {
+		return "", "", nil, nil, nil
+	}
+	if action == "" {
+		action = typeAction
+	}
+	return action, override, primary, principal, explicit
 }
 
 // bodyAction reads a top-level JSON request-body field
@@ -692,6 +818,7 @@ type exchangeInfo struct {
 	hasBodyIDs  bool
 	reqIDs      []string
 	primaryIDs  []string // path + non-principal body IDs
+	bodyObjIDs  []string // body IDs explicitly naming the object
 
 	respLoaded       bool
 	respIDs          map[string]bool // canonical primary ID values in the response
@@ -721,7 +848,8 @@ func buildInfo(ex models.Exchange) *exchangeInfo {
 		info.normSegs[i] = normalizeWord(seg)
 	}
 	info.familyKey, info.family = familyFromSegments(info.segments)
-	action, bodyOverride, primary, principal := parseRequestBodyFull(ex.RequestBody)
+	action, bodyOverride, primary, principal, explicit := parseRequestBodyFull(ex.RequestBody)
+	info.bodyObjIDs = mergeIDs(explicit)
 	info.action = action
 	info.hasBodyIDs = len(primary)+len(principal) > 0
 	if override == "" {
@@ -804,7 +932,7 @@ func (info *exchangeInfo) loadResponse() {
 	}
 	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
 		var primary, principal []string
-		collectBodyIDs(parsed, "", &primary, &principal)
+		collectBodyIDs(parsed, "", &primary, &principal, nil)
 		for _, id := range primary {
 			if len(info.respIDs) < 200000 {
 				info.respIDs[canonicalID(id)] = true
@@ -1392,7 +1520,21 @@ func revokesInfo(info *exchangeInfo, g *Grant, family string) bool {
 		}
 		// Subscription-record form: the DELETE names the
 		// kind, not the object
-		// (DELETE /api/follows/{subscription-id}).
+		// (DELETE /api/follows/{subscription-id}). But a
+		// body explicitly naming a different object
+		// (document_id=999) is about that object, never
+		// this grant (review 2026-12-28 second pass).
+		if len(info.bodyObjIDs) > 0 {
+			namesObject := false
+			for _, id := range info.bodyObjIDs {
+				if sameID(id, g.ObjectID) {
+					namesObject = true
+				}
+			}
+			if !namesObject {
+				return false
+			}
+		}
 		for _, word := range info.normSegs {
 			if kind, ok := grantWords[word]; ok && kind == g.Kind {
 				return true
@@ -1414,6 +1556,7 @@ func revokes(ex models.Exchange, g *Grant, ids []string) bool {
 	if ids != nil {
 		info.reqIDs = ids
 		info.primaryIDs = ids
+		info.bodyObjIDs = nil
 	}
 	return revokesInfo(info, g, g.Family)
 }

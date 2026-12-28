@@ -165,8 +165,13 @@ var (
 		`new\s*(?:\(\s*)*` + globalQualifier + `IdleDetector`)
 	idleReflectRe = regexp.MustCompile(
 		globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `IdleDetector`)
-	idlePermRe = regexp.MustCompile(
-		globalQualifier + `IdleDetector\s*\.\s*requestPermission\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
+	idlePermRe = regexp.MustCompile(`(?:\(\s*0\s*,\s*)?(?:\(\s*)?` + globalQualifier +
+		`(?:\(\s*)?IdleDetector(?:\s*\))?\s*\.\s*requestPermission\s*(?:\(|\.\s*(?:call|apply)\s*\(|\)\s*\()`)
+	idleReflectApplyRe = regexp.MustCompile(
+		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?` + globalQualifier +
+			`(?:\(\s*)?IdleDetector(?:\s*\))?\s*\.\s*requestPermission\b`)
+	idleReflectStartRe = regexp.MustCompile(
+		`Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\b`)
 	idleFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self)\\b")
 	idleTypeofRe = regexp.MustCompile(
@@ -190,6 +195,14 @@ var (
 		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
 	idleAliasInstanceRHSRe = regexp.MustCompile(
 		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	idlePermRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\s*\.\s*requestPermission\b`)
+	idleStartRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\b`)
+	idleReflectInstanceRHSRe = regexp.MustCompile(
+		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?Reflect\s*\.\s*construct\s*\(\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+	idleReflectAliasInstanceRHSRe = regexp.MustCompile(
+		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?Reflect\s*\.\s*construct\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -233,6 +246,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
 		shadowed := shadowedGlobal(code, "IdleDetector")
 		bare := func(match string) bool {
 			return shadowed && !qualifiedIdle(match)
@@ -245,9 +259,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 		}
-		for _, m := range idlePermRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) && !bare(code[m[0]:m[1]]) {
-				emit(VerdictPermission, "IdleDetector.requestPermission")
+		for _, re := range []*regexp.Regexp{idlePermRe, idleReflectApplyRe} {
+			for _, m := range re.FindAllStringIndex(code, -1) {
+				if (boundaryBefore(code, m[0]) || code[m[0]] == '(') &&
+					!bare(code[m[0]:m[1]]) {
+					emit(VerdictPermission, "IdleDetector.requestPermission")
+				}
 			}
 		}
 		for _, m := range idleFeatureRe.FindAllStringSubmatchIndex(code, -1) {
@@ -275,11 +292,48 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictStart, "IdleDetector.start")
 			}
 		}
+		restBindOrEnd := func(rest string) bool {
+			rest = strings.TrimSpace(rest)
+			return rest == "" || strings.HasPrefix(rest, ";") ||
+				strings.HasPrefix(rest, ",") || strings.HasPrefix(rest, ")") ||
+				strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
+				regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
+		}
 		bindings := collectBindings(code,
 			func(rhs string, live map[string]string) string {
+				if m := idlePermRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if m[2] < 0 && shadowed || !restBindOrEnd(rhs[m[1]:]) {
+						return ""
+					}
+					return "permission"
+				}
+				if m := idleStartRHSRe.FindStringSubmatchIndex(rhs); m != nil &&
+					live[rhs[m[2]:m[3]]] == "instance" {
+					if restBindOrEnd(rhs[m[1]:]) {
+						return "start"
+					}
+					return ""
+				}
+				if m := idleReflectInstanceRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if m[2] < 0 && shadowed {
+						return ""
+					}
+					return "instance"
+				}
+				if m := idleReflectAliasInstanceRHSRe.FindStringSubmatch(rhs); m != nil &&
+					live[m[1]] == "ctor" {
+					return "instance"
+				}
 				if m := idleInstanceRHSRe.FindStringSubmatchIndex(rhs); m != nil {
 					if m[2] < 0 && shadowed {
 						return ""
+					}
+					// const st = new IdleDetector().start
+					rest := strings.TrimSpace(rhs[m[1]:])
+					rest = strings.TrimSpace(strings.TrimPrefix(rest, "()"))
+					if strings.HasPrefix(rest, ".start") &&
+						restBindOrEnd(rest[len(".start"):]) {
+						return "start"
 					}
 					return "instance"
 				}
@@ -300,6 +354,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				if rhsName == "window" || rhsName == "globalThis" || rhsName == "self" {
 					if alias, ok := entries["IdleDetector"]; ok {
 						out[alias] = "ctor"
+					}
+				}
+				if rhsName == "IdleDetector" && !shadowed {
+					if alias, ok := entries["requestPermission"]; ok {
+						out[alias] = "permission"
 					}
 				}
 				return out
@@ -333,6 +392,41 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				emit(VerdictStart, "IdleDetector.start")
 			}
 		}
+		for _, m := range idleReflectStartRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "instance" {
+				emit(VerdictStart, "IdleDetector.start")
+			}
+		}
+		// Extracted permission/start aliases: bare call,
+		// .call/.apply or Reflect.apply(alias, ...).
+		for name, events := range bindings {
+			isMethod := false
+			for _, e := range events {
+				isMethod = isMethod || e.kind == "permission" || e.kind == "start"
+			}
+			if !isMethod {
+				continue
+			}
+			callRe := regexp.MustCompile(regexp.QuoteMeta(name) +
+				`(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
+			reflectRe := regexp.MustCompile(
+				`Reflect\s*\.\s*apply\s*\(\s*` + regexp.QuoteMeta(name) + `\b`)
+			for _, re := range []*regexp.Regexp{callRe, reflectRe} {
+				for _, m := range re.FindAllStringIndex(code, -1) {
+					if !boundaryBefore(code, m[0]) {
+						continue
+					}
+					switch trackedKindAt(bindings, name, m[0]) {
+					case "permission":
+						emit(VerdictPermission, "IdleDetector.requestPermission")
+					case "start":
+						emit(VerdictStart, "IdleDetector.start")
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -353,14 +447,22 @@ func shadowedGlobal(code, name string) bool {
 	q := regexp.QuoteMeta(name)
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
-		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\s+(?:\{[^}]*\bas\s+` + q + `\b|\{\s*` + q + `\s*(?:,|\})|\*\s+as\s+` + q + `\b|` + q + `\b)`,
 		`\bcatch\s*\(\s*` + q + `\b`,
 		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
 		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
 		`\b` + q + `\s*=>`,
+		// Method definition parameter: {m(name) { ... }}
+		// (keywords excluded so if (name) { } guards stay live).
+		`[{,;]\s*(?:async\s+|static\s+|get\s+|set\s+|\*\s*)?` +
+			`(?:[A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`,
 	}
+
 	for _, pat := range decls {
-		if regexp.MustCompile(pat).MatchString(code) {
+		for _, m := range regexp.MustCompile(pat).FindAllString(code, -1) {
+			if strings.Contains(m, "(if") || methodKeywordRe.MatchString(m) {
+				continue
+			}
 			return true
 		}
 	}
@@ -404,9 +506,15 @@ var (
 	chainRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:;|,|\)|\]|$)`)
 	destructureRe = regexp.MustCompile(
-		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)`)
+		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
 	chainAssignRe = regexp.MustCompile(
 		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
+	postfixEventRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--)`)
+	prefixEventRe = regexp.MustCompile(
+		`(?:\+\+|--)\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	methodKeywordRe = regexp.MustCompile(
+		`[{,;]\s*(?:if|for|while|switch|catch|with)\s*\(`)
 )
 
 // rawBinding is an unresolved assignment: either a fixed
@@ -456,6 +564,13 @@ func collectBindings(code string,
 			raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], hasKind: true})
 		}
 	}
+	for _, re := range []*regexp.Regexp{postfixEventRe, prefixEventRe} {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && !inDestructure(m[0]) {
+				raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], hasKind: true})
+			}
+		}
+	}
 	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
 		entries := map[string]string{}
 		for _, part := range strings.Split(code[m[2]:m[3]], ",") {
@@ -475,8 +590,16 @@ func collectBindings(code string,
 				entries[key] = alias
 			}
 		}
-		for alias, kind := range destructure(code[m[4]:m[5]], entries) {
-			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kind, hasKind: true})
+		rhsName := code[m[4]:m[5]]
+		if m[6] >= 0 {
+			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[6]:m[7]], " ", ""), "\t", "")
+		}
+		kinds := destructure(rhsName, entries)
+		for _, alias := range entries {
+			// A destructured name the classifier does not
+			// track is still rebound: invalidate any prior
+			// tracked binding of that name.
+			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kinds[alias], hasKind: true})
 		}
 	}
 	sort.SliceStable(raw, func(i, j int) bool { return raw[i].pos < raw[j].pos })
@@ -519,8 +642,12 @@ func trackedKindAt(bindings map[string][]bindingEvent, name string, pos int) str
 // not the tracked object itself).
 func rhsMemberAfter(rhs string, end int) bool {
 	rest := strings.TrimSpace(rhs[end:])
+	if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+		return true
+	}
 	rest = strings.TrimSpace(strings.TrimPrefix(rest, ")"))
-	return strings.HasPrefix(rest, ".")
+	return strings.HasPrefix(rest, ".") ||
+		strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[")
 }
 
 // chainKind resolves a bare-identifier RHS through the

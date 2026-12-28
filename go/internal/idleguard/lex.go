@@ -2,6 +2,7 @@ package idleguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,6 +35,10 @@ var (
 
 // extractJS returns the executable JS snippets in a body.
 func extractJS(body string) []string {
+	return extractJSAt(body, 0)
+}
+
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -115,6 +120,24 @@ func extractJS(body string) []string {
 		for attr, value := range attrs {
 			if isEventHandlerAttr(attr) {
 				out = append(out, value)
+			}
+		}
+		if body[i+1] != '/' {
+			// javascript: URLs execute on activation for
+			// links, forms and submit buttons only.
+			for _, attr := range []string{"href", "action", "formaction"} {
+				if value, ok := attrs[attr]; ok && javascriptURLAttr(name, attr) {
+					if code, ok := javascriptURLCode(value); ok {
+						out = append(out, code)
+					}
+				}
+			}
+			// An iframe srcdoc is an inline document; a
+			// sandbox without allow-scripts keeps it inert.
+			if name == "iframe" && depth < 8 {
+				if srcdoc, ok := attrs["srcdoc"]; ok && srcdocScriptsAllowed(attrs) {
+					out = append(out, extractJSAt(srcdoc, depth+1)...)
+				}
 			}
 		}
 		opening := body[i+1] != '/'
@@ -297,6 +320,52 @@ func init() {
 
 func isEventHandlerAttr(attr string) bool {
 	return eventHandlerAttrs[attr]
+}
+
+// javascriptURLAttr reports whether this element/attribute
+// pair runs a javascript: URL on activation.
+func javascriptURLAttr(tag, attr string) bool {
+	switch attr {
+	case "href":
+		return tag == "a" || tag == "area"
+	case "action":
+		return tag == "form"
+	case "formaction":
+		return tag == "button" || tag == "input"
+	}
+	return false
+}
+
+// javascriptURLCode extracts the code of a javascript:
+// URL as a browser reads it: tab/LF/CR stripped anywhere,
+// leading C0/space trimmed, scheme case-insensitive.
+func javascriptURLCode(value string) (string, bool) {
+	value = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	value = strings.TrimLeftFunc(value, func(r rune) bool { return r <= 0x20 })
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
+}
+
+// srcdocScriptsAllowed reports whether an iframe's
+// sandbox (if any) permits scripts in its srcdoc.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.Fields(strings.ToLower(sandbox)) {
+		if token == "allow-scripts" {
+			return true
+		}
+	}
+	return false
 }
 
 func executableScriptType(typ string) bool {

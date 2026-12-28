@@ -76,8 +76,13 @@ import (
 const (
 	VerdictAlgNoneServed            = "alg_none_served"
 	VerdictKidInjectionShapedServed = "kid_injection_shaped_served"
-	VerdictJWTServed                = "jwt_served"
-	VerdictJWTRefused               = "jwt_refused"
+	// VerdictKeyURLServed: jku/x5u header present —
+	// the token names where a verifier should fetch
+	// its signing key (2026-12-28). Presence only;
+	// the URL value is never recorded.
+	VerdictKeyURLServed = "jwt_key_url_served"
+	VerdictJWTServed    = "jwt_served"
+	VerdictJWTRefused   = "jwt_refused"
 )
 
 var (
@@ -131,6 +136,7 @@ type Entry struct {
 	Type               string
 	HasKid             bool
 	KidInjectionShaped bool
+	HasKeyURL          bool
 	Identities         []string // every identity that carried one, sorted
 	Hits               int      // recorded exchanges in the group
 	Statuses           []int    // distinct statuses seen, sorted
@@ -181,6 +187,9 @@ func (e Entry) Detail() string {
 	default:
 		shape += ", no kid header"
 	}
+	if e.HasKeyURL {
+		shape += ", jku/x5u/jwk/x5c key header present (value not recorded)"
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
@@ -189,6 +198,9 @@ func (e Entry) Detail() string {
 			subject, shape, seen)
 	case VerdictKidInjectionShapedServed:
 		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — signal only: a 2xx does not prove the kid reached a path or query, so verify live; fix if confirmed: treat kid as an opaque key identifier from an allowlist, never as a filesystem path or SQL fragment",
+			subject, shape, seen)
+	case VerdictKeyURLServed:
+		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — signal only: the jku/x5u/jwk/x5c header names or embeds key material a verifier must never trust from the token itself, so verify live whether key sources are pinned to an allowlist; fix if confirmed: ignore jku/x5u/jwk/x5c or pin them to first-party hosts",
 			subject, shape, seen)
 	case VerdictJWTServed:
 		return fmt.Sprintf("%s: JWT with %s visible in recorded traffic answered 2xx (%s) — inventoried for coverage; a 2xx alone does not prove the token was accepted as authentication",
@@ -234,6 +246,7 @@ type headerShape struct {
 	typ                string
 	hasKid             bool
 	kidInjectionShaped bool
+	hasKeyURL          bool
 }
 
 // Analyze inventories JWTs visible in the recordings'
@@ -245,6 +258,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	type groupKey struct {
 		method, endpoint, algorithm, typ string
 		hasKid, kidInjectionShaped       bool
+		hasKeyURL                        bool
 	}
 	type entryAgg struct {
 		entry      Entry
@@ -262,7 +276,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		endpoint := endpointTemplate(ex.URL)
 		seen := map[groupKey]bool{}
 		for _, shape := range shapes {
-			key := groupKey{method, endpoint, shape.algorithm, shape.typ, shape.hasKid, shape.kidInjectionShaped}
+			key := groupKey{method, endpoint, shape.algorithm, shape.typ, shape.hasKid, shape.kidInjectionShaped, shape.hasKeyURL}
 			agg, ok := groups[key]
 			if !ok {
 				agg = &entryAgg{
@@ -273,6 +287,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						Type:               shape.typ,
 						HasKid:             shape.hasKid,
 						KidInjectionShaped: shape.kidInjectionShaped,
+						HasKeyURL:          shape.hasKeyURL,
 					},
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
@@ -302,6 +317,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			entry.Verdict = VerdictAlgNoneServed
 		case agg.served && entry.KidInjectionShaped:
 			entry.Verdict = VerdictKidInjectionShapedServed
+		case agg.served && entry.HasKeyURL:
+			entry.Verdict = VerdictKeyURLServed
 		case agg.served:
 			entry.Verdict = VerdictJWTServed
 		default:
@@ -339,10 +356,12 @@ func rank(verdict string) int {
 		return 0
 	case VerdictKidInjectionShapedServed:
 		return 1
-	case VerdictJWTServed:
+	case VerdictKeyURLServed:
 		return 2
-	default: // VerdictJWTRefused
+	case VerdictJWTServed:
 		return 3
+	default: // VerdictJWTRefused
+		return 4
 	}
 }
 
@@ -509,7 +528,7 @@ func decodeHeader(token string) (headerShape, bool) {
 		// instead of making the token invisible
 		// (2026-12-23).
 		switch strings.ToLower(key) {
-		case "alg", "typ", "kid":
+		case "alg", "typ", "kid", "jku", "x5u", "jwk", "x5c":
 			var value any
 			if err := dec.Decode(&value); err != nil {
 				return headerShape{}, false
@@ -529,6 +548,10 @@ func decodeHeader(token string) (headerShape, bool) {
 					typSeen = true
 					shape.typ = sanitiseHeaderValue(text)
 				}
+			case "jku", "x5u", "jwk", "x5c":
+				// Embedded key/cert (jwk/x5c) is the
+				// same key-substitution shape (2026-12-28b).
+				shape.hasKeyURL = true
 			case "kid":
 				shape.hasKid = true
 				if isString && kidInjectionShaped(text) {

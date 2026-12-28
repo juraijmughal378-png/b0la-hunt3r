@@ -216,12 +216,16 @@ var signatureFamilies = []struct {
 		"pls-00103", "db2 sql error", "sqlcode=-",
 		"activerecord::statementinvalid", "pg::syntaxerror",
 		"mysql2::error",
+		// 2026-12-28: MySQL column errors.
+		"unknown column", "column count doesn't match",
+		"unterminated quoted string",
 	}},
 	{"nosql", []string{
 		"mongoerror", "mongodb error", "cast to objectid",
 		"e11000 duplicate key", "mongoservererror",
 		"mongoparseerror", "mongooseerror", "bsontypeerror",
 		"parsing_exception", "search_phase_execution_exception",
+		"unknown operator",
 	}},
 	{"ldap", []string{
 		"invalid dn syntax", "bad search filter",
@@ -239,6 +243,16 @@ var signatureFamilies = []struct {
 		"handlebars exception", "mako.exceptions", "templatenotfound",
 		"templateinputexception", "templateprocessingexception",
 		"smartyexception", "mustacheexception",
+		// 2026-12-28: Thymeleaf / Nunjucks phrasing.
+		"error resolving template", "nunjucks render error",
+		"liquid error",
+	}},
+	// 2026-12-28: XML parser / XXE refusal signatures.
+	{"xml", []string{
+		"org.xml.sax", "saxparseexception",
+		"lxml.etree", "xmlsyntaxerror",
+		"doctype is disallowed", "external entity",
+		"expaterror", "not well-formed (invalid token)",
 	}},
 }
 

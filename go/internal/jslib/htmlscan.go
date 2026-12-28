@@ -26,6 +26,9 @@ var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
 	"noembed": true, "noframes": true,
+	// With scripting enabled, noscript content is
+	// raw text and never executes (2026-12-28).
+	"noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments

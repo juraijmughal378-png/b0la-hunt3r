@@ -417,10 +417,51 @@ func reviewDecodePunycode(input string) (string, bool) {
 // reviewOriginKey scopes aggregation to one origin;
 // never rendered.
 func reviewOriginKey(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := reviewParsePage(raw)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return strings.ToLower(u.Scheme) + "|" + reviewHost(u.Hostname()) +
-		"|" + u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	port := strings.TrimLeft(u.Port(), "0")
+	if (scheme == "https" && port == "443") ||
+		(scheme == "http" && port == "80") {
+		port = ""
+	}
+	return scheme + "|" + reviewHost(u.Hostname()) + "|" + port
+}
+
+// reviewParsePage parses a recorded page URL; browsers
+// percent-decode the host before resolving it, so a host
+// that only parses after decoding is decoded and
+// re-parsed (decoded host must be plain host characters).
+func reviewParsePage(raw string) (*url.URL, error) {
+	page, err := url.Parse(raw)
+	if err == nil {
+		return page, nil
+	}
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return page, err
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, derr := url.PathUnescape(hostport)
+	if derr != nil || decoded == hostport {
+		return page, err
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == ':' || r == '[' || r == ']') {
+			return page, err
+		}
+	}
+	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }

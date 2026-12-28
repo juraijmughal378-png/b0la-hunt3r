@@ -74,6 +74,12 @@ var callbackParams = map[string]bool{
 	// jsoncallback is the legacy jQuery-era name
 	// (wave45).
 	"jsoncallback": true,
+	// 2026-12-28: camelCase / underscored spellings
+	// real JSONP endpoints honour (keys lower-cased).
+	"jsonpcallback": true, "jsonp_callback": true,
+	"callbackfunction": true,
+	// 2026-12-28b: further spellings (lower-cased).
+	"callbackfn": true, "cbk": true, "jsonpcb": true,
 }
 
 var sensitiveSegments = map[string]bool{

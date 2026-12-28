@@ -149,7 +149,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			strings.Contains(lower, `\u`)) {
 			continue
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := reviewParsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -216,20 +216,40 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 var (
 	historyCallRe = regexp.MustCompile(
-		`(?:\b(window|self|globalThis|top|parent)\s*\.\s*history|\bhistory)` +
-			`\s*\.\s*(pushState|replaceState)\s*\(`)
+		`(?:\(\s*0\s*,\s*)?(?:\(\s*)?(?:\b(window|self|globalThis|top|parent)(?:\s*\))?\s*\.\s*(?:\(\s*)?history(?:\s*\))?|\bhistory(?:\s*\))?)` +
+			`\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?(?:\(|\)\s*\()`)
+	historyReflectRe = regexp.MustCompile(
+		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?(?:(window|self|globalThis|top|parent)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)\b`)
 	stateKeyRe = regexp.MustCompile(
-		`(?:\x01([0-9]+)\x02|\[\s*\x01([0-9]+)\x02\s*\]|\b([A-Za-z_$][\w$]*))\s*:`)
+		`(?:\x01([0-9]+)\x02|\[\s*\x01([0-9]+)\x02\s*\]|(?:^|[{,])\s*\.?\s*([A-Za-z_$][\w$]*))\s*:`)
 	shorthandKeyRe = regexp.MustCompile(
 		`[{,]\s*([A-Za-z_$][\w$]*)\s*[,}]`)
 	schemeRe      = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
-	shadowRe      = regexp.MustCompile(
+	// Parameter shadowing only in a real parameter list:
+	// a call argument f(history, x) is the global.
+	shadowRe = regexp.MustCompile(
 		`\b(?:const|let|var|function|class)\s+history\b` +
-			`|\bimport\s+history\b|[(,]\s*history\s*[,)=]`)
+			`|\bimport\s+(?:\{[^}]*\bas\s+history\b|\{\s*history\s*(?:,|\})|\*\s+as\s+history\b|history\b)|\bcatch\s*\(\s*history\b` +
+			`|\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*)?\s*\([^)]*\bhistory\b[^)]*\)` +
+			`|\([^)]*\bhistory\b[^)]*\)\s*=>|\bhistory\s*=>`)
+	shadowMethodRe = regexp.MustCompile(
+		`[{,;]\s*(?:async\s+|static\s+|get\s+|set\s+|\*\s*)?([A-Za-z_$][\w$]*)\s*\([^)]*\bhistory\b[^)]*\)\s*\{`)
+	shadowDestructureRe = regexp.MustCompile(
+		`\{[^{}]*\bhistory\s*(?::\s*history\b)?\s*(?:=[^},]*)?(?:,|\})\s*=\s*([A-Za-z_$][\w$]*)`)
 	aliasRe = regexp.MustCompile(
 		`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*` +
-			`(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?history\b`)
+			`(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\b`)
+	historyDestructureRe = regexp.MustCompile(
+		`\{[^{}]*\bhistory\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:window|self|globalThis|top|parent)\b`)
+	methodAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\s*\.\s*(pushState|replaceState)\b`)
+	methodDestructureRe = regexp.MustCompile(
+		`\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\b`)
+	nestedMethodDestructureRe = regexp.MustCompile(
+		`\{[^{}]*\bhistory\s*:\s*\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*(?:window|self|globalThis|top|parent)\b`)
+	chainAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*(pushState|replaceState)\b)?`)
 )
 
 // scan inventories one body: only executable JS (script
@@ -245,6 +265,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
 		scanCode(code, literals, page, add)
 	}
 }
@@ -252,49 +273,203 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 func scanCode(code string, literals []string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
 	shadowed := shadowRe.MatchString(code)
+	if !shadowed {
+		for _, m := range shadowMethodRe.FindAllStringSubmatch(code, -1) {
+			switch m[1] {
+			case "if", "for", "while", "switch", "catch", "with":
+			default:
+				shadowed = true
+			}
+		}
+	}
+	if !shadowed {
+		for _, m := range shadowDestructureRe.FindAllStringSubmatch(code, -1) {
+			switch m[1] {
+			case "window", "self", "globalThis", "top", "parent":
+			default:
+				shadowed = true
+			}
+		}
+	}
 	type call struct {
 		start  int
 		method string
 		argsAt int
+		mode   string // "", "call", "apply" or "reflect"
 	}
 	var calls []call
 	for _, m := range historyCallRe.FindAllStringSubmatchIndex(code, -1) {
-		if precededByMember(code, m[0]) {
+		if code[m[0]] != '(' && precededByMember(code, m[0]) {
 			continue
 		}
 		if shadowed && m[2] < 0 {
 			continue
 		}
-		calls = append(calls, call{m[0], code[m[4]:m[5]], m[1]})
+		mode := ""
+		if m[6] >= 0 {
+			mode = code[m[6]:m[7]]
+		}
+		calls = append(calls, call{m[0], code[m[4]:m[5]], m[1], mode})
 	}
-	// Aliases: const h = history; h.pushState(...) — only
-	// between declaration and any reassignment.
-	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
-		name := code[am[2]:am[3]]
-		if name == "history" || (shadowed &&
-			!strings.Contains(code[am[0]:am[1]], ".")) {
+	for _, m := range historyReflectRe.FindAllStringSubmatchIndex(code, -1) {
+		if precededByMember(code, m[0]) || shadowed && m[2] < 0 {
 			continue
 		}
-		end := len(code)
-		if re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
-			`\s*=(?:[^=>]|$)`); true {
-			if loc := re.FindStringIndex(code[am[1]:]); loc != nil {
-				end = am[1] + loc[0]
-			}
+		argsAt := m[0] + strings.Index(code[m[0]:m[1]], "(") + 1
+		calls = append(calls, call{m[0], code[m[4]:m[5]], argsAt, "reflect"})
+	}
+	// Aliases: const h = history; h.pushState(...) and
+	// extracted methods: const p = history.pushState; p(...)
+	// — only between declaration and any rebinding.
+	type aliasDef struct {
+		name, method string // method "" = the history object
+		defEnd       int
+	}
+	var defs []aliasDef
+	seenDef := map[string]bool{}
+	addDef := func(name, method string, defEnd int) bool {
+		key := name + "\x00" + method + "\x00" + strconv.Itoa(defEnd)
+		if name == "" || seenDef[key] {
+			return false
 		}
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
-			`\s*\.\s*(pushState|replaceState)\s*\(`)
-		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
-			if m[0] < am[1] || m[0] >= end ||
-				precededByMember(code, m[0]) {
+		seenDef[key] = true
+		defs = append(defs, aliasDef{name, method, defEnd})
+		return true
+	}
+	restBindOrEnd := func(rest string) bool {
+		rest = strings.TrimSpace(rest)
+		return rest == "" || strings.HasPrefix(rest, ";") ||
+			strings.HasPrefix(rest, ",") || strings.HasPrefix(rest, ")") ||
+			strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
+			regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
+	}
+	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
+		name := code[am[2]:am[3]]
+		if name == "history" || shadowed && am[4] < 0 {
+			continue
+		}
+		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
+			strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+			continue
+		}
+		addDef(name, "", am[1])
+	}
+	for _, am := range historyDestructureRe.FindAllStringIndex(code, -1) {
+		m := historyDestructureRe.FindStringSubmatch(code[am[0]:am[1]])
+		addDef(m[1], "", am[1])
+	}
+	for _, am := range methodAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if !gluedBefore(code, am[0]) && restBindOrEnd(code[am[1]:]) &&
+			!(shadowed && am[4] < 0) {
+			addDef(code[am[2]:am[3]], code[am[6]:am[7]], am[1])
+		}
+	}
+	for _, am := range methodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed && am[6] < 0 {
+			continue
+		}
+		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
+			strings.HasPrefix(rest, "[") {
+			continue
+		}
+		alias := code[am[2]:am[3]]
+		if am[4] >= 0 {
+			alias = code[am[4]:am[5]]
+		}
+		addDef(alias, code[am[2]:am[3]], am[1])
+	}
+	for _, am := range nestedMethodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		alias := code[am[2]:am[3]]
+		if am[4] >= 0 {
+			alias = code[am[4]:am[5]]
+		}
+		addDef(alias, code[am[2]:am[3]], am[1])
+	}
+	// Alias chains and methods taken off an alias:
+	// const h2 = h; const p = h.pushState; const q = p.
+	for changed := true; changed; {
+		changed = false
+		for _, am := range chainAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if gluedBefore(code, am[0]) || !restBindOrEnd(code[am[1]:]) {
 				continue
 			}
-			calls = append(calls, call{m[0], code[m[2]:m[3]], m[1]})
+			name, rhs := code[am[2]:am[3]], code[am[4]:am[5]]
+			for _, d := range defs {
+				if d.name != rhs || d.defEnd > am[0] {
+					continue
+				}
+				switch {
+				case am[6] >= 0 && d.method == "":
+					changed = addDef(name, code[am[6]:am[7]], am[1]) || changed
+				case am[6] < 0:
+					changed = addDef(name, d.method, am[1]) || changed
+				}
+			}
+		}
+	}
+	for _, d := range defs {
+		end := len(code)
+		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))` +
+			`|(?:\+\+|--)\s*` + regexp.QuoteMeta(d.name) + `\b`)
+		if loc := killRe.FindStringIndex(code[d.defEnd:]); loc != nil {
+			end = d.defEnd + loc[0]
+		}
+		live := func(pos int) bool {
+			return pos >= d.defEnd && pos < end && !precededByMember(code, pos)
+		}
+		if d.method == "" {
+			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				`\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
+			for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
+				if live(m[0]) {
+					mode := ""
+					if m[4] >= 0 {
+						mode = code[m[4]:m[5]]
+					}
+					calls = append(calls, call{m[0], code[m[2]:m[3]], m[1], mode})
+				}
+			}
+			continue
+		}
+		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+			`(?:\s*\.\s*(call|apply)\s*)?\s*\(`)
+		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
+			if live(m[0]) {
+				mode := ""
+				if m[2] >= 0 {
+					mode = code[m[2]:m[3]]
+				}
+				calls = append(calls, call{m[0], d.method, m[1], mode})
+			}
+		}
+		reflectRe := regexp.MustCompile(
+			`Reflect\s*\.\s*apply\s*\(\s*` + regexp.QuoteMeta(d.name) + `\b`)
+		for _, m := range reflectRe.FindAllStringIndex(code, -1) {
+			if live(m[0]) {
+				argsAt := m[0] + strings.Index(code[m[0]:m[1]], "(") + 1
+				calls = append(calls, call{m[0], d.method, argsAt, "reflect"})
+			}
 		}
 	}
 	sort.Slice(calls, func(i, j int) bool { return calls[i].start < calls[j].start })
 	for _, c := range calls {
 		args := splitTopLevel(callArgs(code, c.argsAt))
+		switch c.mode {
+		case "call":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+		case "apply", "reflect":
+			// Effective arguments ride in the array argument.
+			if len(args) >= 3 {
+				inner := strings.TrimSpace(args[2])
+				inner = strings.TrimSuffix(strings.TrimPrefix(inner, "["), "]")
+				args = splitTopLevel(inner)
+			} else {
+				args = nil
+			}
+		}
 		if len(args) > 0 {
 			seen := map[string]bool{}
 			note := func(key string) {
@@ -321,6 +496,19 @@ func scanCode(code string, literals []string, page *url.URL,
 		verdict, loud, suffix := classifyCallLexed(args, literals, page)
 		add(verdict, loud, c.method+":"+suffix)
 	}
+}
+
+// gluedBefore reports whether pos is glued to a preceding
+// identifier character or dot (foo.name, $name), without
+// skipping spaces: `const p = ...` is a definition.
+func gluedBefore(code string, pos int) bool {
+	if pos == 0 {
+		return false
+	}
+	c := code[pos-1]
+	return c == '.' || c == '$' || c == '_' ||
+		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+		('0' <= c && c <= '9') || c >= 0x80
 }
 
 // precededByMember reports whether the match at start is
@@ -738,7 +926,7 @@ func normalizeMethod(method string) string {
 }
 
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := reviewParsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}

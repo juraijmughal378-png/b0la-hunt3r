@@ -472,8 +472,13 @@ func validateSelectionBudget(selection []selField, typeName string, vars map[str
 			if ref, isRef := raw.(varRef); isRef {
 				raw = vars[ref.name]
 			}
-			if _, isBool := raw.(bool); !isBool {
-				return "includeDeprecated must be a boolean"
+			// Explicit null for the nullable Boolean
+			// is "not provided" (the false default),
+			// not a type error (2026-12-28).
+			if raw != nil {
+				if _, isBool := raw.(bool); !isBool {
+					return "includeDeprecated must be a boolean"
+				}
 			}
 		}
 		for _, d := range f.Directives {
@@ -852,6 +857,21 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			vars[k] = v
 		}
 	}
+	// Variable coercion: a required (non-null, no
+	// default) variable absent or explicitly null
+	// refuses the whole operation, wherever it is used
+	// — including nested positions like
+	// fields(includeDeprecated: $d), which the root
+	// missing-variable check cannot see. Without this,
+	// treating explicit null as "not provided" for
+	// nullable arguments would also swallow a missing
+	// required variable (2026-12-28).
+	for name := range required {
+		if v, present := vars[name]; !present || v == nil {
+			return map[string]any{"data": nil,
+				"errors": []any{gqlError("missing variable", "BAD_REQUEST", nil)}}
+		}
+	}
 	// Validation before any execution, as a real
 	// GraphQL server does: operation type must match
 	// the fields (a delete inside query/subscription
@@ -875,7 +895,7 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 		"__schema":            {},
 		"__type":              {"name": true},
 	}
-	seenKeys := map[string]bool{}
+	seenKeys := map[string]string{}
 	// One selection-node budget for the whole
 	// operation — every root field and every fragment
 	// definition validated below. A fresh budget per
@@ -896,10 +916,15 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 			return map[string]any{"data": nil,
 				"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
 		}
-		if seenKeys[f.Key] {
+		// Same key, field and arguments under
+		// different directives merges (see
+		// coalesceRootFields); a conflicting reuse
+		// of the key refuses whole.
+		sig := f.Name + "\x00" + fmt.Sprintf("%#v", f.Args)
+		if prev, dup := seenKeys[f.Key]; dup && prev != sig {
 			return bad("duplicate response key")
 		}
-		seenKeys[f.Key] = true
+		seenKeys[f.Key] = sig
 		allowed, known := allowedArgs[f.Name]
 		if !known {
 			return bad("unknown field")
@@ -1023,6 +1048,11 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 				"errors": []any{gqlError("undefined variable", "BAD_REQUEST", nil)}}
 		}
 	}
+	// Merge duplicate root occurrences differing only
+	// by directives now that variable values decide
+	// which occurrences contribute (validation above
+	// judged every occurrence as written).
+	fields = coalesceRootFields(fields, vars)
 	data := map[string]any{}
 	var errs []any
 	// Execution rebuilds introspection payloads under
@@ -1221,6 +1251,12 @@ func validateConnectionArgs(f rootField, vars map[string]any) string {
 		if ref, isRef := raw.(varRef); isRef {
 			raw = vars[ref.name]
 		}
+		// Explicit null for the nullable Int is "not
+		// provided", exactly like after: null above
+		// (2026-12-28).
+		if raw == nil {
+			return ""
+		}
 		switch n := raw.(type) {
 		case float64:
 			if n != float64(int(n)) || n < 0 {
@@ -1254,6 +1290,9 @@ func (s *Server) connectionLocked(who string, f rootField, vars map[string]any, 
 	if raw, ok := f.Args["first"]; ok {
 		if ref, isRef := raw.(varRef); isRef {
 			raw = vars[ref.name]
+		}
+		if raw == nil {
+			raw = numberValue("10") // explicit null: default page
 		}
 		switch n := raw.(type) {
 		case float64:

@@ -41,6 +41,7 @@
 package identities
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/url"
@@ -137,6 +138,11 @@ var secretPrefixes = []string{
 	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 	"xoxa-", "xoxp-", "xoxr-", "xoxs-", "akia", "asia",
 	"aiza", "ya29.", "bearer ",
+	// Review 2026-12-28: session added this family
+	// 2026-12-26; identities never got it, so a
+	// whsec_/npm_ secret pasted as a label echoed.
+	"whsec_", "npm_", "hf_", "rk_live_", "pypi-",
+	"dop_v1_", "xoxe-",
 }
 
 // safePathEcho renders a path with credential-shaped
@@ -245,9 +251,33 @@ func checkDistinctCredentials(ids []models.Identity) error {
 	for j, id := range ids {
 		pairs := canonicalCredentialPairs(id)
 		set := make(map[string]bool, len(pairs))
+		// Review 2026-12-28: an API key that is an
+		// identity's ONLY usable credential is its
+		// principal (hasUsableCredential already treats
+		// it so); two labels sharing that key, differing
+		// only in preference material, are one account.
+		// Beside a real session it stays a shared app
+		// key and is not principal.
+		hasPrincipal := false
+		for _, p := range pairs {
+			if _, value, ok := principalPair(p); ok && value != "" {
+				hasPrincipal = true
+				break
+			}
+		}
 		for _, p := range pairs {
 			set[p] = true
-			if name, value, ok := principalPair(p); ok && value != "" {
+			name, value, ok := principalPair(p)
+			if !ok && !hasPrincipal {
+				if parts := strings.SplitN(p, "\x00", 3); len(parts) == 3 &&
+					parts[0] == "h" {
+					switch parts[1] {
+					case "x-api-key", "api-key", "apikey":
+						name, value, ok = "API key", parts[2], true
+					}
+				}
+			}
+			if ok && value != "" {
 				// One identity carrying its own token
 				// under two carriers is one principal
 				// once, not a duplicate.
@@ -394,16 +424,63 @@ func canonicalAuthValue(v string) string {
 	}
 	scheme := strings.ToLower(fields[0])
 	switch scheme {
-	case "bearer", "token", "jwt", "apikey", "api-key", "basic":
+	case "bearer", "token", "jwt", "apikey", "api-key":
 		if len(fields) == 1 {
 			return ""
 		}
 		return trimTokenPadding(strings.Trim(fields[1], "\"'"))
+	case "basic":
+		if len(fields) == 1 {
+			return ""
+		}
+		// Review 2026-12-28: Basic names its principal.
+		// The same username with a rotated password is
+		// one account, not two identities; comparing
+		// the whole base64 blob let alice:pass1 and
+		// alice:pass2 load as distinct principals.
+		blob := strings.Trim(fields[1], "\"'")
+		if raw, err := base64.StdEncoding.DecodeString(
+			blob + strings.Repeat("=", (4-len(blob)%4)%4)); err == nil {
+			if user, _, found := strings.Cut(string(raw), ":"); found && user != "" {
+				return "basic\x00" + strings.ToLower(user)
+			}
+		}
+		return trimTokenPadding(blob)
+	case "digest":
+		// Same for Digest: username names the principal;
+		// nonce/response rotate per request.
+		if user, ok := digestUsername(v); ok {
+			return "digest\x00" + strings.ToLower(user)
+		}
 	}
 	if len(fields) == 1 {
 		return trimTokenPadding(strings.Trim(fields[0], "\"'"))
 	}
 	return scheme + " " + strings.Join(fields[1:], " ")
+}
+
+// digestUsername extracts username="..." (or the bare
+// username=token form) from a Digest parameter list.
+func digestUsername(v string) (string, bool) {
+	lower := strings.ToLower(v)
+	idx := strings.Index(lower, "username=")
+	if idx < 0 {
+		return "", false
+	}
+	rest := strings.TrimSpace(v[idx+len("username="):])
+	if strings.HasPrefix(rest, "\"") {
+		if end := strings.Index(rest[1:], "\""); end >= 0 {
+			return rest[1 : 1+end], rest[1:1+end] != ""
+		}
+		return "", false
+	}
+	user := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
+	if len(user) == 0 || user[0] == "" {
+		return "", false
+	}
+	return user[0], true
 }
 
 // canonicalTokenValue does the same reduction for a
@@ -555,7 +632,12 @@ func principalHeaderName(lower string) bool {
 		// the principal too (review 2026-12-27).
 		"x-user-id", "x-userid", "x-forwarded-user",
 		"x-remote-user", "x-on-behalf-of", "x-impersonate",
-		"x-auth-token":
+		"x-auth-token",
+		// Review 2026-12-28 second pass: the bare
+		// assertion spellings named the same principal
+		// without the x- prefix.
+		"user-id", "userid", "x-user", "remote-user",
+		"forwarded-user", "account-id", "x-account-id":
 		return true
 	}
 	return strings.HasSuffix(name, "-token") ||
@@ -613,7 +695,10 @@ func principalCookieName(name string) bool {
 	switch lower {
 	case "sid", "sess", "phpsessid", "jsessionid",
 		"connect.sid", "login", "sso", "saml", "oidc",
-		"access", "refresh", "bearer":
+		"access", "refresh", "bearer",
+		// Review 2026-12-28 second pass: the ASP.NET
+		// auth cookies carry no session/token word.
+		".aspnetcore.cookies", ".aspnet.applicationcookie":
 		return true
 	}
 	return strings.HasSuffix(lower, ".sid") ||

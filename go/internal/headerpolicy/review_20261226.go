@@ -93,6 +93,9 @@ func isCombiningMark(r rune) bool {
 // judges and aggregates like the plain one.
 func foldDisguiseRunes(s string) string {
 	return strings.Map(func(r rune) rune {
+		if r >= 0xe0020 && r <= 0xe007e {
+			return r - 0xe0000 // tag ASCII spelling
+		}
 		if isCombiningMark(r) {
 			return -1
 		}
@@ -263,6 +266,12 @@ var homoglyphLetters = map[rune]rune{
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
 	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	// Greek lookalikes beyond the first table (2026-12-28):
+	// omicron/alpha/epsilon/rho/tau/chi imitate o/a/e/p/t/x.
+	'α': 'a', 'ε': 'e', 'η': 'n', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'ɑ': 'a', 'ı': 'i', 'օ': 'o',
 }
 
 // headerValueSafeLocal mirrors the models read gate: a
@@ -291,7 +300,7 @@ func headerValuesFolded(headers []models.HeaderRecord, name string) []string {
 	for _, h := range headers {
 		if h.Present && foldHeaderName(h.Name) == name &&
 			h.Value != "" && headerValueSafeLocal(h.Value) {
-			out = append(out, h.Value)
+			out = append(out, foldHeaderValue(h.Value))
 		}
 	}
 	return out

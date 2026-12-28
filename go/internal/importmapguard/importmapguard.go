@@ -205,7 +205,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictMalformed, false, "importmap:malformed-json")
 				continue
 			}
-			judge := func(section string, raw json.RawMessage) {
+			judge := func(section, key string, raw json.RawMessage) {
 				var value string
 				// json.Unmarshal accepts null into a
 				// string silently; require a quoted
@@ -214,6 +214,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if !strings.HasPrefix(trimmed, "\"") ||
 					json.Unmarshal(raw, &value) != nil {
 					add(ex, template, VerdictMalformed, false, section+":non-string-target")
+					return
+				}
+				addrPath := value
+				if i := strings.IndexAny(addrPath, "?#"); i >= 0 {
+					addrPath = addrPath[:i]
+				}
+				if key == "" || (strings.HasSuffix(key, "/") &&
+					!strings.HasSuffix(addrPath, "/")) {
+					// Spec: an empty specifier key, or a
+					// "/"-suffixed key mapping to a
+					// non-"/" address, invalidates the
+					// entry — browsers reject the map, so
+					// the target is malformed inventory,
+					// not a live load (2026-12-28).
+					add(ex, template, VerdictMalformed, false, section+":malformed-key")
 					return
 				}
 				if !urlLikeAddress(value) {
@@ -254,12 +269,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictSameOriginTarget, false, shape+":"+t.Relation)
 				}
 			}
-			for _, raw := range im.Imports {
-				judge("imports", raw)
+			for key, raw := range im.Imports {
+				judge("imports", key, raw)
 			}
 			for _, scoped := range im.Scopes {
-				for _, raw := range scoped {
-					judge("scopes", raw)
+				for key, raw := range scoped {
+					judge("scopes", key, raw)
 				}
 			}
 		}

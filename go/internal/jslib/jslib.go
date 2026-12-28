@@ -115,28 +115,42 @@ func cleanScriptSrc(raw string) (string, bool) {
 		raw = raw[:i]
 	}
 	raw = strings.ReplaceAll(raw, `\`, "/")
+	authority, hasAuthority := "", false
 	if i := strings.Index(raw, "://"); i > 0 {
 		scheme := strings.ToLower(raw[:i])
 		if scheme != "http" && scheme != "https" {
 			return "", false
 		}
-		raw = raw[i+3:]
-		if j := strings.Index(raw, "/"); j >= 0 {
-			raw = raw[j:]
-		} else {
-			return "", false
-		}
+		authority, hasAuthority = raw[i+3:], true
 	} else if strings.HasPrefix(raw, "//") {
-		raw = raw[2:]
-		if j := strings.Index(raw, "/"); j >= 0 {
-			raw = raw[j:]
+		authority, hasAuthority = raw[2:], true
+	}
+	if hasAuthority {
+		// Browsers collapse extra slashes before the
+		// authority (https:////host/path loads /path
+		// from host), so surplus slashes are not path
+		// text a library name can hide in (2026-12-28).
+		authority = strings.TrimLeft(authority, "/")
+		if j := strings.Index(authority, "/"); j >= 0 {
+			raw = authority[j:]
 		} else {
 			return "", false
 		}
 	} else if i := strings.Index(raw, ":"); i > 0 && !strings.Contains(raw[:i], "/") {
-		// Opaque scheme (data:, blob:, javascript:): the
-		// payload text is not a loaded library file.
-		return "", false
+		// http/https are WHATWG special schemes: a
+		// browser resolves "https:jquery-1.0.0.min.js"
+		// and "https:/jquery-1.0.0.min.js" as relative
+		// paths on the page's host and loads them
+		// (2026-12-28), so only the scheme spelling is
+		// dropped. Any other scheme here is opaque
+		// (data:, blob:, javascript:): the payload text
+		// is not a loaded library file.
+		if scheme := strings.ToLower(raw[:i]); scheme == "http" ||
+			scheme == "https" {
+			raw = raw[i+1:]
+		} else {
+			return "", false
+		}
 	}
 	if decoded, err := url.PathUnescape(raw); err == nil {
 		raw = decoded
@@ -294,6 +308,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		if ex.Status < 200 || ex.Status >= 300 {
 			continue
+		}
+		// A recorded non-HTML content type means the
+		// body is data carrying markup as text, not a
+		// document that loads it (2026-12-28). No
+		// recorded value: scan as before.
+		if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
+			media := strings.ToLower(strings.TrimSpace(
+				strings.Split(ct, ";")[0]))
+			if media != "" && media != "text/html" &&
+				media != "application/xhtml+xml" {
+				continue
+			}
 		}
 		body := ex.ResponseBody
 		if len(body) > maxBodyScan {

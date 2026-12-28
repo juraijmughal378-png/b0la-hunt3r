@@ -30,7 +30,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -60,8 +59,16 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
+	if !(e.Verdict == VerdictInsecureContext ||
+		e.Verdict == VerdictRequestDevice ||
+		e.Verdict == VerdictGetDevices ||
+		e.Verdict == VerdictDeviceEvent) {
+		return fmt.Sprintf("%s %s carries an unjudged hidguard verdict (%s) — no shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses WebHID (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -75,6 +82,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -95,11 +103,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -115,36 +124,65 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		scan(body, page, add)
 	}
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
+// hidReceiver spells navigator.hid with an optional
+// global qualifier and optional parentheses around either
+// segment: (navigator).hid, (navigator.hid), window.navigator.hid.
+const hidReceiver = `(?:\(\s*)?` + globalQualifier +
+	`(?:\(\s*)?navigator(?:\s*\))?\s*\.\s*(?:\(\s*)?hid(?:\s*\))?`
+
 var (
-	hidCallRe = regexp.MustCompile(globalQualifier +
-		`navigator\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
-	hidEventRe = regexp.MustCompile(globalQualifier +
-		`navigator\s*\.\s*hid\s*\.\s*addEventListener\s*\(\s*` +
+	hidCallRe = regexp.MustCompile(`(?:\(\s*0\s*,\s*)?` + hidReceiver +
+		`\s*\.\s*(requestDevice|getDevices)\s*(?:\(|\.\s*(?:call|apply)\s*\(|\)\s*\()`)
+	hidReflectRe = regexp.MustCompile(
+		`Reflect\s*\.\s*apply\s*\(\s*` + hidReceiver +
+			`\s*\.\s*(requestDevice|getDevices)\b`)
+	hidEventRe = regexp.MustCompile(hidReceiver +
+		`\s*\.\s*addEventListener\s*\(\s*` +
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
-	hidHandlerRe = regexp.MustCompile(globalQualifier +
-		`navigator\s*\.\s*hid\s*\.\s*on(connect|disconnect)\s*=`)
+	hidHandlerRe = regexp.MustCompile(hidReceiver +
+		`\s*\.\s*on(connect|disconnect)\s*=`)
+	hidNavCallRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
+	hidMethodRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\b`)
+	hidNavRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+	hidAliasMemberRe = regexp.MustCompile(
+		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(hid|requestDevice|getDevices)\b`)
 	// Tracked-alias uses (wave 31): receiver captured,
 	// checked against live bindings, so an untracked
 	// hid.requestDevice() stays inert.
@@ -203,25 +241,74 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
 		navShadowed := shadowedGlobal(code, "navigator")
 		bareNav := func(match string) bool {
+			match = strings.TrimLeft(match, "( \t")
+			match = strings.TrimPrefix(match, "0,")
+			match = strings.TrimLeft(match, "( \t")
 			return navShadowed && strings.HasPrefix(match, "navigator")
+		}
+		boundaryOK := func(i int) bool {
+			return boundaryBefore(code, i) || i < len(code) && code[i] == '('
+		}
+		// restBindOrEnd: an extracted method may be bound
+		// (const r = ....requestDevice.bind(...); r()) but a
+		// .call/.apply RHS is the call itself, not an alias.
+		restBindOrEnd := func(rest string) bool {
+			rest = strings.TrimSpace(rest)
+			return rest == "" || strings.HasPrefix(rest, ";") ||
+				strings.HasPrefix(rest, ",") || strings.HasPrefix(rest, ")") ||
+				strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
+				regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
 		}
 		bindings := collectBindings(code,
 			func(rhs string, live map[string]string) string {
+				if m := hidMethodRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if m[2] < 0 && navShadowed || !restBindOrEnd(rhs[m[1]:]) {
+						return ""
+					}
+					return "method:" + rhs[m[4]:m[5]]
+				}
 				if m := hidRHSRe.FindStringSubmatchIndex(rhs); m != nil {
 					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
 						return ""
 					}
 					return "hid"
 				}
+				if m := hidAliasMemberRe.FindStringSubmatch(rhs); m != nil {
+					if m[2] == "hid" && live[m[1]] == "nav" {
+						return "hid"
+					}
+					if m[2] != "hid" && live[m[1]] == "hid" &&
+						restBindOrEnd(rhs[strings.Index(rhs, m[2])+len(m[2]):]) {
+						return "method:" + m[2]
+					}
+				}
+				if m := hidNavRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
+						return ""
+					}
+					return "nav"
+				}
 				return chainKind(rhs, live)
 			},
 			func(rhsName string, entries map[string]string) map[string]string {
 				out := map[string]string{}
-				if rhsName == "navigator" && !navShadowed {
+				switch {
+				case rhsName == "navigator" && !navShadowed:
 					if alias, ok := entries["hid"]; ok {
 						out[alias] = "hid"
+					}
+				case rhsName == "navigator.hid" && !navShadowed:
+					for _, method := range []string{"requestDevice", "getDevices"} {
+						if alias, ok := entries[method]; ok {
+							out[alias] = "method:" + method
+						}
+					}
+				case rhsName == "window" || rhsName == "globalThis" || rhsName == "self":
+					if alias, ok := entries["navigator"]; ok {
+						out[alias] = "nav"
 					}
 				}
 				return out
@@ -231,9 +318,42 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			return name != "navigator" && boundaryBefore(code, m[0]) &&
 				trackedKindAt(bindings, name, m[0]) == "hid"
 		}
-		for _, m := range hidCallRe.FindAllStringSubmatchIndex(code, -1) {
-			if boundaryBefore(code, m[0]) && !bareNav(code[m[0]:m[1]]) {
-				emitCall(code[m[2]:m[3]])
+		for _, re := range []*regexp.Regexp{hidCallRe, hidReflectRe} {
+			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+				if boundaryOK(m[0]) && !bareNav(code[m[0]:m[1]]) {
+					emitCall(code[m[2]:m[3]])
+				}
+			}
+		}
+		for _, m := range hidNavCallRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "nav" {
+				emitCall(code[m[4]:m[5]])
+			}
+		}
+		// Extracted-method aliases: bare call, .call/.apply
+		// or Reflect.apply(alias, ...) while the binding lives.
+		for name, events := range bindings {
+			isMethod := false
+			for _, e := range events {
+				isMethod = isMethod || strings.HasPrefix(e.kind, "method:")
+			}
+			if !isMethod {
+				continue
+			}
+			callRe := regexp.MustCompile(regexp.QuoteMeta(name) +
+				`(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
+			reflectRe := regexp.MustCompile(
+				`Reflect\s*\.\s*apply\s*\(\s*` + regexp.QuoteMeta(name) + `\b`)
+			for _, re := range []*regexp.Regexp{callRe, reflectRe} {
+				for _, m := range re.FindAllStringIndex(code, -1) {
+					kind := trackedKindAt(bindings, name, m[0])
+					if boundaryBefore(code, m[0]) &&
+						strings.HasPrefix(kind, "method:") {
+						emitCall(strings.TrimPrefix(kind, "method:"))
+					}
+				}
 			}
 		}
 		for _, m := range hidAliasCallRe.FindAllStringSubmatchIndex(code, -1) {
@@ -252,7 +372,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			return name, true
 		}
 		for _, m := range hidEventRe.FindAllStringSubmatchIndex(code, -1) {
-			if !boundaryBefore(code, m[0]) || bareNav(code[m[0]:m[1]]) {
+			if !boundaryOK(m[0]) || bareNav(code[m[0]:m[1]]) {
 				continue
 			}
 			if name, ok := eventName(m, 2); ok {
@@ -271,7 +391,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
 				continue
 			}
-			if boundaryBefore(code, m[0]) && !bareNav(code[m[0]:m[1]]) {
+			if boundaryOK(m[0]) && !bareNav(code[m[0]:m[1]]) {
 				emitEvent(code[m[2]:m[3]])
 			}
 		}
@@ -303,14 +423,22 @@ func shadowedGlobal(code, name string) bool {
 	q := regexp.QuoteMeta(name)
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
-		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\s+(?:\{[^}]*\bas\s+` + q + `\b|\{\s*` + q + `\s*(?:,|\})|\*\s+as\s+` + q + `\b|` + q + `\b)`,
 		`\bcatch\s*\(\s*` + q + `\b`,
 		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
 		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
 		`\b` + q + `\s*=>`,
+		// Method definition parameter: {m(name) { ... }}
+		// (keywords excluded so if (name) { } guards stay live).
+		`[{,;]\s*(?:async\s+|static\s+|get\s+|set\s+|\*\s*)?` +
+			`(?:[A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`,
 	}
+
 	for _, pat := range decls {
-		if regexp.MustCompile(pat).MatchString(code) {
+		for _, m := range regexp.MustCompile(pat).FindAllString(code, -1) {
+			if strings.Contains(m, "(if") || methodKeywordRe.MatchString(m) {
+				continue
+			}
 			return true
 		}
 	}
@@ -354,9 +482,15 @@ var (
 	chainRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:;|,|\)|\]|$)`)
 	destructureRe = regexp.MustCompile(
-		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)`)
+		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
 	chainAssignRe = regexp.MustCompile(
 		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
+	postfixEventRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--)`)
+	prefixEventRe = regexp.MustCompile(
+		`(?:\+\+|--)\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	methodKeywordRe = regexp.MustCompile(
+		`[{,;]\s*(?:if|for|while|switch|catch|with)\s*\(`)
 )
 
 // rawBinding is an unresolved assignment: either a fixed
@@ -406,6 +540,13 @@ func collectBindings(code string,
 			raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], hasKind: true})
 		}
 	}
+	for _, re := range []*regexp.Regexp{postfixEventRe, prefixEventRe} {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) && !inDestructure(m[0]) {
+				raw = append(raw, rawBinding{pos: m[0], name: code[m[2]:m[3]], hasKind: true})
+			}
+		}
+	}
 	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
 		entries := map[string]string{}
 		for _, part := range strings.Split(code[m[2]:m[3]], ",") {
@@ -425,8 +566,16 @@ func collectBindings(code string,
 				entries[key] = alias
 			}
 		}
-		for alias, kind := range destructure(code[m[4]:m[5]], entries) {
-			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kind, hasKind: true})
+		rhsName := code[m[4]:m[5]]
+		if m[6] >= 0 {
+			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[6]:m[7]], " ", ""), "\t", "")
+		}
+		kinds := destructure(rhsName, entries)
+		for _, alias := range entries {
+			// A destructured name the classifier does not
+			// track is still rebound: invalidate any prior
+			// tracked binding of that name.
+			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kinds[alias], hasKind: true})
 		}
 	}
 	sort.SliceStable(raw, func(i, j int) bool { return raw[i].pos < raw[j].pos })
@@ -469,8 +618,12 @@ func trackedKindAt(bindings map[string][]bindingEvent, name string, pos int) str
 // not the tracked object itself).
 func rhsMemberAfter(rhs string, end int) bool {
 	rest := strings.TrimSpace(rhs[end:])
+	if strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+		return true
+	}
 	rest = strings.TrimSpace(strings.TrimPrefix(rest, ")"))
-	return strings.HasPrefix(rest, ".")
+	return strings.HasPrefix(rest, ".") ||
+		strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[")
 }
 
 // chainKind resolves a bare-identifier RHS through the
@@ -569,25 +722,13 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if isDetailBreaker(r) {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || isDetailBreaker(r) {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -675,7 +816,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {

@@ -1324,15 +1324,23 @@ func parseRootFields(doc, operationName string) (string, []rootField, map[string
 			}
 			seenOps[op.name] = true
 		}
-		seenKeys := map[string]bool{}
+		seenKeys := map[string]string{}
 		for _, f := range op.fields {
 			if !knownRoot[f.Name] {
 				return "", nil, nil, nil, nil, nil, fmt.Errorf("%s", unknownFieldMessage(f.Name, knownRoot))
 			}
-			if seenKeys[f.Key] {
+			// Identical fields merge, as in nested
+			// selections: same response key, field and
+			// arguments written twice under different
+			// @skip/@include directives is one merged
+			// field, not a duplicate (2026-12-28 second
+			// pass). A conflicting reuse of the key
+			// refuses whole.
+			sig := f.Name + "\x00" + fmt.Sprintf("%#v", f.Args)
+			if prev, dup := seenKeys[f.Key]; dup && prev != sig {
 				return "", nil, nil, nil, nil, nil, fmt.Errorf("gqllab: duplicate response key")
 			}
-			seenKeys[f.Key] = true
+			seenKeys[f.Key] = sig
 			// Operation type must match its fields in
 			// EVERY operation: a delete inside an
 			// unselected query/subscription, or a
@@ -1582,6 +1590,40 @@ func rootFragmentInner(sel []selField, want string, parentDirs []gqlDirective) (
 		out = append(out, selToRoot(sf, parentDirs))
 	}
 	return out, nil
+}
+
+// coalesceRootFields merges duplicate root occurrences
+// that differ only by directives (same response key,
+// field and arguments — conflicting duplicates were
+// refused in validation) once variable values are
+// known: the field executes once, with the union of
+// the selections of the occurrences that are not
+// directive-skipped. A skipped occurrence contributes
+// nothing, so its selection is never unioned in; when
+// every occurrence is skipped the first stands and the
+// execution loop suppresses it as before. Occurrences
+// with identical directives already merged at parse
+// time (mergeRootFields).
+func coalesceRootFields(fields []rootField, vars map[string]any) []rootField {
+	var out []rootField
+	index := map[string]int{}
+	for _, f := range fields {
+		i, dup := index[f.Key]
+		if !dup {
+			index[f.Key] = len(out)
+			out = append(out, f)
+			continue
+		}
+		switch {
+		case out[i].skipped(vars) && !f.skipped(vars):
+			out[i] = f
+		case !out[i].skipped(vars) && !f.skipped(vars):
+			out[i].Selection = append(
+				append([]selField(nil), out[i].Selection...),
+				f.Selection...)
+		}
+	}
+	return out
 }
 
 func selToRoot(sf selField, parentDirs []gqlDirective) rootField {

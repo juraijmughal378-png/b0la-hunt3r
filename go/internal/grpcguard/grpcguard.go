@@ -130,6 +130,11 @@ const reflectionMethod = "ServerReflectionInfo"
 var sensitiveKeywords = []string{
 	"admin", "delete", "remove", "export", "dump",
 	"backup", "impersonate", "grant", "revoke", "reset",
+	// 2026-12-28: destructive / account-control verbs.
+	"purge", "destroy", "terminate", "deactivate",
+	"disable", "wipe",
+	// 2026-12-28b: suspension / approval / refund.
+	"suspend", "approve", "refund",
 }
 
 // Entry is one gRPC signal for one (method, template)

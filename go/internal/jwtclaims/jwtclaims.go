@@ -59,6 +59,10 @@ var AuthzClaimNames = map[string]bool{
 	// spellings carry the same authorisation weight.
 	"role_id": true, "group": true, "capabilities": true,
 	"is_owner": true, "owner": true, "user_type": true,
+	// 2026-12-28: entitlement vocabulary.
+	"tier": true, "plan": true, "level": true, "rank": true,
+	// 2026-12-28b: membership/entitlement/access.
+	"membership": true, "entitlement": true, "access": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -74,6 +78,12 @@ var IDClaimNames = map[string]bool{
 	// upn/unique_name.
 	"customer_id": true, "member_id": true, "employee_id": true,
 	"upn": true, "unique_name": true,
+	// 2026-12-28: camelCase twins of the snake_case ids.
+	"accountId": true, "customerId": true,
+	"memberId": true, "employeeId": true,
+	// 2026-12-28b: person/contact ids.
+	"person_id": true, "personId": true,
+	"contact_id": true, "contactId": true,
 }
 
 var sigRe = regexp.MustCompile(`^[A-Za-z0-9_+\-/]+={0,2}$`)

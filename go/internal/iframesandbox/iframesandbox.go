@@ -37,6 +37,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -74,6 +75,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -92,8 +94,11 @@ func (e Entry) Detail() string {
 	case VerdictSameOriginUnsandboxed:
 		return fmt.Sprintf("%s %s frames same-origin content without a sandbox (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
-	default:
+	case VerdictSandboxed:
 		return fmt.Sprintf("%s %s frames content with a restrictive sandbox (%s) — the good shape; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s carries an unjudged iframesandbox verdict (%s) — no iframe shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
@@ -104,6 +109,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -111,11 +117,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     reviewOriginKey(ex.URL),
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -146,7 +153,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		// The first <base href> before a frame rebases
+		// its relative src; a later base does not reload
+		// frames already parsed, and template content
+		// never reaches scanTags as markup.
+		base, baseSeen := page, false
 		for _, tag := range scanTags(body) {
+			if tag.name == "base" && !baseSeen {
+				if href, ok := tag.attrs["href"]; ok {
+					baseSeen = true
+					if resolved, err := resolveRef(page, href); err == nil &&
+						resolved.Host != "" && validPort(resolved) &&
+						(strings.EqualFold(resolved.Scheme, "http") ||
+							strings.EqualFold(resolved.Scheme, "https")) {
+						base = resolved
+					}
+				}
+				continue
+			}
 			if tag.name != "iframe" {
 				continue
 			}
@@ -190,8 +214,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if scheme != "" && scheme != "http" && scheme != "https" {
 				continue
 			}
-			resolved, err := resolveRef(page, src)
-			if err != nil || resolved.Host == "" {
+			resolved, err := resolveRef(base, src)
+			if err != nil || resolved.Host == "" || !validPort(resolved) {
 				continue
 			}
 			relation := originRelation(page, resolved)
@@ -209,25 +233,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -311,7 +347,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -424,8 +460,11 @@ func normalizeRef(ref string) string {
 	lower := strings.ToLower(ref)
 	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
 	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
+		// Extra leading slashes are ignored by the URL
+		// parser's special-authority state: ///host and
+		// /\/host name that host, not a local path.
 		special = true
-		ref = "//" + ref[2:]
+		ref = "//" + strings.TrimLeft(ref, "/\\")
 	}
 	if special {
 		head, tail := ref, ""
@@ -468,4 +507,16 @@ func effectivePort(u *url.URL) string {
 		return "80"
 	}
 	return ""
+}
+
+// validPort reports whether a resolved URL's port is in
+// range; a browser rejects the whole URL above 65535,
+// so such a frame loads nothing.
+func validPort(u *url.URL) bool {
+	port := u.Port()
+	if port == "" {
+		return true
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n <= 65535
 }

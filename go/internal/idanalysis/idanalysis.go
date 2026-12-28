@@ -294,6 +294,11 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 			// the sample shows the plain spelling.
 			id = canonical
 			key = "uuid:" + id
+		} else if isULID(id) {
+			// ULID identity is case-insensitive
+			// (2026-12-28).
+			id = strings.ToUpper(id)
+			key = "ulid:" + id
 		} else if shape(id) == "hex" {
 			// Hex identity is case-insensitive.
 			id = strings.ToLower(id)
@@ -443,6 +448,27 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 		profile.EntropyBits = entropyBits(ids)
 	}
 	profile.Note = notes[profile.Kind]
+	if profile.Kind == "numeric" && len(ids) > 0 {
+		// Snowflake-style IDs embed a millisecond
+		// timestamp (2026-12-28 wave AN): order-revealing,
+		// and only worker+sequence bits stay unknown once
+		// the creation window is known.
+		snowflakes := 0
+		for _, id := range ids {
+			if isSnowflake(id) {
+				snowflakes++
+			}
+		}
+		if float64(snowflakes)/float64(len(ids)) >= 0.6 {
+			if profile.EntropyBits > 22 {
+				profile.EntropyBits = 22
+			}
+			profile.Note = "Snowflake-style numeric IDs: the embedded " +
+				"millisecond timestamp leaks creation order and narrows " +
+				"guessing to the worker/sequence tail within a time " +
+				"window — sparse, but order-revealing, not random integers."
+		}
+	}
 	if profile.Kind == "uuid" {
 		// Pooled-character entropy overstates a UUID:
 		// the hyphens and version/variant nibbles are
@@ -497,6 +523,25 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 			}
 			profile.Note = "ObjectId-style hex: the timestamp prefix leaks " +
 				"creation order and narrows guessing to the random/counter " +
+				"tail — leak-driven, but order-revealing, not fully unguessable."
+		}
+	}
+	if profile.Kind == "token" && len(ids) > 0 {
+		// A ULID is 48-bit timestamp + 80 random bits:
+		// order-revealing, capped like ObjectIds
+		// (2026-12-28).
+		ulids := 0
+		for _, id := range ids {
+			if isULID(id) {
+				ulids++
+			}
+		}
+		if float64(ulids)/float64(len(ids)) >= 0.6 {
+			if profile.EntropyBits > 80 {
+				profile.EntropyBits = 80
+			}
+			profile.Note = "ULID-style tokens: the timestamp prefix leaks " +
+				"creation order and narrows guessing to the 80-bit random " +
 				"tail — leak-driven, but order-revealing, not fully unguessable."
 		}
 	}

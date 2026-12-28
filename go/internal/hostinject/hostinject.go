@@ -110,6 +110,14 @@ var hostParams = map[string]bool{
 	"redirecthost": true, "returnhost": true,
 	"callbackhost": true, "hosturl": true, "vhost": true,
 	"virtualhost": true, "sitehost": true, "serverhost": true,
+	// domain_name and kin (2026-12-28 review).
+	"domainname": true, "sitedomain": true,
+	"customdomain": true, "tenantdomain": true,
+	"appdomain": true, "basedomain": true,
+	"primarydomain": true, "serverdomain": true,
+	// Base-URL kin of base_url/site_url (2026-12-28
+	// second pass).
+	"appurl": true, "canonicalurl": true,
 }
 
 // hostHeaderNames maps a normalised recorded header name
@@ -227,7 +235,8 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	out := fields[0]
+	// Case twins are one identity.
+	out := strings.ToLower(fields[0])
 	// A secret- or email-shaped label is not an identity
 	// worth printing (redirect lane pattern); the hash
 	// suffix keeps distinct labels distinct.
@@ -253,8 +262,10 @@ func secretShapedLabel(label string) bool {
 			return true
 		}
 	}
-	if strings.Contains(label, "@") &&
-		strings.Contains(label[strings.Index(label, "@"):], ".") {
+	if strings.ContainsAny(label, ",;") {
+		return true
+	}
+	if strings.Contains(label, "@") {
 		return true
 	}
 	return models.IsTokenPathSegment(label)
@@ -265,7 +276,7 @@ func secretShapedLabel(label string) bool {
 // stay: GET2 is a different method from GET, not a padded
 // spelling of it.
 func normalizeMethod(method string) string {
-	fields := strings.Fields(foldFullwidth(method))
+	fields := strings.Fields(foldLabelLookalikes(foldFullwidth(method)))
 	if len(fields) == 0 {
 		return ""
 	}
@@ -315,7 +326,49 @@ func isHostParam(name string) bool {
 			return true
 		}
 	}
+	// Boundary-suffixed kin: tenant_host, custom-host,
+	// tenantHost, shop_domain, storeDomain are the host
+	// parameter under a longer name (2026-12-28 second
+	// pass). No-boundary lookalikes (myhost, ghost,
+	// localhost) stay quiet.
+	words := paramWords(name)
+	if len(words) > 1 {
+		last := words[len(words)-1]
+		if last == "host" || last == "domain" {
+			return true
+		}
+	}
 	return false
+}
+
+// paramWords splits a parameter name on "_"/"-"/"." and
+// camelCase transitions, lowercased.
+func paramWords(name string) []string {
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	prevLower := false
+	for _, r := range foldFullwidth(name) {
+		switch {
+		case r == '_' || r == '-' || r == '.':
+			flush()
+			prevLower = false
+		case r >= 'A' && r <= 'Z' && prevLower:
+			flush()
+			cur = append(cur, r)
+			prevLower = false
+		default:
+			cur = append(cur, r)
+			prevLower = r >= 'a' && r <= 'z'
+		}
+	}
+	flush()
+	return words
 }
 
 // hostParamPart returns the nested part of name that is
@@ -381,10 +434,7 @@ func (e Entry) Detail() string {
 	if hits < 0 {
 		hits = 0
 	}
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
-	}
+	statuses := cleanStatuses(e.Statuses)
 	where := fmt.Sprintf("%s %s parameter %q", method, endpoint, param)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		hits, strings.Join(identities, ", "), joinStatuses(statuses))
@@ -398,6 +448,24 @@ func (e Entry) Detail() string {
 	default:
 		return fmt.Sprintf("%s carried a host-shaped value that could not be judged from the recording (%s; value not recorded)", where, seen)
 	}
+}
+
+// cleanStatuses dedupes and drops impossible statuses
+// so a hand-built Detail cannot inflate its line.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
 }
 
 func joinStatuses(statuses []int) string {
@@ -973,6 +1041,9 @@ func bodyParams(body string) []paramValue {
 		walk(parsed, "", 6)
 		return out
 	}
+	if strings.HasPrefix(trimmed, "<") {
+		return xmlParams(trimmed)
+	}
 	if strings.Contains(strings.ToLower(trimmed), "content-disposition:") {
 		return multipartParams(trimmed)
 	}
@@ -990,6 +1061,42 @@ func bodyParams(body string) []paramValue {
 		for _, value := range form[name] {
 			out = append(out, paramValue{name, value})
 		}
+	}
+	return out
+}
+
+var xmlElementRe = regexp.MustCompile(
+	`<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^>]*)?>([^<]+)</[A-Za-z_][A-Za-z0-9_.:-]*\s*>`)
+
+var xmlCDATARe = regexp.MustCompile(
+	`<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^>]*)?><!\[CDATA\[([^\]]*)\]\]>`)
+
+var xmlAttrRe = regexp.MustCompile(
+	`<[A-Za-z_][A-Za-z0-9_.:-]*(?:\s[^<>]*?)?\s([A-Za-z_][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+
+// xmlParams returns XML element text fields: a host
+// element in an XML/SOAP body is the same client-supplied
+// host shape as a form field (2026-12-28 review). The
+// attribute and CDATA spellings carry the same value to
+// the server (2026-12-28 second pass); attribute-shaped
+// element text is not an attribute and stays unmatched
+// because the attribute pattern cannot cross a ">".
+// Values are checked for presence by the caller, never
+// recorded.
+func xmlParams(body string) []paramValue {
+	var out []paramValue
+	for _, m := range xmlElementRe.FindAllStringSubmatch(body, -1) {
+		out = append(out, paramValue{m[1], strings.TrimSpace(m[2])})
+	}
+	for _, m := range xmlCDATARe.FindAllStringSubmatch(body, -1) {
+		out = append(out, paramValue{m[1], strings.TrimSpace(m[2])})
+	}
+	for _, m := range xmlAttrRe.FindAllStringSubmatch(body, -1) {
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		out = append(out, paramValue{m[1], strings.TrimSpace(value)})
 	}
 	return out
 }

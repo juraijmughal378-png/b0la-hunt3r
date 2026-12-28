@@ -104,7 +104,9 @@ package hpp
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -176,6 +178,13 @@ var securityParams = map[string]bool{
 	"passwd": true, "pwd": true, "authorization": true,
 	"cookie": true, "jwt": true, "creditcard": true,
 	"ssn": true, "auth": true,
+	// redirect_uri is the OAuth navigation parameter
+	// (2026-12-28 review).
+	"uri": true, "redirecturi": true,
+	// Host/navigation/privilege-flag kin that stayed
+	// quiet (2026-12-28 second pass).
+	"host": true, "hostname": true, "redirectto": true,
+	"isstaff": true, "issuperuser": true,
 }
 
 func isSecurityParam(name string) bool {
@@ -208,7 +217,7 @@ func isSecurityParam(name string) bool {
 	// *_url name carries identity, credential or
 	// navigation weight. The boundary requirement keeps
 	// lookalikes (valid, grid, tokenize, curl) quiet.
-	for _, suffix := range []string{"id", "token", "url", "secret", "key", "password"} {
+	for _, suffix := range []string{"id", "token", "url", "uri", "secret", "key", "password"} {
 		if hasBoundarySuffix(name, suffix) {
 			return true
 		}
@@ -311,10 +320,10 @@ func (e Entry) Detail() string {
 	if hits < 0 {
 		hits = 0
 	}
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
+	if e.MaxCopies < 0 {
+		e.MaxCopies = 0
 	}
+	statuses := cleanStatuses(e.Statuses)
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	switch e.Verdict {
@@ -339,6 +348,24 @@ func (e Entry) Detail() string {
 			param, source, seen)
 	}
 	return seen
+}
+
+// cleanStatuses dedupes and drops impossible statuses
+// so a hand-built Detail cannot inflate its line.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
 }
 
 func joinStatuses(statuses []int) string {
@@ -705,7 +732,7 @@ func canonicalParam(name string) string {
 func credentialPairName(name string) bool {
 	for _, sep := range []string{"=", ":"} {
 		if head, _, found := strings.Cut(name, sep); found {
-			switch strings.ToLower(head) {
+			switch strings.TrimSpace(strings.ToLower(head)) {
 			case "password", "passwd", "pwd", "token", "secret",
 				"api_key", "apikey", "auth", "session", "cookie",
 				"authorization", "credential", "access_token":
@@ -749,7 +776,9 @@ func containsSecretShape(s string) bool {
 
 func isEmailShaped(s string) bool {
 	at := strings.LastIndex(s, "@")
-	return at > 0 && strings.Contains(s[at:], ".") &&
+	// A dotless domain (alice@localhost) is still an
+	// email-shaped value, not schema.
+	return at > 0 && at < len(s)-1 &&
 		!strings.ContainsAny(s, " \t")
 }
 
@@ -820,13 +849,18 @@ var homoglyphs = map[rune]rune{
 // with a hash suffix. An empty result is not recorded.
 func cleanIdentity(label string) string {
 	label = strings.TrimSpace(foldLookalikes(label))
-	if label == "" {
+	// First field only, as sibling inventories fold: a
+	// spaced label is one identity, and a comma in it
+	// must not forge a second in the joined list.
+	if fields := strings.Fields(label); len(fields) > 0 {
+		label = fields[0]
+	} else {
 		return ""
 	}
-	if containsSecretShape(label) {
+	label = strings.ToLower(label)
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") {
 		return "{redacted}~" + shortHash(label)
 	}
-	label = strings.ToLower(label)
 	if runes := []rune(label); len(runes) > 128 {
 		return string(runes[:128]) + "~" + shortHash(label)
 	}
@@ -981,18 +1015,23 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 	if body == "" {
 		return empty, SourceBody
 	}
-	if ct, ok := contentTypeValue(e.RequestHeaders); ok &&
-		strings.TrimSpace(ct) != "" {
-		ct = strings.ToLower(foldLookalikes(ct))
+	if cts := contentTypeValues(e.RequestHeaders); len(cts) > 0 {
+		// Repeated Content-Type records: every record is
+		// consulted, not just the first — a form body
+		// declared by the second record is still a form
+		// body to the layer that honours it.
+		joined := strings.ToLower(foldLookalikes(strings.Join(cts, ",")))
 		switch {
-		case strings.Contains(ct, "application/x-www-form-urlencoded"):
+		case strings.Contains(joined, "application/x-www-form-urlencoded"):
 			p := newParamValues()
 			parsePairs(p, body)
 			return p, SourceBody
-		case strings.Contains(ct, "multipart/form-data"):
+		case strings.Contains(joined, "multipart/form-data"):
 			return parseMultipartBody(body), SourceBody
-		case strings.Contains(ct, "json"):
+		case strings.Contains(joined, "json"):
 			return parseJSONBody(body), SourceJSON
+		case strings.Contains(joined, "xml"):
+			return parseXMLBody(body), SourceBody
 		default:
 			return empty, SourceBody
 		}
@@ -1003,6 +1042,9 @@ func parseBody(e models.Exchange) (*paramValues, string) {
 	}
 	if strings.Contains(strings.ToLower(body), "content-disposition:") {
 		return parseMultipartBody(body), SourceBody
+	}
+	if strings.HasPrefix(body, "<") {
+		return parseXMLBody(body), SourceBody
 	}
 	if formShaped(body) {
 		p := newParamValues()
@@ -1044,6 +1086,67 @@ func parseMultipartBody(body string) *paramValues {
 		p.add(name, value, true)
 	}
 	return p
+}
+
+// parseXMLBody collects the leaf direct children of an
+// XML body's root element: <request><id>1</id><id>2</id>
+// </request> is the XML spelling of a duplicated field,
+// and parsers disagree on first-vs-last exactly as with
+// form fields (2026-12-28 second pass: XML bodies were
+// never parsed). Nested elements are not counted — a
+// repeated list item is ordinary shape, mirroring the
+// JSON top-level rule — and a malformed body yields no
+// parameters at all.
+func parseXMLBody(body string) *paramValues {
+	p := newParamValues()
+	dec := xml.NewDecoder(strings.NewReader(body))
+	depth := 0
+	rootClosed := false
+	var leafName string
+	var leafText strings.Builder
+	leafNested := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if err == io.EOF && rootClosed {
+				return p
+			}
+			return newParamValues()
+		}
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			if rootClosed {
+				return newParamValues() // second root
+			}
+			depth++
+			if depth == 2 {
+				leafName, leafNested = tok.Name.Local, false
+				leafText.Reset()
+			} else if depth > 2 {
+				leafNested = true
+			}
+		case xml.EndElement:
+			if depth == 2 && leafName != "" && !leafNested {
+				p.add(leafName, strings.TrimSpace(leafText.String()), true)
+			}
+			if depth == 2 {
+				leafName = ""
+			}
+			depth--
+			if depth == 0 {
+				rootClosed = true
+			}
+			if depth < 0 {
+				return newParamValues()
+			}
+		case xml.CharData:
+			if depth == 2 && leafName != "" {
+				leafText.Write(tok)
+			} else if depth == 0 && strings.TrimSpace(string(tok)) != "" {
+				return newParamValues() // junk outside root
+			}
+		}
+	}
 }
 
 // formShaped reports whether a body is strictly
@@ -1540,13 +1643,14 @@ func foldSchemePrefix(rawURL string) string {
 	return rawURL
 }
 
-// contentTypeValue finds the recorded Content-Type by
+// contentTypeValues finds the recorded Content-Type records by
 // normalised header name: a fullwidth/zero-width name
 // spelling must not evade the body-kind judgement in
 // either direction (2026-12-26 review). Values carrying
 // controls are refused, as models.HeaderValue refuses
 // them.
-func contentTypeValue(headers []models.HeaderRecord) (string, bool) {
+func contentTypeValues(headers []models.HeaderRecord) []string {
+	var out []string
 	for _, h := range headers {
 		if !h.Present || h.Value == "" {
 			continue
@@ -1560,14 +1664,17 @@ func contentTypeValue(headers []models.HeaderRecord) (string, bool) {
 		if name != "contenttype" {
 			continue
 		}
+		safe := true
 		for _, r := range h.Value {
 			if (r < 0x20 && r != '\t') || (r >= 0x7f && r <= 0x9f) {
-				return "", false
+				safe = false
 			}
 		}
-		return h.Value, true
+		if safe && strings.TrimSpace(h.Value) != "" {
+			out = append(out, h.Value)
+		}
 	}
-	return "", false
+	return out
 }
 
 // parseAtonIPv4 parses inet_aton IPv4 spellings (127.1,

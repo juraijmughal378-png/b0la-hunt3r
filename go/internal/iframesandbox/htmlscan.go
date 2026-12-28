@@ -25,6 +25,7 @@ type htmlTag struct {
 
 func scanTags(body string) []htmlTag {
 	var tags []htmlTag
+	var stack []foreignFrame
 	lower := strings.ToLower(body)
 	i := 0
 	for i < len(body) {
@@ -42,6 +43,13 @@ func scanTags(body string) []htmlTag {
 			if end < 0 {
 				return tags
 			}
+			if body[i+1] == '/' {
+				name := lower[i+2 : i+end]
+				if j := strings.IndexAny(name, " \t\n\f\r/>"); j >= 0 {
+					name = name[:j]
+				}
+				stack = popFrame(stack, name)
+			}
 			i += end + 1
 			continue
 		case i+1 >= len(body) || !isASCIILetter(body[i+1]):
@@ -49,11 +57,14 @@ func scanTags(body string) []htmlTag {
 			continue
 		}
 		tag, next := parseTag(body, i)
+		selfClosing := next >= 2 && body[next-2:next] == "/>"
 		i = next
 		if tag.name == "plaintext" {
 			tags = append(tags, tag)
 			return tags
 		}
+		stack = popBreakout(stack, tag.name)
+		emit := !inForeign(stack)
 		switch tag.name {
 		case "script", "style", "textarea", "title", "iframe",
 			"xmp", "noembed", "noframes", "noscript":
@@ -62,8 +73,12 @@ func scanTags(body string) []htmlTag {
 			i = after
 		case "template":
 			i = skipTemplate(body, lower, i)
+		default:
+			stack = pushFrame(stack, tag.name, tag.attrs, selfClosing)
 		}
-		tags = append(tags, tag)
+		if emit {
+			tags = append(tags, tag)
+		}
 	}
 	return tags
 }
@@ -222,25 +237,13 @@ func isHTMLSpace(b byte) bool {
 // characters, so padded spellings aggregate together and a
 // label cannot inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops whitespace
 // and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // parsePage parses a recorded page or reference URL.
@@ -288,9 +291,14 @@ func resolveRef(page *url.URL, raw string) (*url.URL, error) {
 	raw = normalizeRef(raw)
 	if i := strings.Index(raw, ":"); i > 0 {
 		scheme := strings.ToLower(raw[:i])
-		if (scheme == "http" || scheme == "https") &&
-			!strings.HasPrefix(raw[i+1:], "//") {
+		if scheme == "http" || scheme == "https" {
 			rest := strings.TrimLeft(raw[i+1:], "/\\")
+			if len(raw[i+1:])-len(rest) >= 2 {
+				// https:///host: extra slashes are
+				// ignored, the next segment is the
+				// authority even for the page scheme.
+				return parsePage(scheme + "://" + rest)
+			}
 			if strings.EqualFold(scheme, page.Scheme) {
 				return page.ResolveReference(&url.URL{Path: rest}), nil
 			}
@@ -319,7 +327,9 @@ func canonicalHost(host string) string {
 	if ip, ok := atonIPv4(host); ok {
 		return ip.String()
 	}
-	return host
+	// IDNA spellings of one host fold together:
+	// punycode vs unicode, ideographic dots, fullwidth.
+	return reviewHost(host)
 }
 
 func atonIPv4(host string) (net.IP, bool) {
@@ -368,4 +378,85 @@ func atonIPv4(host string) (net.IP, bool) {
 			uint32(values[2])<<8 | uint32(values[3])
 	}
 	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)), true
+}
+
+// Foreign content (third pass 2026-12-28): inside SVG
+// or MathML, elements are foreign elements, not HTML
+// ones, until an integration point (foreignObject,
+// annotation-xml with an HTML encoding, MathML text
+// integration points) or a breakout element pops back
+// to HTML content. Only HTML-context tags are scanned.
+type foreignFrame struct {
+	name    string
+	foreign bool // children are foreign content
+	hasSrc  bool // video/audio src attribute present
+}
+
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "meta": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+var voidElements = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true,
+	"embed": true, "hr": true, "img": true, "input": true,
+	"link": true, "meta": true, "param": true, "source": true,
+	"track": true, "wbr": true,
+}
+
+func integrationPoint(name string, attrs map[string]string) bool {
+	switch name {
+	case "foreignobject", "mi", "mo", "mn", "ms", "mtext":
+		return true
+	case "annotation-xml":
+		enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
+		return enc == "text/html" || enc == "application/xhtml+xml"
+	}
+	return false
+}
+
+// foreignContext reports whether the open-element stack
+// is currently inside foreign content, applying the
+// breakout rule for a start tag named name.
+func popBreakout(stack []foreignFrame, name string) []foreignFrame {
+	if !breakoutElements[name] {
+		return stack
+	}
+	for len(stack) > 0 && stack[len(stack)-1].foreign {
+		stack = stack[:len(stack)-1]
+	}
+	return stack
+}
+
+func inForeign(stack []foreignFrame) bool {
+	return len(stack) > 0 && stack[len(stack)-1].foreign
+}
+
+func pushFrame(stack []foreignFrame, name string,
+	attrs map[string]string, selfClosing bool) []foreignFrame {
+	if selfClosing || voidElements[name] {
+		return stack
+	}
+	foreign := name == "svg" || name == "math" ||
+		(inForeign(stack) && !integrationPoint(name, attrs))
+	_, hasSrc := attrs["src"]
+	return append(stack, foreignFrame{name, foreign, hasSrc})
+}
+
+func popFrame(stack []foreignFrame, name string) []foreignFrame {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].name == name {
+			return stack[:i]
+		}
+	}
+	return stack
 }

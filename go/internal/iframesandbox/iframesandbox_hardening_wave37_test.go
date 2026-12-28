@@ -98,7 +98,7 @@ func TestWave37AggregationPaddingSecretsDeterminism(t *testing.T) {
 		{IdentityLabel: "aliceFAKE", Method: "GET", Status: 299, URL: "https://app.example.test/reset/" + secret, ResponseBody: body},
 	}
 	got := Analyze(exs)
-	if len(got) != 1 || got[0].Hits != 2 || len(got[0].Identities) != 1 || got[0].Method != "GET" {
+	if len(got) != 1 || got[0].Hits != 2 || len(got[0].Identities) != 2 || got[0].Method != "GET" {
 		t.Fatalf("padding split: %+v", got)
 	}
 	if strings.Contains(got[0].Detail(), secret) || strings.Contains(got[0].Detail(), "\n") || strings.Contains(got[0].Template, secret) {

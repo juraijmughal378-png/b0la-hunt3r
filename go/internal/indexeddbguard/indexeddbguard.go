@@ -58,8 +58,16 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = reviewCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
+	if !(e.Verdict == VerdictInsecureContext ||
+		e.Verdict == VerdictOpen ||
+		e.Verdict == VerdictDelete ||
+		e.Verdict == VerdictDatabases) {
+		return fmt.Sprintf("%s %s carries an unjudged indexeddbguard verdict (%s) — no shape is claimed for it; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses IndexedDB (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -73,6 +81,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -93,11 +102,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			key := strings.Join([]string{reviewOriginKey(ex.URL), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+					origin:     reviewOriginKey(ex.URL),
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
 					shapes:     map[string]bool{},
@@ -113,25 +123,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		scan(body, page, add)
 	}
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -141,8 +163,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // lookalike such as foo.indexedDB stays inert via the
 // boundary check, and a bare reference without a call
 // is not a use.
-var idbMethodRe = regexp.MustCompile(globalQualifier +
-	`(?:indexedDB|webkitIndexedDB|mozIndexedDB)\s*\.\s*(open|deleteDatabase|databases)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+// Groups: 1/3 qualifier (parenthesised/plain), 2/4 the
+// factory name, 5 the method. A parenthesised receiver
+// ((indexedDB).open) is the same object; requiring the
+// paren in the match keeps foo(indexedDB).open inert
+// via the boundary check.
+var idbMethodRe = regexp.MustCompile(
+	`(?:\(\s*((?:window|globalThis|self)\s*\.\s*)?(indexedDB|webkitIndexedDB|mozIndexedDB)\s*\)` +
+		`|((?:window|globalThis|self)\s*\.\s*)?(indexedDB|webkitIndexedDB|mozIndexedDB))` +
+		`\s*\.\s*(open|deleteDatabase|databases)\s*` +
+		`(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 
 // Alias shapes: const idb = indexedDB; idb.open(...).
 // Assignments and uses are processed in source order, so
@@ -154,9 +184,12 @@ var idbMethodRe = regexp.MustCompile(globalQualifier +
 var (
 	idbPath          = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
 	idbAssignRe      = regexp.MustCompile(`(` + idbPath + `)\s*(\?\?|\|\||&&)?=`)
-	idbAliasMethodRe = regexp.MustCompile(`(` + idbPath + `)\s*\.\s*(open|deleteDatabase|databases)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
-	idbRHSRe         = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier +
-		`(?:indexedDB|webkitIndexedDB|mozIndexedDB)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	idbAliasMethodRe = regexp.MustCompile(`(?:\(\s*(` + idbPath + `)\s*\)|(` + idbPath + `))\s*\.\s*(open|deleteDatabase|databases)\s*(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
+	idbRHSRe         = regexp.MustCompile(`^\s*(?:\(\s*)*((?:window|globalThis|self)\s*\.\s*)?(indexedDB|webkitIndexedDB|mozIndexedDB)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+	// const {indexedDB: idb} = window destructures the
+	// factory itself off the global object.
+	idbDestructureRe = regexp.MustCompile(
+		`\{\s*(?:indexedDB|webkitIndexedDB|mozIndexedDB)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:,[^}]*)?\}\s*=\s*(?:\(\s*)?(window|globalThis|self)\b`)
 	idbCopyRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*(` + idbPath + `)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 )
 
@@ -203,23 +236,38 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
-		for _, m := range idbMethodRe.FindAllStringSubmatchIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emit(code[m[2]:m[3]])
-			}
+		code, literals := lexJS(snippet)
+		code = reviewCNormalize(code, literals)
+		shadowed := map[string]bool{}
+		for _, name := range []string{"indexedDB", "webkitIndexedDB",
+			"mozIndexedDB", "window", "globalThis", "self"} {
+			shadowed[name] = shadowedGlobal(code, name)
 		}
-		scanAliases(code, emit)
+		for _, m := range idbMethodRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) ||
+				receiverShadowed(code, m, shadowed) {
+				continue
+			}
+			emit(code[m[10]:m[11]])
+		}
+		scanAliases(code, shadowed, emit)
+		reviewCBoundAliases(code, func(recv string) bool {
+			if i := strings.Index(recv, "."); i >= 0 {
+				return !shadowed[strings.TrimSpace(recv[:i])]
+			}
+			return !shadowed[strings.TrimSpace(recv)]
+		}, emit)
 	}
 }
 
 // scanAliases tracks variables assigned the indexedDB
 // object itself and counts method calls on them, in
 // source order.
-func scanAliases(code string, emit func(method string)) {
+func scanAliases(code string, shadowed map[string]bool, emit func(method string)) {
 	type event struct {
 		at     int
 		assign bool
+		direct bool
 		path   string
 		rhs    string
 		logic  bool
@@ -241,12 +289,32 @@ func scanAliases(code string, emit func(method string)) {
 		if !boundaryBefore(code, m[0]) {
 			continue
 		}
-		path := normalizePath(code[m[2]:m[3]])
+		path := ""
+		if m[2] >= 0 {
+			path = normalizePath(code[m[2]:m[3]])
+		} else {
+			path = normalizePath(code[m[4]:m[5]])
+		}
 		if isDirectIDBReceiver(path) {
 			continue // already counted by idbMethodRe
 		}
 		events = append(events, event{
-			at: m[0], path: path, method: code[m[4]:m[5]],
+			at: m[0], path: path, method: code[m[6]:m[7]],
+		})
+	}
+	for _, m := range idbDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if shadowed[code[m[4]:m[5]]] {
+			continue
+		}
+		if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+			continue // window.something, not the global
+		}
+		alias := "indexedDB"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		events = append(events, event{
+			at: m[0], assign: true, direct: true, path: alias,
 		})
 	}
 	sort.Slice(events, func(i, j int) bool {
@@ -264,7 +332,9 @@ func scanAliases(code string, emit func(method string)) {
 			continue
 		}
 		switch {
-		case idbRHSRe.MatchString(e.rhs):
+		case e.direct:
+			tracked[e.path] = true
+		case rhsIsRealFactory(e.rhs, shadowed):
 			tracked[e.path] = true
 		case isCopyOfTracked(e.rhs, tracked):
 			tracked[e.path] = true
@@ -370,25 +440,13 @@ func parsePage(raw string) (*url.URL, error) {
 // identity aggregate together and a label cannot
 // inject lines into a rendered detail.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, label)
-	return strings.TrimSpace(label)
+	return reviewLabel(label)
 }
 
 // normalizeMethod upper-cases a method and drops
 // whitespace and control characters inside it.
 func normalizeMethod(method string) string {
-	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
-			return -1
-		}
-		return r
-	}, method)
-	return strings.ToUpper(method)
+	return reviewMethod(method)
 }
 
 // isLoopbackHost reports whether the host is one
@@ -476,7 +534,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, reviewSegment(seg))
 		}
 	}
 	if len(parts) == 0 {
@@ -529,4 +587,174 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// receiverShadowed reports whether an idbMethodRe match
+// names a locally shadowed factory or global qualifier.
+func receiverShadowed(code string, m []int, shadowed map[string]bool) bool {
+	qual, name := "", ""
+	for _, pair := range [][2]int{{2, 4}, {6, 8}} {
+		if m[pair[1]] >= 0 {
+			name = code[m[pair[1]]:m[pair[1]+1]]
+			if m[pair[0]] >= 0 {
+				qual = strings.Trim(code[m[pair[0]]:m[pair[0]+1]], " \t\n\r.")
+			}
+		}
+	}
+	if qual != "" {
+		return shadowed[qual]
+	}
+	return shadowed[name]
+}
+
+// rhsIsRealFactory reports whether an assignment RHS is
+// the real factory (not a shadowed local of that name).
+func rhsIsRealFactory(rhs string, shadowed map[string]bool) bool {
+	m := idbRHSRe.FindStringSubmatch(rhs)
+	if m == nil {
+		return false
+	}
+	if m[1] != "" {
+		return !shadowed[strings.Trim(m[1], " \t\n\r.")]
+	}
+	return !shadowed[m[2]]
+}
+
+// shadowedGlobal reports whether a global name is
+// locally shadowed; a declaration initialised from the
+// real global (const indexedDB = window.indexedDB,
+// const window = globalThis) is not a shadow.
+func shadowedGlobal(code, name string) bool {
+	var real *regexp.Regexp
+	switch name {
+	case "window":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+window\s*=\s*(?:globalThis|self)\b`)
+	case "globalThis":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+globalThis\s*=\s*(?:window|self)\b`)
+	case "self":
+		real = regexp.MustCompile(`^(?:var|let|const)\s+self\s*=\s*(?:window|globalThis)\b`)
+	default:
+		real = regexp.MustCompile(`^(?:var|let|const)\s+` + name +
+			`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + name + `\b`)
+	}
+	return shadowedName(code, name, real)
+}
+
+// shadowedName reports whether name is locally declared in
+// the snippet (class/function/var/let/const, parameter,
+// catch binding or destructuring binding), so a bare use
+// is the local value, not the browser global. A
+// declaration initialised from the real global (matched
+// by realAssign, anchored at the declaration) is not a
+// shadow. Snippet-level: a parameter shadow suppresses
+// bare uses snippet-wide, preferring a missed quiet
+// signal over a loud false positive.
+func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
+	if !strings.Contains(code, name) {
+		return false
+	}
+	if importBindsName(code, name) {
+		return true
+	}
+	q := regexp.QuoteMeta(name)
+	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+		return true
+	}
+	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+		return true
+	}
+	// [^()] not [^)]: a call argument list containing
+	// the name and a later arrow (call(navigator, ()=>{}))
+	// is not a parameter list.
+	paramRe := regexp.MustCompile(
+		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
+			`|\([^()]*\b` + q + `\b[^()]*\)\s*=>`)
+	if paramRe.MatchString(code) {
+		return true
+	}
+	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	for _, m := range declRe.FindAllStringIndex(code, -1) {
+		if realAssign != nil {
+			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
+				rest := strings.TrimSpace(code[m[0]+loc[1]:])
+				if !strings.HasPrefix(rest, ".") {
+					continue
+				}
+			}
+		}
+		return true
+	}
+	destRe := regexp.MustCompile(
+		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
+	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	for _, m := range destRe.FindAllStringIndex(code, -1) {
+		rest := strings.TrimSpace(code[m[1]:])
+		if exactRe.MatchString(code[m[0]:]) {
+			if loc := globalRe.FindStringIndex(rest); loc != nil &&
+				!strings.HasPrefix(strings.TrimSpace(rest[loc[1]:]), ".") {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// importBindsName reports whether a static import binds
+// name locally (default, namespace or named binding), so
+// a bare use is the imported value, not the global.
+// Importing under another name (MediaRecorder as MR)
+// leaves the global live; a side-effect or dynamic
+// import binds nothing. The module specifier is a
+// literal placeholder in lexed code.
+func importBindsName(code, name string) bool {
+	clauseRe := regexp.MustCompile(
+		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
+	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
+		clause := strings.TrimSpace(m[1])
+		if i := strings.Index(clause, "{"); i >= 0 {
+			head := strings.TrimSpace(
+				strings.TrimSuffix(strings.TrimSpace(clause[:i]), ","))
+			if head == name {
+				return true
+			}
+			end := strings.LastIndex(clause, "}")
+			if end < i {
+				continue
+			}
+			for _, entry := range strings.Split(clause[i+1:end], ",") {
+				fields := strings.Fields(entry)
+				if len(fields) > 1 && fields[0] == "type" &&
+					fields[1] != "as" {
+					fields = fields[1:]
+				}
+				binding := ""
+				if len(fields) == 1 {
+					binding = fields[0]
+				} else if len(fields) == 3 && fields[1] == "as" {
+					binding = fields[2]
+				}
+				if binding == name {
+					return true
+				}
+			}
+			continue
+		}
+		fields := strings.Fields(clause)
+		if len(fields) == 1 && fields[0] == name {
+			return true
+		}
+		if len(fields) == 3 && fields[0] == "*" &&
+			fields[1] == "as" && fields[2] == name {
+			return true
+		}
+		if len(fields) > 0 && strings.TrimSuffix(fields[0], ",") == name {
+			return true
+		}
+	}
+	return false
 }
