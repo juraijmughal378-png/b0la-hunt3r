@@ -1031,15 +1031,31 @@ func (p Plan) Verify() error {
 		return fmt.Errorf("permplan: summary orphan object refs %d != %d present", s.OrphanObjectRefs, len(p.OrphanObjectRefs))
 	}
 	// Sub-counts recount from the lists they summarise.
+	// Reasons come from the closed sets BuildRequest emits
+	// (review 2026-12-28): an invented reason is a
+	// hand-edited accounting line, not a stated outcome.
 	invalid, duplicates := 0, 0
 	for _, u := range p.Untestable {
-		if u.Reason == ReasonInvalidOperation {
+		switch u.Reason {
+		case ReasonNoObjectRef, ReasonOptions, ReasonUnsupportedMethod:
+		case ReasonInvalidOperation:
 			invalid++
+		default:
+			return fmt.Errorf("permplan: untestable entry carries an unknown reason")
 		}
 	}
 	for _, sk := range p.Skipped {
-		if sk.Reason == ReasonDuplicateRoute {
+		switch sk.Reason {
+		case ReasonSelfPair, ReasonSharedBaseline, ReasonAnonymousOwner, ReasonSharedNoMatch:
+		case ReasonDuplicateRoute:
 			duplicates++
+		default:
+			return fmt.Errorf("permplan: skipped entry carries an unknown reason")
+		}
+	}
+	for _, label := range p.UnknownPrivilege {
+		if !validLabel(label) {
+			return fmt.Errorf("permplan: unknown-privilege list carries an invalid identity label")
 		}
 	}
 	if s.InvalidOperations != invalid {
@@ -1072,6 +1088,12 @@ func (p Plan) Verify() error {
 	}
 	seenOrphan := map[string]bool{}
 	for _, ref := range p.OrphanObjectRefs {
+		// Orphans are stored normalised; a credential-shaped
+		// or unknown-location orphan is hand-edited material
+		// BuildRequest would have refused at declaration.
+		if norm, err := normalizeObjectRef(ref); err != nil || norm != ref {
+			return fmt.Errorf("permplan: orphan object ref is not a normalised declaration")
+		}
 		key := ref.Method + "\x00" + routeSignature(ref.Path) + "\x00" + ref.Location + "\x00" + strings.ToLower(ref.Name)
 		if seenOrphan[key] {
 			return fmt.Errorf("permplan: duplicate orphan object ref")
@@ -1123,6 +1145,19 @@ func (p Plan) Verify() error {
 		if !validLabel(row.Owner) || !validLabel(row.AccessedAs) {
 			return fmt.Errorf("permplan: row %s carries an invalid identity label", row.ID)
 		}
+		// The anonymous identity can never own a canary, and
+		// an anonymous-labelled accessed-as is level 0
+		// (review 2026-12-28).
+		if isAnonymousLabel(row.Owner) {
+			return fmt.Errorf("permplan: row %s is owned by the anonymous identity", row.ID)
+		}
+		if isAnonymousLabel(row.AccessedAs) &&
+			(row.AccessedLevel == nil || *row.AccessedLevel != privAnonymous) {
+			return fmt.Errorf("permplan: row %s anonymous accessed-as is not level 0", row.ID)
+		}
+		if sanitizeID(row.OperationID) != row.OperationID {
+			return fmt.Errorf("permplan: row %s operation_id is not sanitised", row.ID)
+		}
 		if row.ID != rowID(row) {
 			return fmt.Errorf("permplan: row id %s does not recompute from its canonical tuple", row.ID)
 		}
@@ -1139,7 +1174,7 @@ func (p Plan) Verify() error {
 			return fmt.Errorf("permplan: row %s carries no object reference", row.ID)
 		}
 		seenRef := map[string]bool{}
-		for _, ref := range row.ObjectRefs {
+		for i, ref := range row.ObjectRefs {
 			switch ref.Location {
 			case LocationPath, LocationQuery, LocationHeader, LocationBody, LocationGraphQLVariable, LocationCookie:
 			default:
@@ -1147,6 +1182,32 @@ func (p Plan) Verify() error {
 			}
 			if !validRefNameMax(ref.Name, maxInferredNameRunes) || isCredentialName(ref.Name) {
 				return fmt.Errorf("permplan: row %s carries an invalid or credential-shaped ref name", row.ID)
+			}
+			// Only path refs are inferred, a path ref must
+			// name a parameter its own template carries,
+			// and refs are stored in canonical sorted order
+			// (review 2026-12-28).
+			if ref.Inferred && ref.Location != LocationPath {
+				return fmt.Errorf("permplan: row %s carries an inferred non-path ref", row.ID)
+			}
+			if ref.Location == LocationPath {
+				found := false
+				for _, param := range pathParams(row.Path) {
+					if param == ref.Name {
+						found = true
+					}
+				}
+				if !found {
+					return fmt.Errorf("permplan: row %s path ref names no parameter of its template", row.ID)
+				}
+			}
+			if i > 0 {
+				prev := row.ObjectRefs[i-1]
+				if prev.Location > ref.Location ||
+					prev.Location == ref.Location &&
+						strings.ToLower(prev.Name) > strings.ToLower(ref.Name) {
+					return fmt.Errorf("permplan: row %s object refs out of canonical order", row.ID)
+				}
 			}
 			key := ref.Location + "\x00" + strings.ToLower(ref.Name)
 			if seenRef[key] {
@@ -1202,6 +1263,28 @@ func (p Plan) Verify() error {
 		}
 		if row.Tier != tierOf(row.Priority) {
 			return fmt.Errorf("permplan: row %s tier inconsistent with its priority", row.ID)
+		}
+		// Priority is derived, not free text (review
+		// 2026-12-28). An anonymous accessed-as under a
+		// custom label is indistinguishable from a level-0
+		// account in the row alone, so at level 0 either
+		// derived score verifies; anywhere else the score
+		// is exact.
+		plain, _ := priorityOf(row.Class, row.Relation, false, len(row.ObjectRefs))
+		anon, _ := priorityOf(row.Class, row.Relation, true, len(row.ObjectRefs))
+		switch {
+		case isAnonymousLabel(row.AccessedAs):
+			if row.Priority != anon {
+				return fmt.Errorf("permplan: row %s priority does not recompute from its class and relation", row.ID)
+			}
+		case row.AccessedLevel != nil && *row.AccessedLevel == privAnonymous:
+			if row.Priority != plain && row.Priority != anon {
+				return fmt.Errorf("permplan: row %s priority does not recompute from its class and relation", row.ID)
+			}
+		default:
+			if row.Priority != plain {
+				return fmt.Errorf("permplan: row %s priority does not recompute from its class and relation", row.ID)
+			}
 		}
 		byClass[row.Class]++
 		byRelation[row.Relation]++
@@ -1262,8 +1345,7 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 		// is the unauthenticated identity however it was
 		// declared; it must never be planned as a canary
 		// owner, and an authenticated role contradicts it.
-		switch strings.ToLower(label) {
-		case "anonymous", "unauthenticated", "anon", "guest":
+		if isAnonymousLabel(label) {
 			if role != "" && role != models.RoleAnonymous {
 				return nil, nil, fmt.Errorf("permplan: identities[%d] is labelled as the anonymous identity but declares an authenticated role; declare one", i)
 			}
@@ -1309,6 +1391,16 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 		unknown = []string{}
 	}
 	return out, unknown, nil
+}
+
+// isAnonymousLabel reports whether a label names the
+// unauthenticated identity however it was declared.
+func isAnonymousLabel(label string) bool {
+	switch strings.ToLower(label) {
+	case "anonymous", "unauthenticated", "anon", "guest":
+		return true
+	}
+	return false
 }
 
 // validLabel: single token, no whitespace/control/format.
@@ -1358,6 +1450,20 @@ func credentialShape(s string) bool {
 		"-----begin",
 	} {
 		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	// Distinctive provider prefixes anywhere in the token
+	// (review 2026-12-28): a pasted token glued to a path
+	// segment or label ("x<token>") is still credential
+	// material. Short prefixes like "sk-" stay prefix-only
+	// so ordinary words ("task-force") are not rejected.
+	for _, marker := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+		"sk_live", "sk_test", "-----begin",
+	} {
+		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
@@ -1625,9 +1731,10 @@ func normalizeMethod(method string) string {
 	// Interior whitespace/control/format characters or an
 	// implausible length mean this is not a method token;
 	// report it invalid instead of echoing it into a plan.
-	if len(trimmed) > 32 || strings.ContainsFunc(trimmed, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)
-	}) {
+	if len(trimmed) > 32 || credentialShape(trimmed) ||
+		strings.ContainsFunc(trimmed, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)
+		}) {
 		return ""
 	}
 	return strings.ToUpper(trimmed)
@@ -2148,6 +2255,11 @@ var mutatingWords = map[string]bool{
 	"ship": true, "expire": true, "invalidate": true,
 	"unlink": true, "detach": true, "process": true,
 	"block": true, "book": true,
+	// Review 2026-12-28: common mutating GET actions that
+	// planned as harmless reads.
+	"create": true, "import": true, "upload": true,
+	"merge": true, "favorite": true, "favourite": true,
+	"upvote": true, "downvote": true, "bookmark": true,
 }
 
 // destructiveSegment returns the most destructive action

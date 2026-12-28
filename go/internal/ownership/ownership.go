@@ -74,6 +74,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
+	"net"
 	"net/url"
 	"regexp"
 	"sort"
@@ -221,6 +222,50 @@ func canonicalID(id string) string {
 	return id
 }
 
+// safeObjectID redacts a secret-shaped ID value with a
+// hash suffix so distinct values stay distinct without
+// printing the secret (review 2026-12-28): a whsec_…
+// string in an id field was stored and returned verbatim.
+func safeObjectID(id string) string {
+	if containsSecretShape(id) || models.IsTokenPathSegment(id) {
+		sum := sha256.Sum256([]byte(id))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return id
+}
+
+// scrubSourceEndpoint strips userinfo, query and fragment
+// from a stored "METHOD url" endpoint (review
+// 2026-12-28): credentials in the recorded URL must not
+// ride into AllObjects/evidence verbatim.
+func scrubSourceEndpoint(endpoint string) string {
+	method, raw, found := strings.Cut(endpoint, " ")
+	if !found {
+		method, raw = "", endpoint
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" {
+		// Unparseable: keep only up to any query/fragment.
+		raw = strings.TrimSpace(raw)
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			raw = raw[:i]
+		}
+		if method != "" {
+			return method + " " + raw
+		}
+		return raw
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	if method != "" {
+		return method + " " + parsed.String()
+	}
+	return parsed.String()
+}
+
 // contentDigest is a stable fingerprint of a parsed JSON value
 // (key order aside).
 func contentDigest(value any) string {
@@ -352,19 +397,67 @@ func numbersEqual(a, b json.Number) bool {
 	if aErr == nil && bErr == nil {
 		return ai == bi
 	}
-	// Exact decimal comparison: float64 would call
-	// distinct big integers equal and mark a private
-	// object shared. Bounded so a hostile exponent
-	// cannot blow up the comparison.
-	if len(a.String()) > 10000 || len(b.String()) > 10000 {
-		return a.String() == b.String()
-	}
-	ra, okA := new(big.Rat).SetString(a.String())
-	rb, okB := new(big.Rat).SetString(b.String())
+	// Exact decimal comparison without materialising the
+	// value (review 2026-12-28): big.Rat.SetString on
+	// 1e9999999999 tried to build an astronomically large
+	// rational from a 14-char literal, despite the old
+	// length bound. Canonical form is sign + digit string
+	// + exponent (big.Int, never expanded).
+	ca, okA := canonicalDecimal(a.String())
+	cb, okB := canonicalDecimal(b.String())
 	if okA && okB {
-		return ra.Cmp(rb) == 0
+		return ca == cb
 	}
 	return a.String() == b.String()
+}
+
+// canonicalDecimal renders a JSON number as
+// sign|digits|exponent with leading/trailing zeros folded
+// into the exponent; zero is unsigned "0".
+func canonicalDecimal(s string) (string, bool) {
+	orig := s
+	neg := false
+	if strings.HasPrefix(s, "-") {
+		neg = true
+		s = s[1:]
+	} else if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
+	exp := new(big.Int)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, ok := new(big.Int).SetString(s[i+1:], 10)
+		if !ok {
+			return "", false
+		}
+		exp = e
+		s = s[:i]
+	}
+	intPart, fracPart := s, ""
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		intPart, fracPart = s[:i], s[i+1:]
+	}
+	digits := intPart + fracPart
+	for _, c := range digits {
+		if c < '0' || c > '9' {
+			return "", false
+		}
+	}
+	if digits == "" {
+		return "", false
+	}
+	exp.Sub(exp, big.NewInt(int64(len(fracPart))))
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0", true
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	exp.Add(exp, big.NewInt(int64(len(digits)-len(trimmed))))
+	sign := "+"
+	if neg {
+		sign = "-"
+	}
+	_ = orig
+	return sign + "|" + trimmed + "|" + exp.String(), true
 }
 
 // coreEqual reports whether two core projections are exactly equal
@@ -431,7 +524,7 @@ func idsFromJSON(value any, path string, container *jsonx.Object, out *[]idTripl
 func idString(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:
-		return v, true
+		return safeObjectID(v), true
 	case json.Number:
 		if numericRe.MatchString(v.String()) {
 			return v.String(), true
@@ -480,9 +573,17 @@ func ExtractObjectRefs(exchange models.Exchange) []models.ObjectRef {
 	parsedURL, err := url.Parse(exchange.URL)
 	path := ""
 	if err == nil {
-		path = parsedURL.Path
+		// EscapedPath (review 2026-12-28): splitting the
+		// decoded Path turned %2F into a separator,
+		// forging nested routes and phantom IDs
+		// (/files/42%2F99 yielded 42 and 99).
+		path = parsedURL.EscapedPath()
 	}
-	for _, segment := range strings.Split(path, "/") {
+	for _, rawSegment := range strings.Split(path, "/") {
+		segment := rawSegment
+		if decoded, derr := url.PathUnescape(rawSegment); derr == nil {
+			segment = decoded
+		}
 		if segment != "" && isIDShaped(segment) {
 			refs = append(refs, models.ObjectRef{
 				ObjectID:    segment,
@@ -625,10 +726,24 @@ func EndpointFamily(endpoint, objectID string) string {
 	parsed, err := url.Parse(raw)
 	path := ""
 	if err == nil {
-		path = parsed.Path
+		path = parsed.EscapedPath()
 	}
 	parts := []string{}
-	for _, segment := range strings.Split(path, "/") {
+	for _, rawSegment := range strings.Split(path, "/") {
+		segment := rawSegment
+		if decoded, derr := url.PathUnescape(rawSegment); derr == nil {
+			segment = decoded
+			// An encoded slash/backslash stays visibly
+			// encoded in the family so /notes%2Fexport
+			// never pools with /notes/export (2026-12-28).
+			lowerRaw := strings.ToLower(rawSegment)
+			if strings.Contains(lowerRaw, "%2f") {
+				segment = strings.ReplaceAll(segment, "/", "%2F")
+			}
+			if strings.Contains(lowerRaw, "%5c") {
+				segment = strings.ReplaceAll(segment, `\`, "%5C")
+			}
+		}
 		if segment == "" {
 			continue
 		}
@@ -742,14 +857,24 @@ func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
 	endpoint := normalizeMethod(exchange.Method) + " " + exchange.URL
 	// Refused/failed touches claim nothing (review
 	// 2026-12-27): an attacker probing first and being
-	// refused must not become the recorded owner.
-	if exchange.Status != 0 && (exchange.Status < 200 || exchange.Status >= 300) {
+	// refused must not become the recorded owner. Status
+	// 0 (transport failure, no response) claims nothing
+	// either (2026-12-28).
+	if exchange.Status < 200 || exchange.Status >= 300 {
 		return []models.OwnedObject{}
 	}
-	refs := ExtractObjectRefs(exchange)
+	// An ID asserted only in the request body is the
+	// requester's claim, not evidence of ownership
+	// (2026-12-28): claim from path + response only.
+	// ExtractObjectIDs still surfaces request IDs as
+	// candidates.
+	claimExchange := exchange
+	claimExchange.RequestBody = ""
+	refs := ExtractObjectRefs(claimExchange)
+	scope := originScope(exchange.URL)
 	learned := []models.OwnedObject{}
 	for _, ref := range refs {
-		if obj, ok := m.claimInFamily(ref.ObjectID, label, ref.Family, endpoint, nil); ok {
+		if obj, ok := m.claimInFamily(ref.ObjectID, label, scopedFamily(scope, ref.Family), endpoint, nil); ok {
 			learned = append(learned, obj)
 		}
 	}
@@ -764,10 +889,10 @@ func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
 		received.RequestBody = ""
 		for _, ref := range ExtractObjectRefs(received) {
 			if ref.ContentHash != "" {
-				m.noteFetch(ref.ObjectID, ref.Family, label, ref.ContentHash)
+				m.noteFetch(ref.ObjectID, scopedFamily(scope, ref.Family), label, ref.ContentHash)
 			}
 			if ref.CoreProjection != nil {
-				m.noteCoreFetch(ref.ObjectID, ref.Family, label, ref.CoreProjection)
+				m.noteCoreFetch(ref.ObjectID, scopedFamily(scope, ref.Family), label, ref.CoreProjection)
 			}
 		}
 	}
@@ -830,7 +955,7 @@ func (m *OwnershipMap) Register(obj models.OwnedObject) {
 // claim attributes objectID to ownerLabel within the endpoint
 // family of sourceEndpoint (see claimInFamily).
 func (m *OwnershipMap) claim(objectID, ownerLabel, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
-	return m.claimInFamily(objectID, ownerLabel, EndpointFamily(sourceEndpoint, objectID), sourceEndpoint, prebuilt)
+	return m.claimInFamily(objectID, ownerLabel, scopedFamily(originScope(sourceEndpoint), EndpointFamily(sourceEndpoint, objectID)), sourceEndpoint, prebuilt)
 }
 
 // claimInFamily attributes objectID to ownerLabel within family;
@@ -842,6 +967,7 @@ func (m *OwnershipMap) claim(objectID, ownerLabel, sourceEndpoint string, prebui
 // without a conflict (see AmbiguousIDs).
 func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
 	ownerLabel = normalizeLabel(ownerLabel)
+	objectID = safeObjectID(objectID)
 	if objectID == "" || ownerLabel == "" {
 		return models.OwnedObject{}, false
 	}
@@ -855,12 +981,14 @@ func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoin
 	var obj models.OwnedObject
 	if prebuilt != nil {
 		obj = *prebuilt
+		obj.ObjectID = objectID
 		obj.OwnerLabel = ownerLabel
+		obj.SourceEndpoint = scrubSourceEndpoint(obj.SourceEndpoint)
 	} else {
 		obj = models.OwnedObject{
 			ObjectID:       objectID,
 			OwnerLabel:     ownerLabel,
-			SourceEndpoint: sourceEndpoint,
+			SourceEndpoint: scrubSourceEndpoint(sourceEndpoint),
 		}
 	}
 	m.objects[key] = obj
@@ -913,7 +1041,7 @@ func (m *OwnershipMap) conflictShared(c conflict) bool {
 // identities — use OwnerOfAt there.
 func (m *OwnershipMap) OwnerOf(objectID string) string {
 	for _, key := range m.order {
-		if key[0] == canonicalID(objectID) {
+		if key[0] == canonicalID(safeObjectID(objectID)) {
 			return m.objects[key].OwnerLabel
 		}
 	}
@@ -923,11 +1051,24 @@ func (m *OwnershipMap) OwnerOf(objectID string) string {
 // OwnerOfAt returns the owner of objectID within endpoint's
 // family, or "" if the map has no such attribution.
 func (m *OwnershipMap) OwnerOfAt(objectID, endpoint string) string {
-	obj, ok := m.objects[[2]string{canonicalID(objectID), EndpointFamily(endpoint, objectID)}]
-	if !ok {
-		return ""
+	family := EndpointFamily(endpoint, objectID)
+	scope := originScope(endpoint)
+	if obj, ok := m.objects[[2]string{canonicalID(safeObjectID(objectID)), scopedFamily(scope, family)}]; ok {
+		return obj.OwnerLabel
 	}
-	return obj.OwnerLabel
+	// Origin-unknown fallback: a relative registration
+	// (no origin) still resolves from an absolute
+	// lookup, and a relative lookup keeps its old
+	// first-seen meaning. Two known origins never pool.
+	for _, key := range m.order {
+		if key[0] != canonicalID(safeObjectID(objectID)) || displayFamily(key[1]) != family {
+			continue
+		}
+		if scope == "" || familyScope(key[1]) == "" {
+			return m.objects[key].OwnerLabel
+		}
+	}
+	return ""
 }
 
 // ObjectsOwnedBy returns all objects attributed to one identity,
@@ -957,7 +1098,7 @@ func (m *OwnershipMap) AllObjects() []models.OwnedObject {
 func (m *OwnershipMap) Families() map[string][]string {
 	grouped := make(map[string][]string)
 	for _, key := range m.order {
-		grouped[key[1]] = append(grouped[key[1]], key[0])
+		grouped[displayFamily(key[1])] = append(grouped[displayFamily(key[1])], key[0])
 	}
 	for _, ids := range grouped {
 		sort.Strings(ids)
@@ -1024,7 +1165,7 @@ func (m *OwnershipMap) AmbiguousIDs() map[string][][2]string {
 	ownersByID := make(map[string]map[string]bool)
 	for _, key := range m.order {
 		obj := m.objects[key]
-		pairsByID[key[0]] = append(pairsByID[key[0]], [2]string{key[1], obj.OwnerLabel})
+		pairsByID[key[0]] = append(pairsByID[key[0]], [2]string{displayFamily(key[1]), obj.OwnerLabel})
 		if ownersByID[key[0]] == nil {
 			ownersByID[key[0]] = make(map[string]bool)
 		}
@@ -1048,7 +1189,7 @@ func (m *OwnershipMap) AmbiguousIDs() map[string][][2]string {
 // public/shared content, not one identity's private object.
 func (m *OwnershipMap) IsShared(objectID string) bool {
 	for key := range m.shared {
-		if key[0] == canonicalID(objectID) {
+		if key[0] == canonicalID(safeObjectID(objectID)) {
 			return true
 		}
 	}
@@ -1059,8 +1200,16 @@ func (m *OwnershipMap) IsShared(objectID string) bool {
 // (including its per-field body families).
 func (m *OwnershipMap) IsSharedAt(objectID, endpoint string) bool {
 	family := EndpointFamily(endpoint, objectID)
+	scope := originScope(endpoint)
 	for key := range m.shared {
-		if key[0] == canonicalID(objectID) && (key[1] == family || strings.HasPrefix(key[1], family+"#")) {
+		if key[0] != canonicalID(safeObjectID(objectID)) {
+			continue
+		}
+		shown := displayFamily(key[1])
+		if shown != family && !strings.HasPrefix(shown, family+"#") {
+			continue
+		}
+		if familyScope(key[1]) == scope || scope == "" || familyScope(key[1]) == "" {
 			return true
 		}
 	}
@@ -1077,8 +1226,8 @@ func (m *OwnershipMap) IsSharedAt(objectID, endpoint string) bool {
 func (m *OwnershipMap) SharedFamilies(objectID string) []string {
 	out := []string{}
 	for key := range m.shared {
-		if key[0] == canonicalID(objectID) {
-			out = append(out, key[1])
+		if key[0] == canonicalID(safeObjectID(objectID)) {
+			out = append(out, displayFamily(key[1]))
 		}
 	}
 	sort.Strings(out)
@@ -1096,6 +1245,66 @@ func (m *OwnershipMap) SharedObjects() []models.OwnedObject {
 		}
 	}
 	return out
+}
+
+// originScope is the origin (scheme://host[:port],
+// normalised: case, trailing dot, default port and
+// loopback spellings fold) an endpoint or URL belongs
+// to, or "" when it names no host. Map keys are scoped
+// by it (review 2026-12-28 wave AB): families alone are
+// host-blind, so the same route+ID on two origins
+// pooled into a fabricated conflict and identical
+// content on the other origin marked the object shared.
+// The scope never prints — displayFamily strips it.
+func originScope(endpoint string) string {
+	raw := strings.TrimSpace(endpoint)
+	if i := strings.Index(raw, " "); i >= 0 {
+		raw = strings.TrimSpace(raw[i+1:])
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
+	}
+	port := parsed.Port()
+	if n, err := strconv.Atoi(port); err == nil {
+		port = strconv.Itoa(n)
+		if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			port = ""
+		}
+	}
+	origin := scheme + "://" + host
+	if port != "" {
+		origin += ":" + port
+	}
+	return origin
+}
+
+// scopedFamily prefixes a display family with its
+// origin scope for use as a map key.
+func scopedFamily(scope, family string) string {
+	return scope + "\x00" + family
+}
+
+func familyScope(scoped string) string {
+	scope, _, _ := strings.Cut(scoped, "\x00")
+	return scope
+}
+
+func displayFamily(scoped string) string {
+	_, family, found := strings.Cut(scoped, "\x00")
+	if !found {
+		return scoped
+	}
+	return family
 }
 
 // foldDisguisedRune folds math-alphanumeric, circled,

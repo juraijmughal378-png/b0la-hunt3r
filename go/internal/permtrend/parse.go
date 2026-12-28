@@ -1,0 +1,452 @@
+package permtrend
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permdiff"
+)
+
+// permdiffScrub returns h with identity fields scrubbed
+// exactly as Build scrubs them, for equality checking.
+func permdiffScrub(h RowHistory) RowHistory {
+	ch := permdiff.ScrubChange(permdiff.Change{RowID: h.RowID, Method: h.Method, Path: h.Path, Owner: h.Owner, AccessedAs: h.AccessedAs, Class: h.Class, Relation: h.Relation, Tier: h.Tier})
+	h.RowID, h.Method, h.Path, h.Owner, h.AccessedAs, h.Class, h.Relation, h.Tier = ch.RowID, ch.Method, ch.Path, ch.Owner, ch.AccessedAs, ch.Class, ch.Relation, ch.Tier
+	return h
+}
+
+const maxTrendBytes = 32 << 20
+
+// ParseTrend strictly decodes a perm-trend --json artefact
+// and recounts it; hand-edited headlines are refused.
+func ParseTrend(raw []byte) (Trend, error) {
+	if len(raw) > maxTrendBytes {
+		return Trend{}, fmt.Errorf("permtrend: trend exceeds the %d-byte bound", maxTrendBytes)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return Trend{}, fmt.Errorf("permtrend: trend is empty")
+	}
+	if duplicateKey(raw) {
+		return Trend{}, fmt.Errorf("permtrend: trend has a duplicate JSON key")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var t Trend
+	if err := dec.Decode(&t); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "unknown field") {
+			return Trend{}, fmt.Errorf("permtrend: trend is not valid JSON: unknown field (credential fields are never accepted)")
+		}
+		return Trend{}, fmt.Errorf("permtrend: trend is not valid JSON: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return Trend{}, fmt.Errorf("permtrend: trend has trailing data")
+	}
+	if err := ValidateTrend(t); err != nil {
+		return Trend{}, err
+	}
+	return t, nil
+}
+
+func ValidateTrend(t Trend) error {
+	if t.SchemaVersion != 1 {
+		return fmt.Errorf("permtrend: unsupported schema_version %d", t.SchemaVersion)
+	}
+	if t.Notice != Notice {
+		return fmt.Errorf("permtrend: notice mismatch — refusing a hand-edited trend")
+	}
+	if len(t.Snapshots) < 3 || len(t.Snapshots) > MaxSnapshots {
+		return fmt.Errorf("permtrend: snapshot count out of range")
+	}
+	if len(t.Steps) != len(t.Snapshots)-1 {
+		return fmt.Errorf("permtrend: steps do not match snapshots")
+	}
+	for i, s := range t.Snapshots {
+		// Bounds mirror permcoverage (100000 plan rows /
+		// executed records): without them the sums below
+		// could overflow instead of refusing.
+		if s.Index != i || s.Planned < 0 || s.Planned > 100000 || s.Executed < 0 || s.Executed > s.Planned || s.Untested != s.Planned-s.Executed ||
+			s.Confirmed < 0 || s.Candidate < 0 || s.Conflicting < 0 || s.Unknown < 0 || s.Unknown > 100000 ||
+			s.Untestable < 0 || s.Untestable > 100000 ||
+			s.Confirmed+s.Candidate+s.Conflicting > s.Executed {
+			return fmt.Errorf("permtrend: snapshot %d arithmetic invalid", i)
+		}
+		if wantComplete := s.Untested == 0 && s.Conflicting == 0 && s.Unknown == 0 && s.Planned > 0; s.Complete != wantComplete {
+			return fmt.Errorf("permtrend: snapshot %d complete flag disagrees with its counts", i)
+		}
+		var want float64
+		if s.Planned > 0 {
+			want = float64(s.Executed) * 100 / float64(s.Planned)
+		}
+		if math.IsNaN(s.Coverage) || math.IsInf(s.Coverage, 0) || math.Abs(s.Coverage-want) > 1e-9 {
+			return fmt.Errorf("permtrend: snapshot %d coverage disagrees with counts", i)
+		}
+	}
+	reg, imp, nc, drops := 0, 0, 0, 0
+	var largest float64
+	for i, st := range t.Steps {
+		if st.From != i || st.To != i+1 {
+			return fmt.Errorf("permtrend: step %d indices invalid", i)
+		}
+		if math.Abs(st.CoverageDelta-(t.Snapshots[i+1].Coverage-t.Snapshots[i].Coverage)) > 1e-9 {
+			return fmt.Errorf("permtrend: step %d coverage delta disagrees", i)
+		}
+		if st.Regressions < 0 || st.Improvements < 0 || st.Ambiguous < 0 || st.Drift < 0 ||
+			st.Added < 0 || st.Removed < 0 || st.NewConfirmed < 0 {
+			return fmt.Errorf("permtrend: step %d carries a negative count", i)
+		}
+		reg += st.Regressions
+		imp += st.Improvements
+		nc += st.NewConfirmed
+		if st.CoverageDelta < -1e-9 {
+			drops++
+			if -st.CoverageDelta > largest {
+				largest = -st.CoverageDelta
+			}
+		}
+	}
+	if reg != t.TotalRegressions || imp != t.TotalImprovements || nc != t.TotalNewConfirmed || drops != t.CoverageDrops || math.Abs(largest-t.LargestDrop) > 1e-9 {
+		return fmt.Errorf("permtrend: headline totals disagree with steps — refusing a hand-edited trend")
+	}
+	cf, covf, flapN, ever, final, scEver, scFinal, unstable := 0, 0, 0, 0, 0, 0, 0, 0
+	seenTuple := map[string]bool{}
+	// Per-snapshot counts recounted from the histories
+	// themselves (review 2026-12-28b): snapshots and
+	// histories were each internally consistent yet could
+	// disagree with each other.
+	type snapCounts struct{ planned, executed, untested, confirmed, candidate, conflicting int }
+	perSnap := make([]snapCounts, len(t.Snapshots))
+	added := make([]int, len(t.Steps))
+	removed := make([]int, len(t.Steps))
+	for i, h := range t.Histories {
+		if len(h.States) != len(t.Snapshots) {
+			return fmt.Errorf("permtrend: history %d state count mismatch", i)
+		}
+		tr := 0
+		for j := 1; j < len(h.States); j++ {
+			if h.States[j] != h.States[j-1] {
+				tr++
+			}
+		}
+		if tr != h.Transitions {
+			return fmt.Errorf("permtrend: history %d transitions disagree", i)
+		}
+		tuple := strings.ToUpper(strings.TrimSpace(h.Method)) + "\x00" + h.Path + "\x00" + h.Owner + "\x00" + h.AccessedAs
+		if seenTuple[tuple] {
+			return fmt.Errorf("permtrend: history %d duplicates a row tuple", i)
+		}
+		seenTuple[tuple] = true
+		// Identity fields must be the canonical, scrubbed
+		// forms Build emits: a hand-edited secret query,
+		// newline or disguised class/relation/tier is
+		// refused, never rendered. Errors name no values.
+		if h.RowID == "" || h.Path == "" || h.Owner == "" || h.AccessedAs == "" {
+			return fmt.Errorf("permtrend: history %d has an empty identity field", i)
+		}
+		if h.Owner == h.AccessedAs && h.Owner != "(redacted)" {
+			return fmt.Errorf("permtrend: history %d is a self-pair, not a cross-identity row", i)
+		}
+		switch h.Class {
+		case "read", "write", "delete":
+		default:
+			return fmt.Errorf("permtrend: history %d has a non-canonical class", i)
+		}
+		switch h.Relation {
+		case "equal_privilege", "lower_privilege_access", "higher_privilege_access", "unknown_privilege":
+		default:
+			return fmt.Errorf("permtrend: history %d has a non-canonical relation", i)
+		}
+		switch h.Tier {
+		case "P1", "P2", "P3", "P4":
+		default:
+			return fmt.Errorf("permtrend: history %d has a non-canonical tier", i)
+		}
+		if h.Priority < 0 || h.Priority > 1000 {
+			return fmt.Errorf("permtrend: history %d priority outside the accepted bound", i)
+		}
+		for _, ch := range h.Method {
+			if !(ch >= 'A' && ch <= 'Z' || ch == '-') {
+				return fmt.Errorf("permtrend: history %d method is not a canonical verb token", i)
+			}
+		}
+		if h.Method == "" {
+			return fmt.Errorf("permtrend: history %d method is not a canonical verb token", i)
+		}
+		scrubbed := permdiffScrub(h)
+		if scrubbed.RowID != h.RowID || scrubbed.Method != h.Method || scrubbed.Path != h.Path ||
+			scrubbed.Owner != h.Owner || scrubbed.AccessedAs != h.AccessedAs ||
+			scrubbed.Class != h.Class || scrubbed.Relation != h.Relation || scrubbed.Tier != h.Tier {
+			return fmt.Errorf("permtrend: history %d identity fields are not in scrubbed form", i)
+		}
+		present := false
+		for j, st := range h.States {
+			if st == "absent" {
+				continue
+			}
+			present = true
+			perSnap[j].planned++
+			if st == "untested" {
+				perSnap[j].untested++
+			} else {
+				perSnap[j].executed++
+			}
+			switch st {
+			case "confirmed":
+				perSnap[j].confirmed++
+			case "candidate":
+				perSnap[j].candidate++
+			case "conflicting":
+				perSnap[j].conflicting++
+			}
+		}
+		if !present {
+			return fmt.Errorf("permtrend: history %d is absent from every snapshot", i)
+		}
+		for j := 1; j < len(h.States); j++ {
+			if h.States[j-1] == "absent" && h.States[j] != "absent" {
+				added[j-1]++
+			}
+			if h.States[j-1] != "absent" && h.States[j] == "absent" {
+				removed[j-1]++
+			}
+		}
+		everWant := false
+		for _, st := range h.States {
+			switch st {
+			case "absent", "untested", "confirmed", "candidate", "not_confirmed", "inconclusive", "demoted", "conflicting", "expected_access":
+			default:
+				return fmt.Errorf("permtrend: history %d has an unknown state", i)
+			}
+			if st == "confirmed" {
+				everWant = true
+			}
+		}
+		if everWant != h.EverConfirmed {
+			return fmt.Errorf("permtrend: history %d ever_confirmed disagrees", i)
+		}
+		if isStateChanging(h.Method) != h.StateChanging {
+			return fmt.Errorf("permtrend: history %d state_changing disagrees with method", i)
+		}
+		if h.FinalState != h.States[len(h.States)-1] {
+			return fmt.Errorf("permtrend: history %d final state disagrees", i)
+		}
+		wantCF := flap(h.States, func(s string) bool { return s == "confirmed" }, func(s string) bool { return s != "confirmed" && s != "absent" && s != "untested" })
+		wantCov := flap(h.States, func(s string) bool { return s != "untested" && s != "absent" }, func(s string) bool { return s == "untested" || s == "absent" })
+		if wantCF != h.ConfirmedFlap || wantCov != h.CoverageFlap {
+			return fmt.Errorf("permtrend: history %d flap flags disagree", i)
+		}
+		if h.ConfirmedFlap {
+			cf++
+		}
+		if h.CoverageFlap {
+			covf++
+		}
+		if h.ConfirmedFlap || h.CoverageFlap {
+			flapN++
+		}
+		if h.EverConfirmed {
+			ever++
+			if h.StateChanging {
+				scEver++
+			}
+		}
+		if h.FinalState == "confirmed" {
+			final++
+			if h.StateChanging {
+				scFinal++
+			}
+		}
+		if h.Transitions >= 3 {
+			unstable++
+		}
+	}
+	if cf != t.ConfirmedFlaps || covf != t.CoverageFlaps || flapN != t.FlappingRows || ever != t.EverConfirmedRows || final != t.FinalConfirmedRows || scEver != t.StateChangingEverConfirmed || scFinal != t.StateChangingFinalConfirmed || unstable != t.UnstableRows {
+		return fmt.Errorf("permtrend: row headline counts disagree with histories — refusing a hand-edited trend")
+	}
+	for i, s := range t.Snapshots {
+		c := perSnap[i]
+		if s.Planned != c.planned || s.Executed != c.executed || s.Untested != c.untested ||
+			s.Confirmed != c.confirmed || s.Candidate != c.candidate || s.Conflicting != c.conflicting {
+			return fmt.Errorf("permtrend: snapshot %d counts disagree with row histories — refusing a hand-edited trend", i)
+		}
+	}
+	for i, st := range t.Steps {
+		if st.Added != added[i] || st.Removed != removed[i] {
+			return fmt.Errorf("permtrend: step %d added/removed disagree with row histories", i)
+		}
+		// One change kind per union row per step bounds
+		// every step count by the history count.
+		if st.Regressions > len(t.Histories) || st.Improvements > len(t.Histories) ||
+			st.Ambiguous > len(t.Histories) || st.Drift > len(t.Histories) ||
+			st.NewConfirmed > len(t.Histories) {
+			return fmt.Errorf("permtrend: step %d count exceeds the row histories", i)
+		}
+	}
+	{
+		mn, mx := t.Snapshots[0].Coverage, t.Snapshots[0].Coverage
+		dropped, saw := false, false
+		for i, s := range t.Snapshots {
+			if s.Coverage < mn {
+				mn = s.Coverage
+			}
+			if s.Coverage > mx {
+				mx = s.Coverage
+			}
+			if i > 0 {
+				d := s.Coverage - t.Snapshots[i-1].Coverage
+				if d < -1e-9 {
+					dropped = true
+				} else if d > 1e-9 && dropped {
+					saw = true
+				}
+			}
+		}
+		if math.Abs(t.MinCoverage-mn) > 1e-9 || math.Abs(t.MaxCoverage-mx) > 1e-9 || t.Sawtooth != saw {
+			return fmt.Errorf("permtrend: min/max/sawtooth disagree with snapshots — refusing a hand-edited trend")
+		}
+	}
+	if math.Abs(t.FinalCoverage-t.Snapshots[len(t.Snapshots)-1].Coverage) > 1e-9 {
+		return fmt.Errorf("permtrend: final coverage disagrees")
+	}
+	evaluated := map[string]bool{}
+	for _, name := range t.Gate.Evaluated {
+		switch name {
+		case "fail-on-flap", "fail-on-any-regression", "fail-on-coverage-drop", "fail-on-final-confirmed", "min-final-coverage":
+		default:
+			return fmt.Errorf("permtrend: unknown gate name")
+		}
+		if evaluated[name] {
+			return fmt.Errorf("permtrend: gate name repeated")
+		}
+		evaluated[name] = true
+	}
+	// Reasons must be exactly the strings evaluate emits
+	// for the counts carried (review 2026-12-28b): an
+	// invented reason — secret-bearing or reassuring —
+	// beside a tripped gate is a hand edit. The min-final
+	// threshold is not stored, so its reason is parsed
+	// and its final-coverage figure must match.
+	if len(t.Gate.Reasons) > len(t.Gate.Evaluated) {
+		return fmt.Errorf("permtrend: gate reasons exceed evaluated gates")
+	}
+	wantReason := map[string]string{}
+	if t.FlappingRows > 0 {
+		wantReason["fail-on-flap"] = fmt.Sprintf("%d flapping row(s) recorded", t.FlappingRows)
+	}
+	if t.TotalRegressions > 0 {
+		wantReason["fail-on-any-regression"] = fmt.Sprintf("%d regression(s) across steps, never netted", t.TotalRegressions)
+	}
+	if t.CoverageDrops > 0 {
+		wantReason["fail-on-coverage-drop"] = fmt.Sprintf("coverage dropped in %d step(s), largest %.2f points", t.CoverageDrops, t.LargestDrop)
+	}
+	if t.FinalConfirmedRows > 0 {
+		wantReason["fail-on-final-confirmed"] = fmt.Sprintf("%d confirmed row(s) in final snapshot", t.FinalConfirmedRows)
+	}
+	seenReason := map[string]bool{}
+	for _, reason := range t.Gate.Reasons {
+		if seenReason[reason] {
+			return fmt.Errorf("permtrend: gate reason repeated")
+		}
+		seenReason[reason] = true
+		matched := false
+		for name, want := range wantReason {
+			if evaluated[name] && reason == want {
+				matched = true
+			}
+		}
+		if !matched && evaluated["min-final-coverage"] {
+			var finalPct, minPct float64
+			if n, err := fmt.Sscanf(reason, "final coverage %f%% below %f%%", &finalPct, &minPct); err == nil && n == 2 &&
+				reason == fmt.Sprintf("final coverage %.2f%% below %.2f%%", finalPct, minPct) &&
+				fmt.Sprintf("%.2f", finalPct) == fmt.Sprintf("%.2f", t.FinalCoverage) &&
+				minPct > t.FinalCoverage && minPct <= 100 {
+				matched = true
+			}
+		}
+		if !matched {
+			return fmt.Errorf("permtrend: gate reason does not match the counts carried — refusing a hand-edited trend")
+		}
+	}
+	for name, want := range wantReason {
+		if evaluated[name] && !seenReason[want] {
+			return fmt.Errorf("permtrend: gate omits the reason its counts require")
+		}
+	}
+	if t.Gate.Tripped && (len(t.Gate.Evaluated) == 0 || len(t.Gate.Reasons) == 0) {
+		return fmt.Errorf("permtrend: gate tripped without evaluation/reasons")
+	}
+	if !t.Gate.Tripped && len(t.Gate.Reasons) > 0 {
+		return fmt.Errorf("permtrend: gate reasons without trip")
+	}
+	if !t.Gate.Tripped {
+		for _, name := range t.Gate.Evaluated {
+			if name == "fail-on-flap" && t.FlappingRows > 0 || name == "fail-on-any-regression" && t.TotalRegressions > 0 ||
+				name == "fail-on-coverage-drop" && t.CoverageDrops > 0 || name == "fail-on-final-confirmed" && t.FinalConfirmedRows > 0 {
+				return fmt.Errorf("permtrend: gate claims pass beside counts that trip it — refusing a hand-edited trend")
+			}
+		}
+	}
+	return nil
+}
+
+// duplicateKey scans object keys case-folded, mirroring
+// permcoverage/permdiff: encoding/json would silently
+// take the last duplicate.
+func duplicateKey(raw []byte) bool {
+	type frame struct {
+		object       bool
+		expectingKey bool
+		keys         map[string]bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var stack []frame
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1].object {
+			stack[n-1].expectingKey = true
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch tok := tok.(type) {
+		case json.Delim:
+			switch tok {
+			case '{', '[':
+				if len(stack) >= 10000 {
+					return false
+				}
+				f := frame{object: tok == '{', expectingKey: tok == '{'}
+				if f.object {
+					f.keys = make(map[string]bool)
+				}
+				stack = append(stack, f)
+			case '}', ']':
+				if len(stack) == 0 {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectingKey {
+				folded := strings.ToLower(tok)
+				if stack[n-1].keys[folded] {
+					return true
+				}
+				stack[n-1].keys[folded] = true
+				stack[n-1].expectingKey = false
+			} else {
+				valueDone()
+			}
+		default:
+			valueDone()
+		}
+	}
+}

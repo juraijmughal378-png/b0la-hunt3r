@@ -152,13 +152,14 @@ var (
 	pipExitRe = regexp.MustCompile(
 		documentQualifier + `\s*\.\s*exitPictureInPicture\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	pipEventRe = regexp.MustCompile(
-		`\.\s*addEventListener\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+		`\.\s*addEventListener\s*\(\s*(?:\.\.\.\s*\[\s*)?` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	pipHandlerRe = regexp.MustCompile(
 		`\.\s*on(enterpictureinpicture|leavepictureinpicture)\s*=`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
-var scanNeedles = []string{"picture", "pictur", `\u`}
+var scanNeedles = []string{"picture", "pictur", `\u`,
+	"eval", "function", "settimeout", "setinterval"}
 
 // documentQualifier is document, optionally qualified by
 // the global object (window., globalThis. or self.).
@@ -192,7 +193,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		for range pipRequestRe.FindAllStringIndex(code, -1) {
 			emit(VerdictRequest, "requestPictureInPicture")
 		}

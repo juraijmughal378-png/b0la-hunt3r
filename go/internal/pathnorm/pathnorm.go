@@ -1184,6 +1184,10 @@ func percentDecode(s string) string {
 				b.WriteByte('#')
 				i += 5
 				continue
+			case "003b":
+				b.WriteByte(';')
+				i += 5
+				continue
 			}
 		}
 		if s[i] == '%' && i+2 < len(s) {
@@ -1243,7 +1247,8 @@ func intrinsicShapes(raw string) map[string]bool {
 		shapes[ShapeDoubleEncoded] = true
 	}
 	if strings.Contains(raw, ";") || strings.Contains(lower, "%3b") ||
-		strings.Contains(lower, "%c0%bb") {
+		strings.Contains(lower, "%c0%bb") ||
+		strings.Contains(lower, "%u003b") {
 		shapes[ShapeMatrixParam] = true
 	}
 	if strings.Contains(lower, "%c0%af") || strings.Contains(lower, "%c1%af") ||
@@ -1255,6 +1260,19 @@ func intrinsicShapes(raw string) map[string]bool {
 	if strings.Contains(lower, "%c0%9c") || strings.Contains(lower, "%c1%9c") ||
 		strings.Contains(lower, "%u005c") || strings.Contains(lower, "%uff3c") {
 		shapes[ShapeEncodedBackslash] = true
+	}
+	// Percent-encoded fullwidth separators canonicalise to
+	// the plain route but spell neither the unicode
+	// character nor %2f/%2e (review 2026-12-28).
+	if strings.Contains(lower, "%ef%bc%8f") ||
+		strings.Contains(lower, "%e2%88%95") {
+		shapes[ShapeEncodedSlash] = true
+	}
+	if strings.Contains(lower, "%ef%bc%bc") {
+		shapes[ShapeEncodedBackslash] = true
+	}
+	if strings.Contains(lower, "%ef%bc%8e") {
+		shapes[ShapeEncodedDot] = true
 	}
 	if strings.ContainsAny(raw, "\t\r\n") || hasEncodedControl(lower) {
 		shapes[ShapeControlChar] = true
@@ -1281,11 +1299,15 @@ func intrinsicShapes(raw string) map[string]bool {
 		if i := strings.Index(strings.ToLower(seg), "%c0%bb"); i >= 0 {
 			seg = seg[:i]
 		}
+		if i := strings.Index(strings.ToLower(seg), "%u003b"); i >= 0 {
+			seg = seg[:i]
+		}
 		// Encoded dots spell the same segment: %2e%2e and
 		// .%2e are dotdot segments, not a quieter shape.
 		decodedSeg := strings.ReplaceAll(strings.ToLower(seg), "%2e", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "%u002e", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "%c0%ae", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "%ef%bc%8e", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "．", ".")
 		switch decodedSeg {
 		case ".":

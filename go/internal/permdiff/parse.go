@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const maxDiffBytes = 16 << 20
@@ -25,6 +26,12 @@ func ParseDiff(raw []byte) (Diff, error) {
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return Diff{}, fmt.Errorf("permdiff: diff is empty")
+	}
+	if !utf8.Valid(raw) {
+		return Diff{}, fmt.Errorf("permdiff: diff is not valid UTF-8")
+	}
+	if err := requireDiffShape(raw); err != nil {
+		return Diff{}, err
 	}
 	if key, dup := duplicateKey(raw); dup {
 		return Diff{}, fmt.Errorf("permdiff: diff has duplicate JSON key %s", fieldEcho(key))
@@ -48,6 +55,73 @@ func ParseDiff(raw []byte) (Diff, error) {
 	return d, nil
 }
 
+// requireDiffShape rejects missing, null or case-variant
+// top-level (and delta/gate) members before decoding
+// (review 2026-12-28): genuine Compare output always
+// emits every member, and a diff with its changes list
+// deleted must not decode as a valid no-change diff.
+// encoding/json alone would also accept "Changes" as a
+// spelling of "changes".
+func requireDiffShape(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil // the strict decode reports the syntax error
+	}
+	check := func(obj map[string]json.RawMessage, keys []string, what string) error {
+		allowed := map[string]bool{}
+		for _, key := range keys {
+			allowed[key] = true
+			v, ok := obj[key]
+			if !ok {
+				return fmt.Errorf("permdiff: diff %s is missing its %s member", what, key)
+			}
+			if string(v) == "null" {
+				return fmt.Errorf("permdiff: diff %s %s member is null", what, key)
+			}
+		}
+		for key := range obj {
+			if !allowed[key] {
+				return fmt.Errorf("permdiff: diff %s has a non-canonical key %s", what, fieldEcho(key))
+			}
+		}
+		return nil
+	}
+	if err := check(top, []string{
+		"schema_version", "notice", "baseline_planned", "current_planned",
+		"baseline_executed_rows", "current_executed_rows",
+		"baseline_coverage_percent", "current_coverage_percent",
+		"baseline_complete", "current_complete", "delta", "matched_rows",
+		"regressions", "improvements", "ambiguous", "drift", "added_rows",
+		"added_untested_rows", "removed_rows", "new_confirmed_rows",
+		"changes", "by_class", "by_relation", "by_tier",
+		"unknown_executions_baseline", "unknown_executions_current",
+		"untestable_baseline", "untestable_current",
+		"untestable_listed_baseline", "untestable_listed_current",
+		"unknown_reason_delta", "untestable_added", "untestable_removed",
+		"gate",
+	}, "document"); err != nil {
+		return err
+	}
+	var delta map[string]json.RawMessage
+	if err := json.Unmarshal(top["delta"], &delta); err == nil {
+		if err := check(delta, []string{
+			"planned", "executed_rows", "untested", "coverage_percent",
+			"confirmed", "candidate", "not_confirmed", "inconclusive",
+			"demoted", "conflicting", "expected_access", "duplicate_rows",
+			"unknown_executions", "untestable_operations", "complete_changed",
+		}, "delta"); err != nil {
+			return err
+		}
+	}
+	var gate map[string]json.RawMessage
+	if err := json.Unmarshal(top["gate"], &gate); err == nil {
+		if err := check(gate, []string{"evaluated", "tripped", "reasons"}, "gate"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ValidateDiff recounts a diff against its own change
 // list and headline numbers.
 func ValidateDiff(d Diff) error {
@@ -66,6 +140,8 @@ func ValidateDiff(d Diff) error {
 		"removed": d.Removed, "new_confirmed": d.NewConfirmed,
 		"unknown_baseline": d.UnknownBaseline, "unknown_current": d.UnknownCurrent,
 		"untestable_baseline": d.UntestableBaseline, "untestable_current": d.UntestableCurrent,
+		"untestable_listed_baseline": d.UntestableListedBaseline,
+		"untestable_listed_current":  d.UntestableListedCurrent,
 	} {
 		if v < 0 {
 			return fmt.Errorf("permdiff: diff %s count is negative", name)
@@ -83,8 +159,36 @@ func ValidateDiff(d Diff) error {
 	if d.Delta.Planned != d.CurrentPlanned-d.BaselinePlanned ||
 		d.Delta.ExecutedRows != d.CurrentExecuted-d.BaselineExecuted ||
 		d.Delta.UnknownExecs != d.UnknownCurrent-d.UnknownBaseline ||
-		d.Delta.UntestableOps != d.UntestableCurrent-d.UntestableBaseline {
+		d.Delta.UntestableOps != d.UntestableCurrent-d.UntestableBaseline ||
+		// Untested is planned-executed on each side, so
+		// its delta is derivable too (review 2026-12-28).
+		d.Delta.Untested != (d.CurrentPlanned-d.CurrentExecuted)-
+			(d.BaselinePlanned-d.BaselineExecuted) ||
+		d.Delta.CompleteChanged != (d.BaselineComplete != d.CurrentComplete) {
 		return fmt.Errorf("permdiff: diff deltas disagree with its headline counts")
+	}
+	// Listed untestable entries can never exceed the
+	// claimed untestable count they are listed from.
+	if d.UntestableListedBaseline > d.UntestableBaseline ||
+		d.UntestableListedCurrent > d.UntestableCurrent ||
+		len(d.UntestableAdded) > d.UntestableListedCurrent ||
+		len(d.UntestableRemoved) > d.UntestableListedBaseline {
+		return fmt.Errorf("permdiff: diff listed untestable counts disagree with its claims — refusing a hand-edited diff")
+	}
+	// Complete implies a non-empty plan fully executed
+	// with no unknown executions (the conflicting count
+	// is not stored, so this is the derivable half).
+	for _, snap := range []struct {
+		complete          bool
+		planned, executed int
+		unknown           int
+	}{
+		{d.BaselineComplete, d.BaselinePlanned, d.BaselineExecuted, d.UnknownBaseline},
+		{d.CurrentComplete, d.CurrentPlanned, d.CurrentExecuted, d.UnknownCurrent},
+	} {
+		if snap.complete && (snap.planned == 0 || snap.executed != snap.planned || snap.unknown != 0) {
+			return fmt.Errorf("permdiff: diff complete flag disagrees with its counts — refusing a hand-edited diff")
+		}
 	}
 	for _, pct := range []float64{d.BaselineCoverage, d.CurrentCoverage, d.Delta.CoveragePercent} {
 		if math.IsNaN(pct) || math.IsInf(pct, 0) {
@@ -95,6 +199,7 @@ func ValidateDiff(d Diff) error {
 		return fmt.Errorf("permdiff: diff coverage delta disagrees with its percents")
 	}
 	kindCounts := map[string]int{}
+	stateDelta := map[string]int{}
 	newConfirmed := 0
 	conflictingNew := 0
 	addedUntested := 0
@@ -124,18 +229,119 @@ func ValidateDiff(d Diff) error {
 		if ch.Kind == KindNeutral && ch.BaselineState != ch.CurrentState {
 			return fmt.Errorf("permdiff: diff change %d is neutral across states — refusing a hand-edited diff", i)
 		}
+		// Canonical row fields, one change per tuple, and
+		// the kind/state shapes Compare emits (review
+		// 2026-12-28).
+		if ch.RowID == "" || ch.Reason == "" ||
+			strings.TrimSpace(ch.Method) == "" || strings.TrimSpace(ch.Path) == "" ||
+			strings.TrimSpace(ch.Owner) == "" || strings.TrimSpace(ch.AccessedAs) == "" ||
+			ch.Priority < 0 || ch.Priority > 1000 {
+			return fmt.Errorf("permdiff: diff change %d has an empty or out-of-bound row field", i)
+		}
+		switch ch.Class {
+		case "read", "write", "delete":
+		default:
+			return fmt.Errorf("permdiff: diff change %d has a non-canonical class", i)
+		}
+		switch ch.Relation {
+		case "equal_privilege", "lower_privilege_access",
+			"higher_privilege_access", "unknown_privilege":
+		default:
+			return fmt.Errorf("permdiff: diff change %d has a non-canonical relation", i)
+		}
+		switch ch.Tier {
+		case "P1", "P2", "P3", "P4":
+		default:
+			return fmt.Errorf("permdiff: diff change %d has a non-canonical tier", i)
+		}
+		// No duplicate-tuple check: change fields are
+		// scrubbed for display, so two genuine rows can
+		// legitimately scrub to the same displayed tuple.
+		if ch.BaselineState == "" && ch.CurrentState == "" {
+			return fmt.Errorf("permdiff: diff change %d has no state on either side", i)
+		}
+		if ch.BaselineState == "" || ch.CurrentState == "" {
+			// Added/removed rows carry no baseline_row_id;
+			// their kind follows their one state.
+			if ch.BaselineID != "" {
+				return fmt.Errorf("permdiff: diff change %d is added/removed but carries a baseline_row_id", i)
+			}
+			wantKind := ""
+			switch {
+			case ch.BaselineState == "" && (ch.CurrentState == "confirmed" || ch.CurrentState == "conflicting"):
+				wantKind = KindRegression
+			case ch.BaselineState == "" && ch.CurrentState != "untested" && ch.CurrentState != "not_confirmed":
+				wantKind = KindAmbiguous
+			case ch.BaselineState == "":
+				wantKind = KindAdded
+			case ch.BaselineState == "confirmed":
+				wantKind = KindRegression
+			default:
+				wantKind = KindRemoved
+			}
+			if ch.Kind != wantKind {
+				return fmt.Errorf("permdiff: diff change %d kind disagrees with its added/removed state", i)
+			}
+		} else if ch.BaselineID == "" {
+			return fmt.Errorf("permdiff: diff change %d is matched but carries no baseline_row_id", i)
+		}
+		if ch.Kind == KindDrift {
+			if len(ch.DriftFields) == 0 {
+				return fmt.Errorf("permdiff: diff change %d is drift without drift fields", i)
+			}
+			seenField := map[string]bool{}
+			for _, field := range ch.DriftFields {
+				switch field {
+				case "row_id", "class", "relation", "expectation",
+					"owner_privilege", "accessed_as_privilege",
+					"requires_restore", "object_refs", "tier",
+					"priority", "operation_id", "authz_matrix_kind",
+					"class_reason":
+				default:
+					return fmt.Errorf("permdiff: diff change %d carries an unknown drift field", i)
+				}
+				if seenField[field] {
+					return fmt.Errorf("permdiff: diff change %d duplicates a drift field", i)
+				}
+				seenField[field] = true
+			}
+		} else if len(ch.DriftFields) > 0 {
+			return fmt.Errorf("permdiff: diff change %d carries drift fields but is not drift", i)
+		}
 		kindCounts[ch.Kind]++
+		// Per-state deltas are derivable from the change
+		// list: unchanged matched rows cancel, every
+		// added/removed/transitioned row is listed.
+		if ch.BaselineState != "" {
+			stateDelta[ch.BaselineState]--
+		}
+		if ch.CurrentState != "" {
+			stateDelta[ch.CurrentState]++
+		}
 		if ch.CurrentState == "confirmed" && ch.BaselineState != "confirmed" {
 			newConfirmed++
 		}
-		if ch.CurrentState == "conflicting" && ch.BaselineState != "conflicting" {
-			// A conflicting row may carry a CONFIRMED leg;
-			// the change list does not store verdicts, so
-			// new_confirmed may include these.
+		if ch.CurrentState == "conflicting" {
+			// A conflicting row may carry a CONFIRMED leg
+			// gained since baseline — including a row that
+			// was already conflicting and gained the leg
+			// (review 2026-12-28). The change list does
+			// not store verdicts, so new_confirmed may
+			// include any of these.
 			conflictingNew++
 		}
 		if ch.Kind == KindAdded && ch.CurrentState == "untested" {
 			addedUntested++
+		}
+	}
+	for state, delta := range map[string]int{
+		"confirmed": d.Delta.Confirmed, "candidate": d.Delta.Candidate,
+		"not_confirmed": d.Delta.NotConfirmed, "inconclusive": d.Delta.Inconclusive,
+		"demoted": d.Delta.Demoted, "conflicting": d.Delta.Conflicting,
+		"expected_access": d.Delta.ExpectedAccess,
+	} {
+		if stateDelta[state] != delta {
+			return fmt.Errorf("permdiff: diff %s delta disagrees with its change list — refusing a hand-edited diff", state)
 		}
 	}
 	// Added/removed rows whose state made them a
@@ -177,6 +383,72 @@ func ValidateDiff(d Diff) error {
 			return fmt.Errorf("permdiff: diff coverage percent disagrees with its counts — refusing a hand-edited diff")
 		}
 	}
+	// Breakdown buckets partition each snapshot: keys are
+	// canonical and unique, counts non-negative with
+	// planned = executed + untested, and the bucket sums
+	// recount the headline planned/executed (review
+	// 2026-12-28).
+	for _, breakdown := range []struct {
+		name string
+		rows []BreakdownDelta
+		keys map[string]bool
+	}{
+		{"by_class", d.ByClass, map[string]bool{"read": true, "write": true, "delete": true}},
+		{"by_relation", d.ByRelation, map[string]bool{
+			"equal_privilege": true, "lower_privilege_access": true,
+			"higher_privilege_access": true, "unknown_privilege": true}},
+		{"by_tier", d.ByTier, map[string]bool{"P1": true, "P2": true, "P3": true, "P4": true}},
+	} {
+		seenKey := map[string]bool{}
+		var basePlanned, curPlanned, baseExecuted, curExecuted int
+		for _, row := range breakdown.rows {
+			if !breakdown.keys[row.Key] || seenKey[row.Key] ||
+				row.BaselinePlanned < 0 || row.CurrentPlanned < 0 ||
+				row.BaselineExecuted < 0 || row.CurrentExecuted < 0 ||
+				row.BaselineUntested < 0 || row.CurrentUntested < 0 ||
+				row.BaselinePlanned != row.BaselineExecuted+row.BaselineUntested ||
+				row.CurrentPlanned != row.CurrentExecuted+row.CurrentUntested {
+				return fmt.Errorf("permdiff: diff %s breakdown disagrees with itself — refusing a hand-edited diff", breakdown.name)
+			}
+			seenKey[row.Key] = true
+			basePlanned += row.BaselinePlanned
+			curPlanned += row.CurrentPlanned
+			baseExecuted += row.BaselineExecuted
+			curExecuted += row.CurrentExecuted
+		}
+		if basePlanned != d.BaselinePlanned || curPlanned != d.CurrentPlanned ||
+			baseExecuted != d.BaselineExecuted || curExecuted != d.CurrentExecuted {
+			return fmt.Errorf("permdiff: diff %s breakdown does not recount its headline counts — refusing a hand-edited diff", breakdown.name)
+		}
+	}
+	// Unknown-reason deltas use the closed reason set,
+	// carry no zero entries, and sum to the unknown delta.
+	reasonSum := 0
+	for reason, delta := range d.UnknownReasonDelta {
+		switch reason {
+		case "unrecognised_verdict", "row_id_not_in_plan", "row_id_tuple_mismatch",
+			"class_mismatch", "tuple_ambiguous_template", "tuple_not_in_plan":
+		default:
+			return fmt.Errorf("permdiff: diff unknown-reason delta carries an unknown reason")
+		}
+		if delta == 0 {
+			return fmt.Errorf("permdiff: diff unknown-reason delta carries a zero entry")
+		}
+		reasonSum += delta
+	}
+	if reasonSum != d.Delta.UnknownExecs {
+		return fmt.Errorf("permdiff: diff unknown-reason delta does not sum to its unknown delta — refusing a hand-edited diff")
+	}
+	for _, movement := range [][]string{d.UntestableAdded, d.UntestableRemoved} {
+		seen := map[string]bool{}
+		for _, entry := range movement {
+			if entry == "" || seen[entry] {
+				return fmt.Errorf("permdiff: diff untestable movement carries an empty or duplicate entry")
+			}
+			seen[entry] = true
+		}
+	}
+	seenGate := map[string]bool{}
 	for _, name := range d.Gate.Evaluated {
 		switch name {
 		case "fail-on-regression", "fail-on-new-untested",
@@ -184,6 +456,10 @@ func ValidateDiff(d Diff) error {
 		default:
 			return fmt.Errorf("permdiff: diff gate carries an unknown gate name")
 		}
+		if seenGate[name] {
+			return fmt.Errorf("permdiff: diff gate evaluates %s twice", name)
+		}
+		seenGate[name] = true
 		if !d.Gate.Tripped {
 			// Every trip condition evaluateGate applies
 			// must be rechecked here (review 2026-12-27):

@@ -360,6 +360,18 @@ func cleanShapes(shapes []string) []string {
 
 func validShape(shape string) bool {
 	kind, rest, ok := strings.Cut(shape, ":")
+	if i := strings.Index(rest, "+maxlength="); i >= 0 {
+		digits := rest[i+len("+maxlength="):]
+		if digits == "" {
+			return false
+		}
+		for _, r := range digits {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		rest = rest[:i]
+	}
 	if !ok || kind == "" {
 		return false
 	}

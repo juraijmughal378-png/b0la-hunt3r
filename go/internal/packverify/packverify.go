@@ -735,9 +735,25 @@ func VerifyDir(dir string) Result {
 		problems = append(problems, fmt.Sprintf("pack carries %d stray file(s) outside the artefact allowlist", stray))
 	}
 
-	for _, req := range []string{ReplayFile, ReportFile} {
-		if raw, ok := files[req]; ok && len(bytes.TrimSpace(raw)) == 0 {
-			problems = append(problems, req+" is empty; a pack must carry a real replay/report, not a placeholder")
+	// Optional artefacts too (review 2026-12-28): a
+	// sealed placeholder report.html/report.sarif
+	// verified clean beside the required-artefact bar.
+	// Second pass: non-empty garbage ("hello" as the
+	// HTML report, "{}" as the SARIF log) verified the
+	// same way, so the optional artefacts must also
+	// carry their own shape — carefully: the pinned
+	// minimal shapes (<html></html>,
+	// {"version":"2.1.0"}) stay valid, only content
+	// that is not even that shape is refused.
+	for _, req := range []string{ReplayFile, ReportFile, "report.html", "report.sarif"} {
+		raw, ok := files[req]
+		if !ok {
+			continue
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			problems = append(problems, req+" is empty; a pack must carry real artefacts, not placeholders")
+		} else if problem := ArtefactContentProblem(req, raw); problem != "" {
+			problems = append(problems, problem)
 		}
 	}
 
@@ -752,6 +768,66 @@ func VerifyDir(dir string) Result {
 		Files:       covered,
 		ChainSHA256: chain,
 	}
+}
+
+// ArtefactContentProblem reports why an optional
+// artefact's content is not even the shape its name
+// claims, or "" when it is (review 2026-12-28 second
+// pass). The bar is deliberately the minimum shape,
+// not a full parse: report.html must be an HTML
+// document (doctype or <html …> … </html>, nothing but
+// whitespace after the close) and report.sarif a JSON
+// object naming SARIF version 2.1.0 (runs, when
+// present, an array). The pinned minimal artefacts
+// <html></html> and {"version":"2.1.0"} clear it;
+// prose, "{}", "[]" and a script-only file do not.
+// Evidence sealing calls this too, so a pack cannot be
+// sealed into a state its own verifier rejects. Other
+// artefact names have no shape bar here.
+func ArtefactContentProblem(name string, data []byte) string {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	switch name {
+	case "report.html":
+		lower := bytes.ToLower(trimmed)
+		open := bytes.HasPrefix(lower, []byte("<!doctype html")) ||
+			bytes.HasPrefix(lower, []byte("<html>")) ||
+			bytes.HasPrefix(lower, []byte("<html ")) ||
+			bytes.HasPrefix(lower, []byte("<html\t")) ||
+			bytes.HasPrefix(lower, []byte("<html\r")) ||
+			bytes.HasPrefix(lower, []byte("<html\n"))
+		if !open || !bytes.HasSuffix(lower, []byte("</html>")) ||
+			bytes.Index(lower, []byte("<html")) < 0 {
+			return name + " is not an HTML document; a pack must carry a real HTML report, not garbage"
+		}
+	case "report.sarif":
+		var log map[string]json.RawMessage
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&log); err != nil || log == nil {
+			return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+		}
+		var version string
+		if raw, ok := log["version"]; !ok ||
+			json.Unmarshal(raw, &version) != nil || version != "2.1.0" {
+			return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+		}
+		if raw, ok := log["runs"]; ok {
+			runs := bytes.TrimSpace(raw)
+			if len(runs) == 0 || runs[0] != '[' {
+				return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+			}
+		}
+		if raw, ok := log["$schema"]; ok {
+			var schema string
+			if json.Unmarshal(raw, &schema) != nil {
+				return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+			}
+		}
+	}
+	return ""
 }
 
 // openPackDir anchors a pack directory by descriptor
@@ -937,6 +1013,7 @@ func validName(name string) error {
 	case reservedStem(name):
 		return fmt.Errorf("file name %q is a reserved device name", truncateEcho(name))
 	}
+	var prev rune
 	for _, r := range name {
 		// Format/bidi characters too (review3
 		// 2026-12-22): a U+202E name spoofs which file
@@ -947,6 +1024,36 @@ func validName(name string) error {
 		}
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return fmt.Errorf("file name %q contains combining marks (use the composed spelling)", truncateEcho(name))
+		}
+		// Spacing marks (Mc) were the combining-mark
+		// door left open (review 2026-12-28 second
+		// pass): a decomposed Mc+Mc sequence (Oriya,
+		// Tamil, Malayalam, Bengali vowel signs)
+		// NFC-composes to the single-Mc spelling, so
+		// both sealed while being one file on a
+		// normalisation-insensitive filesystem, and a
+		// baseless spacing mark (leading, after the
+		// dot or a space) renders on a dotted circle
+		// disguising the name. A spacing mark on its
+		// base letter is an ordinary Indic name and
+		// stays allowed; one with no letter before it
+		// — including a second spacing mark, the
+		// decomposed spelling — is refused.
+		if unicode.Is(unicode.Mc, r) && !unicode.IsLetter(prev) {
+			return fmt.Errorf("file name %q contains a spacing mark without a base letter (use the composed spelling)", truncateEcho(name))
+		}
+		prev = r
+		// Hangul jamo sequences compose to the syllable
+		// spelling (review 2026-12-28): jamo are Lo, not
+		// combining marks, so a jamo name and its syllable
+		// twin sealed and verified while being one file
+		// on a normalisation-insensitive filesystem — the
+		// combining-mark collision through another door.
+		// The composed syllable spelling stays allowed.
+		if (r >= 0x1100 && r <= 0x11ff) ||
+			(r >= 0xa960 && r <= 0xa97f) ||
+			(r >= 0xd7b0 && r <= 0xd7ff) {
+			return fmt.Errorf("file name %q contains Hangul jamo (use the composed spelling)", truncateEcho(name))
 		}
 		// Blank-rendering fillers and non-ASCII space
 		// separators (review 2026-12-26): Hangul/Braille
@@ -1194,7 +1301,244 @@ func markerHexTail(m string) string {
 	return strings.ToLower(string(tail))
 }
 
+// echoDisguisedAssignRe matches a credential assignment
+// in the folded view sanitizeEchoDisguised builds
+// (review 2026-12-28). The name shape mirrors
+// echoAssignRe's discipline (token_count stays prose):
+// a compound name must end in the credential word, a
+// bare short name must be the whole name.
+var echoDisguisedAssignRe = regexp.MustCompile(
+	`\b(?:[a-z0-9]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|signature|hmac)(?:[_-]?[0-9]+)?` +
+		`|pin|pass|jwt|sig|otp|authcode|passcode|auth|key)` +
+		`[ \t]*["']?[ \t]*[:=][ \t]*(?:"([^"]*)"|'([^']*)'|([^\s,;})"']+))` +
+		`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
+
+var echoLookalikes = map[rune]rune{
+	'а': 'a', 'с': 'c', 'е': 'e', 'о': 'o', 'р': 'p',
+	'х': 'x', 'у': 'y', 'і': 'i', 'ј': 'j', 'ѕ': 's',
+	'һ': 'h', 'к': 'k', 'м': 'm', 'н': 'h', 'т': 't',
+	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
+}
+
+// sanitizeEchoDisguised redacts credential assignments
+// whose name or separator is spelled in a disguise the
+// plain patterns cannot see (review 2026-12-28:
+// pass%77ord=…, password＝…, fullwidth and
+// Cyrillic-lookalike names, token&#61;…, zero-width
+// splits, a JSON-escaped pass\u0077ord= in a manifest
+// string). Escapes decode, fullwidth/lookalike letters
+// fold and invisibles drop in a view of s; the
+// assignment is found there and its value span rewritten
+// in the original. Only runs when a disguise byte is
+// present.
+func sanitizeEchoDisguised(s string) string {
+	// Any '&' can start an entity layer (&amp;#61;
+	// carries no "&#" substring), review 2026-12-28
+	// second pass.
+	trigger := strings.ContainsAny(s, "%\\&")
+	if !trigger {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				trigger = true
+				break
+			}
+		}
+	}
+	if !trigger {
+		return s
+	}
+	var view []rune
+	var starts, ends []int
+	push := func(r rune, start, end int) {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) ||
+			unicode.Is(unicode.Me, r) {
+			return
+		}
+		switch {
+		case r >= '！' && r <= '～':
+			r -= '！' - '!'
+		case r == '　':
+			r = ' '
+		}
+		if latin, ok := echoLookalikes[r]; ok {
+			r = latin
+		}
+		view = append(view, unicode.ToLower(r))
+		starts = append(starts, start)
+		ends = append(ends, end)
+	}
+	for i := 0; i < len(s); {
+		if r, n, ok := decodeEchoEscape(s[i:]); ok {
+			push(r, i, i+n)
+			i += n
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		push(r, i, i+size)
+		i += size
+	}
+	// Review 2026-12-28 second pass: one pass left
+	// double-encoded disguises folded halfway
+	// (password%253D… viewed as password%3d…), so the
+	// value echoed raw. Re-scan the view's own runes
+	// for escapes the first pass produced, bounded,
+	// merging spans back to the original bytes.
+	for pass := 0; pass < 4; pass++ {
+		changed := false
+		var nextView []rune
+		var nextStarts, nextEnds []int
+		pushNext := func(r rune, start, end int) {
+			if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) ||
+				unicode.Is(unicode.Me, r) {
+				return
+			}
+			switch {
+			case r >= '！' && r <= '～':
+				r -= '！' - '!'
+			case r == '　':
+				r = ' '
+			}
+			if latin, ok := echoLookalikes[r]; ok {
+				r = latin
+			}
+			nextView = append(nextView, unicode.ToLower(r))
+			nextStarts = append(nextStarts, start)
+			nextEnds = append(nextEnds, end)
+		}
+		for i := 0; i < len(view); {
+			end := i + 12
+			if end > len(view) {
+				end = len(view)
+			}
+			if r, n, ok := decodeEchoEscape(string(view[i:end])); ok &&
+				n > 0 && i+n <= len(view) {
+				pushNext(r, starts[i], ends[i+n-1])
+				i += n
+				changed = true
+				continue
+			}
+			pushNext(view[i], starts[i], ends[i])
+			i++
+		}
+		view, starts, ends = nextView, nextStarts, nextEnds
+		if !changed {
+			break
+		}
+	}
+	viewStr := string(view)
+	offsets := make([]int, len(view)+1)
+	for i, r := range view {
+		offsets[i+1] = offsets[i] + len(string(r))
+	}
+	runeAt := func(byteOff int) int {
+		lo, hi := 0, len(view)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if offsets[mid] < byteOff {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for _, m := range echoDisguisedAssignRe.FindAllStringSubmatchIndex(viewStr, -1) {
+		for g := 1; g <= 4; g++ {
+			vs, ve := m[2*g], m[2*g+1]
+			if vs < 0 || vs == ve {
+				continue
+			}
+			rs, re := runeAt(vs), runeAt(ve)
+			if rs < re && re <= len(view) {
+				spans = append(spans, span{starts[rs], ends[re-1]})
+			}
+		}
+	}
+	for i := len(spans) - 1; i >= 0; i-- {
+		s = s[:spans[i].start] + "[redacted]" + s[spans[i].end:]
+	}
+	return s
+}
+
+// decodeEchoEscape decodes one character escape at the
+// start of s: HTML numeric entity, &equals;/&colon;,
+// \uXXXX, \xXX or %XX.
+func decodeEchoEscape(s string) (rune, int, bool) {
+	switch {
+	case strings.HasPrefix(s, "&#"), strings.HasPrefix(s, "&amp;#"):
+		// &amp;#61; is the entity &#61; with its
+		// ampersand itself escaped; fold it back to
+		// the entity before decoding (the old trim
+		// dropped the '&' and decoded the wrong
+		// digits).
+		rest := s
+		if strings.HasPrefix(s, "&amp;#") {
+			rest = "&" + s[len("&amp;"):]
+		}
+		end := strings.IndexByte(rest, ';')
+		if end < 0 || end > 10 {
+			return 0, 0, false
+		}
+		body := rest[2:end]
+		var n int64
+		var err error
+		if strings.HasPrefix(body, "x") || strings.HasPrefix(body, "X") {
+			n, err = strconv.ParseInt(body[1:], 16, 32)
+		} else {
+			n, err = strconv.ParseInt(body, 10, 32)
+		}
+		if err != nil || n < 0 || n > unicode.MaxRune {
+			return 0, 0, false
+		}
+		return rune(n), len(s) - len(rest) + end + 1, true
+	case strings.HasPrefix(s, "&amp;"):
+		return '&', 5, true
+	case strings.HasPrefix(s, "&equals;"):
+		return '=', 8, true
+	case strings.HasPrefix(s, "&colon;"):
+		return ':', 7, true
+	case strings.HasPrefix(s, `\u`) && len(s) >= 6:
+		n, err := strconv.ParseInt(s[2:6], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 6, true
+	case strings.HasPrefix(s, `\x`) && len(s) >= 4:
+		n, err := strconv.ParseInt(s[2:4], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 4, true
+	// Doubled backslash: problem lines %q-quote the
+	// attacker string, so a literal \u0077 in it arrives
+	// here as \\u0077 and must still decode.
+	case strings.HasPrefix(s, `\\u`) && len(s) >= 7:
+		n, err := strconv.ParseInt(s[3:7], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 7, true
+	case strings.HasPrefix(s, `\\x`) && len(s) >= 5:
+		n, err := strconv.ParseInt(s[3:5], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 5, true
+	case strings.HasPrefix(s, "%") && len(s) >= 3:
+		n, err := strconv.ParseInt(s[1:3], 16, 32)
+		if err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 3, true
+	}
+	return 0, 0, false
+}
+
 func sanitizeEcho(s string) string {
+	s = sanitizeEchoDisguised(s)
 	s = echoMarkerRe.ReplaceAllStringFunc(s, func(m string) string {
 		return "canary-sha256:" + hashOf([]byte("b0la-canary-"+markerHexTail(m)))
 	})

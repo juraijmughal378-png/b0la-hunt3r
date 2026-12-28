@@ -100,7 +100,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s carries a new-password form (%s) whose password input has no minlength and no pattern — 1-character passwords invited; %d hit(s), identities %s, statuses %v — signal only: policy may be enforced server-side; fix if confirmed: minlength of 12+ (8 absolute minimum) enforced on client and server",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictWeakMinlength:
-		return fmt.Sprintf("%s %s carries a new-password form (%s) with a minlength under 8 — below modern baselines; %d hit(s), identities %s, statuses %v — signal only: policy may be enforced server-side; fix if confirmed: raise minlength to 12+ (8 absolute minimum)",
+		return fmt.Sprintf("%s %s carries a new-password form (%s) with a minlength under 8 (or a pattern/maxlength allowing under 8) — below modern baselines; %d hit(s), identities %s, statuses %v — signal only: policy may be enforced server-side; fix if confirmed: raise minlength to 12+ (8 absolute minimum)",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictNoNewPasswordAutocomplete:
 		return fmt.Sprintf("%s %s carries a new-password form (%s) without autocomplete=\"new-password\" — password managers cannot generate/save for the user; %d hit(s), identities %s, statuses %v",
@@ -264,6 +264,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if in.disabled {
 					continue
 				}
+				// A readonly password input cannot be set
+				// by the user (2026-12-28).
+				if _, readonly := attrs["readonly"]; readonly {
+					continue
+				}
 				// Enumerated values are not trimmed:
 				// type="password " is a text input.
 				if !strings.EqualFold(attrs["type"], "password") {
@@ -297,18 +302,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					continue // plain login: loginform owns it
 				}
 				minlength, hasMinlength := parseMinlength(attrs["minlength"])
+				maxlength, hasMaxlength := parseMinlength(attrs["maxlength"])
 				hasPattern := validPattern(attrs["pattern"])
+				// A pattern still allowing a sub-8 password,
+				// or a maxlength under 8, is weak however
+				// strong the rest looks (2026-12-28).
+				patternWeak := hasPattern &&
+					patternAllowsShort(attrs["pattern"])
+				weak := (hasMinlength && minlength < 8) ||
+					(patternWeak &&
+						!(hasMinlength && minlength >= 8)) ||
+					(hasMaxlength && maxlength < 8)
 				shape := shapeOf(formKindForInput, minlength, hasMinlength, hasPattern)
+				if hasMaxlength {
+					shape += fmt.Sprintf("+maxlength=%d", maxlength)
+				}
 				switch {
+				case weak:
+					addCounted(VerdictWeakMinlength, true, shape)
 				case !hasMinlength && !hasPattern:
 					addCounted(VerdictNoMinlength, true, shape)
-				case hasMinlength && minlength < 8:
-					addCounted(VerdictWeakMinlength, true, shape)
 				}
 				if !hasToken("new-password") {
 					addCounted(VerdictNoNewPasswordAutocomplete, false, shape)
-				} else if (hasMinlength && minlength >= 12) ||
-					(hasPattern && !(hasMinlength && minlength < 8)) {
+				} else if !weak && ((hasMinlength && minlength >= 12) ||
+					(hasPattern && !patternWeak)) {
 					addCounted(VerdictStrongShape, false, shape)
 				}
 			}

@@ -32,6 +32,9 @@ const untestedPlanNotice = "Skeleton only — NOT runnable as-is: replace TARGET
 
 // EmitUntestedPlan builds the skeleton from a coverage
 // report's untested rows, priority order preserved.
+// Every echoed field is cleaned (review 2026-12-28): a
+// hand-edited report must not smuggle a query string or
+// credential-shaped label into the skeleton JSON.
 func EmitUntestedPlan(rep Report) UntestedPlan {
 	plan := UntestedPlan{Notice: untestedPlanNotice, Checks: []UntestedCheck{}}
 	for _, r := range rep.Untested {
@@ -40,16 +43,16 @@ func EmitUntestedPlan(rep Report) UntestedPlan {
 			kind = "read"
 		}
 		plan.Checks = append(plan.Checks, UntestedCheck{
-			Name: fmt.Sprintf("untested %s %s as %s (owner %s)",
-				r.Row.Method, r.Row.Path, r.Row.AccessedAs, r.Row.Owner),
+			Name: clean(fmt.Sprintf("untested %s %s as %s (owner %s)",
+				r.Row.Method, r.Row.Path, r.Row.AccessedAs, r.Row.Owner)),
 			Kind:        kind,
-			WriteMethod: r.Row.Method,
-			WriteURL:    "https://TARGET" + r.Row.Path,
-			Owner:       r.Row.Owner,
-			AccessedAs:  r.Row.AccessedAs,
-			RowID:       r.Row.ID,
-			Tier:        r.Row.Tier,
-			Todo:        "replace TARGET, substitute owned object ID, add read_url/restore/marker_file, run authz-matrix with --owner " + r.Row.Owner + " --as " + r.Row.AccessedAs,
+			WriteMethod: clean(r.Row.Method),
+			WriteURL:    clean("https://TARGET" + r.Row.Path),
+			Owner:       clean(r.Row.Owner),
+			AccessedAs:  clean(r.Row.AccessedAs),
+			RowID:       clean(r.Row.ID),
+			Tier:        clean(r.Row.Tier),
+			Todo:        clean("replace TARGET, substitute owned object ID, add read_url/restore/marker_file, run authz-matrix with --owner " + r.Row.Owner + " --as " + r.Row.AccessedAs),
 		})
 	}
 	return plan

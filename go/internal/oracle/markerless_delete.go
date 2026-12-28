@@ -110,9 +110,41 @@ var tokenFieldRe = regexp.MustCompile(`"([^"]+)"\s*:\s*("[^"]*"|-?[0-9]+(?:\.[0-
 // read as deleted). -1 when the token/body do not parse
 // into fields/JSON, so callers fall back to text matching.
 func semanticTokenCount(body, token string) int {
+	objects, ok := semanticTokenObjects(body, token)
+	if !ok {
+		return -1
+	}
+	return len(objects)
+}
+
+// semanticTokenSoftDeleted reports whether an object the
+// token names carries a soft-delete marker on its own
+// fields (deleted_at set, is_deleted true, status
+// "deleted" — the JudgeWrite spellings). Review
+// 2026-12-28: markerless judging ignored soft deletes, so
+// a row surviving with deleted_at set judged NOT_CONFIRMED
+// and an already-soft-deleted pre-state could confirm.
+func semanticTokenSoftDeleted(body, token string) bool {
+	objects, ok := semanticTokenObjects(body, token)
+	if !ok {
+		return false
+	}
+	for _, obj := range objects {
+		// Depth cap reached: softDeletedMap checks the
+		// object's own fields without descending into
+		// wrapper children, whose deletion is not this
+		// object's.
+		if softDeletedMap(obj, 5, "") {
+			return true
+		}
+	}
+	return false
+}
+
+func semanticTokenObjects(body, token string) ([]map[string]any, bool) {
 	matches := tokenFieldRe.FindAllStringSubmatch(token, -1)
 	if len(matches) < 2 {
-		return -1
+		return nil, false
 	}
 	// Identity fields only when at least two are named:
 	// mutable fields (quantity/status/price) changing
@@ -129,15 +161,15 @@ func semanticTokenCount(body, token string) int {
 		}
 	}
 	if len(want) < 2 {
-		return -1
+		return nil, false
 	}
 	dec := json.NewDecoder(strings.NewReader(body))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
-		return -1
+		return nil, false
 	}
-	count := 0
+	var objects []map[string]any
 	var walk func(v any)
 	walk = func(v any) {
 		switch t := v.(type) {
@@ -170,7 +202,7 @@ func semanticTokenCount(body, token string) int {
 				}
 			}
 			if ok {
-				count++
+				objects = append(objects, t)
 			}
 			for _, child := range t {
 				walk(child)
@@ -182,7 +214,7 @@ func semanticTokenCount(body, token string) int {
 		}
 	}
 	walk(root)
-	return count
+	return objects, true
 }
 
 func strongObjectToken(token string) bool {
@@ -286,6 +318,15 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		d.Reason = "owner pre-state does not contain both the object and control tokens; plant fresh owned objects, no judgement"
 		return d
 	}
+	if semanticTokenSoftDeleted(in.PreBody, in.ObjectToken) ||
+		semanticTokenSoftDeleted(in.PreBody, in.ControlToken) {
+		// Already soft-deleted before B's delete: the row
+		// vanishing (or staying) afterwards proves
+		// nothing about B (mirrors JudgeWrite).
+		d.Verdict, d.Rule, d.Class = Inconclusive, RuleNoPreState, ""
+		d.Reason = "owner pre-state object/control is already soft-deleted; plant fresh owned objects, no judgement"
+		return d
+	}
 	// Shared-by-design: the owner view declares the
 	// object public or shared with B, so B's delete is
 	// legitimate access however the tokens move — and
@@ -315,10 +356,14 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 	if tokenCount(in.PostBody, in.ObjectToken) > 1 {
 		return inconclusive("object token duplicated in owner post-state; the owner view itself changed, delete is unattributed")
 	}
-	if tokenCount(in.PostBody, in.ControlToken) != 1 {
-		return inconclusive("control object missing from owner post-state; the owner view itself changed, delete is unattributed")
+	if tokenCount(in.PostBody, in.ControlToken) != 1 ||
+		semanticTokenSoftDeleted(in.PostBody, in.ControlToken) {
+		return inconclusive("control object missing or soft-deleted in owner post-state; the owner view itself changed, delete is unattributed")
 	}
-	objectGone := !tokenPresent(in.PostBody, in.ObjectToken)
+	// A surviving row marked soft-deleted is a delete,
+	// exactly as in JudgeWrite — not an intact object.
+	objectSoftDeleted := semanticTokenSoftDeleted(in.PostBody, in.ObjectToken)
+	objectGone := !tokenPresent(in.PostBody, in.ObjectToken) || objectSoftDeleted
 	writeClean := in.WriteStatus >= 200 && in.WriteStatus < 300 &&
 		in.WriteStatus != 206 &&
 		!writeRefusalShape(in.WriteBody) &&
@@ -330,8 +375,12 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 	}
 	if objectGone {
 		d.Verdict, d.Rule = Confirmed, RuleStateDeleted
-		d.Reason = fmt.Sprintf("%s's DELETE removed %s's owned object: object token absent from owner post-state, control token intact, write accepted (%d)",
-			in.AccessedAs, in.OwnerLabel, in.WriteStatus)
+		how := "object token absent from owner post-state"
+		if objectSoftDeleted {
+			how = "object row soft-deleted in owner post-state"
+		}
+		d.Reason = fmt.Sprintf("%s's DELETE removed %s's owned object: %s, control token intact, write accepted (%d)",
+			in.AccessedAs, in.OwnerLabel, how, in.WriteStatus)
 		return d
 	}
 	if in.WriteStatus == 0 {
@@ -391,6 +440,13 @@ func CombineMarkerless(first, second Decision) Decision {
 // TokenPresent is the exported token matcher for
 // cleanup verification (same boundary rules as judging).
 func TokenPresent(body, token string) bool { return tokenPresent(body, token) }
+
+// TokenSoftDeleted is the exported soft-delete check for
+// cleanup verification: a row surviving with deleted_at
+// set is deleted, however present its token still is.
+func TokenSoftDeleted(body, token string) bool {
+	return semanticTokenSoftDeleted(body, token)
+}
 
 // tokenCount counts boundary-respecting occurrences,
 // whitespace-insensitively: duplicated pretty-printed

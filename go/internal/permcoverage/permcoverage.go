@@ -40,6 +40,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
@@ -513,13 +514,17 @@ func templateKey(method, owner, accessedAs, path string) string {
 // templateMatches returns candidate plan rows (already
 // bucketed by method/owner/accessed-as/segment-count)
 // whose path template matches the record's concrete
-// path segment by segment ({param} and :param segments
-// match one non-empty concrete segment; literal
-// segments must be equal). A record path that itself
+// path segment by segment. A parameter may be embedded
+// in a segment ({id}.json, prefix-{id}, {id}:delete,
+// :id.json — the spellings permplan plans), matching a
+// non-empty capture between the literal affixes; literal
+// text must be equal and a typed constraint ({id:int})
+// must hold for the capture. A record path that itself
 // contains a template segment never template-matches —
 // that is the exact-tuple path above.
 func templateMatches(rows []permplan.Row, candidates []int, rec Executed) []int {
-	if rec.Path == "" || strings.ContainsAny(rec.Path, "{}?#\\") {
+	if rec.Path == "" || len(rec.Path) > 16384 ||
+		strings.ContainsAny(rec.Path, "{}?#\\") {
 		return nil
 	}
 	recSegs := strings.Split(strings.Trim(rec.Path, "/"), "/")
@@ -532,14 +537,7 @@ func templateMatches(rows []permplan.Row, candidates []int, rec Executed) []int 
 		}
 		match := true
 		for j, seg := range segs {
-			if isTemplateSegment(seg) {
-				if recSegs[j] == "" || isTraversalSegment(recSegs[j]) {
-					match = false
-					break
-				}
-				continue
-			}
-			if seg != recSegs[j] {
+			if !segmentTemplateMatch(seg, recSegs[j]) {
 				match = false
 				break
 			}
@@ -551,9 +549,182 @@ func templateMatches(rows []permplan.Row, candidates []int, rec Executed) []int 
 	return out
 }
 
-func isTemplateSegment(seg string) bool {
-	return (strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}")) ||
-		strings.HasPrefix(seg, ":")
+// segmentPart is one literal or parameter piece of a
+// template segment.
+type segmentPart struct {
+	literal    string
+	constraint string
+	param      bool
+}
+
+// segmentParts splits a template segment into literal and
+// parameter pieces, or reports the segment is a plain
+// literal (including malformed brace shapes, which then
+// only match themselves — the exact-tuple path).
+func segmentParts(seg string) ([]segmentPart, bool) {
+	var parts []segmentPart
+	literal := func(s string) {
+		if s != "" {
+			parts = append(parts, segmentPart{literal: s})
+		}
+	}
+	for i := 0; i < len(seg); {
+		switch {
+		case seg[i] == '{':
+			j := strings.IndexByte(seg[i:], '}')
+			if j < 0 {
+				return nil, false
+			}
+			inner := seg[i+1 : i+j]
+			name, constraint := inner, ""
+			if k := strings.IndexByte(inner, ':'); k >= 0 {
+				name, constraint = inner[:k], inner[k+1:]
+			}
+			name = strings.TrimPrefix(name, "*")
+			for _, marker := range []string{"...", "?", "*", "+"} {
+				name = strings.TrimSuffix(name, marker)
+			}
+			if !validTemplateParamName(name) {
+				return nil, false
+			}
+			parts = append(parts, segmentPart{param: true, constraint: constraint})
+			i += j + 1
+		case seg[i] == ':' && i == 0, seg[i] == '*' && i == 0:
+			j := i + 1
+			for j < len(seg) {
+				r, size := utf8.DecodeRuneInString(seg[j:])
+				if !isTemplateParamRune(r) {
+					break
+				}
+				j += size
+			}
+			if !validTemplateParamName(seg[i+1 : j]) {
+				return nil, false
+			}
+			constraint := ""
+			end := j
+			if end < len(seg) && seg[end] == '(' {
+				if k := strings.IndexByte(seg[end:], ')'); k >= 0 {
+					constraint = seg[end+1 : end+k]
+					end += k + 1
+				}
+			}
+			if end < len(seg) && seg[end] == '?' {
+				end++
+			}
+			parts = append(parts, segmentPart{param: true, constraint: constraint})
+			i = end
+		default:
+			j := i + 1
+			for j < len(seg) && seg[j] != '{' {
+				j++
+			}
+			literal(seg[i:j])
+			i = j
+		}
+	}
+	for _, part := range parts {
+		if part.param {
+			return parts, true
+		}
+	}
+	return nil, false
+}
+
+func isTemplateParamRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func validTemplateParamName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		if !isTemplateParamRune(r) && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// segmentTemplateMatch matches one concrete segment
+// against one template segment. Captures are non-empty,
+// never traversal spellings, and must satisfy a typed
+// constraint when the template declares a known one.
+func segmentTemplateMatch(template, concrete string) bool {
+	parts, hasParam := segmentParts(template)
+	if !hasParam {
+		return template == concrete
+	}
+	if concrete == "" || isTraversalSegment(concrete) {
+		return false
+	}
+	type key struct{ part, pos int }
+	seen := map[key]bool{}
+	var match func(part, pos int) bool
+	match = func(part, pos int) bool {
+		if seen[key{part, pos}] {
+			return false
+		}
+		seen[key{part, pos}] = true
+		if part == len(parts) {
+			return pos == len(concrete)
+		}
+		p := parts[part]
+		if !p.param {
+			return strings.HasPrefix(concrete[pos:], p.literal) &&
+				match(part+1, pos+len(p.literal))
+		}
+		for end := pos + 1; end <= len(concrete); end++ {
+			capture := concrete[pos:end]
+			if isTraversalSegment(capture) || !constraintHolds(p.constraint, capture) {
+				continue
+			}
+			if match(part+1, end) {
+				return true
+			}
+		}
+		return false
+	}
+	return match(0, 0)
+}
+
+// constraintHolds judges the typed constraints with an
+// obvious concrete reading; an unknown (regex) constraint
+// accepts any non-empty capture, as before.
+func constraintHolds(constraint, capture string) bool {
+	switch strings.ToLower(strings.TrimSpace(constraint)) {
+	case "", "*", "...", "?", "+", "str", "string", "path", ".*", ".+":
+		return capture != ""
+	case "int", "integer", "long", "uint", `\d+`, "[0-9]+":
+		for _, r := range capture {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return capture != ""
+	case "uuid", "guid":
+		if len(capture) != 36 {
+			return false
+		}
+		for i, r := range capture {
+			switch i {
+			case 8, 13, 18, 23:
+				if r != '-' {
+					return false
+				}
+			default:
+				if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	if strings.Contains(constraint, `\d`) || strings.Contains(constraint, "[0-9]") {
+		return constraintHolds("int", capture)
+	}
+	return capture != ""
 }
 
 // normalizeClass folds case and separators so a
@@ -612,17 +783,19 @@ func redactRecordName(name string) string {
 // scrubRecord removes credential material from an
 // unknown execution before it is stored in the report:
 // query/fragment stripped from the path, secret-shaped
-// identity/method/rule/class values redacted whole.
+// or oversized values redacted whole — including the
+// verdict, which reaches here unnormalised exactly when
+// it was unrecognised (review 2026-12-28).
 func scrubRecord(rec Executed) Executed {
 	rec.Name = redactRecordName(rec.Name)
 	if i := strings.IndexAny(rec.Path, "?#"); i >= 0 {
 		rec.Path = rec.Path[:i]
 	}
-	if secretShaped(rec.Path) {
+	if secretShaped(rec.Path) || len(rec.Path) > 8192 {
 		rec.Path = "(redacted)"
 	}
-	for _, f := range []*string{&rec.Method, &rec.Owner, &rec.AccessedAs, &rec.Rule, &rec.Class, &rec.RowID} {
-		if secretShaped(*f) {
+	for _, f := range []*string{&rec.Method, &rec.Owner, &rec.AccessedAs, &rec.Rule, &rec.Class, &rec.RowID, &rec.Verdict} {
+		if secretShaped(*f) || len(*f) > 160 {
 			*f = "(redacted)"
 		}
 	}

@@ -329,8 +329,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // gapPattern matches the whitespace/comments JS allows
-// between tokens (new/**/PaymentRequest).
-const gapPattern = `(?:\s|/\*(?:[^*]|\*[^/])*\*/)*`
+// between tokens (new/**/PaymentRequest). JS whitespace
+// includes NBSP, BOM and the Unicode space separators,
+// which RE2's \s does not cover (wave-O review).
+const gapPattern = `(?:\s|\x{00a0}|\x{feff}|\x{1680}|` +
+	`[\x{2000}-\x{200a}]|\x{2028}|\x{2029}|\x{202f}|` +
+	`\x{205f}|\x{3000}|/\*(?:[^*]|\*[^/])*\*/)*`
 
 // identifierPattern matches a JS identifier name in its
 // plain spelling and with \uXXXX / \u{...} escapes for
@@ -380,7 +384,8 @@ var (
 			`|\bnew` + gapPattern +
 			`(?:window|globalThis|self)` + gapPattern + `\[` + gapPattern +
 			`(?:` + `"` + identifierPattern("PaymentRequest", true) + `"` +
-			`|'` + identifierPattern("PaymentRequest", true) + `')` +
+			`|'` + identifierPattern("PaymentRequest", true) + `'` +
+			"|`" + identifierPattern("PaymentRequest", true) + "`)" +
 			gapPattern + `\]` + gapPattern + `\(`)
 	capabilityRe = regexp.MustCompile(
 		`\.` + gapPattern + `(` +
@@ -460,6 +465,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			emit(VerdictConstruct, "PaymentRequest:construct")
 		}
 	}
+	scanReflectConstructC(body, page, emit, &budget)
 	for _, m := range capabilityRe.FindAllStringSubmatch(body, -1) {
 		if name := canonicalCapability(m[1]); name != "" {
 			emit(VerdictCapabilityCheck, "PaymentRequest:"+name)

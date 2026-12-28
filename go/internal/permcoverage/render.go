@@ -18,7 +18,10 @@ func RenderText(rep Report) string {
 	var b strings.Builder
 	s := rep.Summary
 	b.WriteString("B0LA-HUNT3R permutation coverage\n")
-	b.WriteString(clean(rep.Notice) + "\n\n")
+	// The canonical notice, never the report's own copy:
+	// a hand-edited notice must not replace the honesty
+	// statement (review 2026-12-28).
+	b.WriteString(Notice + "\n\n")
 	fmt.Fprintf(&b, "planned rows: %d  executed rows: %d  untested: %d  coverage: %.1f%%\n",
 		s.Planned, s.ExecutedRows, s.Untested, s.CoveragePercent)
 	fmt.Fprintf(&b, "confirmed: %d  candidate: %d  not_confirmed: %d  inconclusive: %d  demoted: %d  conflicting: %d  expected_access: %d\n",
@@ -106,7 +109,8 @@ func renderBreakdown(m map[string]Breakdown) string {
 // and never renders credential material: query strings
 // are dropped and secret-shaped values redacted whole.
 func clean(s string) string {
-	if i := strings.IndexAny(s, "?#"); i >= 0 && strings.HasPrefix(s, "/") {
+	if i := strings.IndexAny(s, "?#"); i >= 0 &&
+		(strings.HasPrefix(s, "/") || strings.Contains(s, "://")) {
 		s = s[:i]
 	}
 	if secretShaped(s) {

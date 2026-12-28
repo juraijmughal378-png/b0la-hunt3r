@@ -267,17 +267,18 @@ func ValidateReport(rep Report) error {
 			return fmt.Errorf("permcoverage: coverage unknown entry %d matched_row_id is not a row of this report", i)
 		}
 	}
-	untestableKeys := map[string]bool{}
 	for i, u := range rep.Untestable {
-		if strings.TrimSpace(u.Method) == "" || strings.TrimSpace(u.Path) == "" ||
-			strings.TrimSpace(u.Reason) == "" {
+		// Genuine invalid operations carry an empty method
+		// and a redacted path, and several of them are
+		// identical entries — the count is the accounting
+		// (review 2026-12-28). Every other untestable
+		// entry names its method; path and reason are
+		// always stated.
+		if strings.TrimSpace(u.Path) == "" ||
+			strings.TrimSpace(u.Reason) == "" ||
+			strings.TrimSpace(u.Method) == "" && u.Reason != "invalid_operation" {
 			return fmt.Errorf("permcoverage: coverage untestable entry %d has an empty method/path/reason field", i)
 		}
-		k := tupleKey(u.Method, u.Path, u.OperationID, u.Reason)
-		if untestableKeys[k] {
-			return fmt.Errorf("permcoverage: coverage untestable entry %d duplicates an earlier entry", i)
-		}
-		untestableKeys[k] = true
 	}
 	return nil
 }

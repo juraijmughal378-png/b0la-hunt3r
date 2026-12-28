@@ -161,12 +161,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if !snippetMayMatch(snippet) {
 			continue
 		}
-		code, _ := lexJS(snippet)
+		code, _ := lexJSStringEvalC(snippet)
 		for _, m := range directoryRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emit(VerdictGetDirectory, "storage.getDirectory")
 			}
 		}
+		scanStorageAliases(code, emit)
 		for range syncHandleRe.FindAllStringIndex(code, -1) {
 			emit(VerdictSyncHandle, "createSyncAccessHandle")
 		}
@@ -183,7 +184,11 @@ func snippetMayMatch(snippet string) bool {
 	if strings.Contains(snippet, "avigator") ||
 		strings.Contains(snippet, "yncAccessHandle") ||
 		strings.Contains(snippet, `\u`) ||
-		strings.Contains(snippet, `\x`) {
+		strings.Contains(snippet, `\x`) ||
+		strings.Contains(snippet, "eval") ||
+		strings.Contains(snippet, "Function") ||
+		strings.Contains(snippet, "setTimeout") ||
+		strings.Contains(snippet, "setInterval") {
 		return true
 	}
 	return strings.Contains(snippet, "+") &&

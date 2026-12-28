@@ -900,12 +900,30 @@ func isNonBindingParam(key string) bool {
 		"cftoken", "connect.sid":
 		return true
 	// Credentials and request signatures: not object
-	// identity, and never hashed into evidence.
-	case "api_key", "apikey", "x-api-key", "access_token",
-		"auth_token", "auth", "authorization",
-		"signature", "sig", "password", "secret",
-		"awsaccesskeyid":
+	// identity, and never hashed into evidence. The
+	// camelCase/joined spellings mirror
+	// isGraphQLCredentialKey (review 2026-12-28: a
+	// rotating ?accessToken= broke the binding and was
+	// hashed into evidence, while ?access_token= was
+	// dropped).
+	case "api_key", "apikey", "x-api-key", "x_api_key",
+		"access_token", "accesstoken", "access-token",
+		"auth_token", "authtoken", "auth-token",
+		"refresh_token", "refreshtoken",
+		"id_token", "idtoken",
+		"client_secret", "clientsecret",
+		"private_key", "privatekey",
+		"auth", "authorization", "cookie",
+		"signature", "sig", "password", "passwd", "pwd",
+		"secret", "awsaccesskeyid":
 		return true
 	}
-	return false
+	// An id-prefixed secret/password (idSecret) names an
+	// identity by its secret, like secretId: it binds.
+	// clientSecret / userPassword stay credentials.
+	if len(key) > 2 && key[:2] == "id" && key[2] >= 'A' && key[2] <= 'Z' {
+		return false
+	}
+	return strings.HasSuffix(lower, "password") ||
+		strings.HasSuffix(lower, "secret")
 }

@@ -1237,6 +1237,13 @@ func cleanIdentity(label string) string {
 }
 
 func shortIDSegment(seg string) bool {
+	// Canonical mount points are not IDs (review
+	// 2026-12-28): oauth2/auth0 folded to {id} pooled
+	// unrelated flows into one endpoint verdict.
+	switch seg {
+	case "oauth2", "auth0", "oauth", "openid", "oidc", "saml2", "oauth2-0":
+		return false
+	}
 	hasLetter, hasDigit := false, false
 	for _, r := range seg {
 		switch {

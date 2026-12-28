@@ -100,6 +100,14 @@ var pageSizeParams = map[string]bool{
 	"per_page": true, "perpage": true, "size": true,
 	"count": true, "max_results": true, "maxresults": true,
 	"take": true, "top": true,
+	// Relay/Solr and apicost's remaining spellings
+	// (2026-12-28): first/rows/batch_size size a page
+	// exactly as limit does.
+	"first": true, "rows": true, "batch_size": true,
+	"batchsize": true, "fetch_size": true, "fetchsize": true,
+	"max_items": true, "maxitems": true,
+	"num_results": true, "numresults": true,
+	"results_per_page": true, "resultsperpage": true,
 }
 
 // offsetParams control where paging starts.
@@ -170,6 +178,9 @@ func (e Entry) Detail() string {
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		hits, strings.Join(identities, ", "), joinStatuses(statuses))
 	switch {
+	case e.Verdict == VerdictLargePage && e.MaxPageSize == -1:
+		return fmt.Sprintf("largest %s requested was -1, the everything sentinel, served 2xx; %s",
+			param, seen)
 	case e.Verdict == VerdictLargePage && e.MaxPageSize >= largePageSize:
 		return fmt.Sprintf("largest %s requested was %d records, served 2xx; %s",
 			param, e.MaxPageSize, seen)
@@ -219,6 +230,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if pageSize > en.MaxPageSize ||
 			(pageSize == en.MaxPageSize && pageSize > 0 && param != "" && param < en.Param) {
 			en.MaxPageSize = pageSize
+			en.Param = param
+		}
+		// The -1 sentinel records as MaxPageSize -1
+		// until a real size above it replaces it.
+		if pageSize == -1 && en.MaxPageSize == 0 {
+			en.MaxPageSize = -1
 			en.Param = param
 		}
 		if offset > en.MaxOffset ||
@@ -273,10 +290,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		pageSize, pageParam := largestIntParam(q, pageSizeParams)
 		offset, offsetParam := largestIntParam(q, offsetParams)
 		page, pageNumParam := largestIntParam(q, pageParams)
-		hasPaging := pageSize >= 0 || offset >= 0 || page >= 0
+		// limit=-1 is the "everything" sentinel (apicost
+		// flags it loud); limit=0 sizes nothing, so a
+		// list served despite it was not paginated by
+		// it and must not suppress the unpaged verdicts
+		// (2026-12-28).
+		sentinelParam := ""
+		for key, values := range q {
+			if !pageSizeParams[foldParamKey(key)] {
+				continue
+			}
+			for _, v := range values {
+				if strings.TrimSpace(v) == "-1" &&
+					(sentinelParam == "" || foldParamKey(key) < sentinelParam) {
+					sentinelParam = foldParamKey(key)
+				}
+			}
+		}
+		hasPaging := pageSize > 0 || sentinelParam != "" ||
+			offset >= 0 || page >= 0
 		for key, values := range q {
 			switch foldParamKey(key) {
-			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before":
+			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before",
+				// Google-style cursor tokens and the
+				// reverse cursor apicost already knows
+				// (2026-12-28).
+				"page_token", "pagetoken", "next_token", "nexttoken",
+				"continuation_token", "continuationtoken",
+				"prev_cursor", "prevcursor":
 				// An empty/whitespace cursor is a client
 				// placeholder, not paging (wave 58).
 				for _, v := range values {
@@ -289,6 +330,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 		if pageSize >= largePageSize {
 			add(method, template, VerdictLargePage, pageParam, pageSize, 0, 0, 0, 0, e)
+		} else if sentinelParam != "" {
+			add(method, template, VerdictLargePage, sentinelParam, -1, 0, 0, 0, 0, e)
 		}
 		if offset >= deepOffset || page >= deepPageNumber {
 			param := offsetParam

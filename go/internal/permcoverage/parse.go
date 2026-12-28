@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 )
@@ -66,6 +67,17 @@ func strictDecode(raw []byte, dst any, what string) error {
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return fmt.Errorf("permcoverage: %s is empty", what)
+	}
+	if !utf8.Valid(raw) {
+		// encoding/json would coerce invalid bytes to
+		// U+FFFD inside strings; the reviewed record must
+		// be the record accounted (review 2026-12-28).
+		return fmt.Errorf("permcoverage: %s is not valid UTF-8", what)
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		// A top-level null decodes as a silent zero value;
+		// it is not an empty plan/record/report.
+		return fmt.Errorf("permcoverage: %s is null", what)
 	}
 	if key, dup := duplicateKey(raw); dup {
 		return fmt.Errorf("permcoverage: %s has duplicate JSON key %s", what, fieldEcho(key))

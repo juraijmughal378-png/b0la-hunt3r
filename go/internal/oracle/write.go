@@ -490,19 +490,49 @@ func stripVolatile(v any) any {
 }
 
 func jsonStringField(body string, keys ...string) string {
-	var v map[string]any
-	if err := json.Unmarshal([]byte(body), &v); err != nil {
+	v, ok := decodeJSONObject(body)
+	if !ok {
 		return ""
 	}
 	for _, k := range keys {
 		switch t := v[k].(type) {
 		case string:
 			return t
-		case float64:
-			return formatJSONNumber(t)
+		case json.Number:
+			return numberString(t)
 		}
 	}
 	return ""
+}
+
+// decodeJSONObject parses a JSON object body with
+// UseNumber: snowflake ids above 2^53 must not round
+// through float64 into a neighbour identity (review
+// 2026-12-28; CanonicalHash and the sharing parse already
+// learned this, object-id extraction had not).
+func decodeJSONObject(body string) (map[string]any, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var v map[string]any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	return v, true
+}
+
+// numberString renders a JSON number as its identity
+// string: integer literals verbatim (exact at any
+// magnitude), other spellings in the float64 canonical
+// form hashes already used (12.0 == 12).
+func numberString(n json.Number) string {
+	s := n.String()
+	if !strings.ContainsAny(s, ".eE") {
+		return s
+	}
+	if f, err := n.Float64(); err == nil {
+		return formatJSONNumber(f)
+	}
+	return s
 }
 
 // WriteInput is everything JudgeWrite may look at.
@@ -1101,8 +1131,8 @@ func nonEmptyErrorValue(v any) bool {
 // itself, descending known envelopes and a sole
 // GraphQL data field / list element.
 func objectID(body string) string {
-	var v map[string]any
-	if err := json.Unmarshal([]byte(body), &v); err != nil {
+	v, ok := decodeJSONObject(body)
+	if !ok {
 		return ""
 	}
 	if id := idField(v); id != "" {
@@ -1153,8 +1183,8 @@ func idField(v map[string]any) string {
 			if strings.TrimSpace(t) != "" {
 				return t
 			}
-		case float64:
-			return formatJSONNumber(t)
+		case json.Number:
+			return numberString(t)
 		}
 	}
 	return ""

@@ -571,7 +571,11 @@ func Lint(plan Plan) []Problem {
 		// (Function checks template {{marker}} in body
 		// legitimately for state proof; lintFunction
 		// polices that shape instead.)
-		if kind != "function" && markerLike.MatchString(check.WriteBody) {
+		// readBodyHasMarker also walks the decoded
+		// JSON, so a \u006b-escaped marker spelling
+		// is judged as the placeholder it decodes to
+		// (second pass; read_body already was).
+		if kind != "function" && readBodyHasMarker(check.WriteBody) {
 			add(label, SeverityError,
 				"write_body contains {{marker}}: the marker must never be sent as the attacker")
 		}
@@ -585,6 +589,7 @@ func Lint(plan Plan) []Problem {
 				{"read_url", check.ReadURL},
 				{"write_url", check.WriteURL},
 				{"restore_url", check.RestoreURL},
+				{"second_write_url", check.SecondWriteURL},
 			} {
 				if markerLike.MatchString(f.value) {
 					add(label, SeverityError,
@@ -1023,6 +1028,50 @@ func destructiveActionSegment(rawURL string) string {
 	for _, seg := range segs {
 		if _, matrix, hasMatrix := strings.Cut(seg, ";"); hasMatrix {
 			if act := carrierParams(matrix); act != "" {
+				return act
+			}
+		}
+	}
+	// Review 2026-12-28: action-before-id routing
+	// (/notes/delete/1, /users/promote/1 — the
+	// CodeIgniter/PHP shape) put the action before the
+	// first id segment, outside the candidate zone, so
+	// a mutating "read" linted clean. A destructive
+	// word in any segment before the first id is an
+	// action on that id.
+	hasID := false
+	for _, seg := range segs {
+		if idLikeSegment(seg) {
+			hasID = true
+			break
+		}
+	}
+	if hasID {
+		for i, seg := range segs {
+			if idLikeSegment(seg) {
+				break
+			}
+			act := segmentAction(seg)
+			if act == "" {
+				continue
+			}
+			// A lone action word as the collection
+			// itself (/api/share/1, pinned clean in
+			// wave 7A) names a resource, not an action
+			// on the id; an action after a real
+			// collection (/notes/delete/1) or a
+			// compound action segment (/delete-note/1)
+			// is routing to a mutating handler.
+			compound := len(actionWords(decodeSegment(seg))) > 1
+			afterCollection := false
+			for _, prev := range segs[:i] {
+				switch strings.ToLower(prev) {
+				case "api", "admin", "rest", "v1", "v2", "v3":
+				default:
+					afterCollection = true
+				}
+			}
+			if compound || afterCollection {
 				return act
 			}
 		}
@@ -1602,15 +1651,27 @@ func credentialParamName(name string) bool {
 	case "apikey", "accesskey", "privatekey", "secretkey",
 		"clientsecret", "authcode", "verificationcode",
 		"securitycode", "recoverycode", "passcode",
-		"cardnumber", "iban":
+		"cardnumber", "iban",
+		// Review 2026-12-28: glued spellings word
+		// splitting cannot separate (accesstoken,
+		// sessionid, jsessionid) carried the credential
+		// past the word list below.
+		"accesstoken", "authtoken", "refreshtoken",
+		"idtoken", "sessionid", "jsessionid", "authkey":
 		return true
 	}
 	for i, w := range words {
 		switch w {
 		case "password", "passwd", "pwd", "passcode",
+			"passphrase",
+			// Bare pass/pin words (second pass):
+			// ?pass=/?pin_code= rode every leg;
+			// whole-word only, passage/pinterest clean.
+			"pass", "pin",
 			"secret", "secrets", "credential", "credentials",
 			"auth", "authorization", "cookie", "cookies",
-			"session", "sessions", "otp", "totp", "csrf",
+			"session", "sessions", "sessionid", "jsessionid",
+			"sid", "otp", "totp", "csrf",
 			"xsrf", "jwt", "bearer", "hmac", "signature",
 			"iban", "passport":
 			return true
@@ -1701,9 +1762,52 @@ func lintMarkerlessBinding(add addFunc, label string, check Check) {
 			if len(parts) == 0 || parts[len(parts)-1] != id {
 				add(label, SeverityError,
 					"%s does not end in the object id its token names; the runner refuses an unbound DELETE target", leg.name)
+			} else if name, named := tokenObjectName(leg.token); named &&
+				!collectionMatchesObject(parts, name) {
+				// Review 2026-12-28: the id alone bound
+				// any same-host collection — a BasketItem
+				// token validated DELETE /api/Users/12.
+				// The collection segment must name the
+				// object the token proves.
+				add(label, SeverityError,
+					"%s addresses a different collection than the object its token names; the token proves one resource and the DELETE would remove another", leg.name)
 			}
 		}
 	}
+}
+
+// tokenObjectName extracts the resource name a
+// composite token opens with ("BasketItem":{"id":12),
+// when it carries one.
+var tokenNamePattern = regexp.MustCompile(`^\s*"([A-Za-z][A-Za-z0-9_]*)"\s*:\s*\{`)
+
+func tokenObjectName(token string) (string, bool) {
+	m := tokenNamePattern.FindStringSubmatch(token)
+	if m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// collectionMatchesObject reports whether the segment
+// before the id names the token's object, singular or
+// plural, separators and case folded (BasketItem binds
+// BasketItems and basket-items, never Users).
+func collectionMatchesObject(parts []string, name string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	fold := func(s string) string {
+		return strings.NewReplacer("-", "", "_", "").Replace(
+			strings.ToLower(decodeSegment(s)))
+	}
+	collection, object := fold(parts[len(parts)-2]), fold(name)
+	if collection == object || collection == object+"s" ||
+		collection == object+"es" {
+		return true
+	}
+	return strings.HasSuffix(object, "y") &&
+		collection == object[:len(object)-1]+"ies"
 }
 
 // bindableURL reports whether raw is individually
@@ -1882,8 +1986,14 @@ func nestedSwapTarget(readURL, writeURL string) bool {
 
 // bodyAddressesObject mirrors stateverify's GraphQL
 // shape: the read path's last segment is the object id
-// and must appear in the leg body as a delimited token,
+// and must appear in the leg body in an id-bearing
+// position (an id/*_id field or a GraphQL id: literal),
 // same scheme+host, no query carrier on either leg.
+// Review 2026-12-28: a mere delimited mention anywhere
+// in the body ({"note":"42"}) bound a write aimed at
+// /admin/users/7/promote, and even an id field bound a
+// leg whose path addressed a different object — the
+// leg path must not itself name another object id.
 func bodyAddressesObject(readURL, legURL, legBody string) bool {
 	ua, errA := url.Parse(readURL)
 	ub, errB := url.Parse(legURL)
@@ -1905,25 +2015,17 @@ func bodyAddressesObject(readURL, legURL, legBody string) bool {
 	if len(id) < 2 || !canaryIDSegment(id) {
 		return false
 	}
-	isIDChar := func(c byte) bool {
-		return c == '-' || c == '_' || c == '.' ||
-			c >= '0' && c <= '9' || c >= 'a' && c <= 'z' ||
-			c >= 'A' && c <= 'Z'
-	}
-	for from := 0; ; {
-		idx := strings.Index(legBody[from:], id)
-		if idx < 0 {
+	// The leg path must be an endpoint shape: a strict
+	// object-id segment (digits or a long token) other
+	// than the canary id means the path itself addresses
+	// a different object, whatever the body mentions.
+	// Version segments (v2) are not strict ids.
+	for _, seg := range strings.Split(strings.Trim(ub.Path, "/"), "/") {
+		if seg != id && idLikeSegment(seg) {
 			return false
 		}
-		start := from + idx
-		end := start + len(id)
-		beforeOK := start == 0 || !isIDChar(legBody[start-1])
-		afterOK := end == len(legBody) || !isIDChar(legBody[end])
-		if beforeOK && afterOK {
-			return true
-		}
-		from = start + 1
 	}
+	return bodyObjectIDs(legBody)[id]
 }
 
 // bodyIDSwap catches the endpoint shape the URL binder
@@ -1963,46 +2065,64 @@ func bodyObjectIDs(body string) map[string]bool {
 		return nil
 	}
 	ids := map[string]bool{}
-	var walk func(any)
-	walk = func(v any) {
+	addScalar := func(val any) {
+		switch s := val.(type) {
+		case string:
+			if s != "" {
+				ids[s] = true
+			}
+		case json.Number:
+			ids[s.String()] = true
+		}
+	}
+	var walk func(any, bool)
+	walk = func(v any, inQuery bool) {
 		switch t := v.(type) {
 		case map[string]any:
 			for k, val := range t {
-				switch k {
-				case "id", "ID":
-					switch s := val.(type) {
-					case string:
-						if s != "" {
-							ids[s] = true
-						}
-					case json.Number:
-						ids[s.String()] = true
-					}
-				case "ids", "IDs":
+				// Review 2026-12-28: note_id-style keys
+				// name the object just as id does, and a
+				// GraphQL literal inside the query string
+				// (deleteNote(id: "2")) is an object id
+				// the JSON-key scan never saw.
+				lower := strings.ToLower(k)
+				switch {
+				case lower == "id" || strings.HasSuffix(lower, "_id"):
+					addScalar(val)
+				case lower == "ids" || strings.HasSuffix(lower, "_ids"):
 					if arr, ok := val.([]any); ok {
 						for _, e := range arr {
-							switch s := e.(type) {
-							case string:
-								if s != "" {
-									ids[s] = true
-								}
-							case json.Number:
-								ids[s.String()] = true
-							}
+							addScalar(e)
 						}
 					}
 				}
-				walk(val)
+				walk(val, lower == "query")
 			}
 		case []any:
 			for _, e := range t {
-				walk(e)
+				walk(e, inQuery)
+			}
+		case string:
+			// Only the query envelope carries GraphQL
+			// literals; "id: 42" inside a note title is
+			// a mention, not an addressing.
+			if inQuery {
+				for _, m := range graphqlLiteralID.FindAllStringSubmatch(t, -1) {
+					ids[m[1]] = true
+				}
 			}
 		}
 	}
-	walk(v)
+	walk(v, false)
 	return ids
 }
+
+// graphqlLiteralID matches an id: literal argument in
+// a GraphQL query string — id: "42", id: 42 — but not
+// a variable reference (id: $id) or a longer argument
+// name ending in id (ownerId: "42" is not the object).
+var graphqlLiteralID = regexp.MustCompile(
+	`(?i)(?:^|[^A-Za-z0-9_])id\s*:\s*"?([A-Za-z0-9][A-Za-z0-9_-]*)`)
 
 // strongMarkerlessToken mirrors the oracle rule:
 // explicit id field plus a second numeric field.

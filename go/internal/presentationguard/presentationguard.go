@@ -183,7 +183,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		for _, re := range []*regexp.Regexp{ctorRe, reflectRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
@@ -264,6 +264,10 @@ func httpReceiverArg(code string, i int, literals []string) bool {
 	} else {
 		return false
 	}
+	// A spread argument list, (...[urls]) or (...['url']),
+	// carries the same literal receivers one level in.
+	rest = strings.TrimPrefix(rest, "...")
+	rest = strings.TrimLeft(rest, " \t\n\r\f\v")
 	// An array of receivers, or Reflect.construct's
 	// arguments list wrapping that array one level deeper.
 	isArray := false
@@ -272,7 +276,8 @@ func httpReceiverArg(code string, i int, literals []string) bool {
 		rest = strings.TrimLeft(rest[1:], " \t\n\r\f\v")
 	}
 	for {
-		rest = strings.TrimLeft(rest, "[ \t\n\r\f\v")
+		// An element may itself be a spread, [...['url']].
+		rest = strings.TrimLeft(rest, "[. \t\n\r\f\v")
 		m := literalConcatRe.FindStringIndex(rest)
 		if m == nil || m[0] != 0 {
 			return false

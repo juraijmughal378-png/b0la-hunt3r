@@ -146,13 +146,14 @@ var (
 	pointerExitRe = regexp.MustCompile(
 		documentQualifier + `\s*\.\s*(exitPointerLock|webkitExitPointerLock|mozExitPointerLock)\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	pointerEventRe = regexp.MustCompile(
-		documentQualifier + `\s*\.\s*addEventListener\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
+		documentQualifier + `\s*\.\s*addEventListener\s*\(\s*(?:\.\.\.\s*\[\s*)?` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	pointerHandlerRe = regexp.MustCompile(
 		documentQualifier + `\s*\.\s*on((?:webkit|moz)?pointerlockchange|(?:webkit|moz)?pointerlockerror)\s*=`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
-var scanNeedles = []string{"pointer", "lock", `\u`}
+var scanNeedles = []string{"pointer", "lock", `\u`,
+	"eval", "function", "settimeout", "setinterval"}
 
 // documentQualifier is document, optionally qualified by
 // the global object (window., globalThis. or self.).
@@ -186,7 +187,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		for range pointerRequestRe.FindAllStringIndex(code, -1) {
 			emit(VerdictRequest, "requestPointerLock")
 		}

@@ -87,26 +87,34 @@ type Result struct {
 // ContentType returns the Content-Type value from a headers
 // map, matching the header name case-insensitively. The value
 // is returned trimmed, exactly as sent otherwise (parameters
-// kept; differ.ProfileForContentType ignores them). ok is
-// false when no Content-Type header is present or its value
-// is blank. If a map somehow carries several spellings of the
-// name, the choice is deterministic: an exact "Content-Type"
-// key wins, otherwise the lexicographically first spelling —
-// a recorded exchange should never carry duplicates, and a
-// deterministic pick beats map-iteration luck.
+// kept; differ.ProfileForContentType ignores them), except
+// that a duplicated header recorded as one comma-joined
+// value ("application/json, application/json") collapses
+// to its first value — the join is how recorders and
+// proxies record duplicate headers, and the joined form
+// otherwise selects no profile and reads as a bogus type
+// (review 2026-12-28 third pass). ok is
+// false when no Content-Type header is present or every
+// spelling's value is blank. If a map somehow carries
+// several spellings of the name, the choice is
+// deterministic: a non-blank exact "Content-Type" key wins,
+// otherwise the lexicographically first spelling carrying a
+// value — a recorded exchange should never carry
+// duplicates, and a deterministic pick beats map-iteration
+// luck. A blank spelling is absence, not a value, so it
+// never shadows a real type recorded under another
+// spelling (2026-12-28).
 func ContentType(headers map[string]string) (string, bool) {
-	if value, ok := headers["Content-Type"]; ok {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			return trimmed, true
-		}
-		return "", false
+	if trimmed := strings.TrimSpace(headers["Content-Type"]); trimmed != "" {
+		return collapseJoinedContentType(trimmed), true
 	}
-	// Lexicographically first spelling, found by scan
-	// rather than collect-and-sort (Lane F perf; the
-	// deterministic pick is unchanged).
+	// Lexicographically first spelling with a value, found
+	// by scan rather than collect-and-sort (Lane F perf;
+	// the deterministic pick is unchanged).
 	first := ""
-	for name := range headers {
+	for name, value := range headers {
 		if strings.EqualFold(name, "Content-Type") &&
+			strings.TrimSpace(value) != "" &&
 			(first == "" || name < first) {
 			first = name
 		}
@@ -114,11 +122,39 @@ func ContentType(headers map[string]string) (string, bool) {
 	if first == "" {
 		return "", false
 	}
-	trimmed := strings.TrimSpace(headers[first])
-	if trimmed == "" {
-		return "", false
+	return collapseJoinedContentType(
+		strings.TrimSpace(headers[first])), true
+}
+
+// collapseJoinedContentType reduces a comma-joined
+// duplicate Content-Type value to its first value, but
+// only when that first value is a recognisable media
+// type: a bogus first value keeps the whole string, so
+// it still falls back to ProfileAuto rather than letting
+// a later joined value guess a masking profile. A comma
+// inside a quoted parameter value is part of one header,
+// not a join, and does not split.
+func collapseJoinedContentType(value string) string {
+	inQuote := false
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			if inQuote {
+				i++ // quoted-pair: next byte is data
+			}
+		case '"':
+			inQuote = !inQuote
+		case ',':
+			if inQuote {
+				continue
+			}
+			if first := strings.TrimSpace(value[:i]); validEssence(essence(first)) {
+				return first
+			}
+			return value
+		}
 	}
-	return trimmed, true
+	return value
 }
 
 // ProfileForHeaders selects the normalisation profile for a

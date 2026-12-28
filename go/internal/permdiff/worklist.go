@@ -20,7 +20,13 @@ func EmitWorkList(current permcoverage.Report, d Diff) permcoverage.UntestedPlan
 		if ch.CurrentState != permcoverage.StateUntested {
 			continue
 		}
-		if ch.Kind == KindAdded || ch.Kind == KindRegression {
+		// Added untested rows, and rows that lost coverage
+		// since baseline — including under plan drift,
+		// whose kind is drift rather than regression
+		// (review 2026-12-28). Rows untested in both
+		// snapshots stay on the baseline work list only.
+		if ch.Kind == KindAdded ||
+			ch.BaselineState != "" && ch.BaselineState != permcoverage.StateUntested {
 			want[ch.Method+"\x00"+ch.Path+"\x00"+ch.Owner+"\x00"+ch.AccessedAs] = true
 		}
 	}

@@ -291,7 +291,11 @@ func Compare(baseline, current permcoverage.Report, opts Options) (Diff, error) 
 			ch.Reason = "same tuple but plan meaning changed (" + strings.Join(drift, ", ") +
 				") — incomparable, not scored as improvement or regression"
 			d.Drift++
-			if cur.State == permcoverage.StateConfirmed && base.State != permcoverage.StateConfirmed {
+			// A confirmed leg gained under drift counts
+			// exactly as on a matched row (review
+			// 2026-12-28): incomparable plan meaning must
+			// not hide new confirmed proof from the gate.
+			if carriesConfirmed(cur) && !carriesConfirmed(base) {
 				d.NewConfirmed++
 			}
 			d.Changes = append(d.Changes, ch)

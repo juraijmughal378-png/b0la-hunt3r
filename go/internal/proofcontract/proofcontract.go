@@ -71,6 +71,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/url"
@@ -551,6 +552,61 @@ func pctDecode(s string) string {
 	return b.String()
 }
 
+// pctDecodeRepeated decodes percent-escapes until the
+// spelling stabilises, bounded: a double/triple-encoded
+// name (%2574oken) folds to the name a decoding reader
+// sees (review 2026-12-28 second pass).
+func pctDecodeRepeated(s string) string {
+	for round := 0; round < 4; round++ {
+		decoded := pctDecode(s)
+		if decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
+// decodeLiteralEscapes resolves \\, \uXXXX and \xXX
+// escapes one layer at a time: \\u003d first becomes
+// \u003d, so a repeated application reaches '=' — the
+// double-escaped spelling a second decoding reveals.
+func decodeLiteralEscapes(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case '\\':
+				b.WriteByte('\\')
+				i += 2
+				continue
+			case 'u':
+				if i+6 <= len(s) {
+					if n, err := strconv.ParseInt(s[i+2:i+6], 16, 32); err == nil {
+						b.WriteRune(rune(n))
+						i += 6
+						continue
+					}
+				}
+			case 'x':
+				if i+4 <= len(s) {
+					if n, err := strconv.ParseInt(s[i+2:i+4], 16, 32); err == nil {
+						b.WriteRune(rune(n))
+						i += 4
+						continue
+					}
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
 func fromHex(c byte) (byte, bool) {
 	switch {
 	case '0' <= c && c <= '9':
@@ -578,11 +634,21 @@ func credentialParam(raw string) string {
 		return r == '&' || r == ';'
 	}) {
 		name, value, _ := strings.Cut(pair, "=")
-		name = pctDecode(strings.ReplaceAll(name, "+", " "))
+		// Review 2026-12-28 second pass: one decoding
+		// left %2574oken spelled %74oken, and an
+		// assignment carried in the name itself
+		// (password%253D<value>, no raw '=') had an
+		// empty value and was waved through as a
+		// placeholder. Decode repeatedly (bounded)
+		// and split a name-carried assignment.
+		name = pctDecodeRepeated(strings.ReplaceAll(name, "+", " "))
+		if carried, carriedValue, ok := strings.Cut(name, "="); ok && value == "" {
+			name, value = carried, carriedValue
+		}
 		if !isCredentialName(name) {
 			continue
 		}
-		value = strings.ToLower(strings.TrimSpace(pctDecode(value)))
+		value = strings.ToLower(strings.TrimSpace(pctDecodeRepeated(value)))
 		switch value {
 		case "", "redacted", "<redacted>", "[redacted]", "***":
 			continue
@@ -620,12 +686,33 @@ func isCredentialName(name string) bool {
 		strings.HasSuffix(normalised, "_key") ||
 		strings.HasSuffix(normalised, "_secret") ||
 		strings.HasSuffix(normalised, "_password") ||
+		// Review 2026-12-28: the hash/code/value
+		// spellings of a credential carried live
+		// secrets past the name check (password_hash,
+		// otp_code, cookie_value); metadata compounds
+		// (token_type, password_hint) stay ordinary.
+		strings.HasSuffix(normalised, "_hash") &&
+			(strings.Contains(normalised, "token") ||
+				strings.Contains(normalised, "password") ||
+				strings.Contains(normalised, "secret") ||
+				strings.Contains(normalised, "credential") ||
+				strings.Contains(normalised, "session") ||
+				strings.Contains(normalised, "auth")) ||
 		strings.HasSuffix(normalised, "_code") &&
-			strings.Contains(normalised, "auth") ||
+			(strings.Contains(normalised, "auth") ||
+				strings.Contains(normalised, "otp") ||
+				strings.Contains(normalised, "verification") ||
+				strings.Contains(normalised, "reset") ||
+				strings.Contains(normalised, "magic") ||
+				strings.Contains(normalised, "invite")) ||
 		strings.HasSuffix(normalised, "_value") &&
 			(strings.Contains(normalised, "token") ||
 				strings.Contains(normalised, "password") ||
-				strings.Contains(normalised, "secret")) {
+				strings.Contains(normalised, "secret") ||
+				strings.Contains(normalised, "cookie") ||
+				strings.Contains(normalised, "session") ||
+				strings.Contains(normalised, "auth") ||
+				strings.Contains(normalised, "credential")) {
 		return true
 	}
 	// Bracketed/nested segments name the field itself
@@ -649,6 +736,18 @@ func isCredentialName(name string) bool {
 				"signature", "key", "jwt", "sig", "bearer",
 				"otp", "pin", "csrf", "xsrf":
 				return true
+			case "hash", "code", "value":
+				// passwordHash / otpCode / cookieValue:
+				// the credential word rides in front.
+				for _, word := range words[:len(words)-1] {
+					switch word {
+					case "token", "password", "passwd", "secret",
+						"session", "auth", "cookie", "credential",
+						"credentials", "otp", "verification",
+						"reset", "magic", "invite":
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -776,6 +875,23 @@ func Validate(pack Pack) Result {
 		if strings.HasPrefix(title, class) &&
 			(len(title) == len(class) || title[len(class)] < 'a' || title[len(class)] > 'z') {
 			titleClass = class
+		}
+	}
+	// The spelled-out class phrases bind the same way
+	// (review 2026-12-28: only the BFLA/BOLA prefix was
+	// checked, so a "Broken Function Level
+	// Authorization" title over an API1 mapping
+	// mislabelled the proven class in plain words).
+	if titleClass == "" {
+		switch {
+		case strings.Contains(title, "function level authorization"),
+			strings.Contains(title, "function-level authorization"),
+			strings.Contains(title, "broken function level"):
+			titleClass = "bfla"
+		case strings.Contains(title, "object level authorization"),
+			strings.Contains(title, "object-level authorization"),
+			strings.Contains(title, "broken object level"):
+			titleClass = "bola"
 		}
 	}
 	owaspLower := foldLabelText(pack.Finding.OWASP)
@@ -966,6 +1082,15 @@ func Validate(pack Pack) Result {
 		add("oracle.rule %s does not confirm a finding but oracle.verdict is confirmed", rule)
 	}
 	if pack.SchemaVersion == SchemaVersion && pack.Proof == nil &&
+		rule == "function_state_effect_verified" {
+		// The same mislabel one class over (review
+		// 2026-12-28): a state-effect hash stripped of
+		// its proof section sits in the legacy canary
+		// slot, where every v1 consumer reads it as a
+		// canary marker.
+		add("oracle.rule is function_state_effect_verified but the pack carries no proof section labelling the binding state_change")
+	}
+	if pack.SchemaVersion == SchemaVersion && pack.Proof == nil &&
 		rule == "owner_private_value_match" {
 		// Stripping the proof section from a v2
 		// private-value pack leaves its hash in the
@@ -1095,6 +1220,12 @@ func validateProof(pack Pack, add func(string, ...any)) {
 	}
 	// A known oracle rule names its proof kind; a pack
 	// whose proof section disagrees is mislabelled.
+	// The function-level rules bind the same way
+	// (review 2026-12-28: only the object-level pair
+	// was bound, so a state-effect rule could carry a
+	// canary/private proof and a privileged-proof rule
+	// a state_change proof, each mislabelling what the
+	// bound hash is a hash of).
 	switch normalizeRule(pack.Oracle.Rule) {
 	case "owner_private_value_match":
 		if proof.Kind != ProofKindPrivateValue {
@@ -1103,6 +1234,14 @@ func validateProof(pack Pack, add func(string, ...any)) {
 	case "canary_marker_match":
 		if proof.Kind != ProofKindCanaryMarker {
 			add("oracle.rule is canary_marker_match but proof.kind is %q, want canary_marker", proof.Kind)
+		}
+	case "function_state_effect_verified":
+		if proof.Kind != ProofKindStateChange {
+			add("oracle.rule is function_state_effect_verified but proof.kind is %q, want state_change", proof.Kind)
+		}
+	case "function_privileged_proof":
+		if proof.Kind == ProofKindStateChange {
+			add("oracle.rule is function_privileged_proof but proof.kind is %q, want canary_marker or private_value", proof.Kind)
 		}
 	}
 }
@@ -1314,15 +1453,113 @@ func dedupeSorted(sorted []string) []string {
 	return out
 }
 
+var (
+	// A credential header named with its value, however
+	// the value is spelled ("Authorization: <token>",
+	// "Cookie: session=<value>"): the bearer/basic
+	// scheme word is not the only carrier (review
+	// 2026-12-28).
+	credHeaderShapeRe = regexp.MustCompile(
+		`(?i)\b(?:authorization|cookie|x-api-key|api-key|apikey)\s*:\s*(\S+)`)
+	credAssignShapeRe = regexp.MustCompile(
+		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passwd|secret|session(?:[_-]?id)?)\s*[:=]\s*"?([^\s",;}\]]+)`)
+	bearerShapeRe = regexp.MustCompile(
+		`(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})`)
+)
+
+// credentialShapeValue reports whether a captured value
+// is an actual credential rather than a redacted
+// placeholder or remediation prose ("password: required").
+func credentialShapeValue(v string) bool {
+	v = strings.Trim(v, "\"'.,;()[]{}<>")
+	if len(v) < 8 {
+		return false
+	}
+	lower := strings.ToLower(v)
+	if strings.Contains(lower, "redacted") ||
+		strings.Contains(v, "***") || strings.HasPrefix(v, "{{") {
+		return false
+	}
+	switch lower {
+	case "required", "minimum", "enabled", "disabled",
+		"placeholder", "example":
+		return false
+	}
+	return true
+}
+
 // containsCredentialShape spots credential values by
-// shape: bearer/basic auth values, JWTs, and common
-// provider token prefixes. Mentioning a header name in
-// remediation text is fine; carrying its value is not.
+// shape: bearer/basic auth values, credential headers
+// and assignments carrying a value, PEM private keys,
+// JWTs, and common provider token prefixes. Mentioning
+// a header name in remediation text is fine; carrying
+// its value is not.
+//
+// Review 2026-12-28 second pass: the scan never
+// decoded, so password%253D…, password&#61;… and
+// password\u003d… in free text validated while a
+// decoding reader sees the plain assignment. The plain
+// scan therefore also runs over bounded decoded
+// variants (percent, HTML entity and literal escapes,
+// composed), never over the original alone.
 func containsCredentialShape(s string) bool {
+	if containsCredentialShapePlain(s) {
+		return true
+	}
+	if !strings.ContainsAny(s, "%&\\") {
+		return false
+	}
+	seen := map[string]bool{s: true}
+	frontier := []string{s}
+	for round := 0; round < 4 && len(seen) < 16; round++ {
+		var next []string
+		for _, v := range frontier {
+			for _, dec := range []string{
+				pctDecode(v), html.UnescapeString(v),
+				decodeLiteralEscapes(v),
+			} {
+				if dec != v && !seen[dec] && len(seen) < 16 {
+					seen[dec] = true
+					if containsCredentialShapePlain(dec) {
+						return true
+					}
+					next = append(next, dec)
+				}
+			}
+		}
+		frontier = next
+	}
+	return false
+}
+
+func containsCredentialShapePlain(s string) bool {
+	// The bearer/basic value goes through the same
+	// placeholder check as assignments: "Bearer
+	// REDACTED" is the scrubber's output, not a
+	// credential (the decoded-variant scan above
+	// would otherwise flag every redacted bearer).
+	for _, m := range bearerShapeRe.FindAllStringSubmatch(s, -1) {
+		if credentialShapeValue(m[1]) {
+			return true
+		}
+	}
+	for _, re := range []*regexp.Regexp{credHeaderShapeRe, credAssignShapeRe} {
+		for _, m := range re.FindAllStringSubmatch(s, -1) {
+			if credentialShapeValue(m[1]) {
+				return true
+			}
+		}
+	}
+	if upper := strings.ToUpper(s); strings.Contains(upper, "BEGIN") &&
+		strings.Contains(upper, "PRIVATE KEY") {
+		return true
+	}
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
-		"bearer ", "basic ", "ghp_", "github_pat_", "gho_",
-		"sk-", "xoxb-", "xoxp-", "akia",
+		"ghp_", "github_pat_", "gho_",
+		"sk-", "sk_live_", "sk_test_", "rk_live_",
+		"xoxb-", "xoxp-", "xoxa-", "xoxs-", "xoxr-",
+		"glpat-", "akia",
 	} {
 		idx := strings.Index(lower, prefix)
 		if idx < 0 {

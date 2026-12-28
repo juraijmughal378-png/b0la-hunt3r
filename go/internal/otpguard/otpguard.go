@@ -74,7 +74,7 @@ const attemptVolumeThreshold = 10
 // capture must end at a value boundary, so a float like
 // 1234.5 is not a 4-digit code.
 var jsonCodeRe = regexp.MustCompile(
-	`(?is)"(otp|code|totp|verification[_-]?code|pin)"\s*:\s*"?([0-9A-Za-z-]{1,})"?(?:[^0-9A-Za-z.-]|$)`)
+	`(?is)"(otp|code|totp|verification[_-]?code|pin|passcode|mfa[_-]?code|security[_-]?code|auth[_-]?code|two[_-]?factor[_-]?code|2fa[_-]?code)"\s*:\s*"?([0-9A-Za-z-]{1,})"?(?:[^0-9A-Za-z.-]|$)`)
 
 // Entry is one aggregated otpguard signal. Params carries
 // "name:lenN" shapes only — never code values.
@@ -318,7 +318,9 @@ func (c codeParam) shape() string {
 func isSpecificCodeParam(name string) bool {
 	switch name {
 	case "otp", "totp", "verification_code", "one_time_code",
-		"otp_code", "totp_code":
+		"otp_code", "totp_code", "passcode", "mfa_code",
+		"security_code", "auth_code", "two_factor_code",
+		"2fa_code":
 		return true
 	}
 	return false
@@ -343,8 +345,18 @@ func normalizeCodeName(name string) (string, bool) {
 	compact := perfReplacer1.
 		Replace(strings.ToLower(strings.TrimSpace(foldLookalikes(name))))
 	switch compact {
-	case "otp", "code", "totp", "pin":
+	case "otp", "code", "totp", "pin", "passcode":
 		return compact, true
+	case "mfacode":
+		return "mfa_code", true
+	case "securitycode":
+		return "security_code", true
+	case "authcode":
+		return "auth_code", true
+	case "twofactorcode":
+		return "two_factor_code", true
+	case "2facode":
+		return "2fa_code", true
 	case "verificationcode":
 		return "verification_code", true
 	case "onetimecode":
@@ -430,6 +442,9 @@ func bodyCodeParams(requestBody string) []codeParam {
 		if codes, ok := jsonCodeParams(trimmed); ok {
 			return codes
 		}
+	}
+	if codes := structuredCodeParams(body); len(codes) > 0 {
+		return codes
 	}
 	if codes := parseFormCodes(body); len(codes) > 0 {
 		return codes

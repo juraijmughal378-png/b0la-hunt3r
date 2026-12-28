@@ -39,11 +39,13 @@
 //     an excessive-exposure review needs to see.
 //   - piileak_pii_value_shape: a string value matches
 //     a PII shape (email, phone, credit-card number
-//     passing the Luhn check, SSN, IBAN) under a
-//     field name that is not itself sensitive. Loud
-//     for card/SSN shapes, quiet for email/phone.
-//     This catches the case where the field was
-//     renamed but the data is the same.
+//     passing the Luhn check, SSN, IBAN) or a secret
+//     shape (provider key, private-key PEM, JWT)
+//     under a field name that is not itself sensitive,
+//     whole-value or embedded in free text. Loud
+//     for card/SSN/secret shapes, quiet for
+//     email/phone. This catches the case where the
+//     field was renamed but the data is the same.
 //
 // Values are NEVER recorded: Detail carries the field
 // name, the shape name, and counts only. A card number
@@ -118,6 +120,19 @@ var secretFields = map[string]bool{
 	// backupCodes, recovery_code, verificationCode.
 	"backupcode": true, "recoverycode": true,
 	"verificationcode": true,
+	// Key compounds with no separator/camel split to
+	// find (2026-12-28): signingkey, secretkey, …
+	"signingkey": true, "encryptionkey": true,
+	"masterkey": true, "sessionkey": true,
+	"authkey": true, "secretkey": true,
+	// 2026-12-28 second pass: credential names with no
+	// sensitive split part — the AWS access-key pair,
+	// sshKey, connection strings / database URLs
+	// (credentials embedded by design), and cookie
+	// values (session material).
+	"accesskey": true, "secretaccesskey": true,
+	"sshkey": true, "connectionstring": true,
+	"databaseurl": true, "cookie": true,
 }
 
 // piiFields are field names carrying personal data.
@@ -131,6 +146,9 @@ var piiFields = map[string]bool{
 	"salary": true, "income": true, "role": true,
 	"isadmin": true, "accesstoken": true, "refreshtoken": true,
 	"authtoken": true, "token": true, "internalid": true,
+	// A jwt field is credential inventory, quiet like
+	// accessToken on a login response (2026-12-28b).
+	"jwt": true,
 }
 
 var (
@@ -152,7 +170,7 @@ type Entry struct {
 	Method     string
 	Verdict    string
 	Field      string // field name as recorded, "" for value shapes
-	Shape      string // "email" | "phone" | "card" | "ssn" | "iban"
+	Shape      string // "email" | "phone" | "card" | "ssn" | "iban" | "secret"
 	Loud       bool   // card/SSN/IBAN shapes and secret fields are loud
 	Identities []string
 	Hits       int
@@ -194,7 +212,7 @@ func (e Entry) Detail() string {
 	case VerdictPIIValue:
 		shape := e.Shape
 		switch shape {
-		case "email", "phone", "card", "ssn", "iban":
+		case "email", "phone", "card", "ssn", "iban", "secret":
 		default:
 			shape = "pii"
 		}
@@ -376,7 +394,15 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 			// nested shapes still surface. The sentinel
 			// value keeps a container distinct from an
 			// empty/masked scalar in the callback.
-			fn(field, "\x00container")
+			budget := maxWalkNodes
+			if containerHasMaterial(t, depth, &budget) {
+				fn(field, "\x00container")
+			} else {
+				// Empty/masked/null-only container: no
+				// material, quiet like an empty scalar
+				// (2026-12-28).
+				fn(field, "")
+			}
 			walk(t, depth+1, nodes, fn)
 			return
 		}
@@ -437,14 +463,16 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 // ASCII, zero-width/BOM/soft-hyphen runes dropped, NBSP
 // and unicode dashes normalised to space/hyphen.
 func foldText(s string) string {
-	if strings.Contains(s, "%") {
-		if decoded, err := url.PathUnescape(s); err == nil {
-			s = decoded
-		}
-	}
+	s = decodeEncodedText(s)
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
+		if r >= 0xE0020 && r <= 0xE007E {
+			// Tag characters spell ASCII invisibly
+			// (U+E0040 is a tag @): fold, don't drop.
+			b.WriteRune(r - 0xE0000)
+			continue
+		}
 		if isCombiningMark(r) {
 			continue
 		}
@@ -497,6 +525,15 @@ func isFormatRune(r rune) bool {
 		return true
 	case r >= 0x2066 && r <= 0x206F:
 		return true
+	case r >= 0xFE00 && r <= 0xFE0F: // variation selectors
+		return true
+	case r == 0xE0001 || r >= 0xE0020 && r <= 0xE007F: // tag chars
+		return true
+	case r == 0x17B4 || r == 0x17B5 || r == 0x115F ||
+		r == 0x1160 || r == 0x3164 || r == 0xFFA0:
+		return true
+	case r >= 0xFFF9 && r <= 0xFFFB:
+		return true
 	}
 	return false
 }
@@ -511,6 +548,10 @@ var homoglyphs = map[rune]rune{
 	'А': 'A', 'В': 'B', 'Е': 'E', 'К': 'K', 'М': 'M', 'Н': 'H', 'О': 'O',
 	'Р': 'P', 'С': 'C', 'Т': 'T', 'Х': 'X',
 	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
+	'α': 'a', 'ε': 'e', 'η': 'n', 'ο': 'o', 'ρ': 'p', 'τ': 't',
+	'υ': 'u', 'χ': 'x', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z', 'ɑ': 'a', 'ı': 'i', 'օ': 'o',
 }
 
 // secretPrefixes are credential shapes that must never
@@ -646,7 +687,9 @@ func fieldMatchName(field string, set map[string]bool) (string, bool) {
 			joined += parts[j]
 		}
 	}
-	return "", false
+	// Glued lowercase compound (dbpassword): no split
+	// part carries the token, the suffix does.
+	return gluedSuffixMatch(parts, set)
 }
 
 // fieldMatches is fieldMatchName without the canonical name.
@@ -720,27 +763,39 @@ func secretDescriptorField(field string) bool {
 }
 
 // emptyOrMasked reports whether a secret field's value
-// carries no material: empty, null-spelled, or a mask
-// run (********, ••••, xxxxxxxx). Sentinel values for
-// containers/numbers are not empty or masked.
+// carries no material: empty, null/placeholder-spelled,
+// or a mask run (********, ••••, xxxxxxxx), including
+// the mask-with-last4 convention (•••• 1234). Sentinel
+// values for containers/numbers are not empty or
+// masked. A real password that is itself a mask run
+// plus four digits is the accepted tradeoff, as the
+// pure mask run already was (2026-12-28 second pass).
 func emptyOrMasked(value string) bool {
-	v := strings.TrimSpace(value)
+	v := strings.TrimSpace(foldText(value))
 	if v == "" {
 		return true
 	}
 	switch strings.ToLower(v) {
-	case "null", "none", "redacted", "[redacted]", "<redacted>":
+	case "null", "none", "redacted", "[redacted]", "<redacted>",
+		"n/a", "na", "unknown", "not set", "notset", "unset",
+		"hidden", "masked", "-", "--":
 		return true
 	}
 	if len([]rune(v)) < 4 {
 		return false // a short value is material, not a mask
 	}
+	mask, digits := 0, 0
 	for _, r := range v {
-		if !strings.ContainsRune("*•·xX-._", r) {
+		switch {
+		case strings.ContainsRune("*•·●xX-._ ", r):
+			mask++
+		case r >= '0' && r <= '9':
+			digits++
+		default:
 			return false
 		}
 	}
-	return true
+	return mask >= 4 && digits <= 4
 }
 
 // safeFieldName reports whether a field name may be shown
@@ -835,7 +890,7 @@ func cleanIdentity(id string) string {
 	// padded spelling already does.
 	cleaned = strings.ToLower(cleaned)
 	if containsSecretShape(cleaned) {
-		return "{identity}"
+		return identityPlaceholder(cleaned)
 	}
 	digits := 0
 	for _, r := range cleaned {
@@ -843,14 +898,14 @@ func cleanIdentity(id string) string {
 			digits++
 		}
 		if r == '@' {
-			return "{identity}"
+			return identityPlaceholder(cleaned)
 		}
 	}
 	if digits >= 7 || len(cleaned) > 64 {
-		return "{identity}"
+		return identityPlaceholder(cleaned)
 	}
 	if shape, _ := valueShape(cleaned); shape != "" {
-		return "{identity}"
+		return identityPlaceholder(cleaned)
 	}
 	return cleaned
 }
@@ -875,7 +930,7 @@ func cleanMethod(method string) string {
 	return b.String()
 }
 
-// valueShape classifies a string value by PII shape.
+// directValueShape classifies a string value by PII shape.
 // It returns the shape name and whether the shape is a
 // loud one (card/SSN — data that should never appear
 // under a generic field name). Email/phone shapes are
@@ -884,7 +939,7 @@ func cleanMethod(method string) string {
 // and checksums/ranges are validated so lookalikes with
 // invalid IBAN mod-97, unissued SSN ranges or placeholder
 // cards stay quiet.
-func valueShape(value string) (string, bool) {
+func directValueShape(value string) (string, bool) {
 	v := strings.TrimSpace(foldText(value))
 	if len(v) > 320 {
 		return "", false
@@ -1102,7 +1157,13 @@ func templateOf(rawURL string) string {
 		return "/"
 	}
 	segments := []string{}
-	for _, seg := range strings.Split(parsed.Path, "/") {
+	// EscapedPath, decoded per segment: an encoded slash
+	// is one segment's data, never template structure
+	// (headerpolicy parity, 2026-12-28).
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			seg = decoded
+		}
 		seg = strings.Map(func(r rune) rune {
 			if isFormatRune(r) {
 				return -1
@@ -1114,13 +1175,16 @@ func templateOf(rawURL string) string {
 		}
 		switch {
 		case strings.Contains(seg, "@") || strings.ContainsFunc(seg, unicode.IsControl) ||
-			containsSecretShape(seg):
+			containsSecretShape(seg) || segmentCredentialPair(foldText(seg)):
 			segments = append(segments, "{redacted}")
-		case isIDShaped(seg) || shortIDSegment(seg):
+		case isIDShaped(seg) || shortIDSegment(seg) ||
+			isIDShaped(foldText(seg)) || shortIDSegment(foldText(seg)):
 			segments = append(segments, "{id}")
 		default:
 			if shape, _ := valueShape(seg); shape != "" {
 				segments = append(segments, "{redacted}")
+			} else if strings.ContainsAny(seg, `/\`) {
+				segments = append(segments, url.PathEscape(seg))
 			} else {
 				segments = append(segments, models.FoldPathSegment(seg))
 			}

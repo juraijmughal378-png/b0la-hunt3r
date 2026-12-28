@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
@@ -781,33 +782,95 @@ func newControlMatcher(needle string) valueMatcher {
 }
 
 func (m valueMatcher) contains(haystack string) bool {
+	return m.containsMode(haystack, true)
+}
+
+// containsMode is contains with the proof boundary on or
+// off. Proof matching is bounded: an occurrence glued into
+// a longer value is a different value, in raw and encoded
+// spellings alike (review 2026-12-28: hex/percent spellings
+// are bytewise, so the spelling of "Alice Smith" is a
+// prefix of the spelling of "Alice Smithson" and confirmed
+// it). Control matching stays unbounded — downgrade-only,
+// the broader net can only cost a finding.
+func (m valueMatcher) containsMode(haystack string, bounded bool) bool {
 	if m.needle == "" {
 		return false
 	}
-	if spellingsOccur(haystack, m.needle, m.spellings) {
+	if spellingsOccur(haystack, m.needle, m.spellings, bounded) {
 		return true
 	}
 	for _, variant := range decodedVariants(haystack) {
 		if m.fold {
-			if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail) {
+			if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail, bounded) {
 				return true
 			}
 			continue
 		}
-		if valueOccursShape(variant, m.needle, m.email) {
+		if valueOccursShape(variant, m.needle, m.email, bounded) {
 			return true
 		}
 	}
 	return false
 }
 
-func spellingsOccur(haystack, needle string, spellings []string) bool {
+func spellingsOccur(haystack, needle string, spellings []string, bounded bool) bool {
 	if len(haystack) < len(needle) {
 		return false
 	}
 	for _, spelling := range spellings {
-		if spelling != needle && strings.Contains(haystack, spelling) {
+		if spelling == "" || spelling == needle {
+			continue
+		}
+		if !bounded {
+			if strings.Contains(haystack, spelling) {
+				return true
+			}
+			continue
+		}
+		for from := 0; from+len(spelling) <= len(haystack); {
+			i := strings.Index(haystack[from:], spelling)
+			if i < 0 {
+				break
+			}
+			i += from
+			if !gluedOccurrence(haystack, i, i+len(spelling)) {
+				return true
+			}
+			from = i + 1
+		}
+	}
+	return false
+}
+
+// gluedOccurrence reports whether the occurrence at
+// [start,end) is glued into a longer token: a letter/digit
+// (any script, fullwidth included) or underscore directly
+// beside it, or a hyphen/dot joining it to a following or
+// preceding alphanumeric ("Smith-Jones", "Smith.Jones").
+// Sentence punctuation ("Smith.", "Smith's", "Smith - x")
+// does not glue.
+func gluedOccurrence(s string, start, end int) bool {
+	if start > 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:start])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
 			return true
+		}
+		if (r == '-' || r == '.') && start-size > 0 {
+			if before, _ := utf8.DecodeLastRuneInString(s[:start-size]); unicode.IsLetter(before) || unicode.IsDigit(before) {
+				return true
+			}
+		}
+	}
+	if end < len(s) {
+		r, size := utf8.DecodeRuneInString(s[end:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			return true
+		}
+		if (r == '-' || r == '.') && end+size < len(s) {
+			if after, _ := utf8.DecodeRuneInString(s[end+size:]); unicode.IsLetter(after) || unicode.IsDigit(after) {
+				return true
+			}
 		}
 	}
 	return false
@@ -827,7 +890,7 @@ func controlContains(haystack, needle string) bool {
 }
 
 func (m valueMatcher) controlContains(haystack string) bool {
-	if m.contains(haystack) {
+	if m.containsMode(haystack, false) {
 		return true
 	}
 	if len(haystack) <= maxDecodeBytes && m.controlSpellingContains(haystack) {
@@ -836,12 +899,12 @@ func (m valueMatcher) controlContains(haystack string) bool {
 	if m.lower == m.needle && m.upper == m.needle {
 		return false // no case to fold (digits/punctuation)
 	}
-	if spellingsOccur(haystack, m.lower, m.lowerSpellings) ||
-		spellingsOccur(haystack, m.upper, m.upperSpellings) {
+	if spellingsOccur(haystack, m.lower, m.lowerSpellings, false) ||
+		spellingsOccur(haystack, m.upper, m.upperSpellings, false) {
 		return true
 	}
 	for _, variant := range decodedVariants(haystack) {
-		if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail) {
+		if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail, false) {
 			return true
 		}
 	}
@@ -1121,24 +1184,36 @@ func quotedPrintableDecode(s string) string {
 // supplied by the caller, so a
 // valueMatcher scanning many haystacks pays the regex
 // once instead of per haystack (perf sweep 2026-12-23).
-func valueOccursShape(haystack, needle string, email bool) bool {
+func valueOccursShape(haystack, needle string, email, bounded bool) bool {
 	if !email {
 		// Review 2026-12-27: bare substring matching
 		// confirmed "Alice Smith" inside "Alice
 		// Smithson" and "12 Rose Street" inside "112
 		// Rose Street" — a different person/address.
-		// An occurrence glued to an alphanumeric on a
-		// side where the needle itself ends alphanumeric
-		// is a longer value, not this one.
+		// Review 2026-12-28: the glue is not only ASCII
+		// alphanumerics — "Smith-Jones", "Smith_Jones"
+		// and "Smithé" are longer values too. An
+		// occurrence glued on a side where the needle
+		// itself ends in a letter/digit is a longer
+		// value, not this one. Control matching passes
+		// bounded=false (downgrade-only).
+		if !bounded {
+			return strings.Contains(haystack, needle)
+		}
+		first, _ := utf8.DecodeRuneInString(needle)
+		last, _ := utf8.DecodeLastRuneInString(needle)
+		wordEdge := func(r rune) bool {
+			return unicode.IsLetter(r) || unicode.IsDigit(r)
+		}
 		for from := 0; from+len(needle) <= len(haystack); {
 			i := strings.Index(haystack[from:], needle)
 			if i < 0 {
 				return false
 			}
 			i += from
-			leftGlued := i > 0 && isAlnumByte(needle[0]) && isAlnumByte(haystack[i-1])
-			rightGlued := i+len(needle) < len(haystack) &&
-				isAlnumByte(needle[len(needle)-1]) && isAlnumByte(haystack[i+len(needle)])
+			end := i + len(needle)
+			leftGlued := wordEdge(first) && gluedOccurrence(haystack[:i+1], i, i+1)
+			rightGlued := wordEdge(last) && gluedOccurrence(haystack[end-1:], 0, 1)
 			if !leftGlued && !rightGlued {
 				return true
 			}
@@ -1349,9 +1424,15 @@ func decodeEncodedToken(token string) [][]byte {
 
 // decodedVariants returns s plus its decoded spellings,
 // each only when the relevant encoding is present and s
-// is within the decode bound. A second round catches
-// double spellings (percent-encoded HTML entity, entity-
-// encoded percent) so leak and control checks agree.
+// is within the decode bound. Composed rounds catch
+// mixed-layer spellings (percent-encoded HTML entity,
+// entity-encoded percent) so leak and control checks
+// agree; review 2026-12-28 second pass: two rounds
+// stopped one layer short of a triple-mixed spelling
+// (percent of entity of percent), so a control carrying
+// it did not downgrade. Rounds are bounded and the
+// variant cap is enforced inside the loop, not just at
+// round boundaries.
 func decodedVariants(s string) []string {
 	out := []string{s}
 	if len(s) > maxDecodeBytes {
@@ -1359,11 +1440,11 @@ func decodedVariants(s string) []string {
 	}
 	seen := map[string]bool{s: true}
 	frontier := []string{s}
-	for round := 0; round < 2 && len(out) < 24; round++ {
+	for round := 0; round < 4 && len(out) < 24; round++ {
 		var next []string
 		for _, v := range frontier {
 			for _, dec := range spellingTransforms(v) {
-				if dec != v && !seen[dec] {
+				if dec != v && !seen[dec] && len(out) < 24 {
 					seen[dec] = true
 					out = append(out, dec)
 					next = append(next, dec)
@@ -1669,8 +1750,8 @@ func findPath(v any, marker, path string) string {
 // echoed); a structured id field means the server
 // serialised the object itself.
 func jsonIDFieldEquals(body, id string) bool {
-	var v map[string]any
-	if err := json.Unmarshal([]byte(body), &v); err != nil {
+	v, ok := decodeJSONObject(body)
+	if !ok {
 		return false
 	}
 	if idFieldEquals(v, id) || objectID(body) == id {
@@ -1689,7 +1770,7 @@ func idFieldEquals(v map[string]any, id string) bool {
 		if s, ok := v[k].(string); ok && s == id {
 			return true
 		}
-		if f, ok := v[k].(float64); ok && formatJSONNumber(f) == id {
+		if n, ok := v[k].(json.Number); ok && numberString(n) == id {
 			return true
 		}
 	}

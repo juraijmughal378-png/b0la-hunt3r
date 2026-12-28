@@ -84,6 +84,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"sync"
 	"time"
 )
 
@@ -501,11 +502,18 @@ func checkPrivateKey(privateKey ed25519.PrivateKey) error {
 // holds for every message, no private key involved.
 // Reproduced: a forged signature under A = B verified
 // through VerifyChainHashForChain. Keys with
-// |a| <= maxSmallScalar are therefore refused too. An
-// honest clamped scalar is ~2^254, never small; a key
-// built from a larger but still guessable scalar is
-// the creator's known private key by construction and
-// cannot be told apart here.
+// |a| <= maxSmallScalar are therefore refused too. The
+// bound was 1024 until review 2026-12-28 reproduced
+// forgeries under a = 2048 and a = 1000000 — a million
+// offline trials is nothing to anyone holding the
+// public key — so the check is now baby-step
+// giant-step up to maxSmallScalar (~2^20), which costs
+// about as much as the old walk plus the old affine
+// subgroup check it replaces. An honest clamped scalar
+// is ~2^254, never small; a key built from a larger
+// but still guessable scalar is the creator's known
+// private key by construction and cannot be told apart
+// here.
 func checkPublicKey(publicKey ed25519.PublicKey) error {
 	if len(publicKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: public key must be %d bytes", ErrInvalidKey, ed25519.PublicKeySize)
@@ -560,35 +568,24 @@ func checkPublicKey(publicKey ed25519.PublicKey) error {
 		return invalid // identity point
 	}
 	// [L]A must be the identity: A in the prime-order
-	// subgroup. Addition formula for a = -1 twisted
-	// Edwards (complete here: -1 is a square, d is not,
-	// so denominators never vanish on-curve).
-	add := func(x1, y1, x2p, y2p *big.Int) (*big.Int, *big.Int) {
-		t := mod(new(big.Int).Mul(d,
-			mod(new(big.Int).Mul(mod(new(big.Int).Mul(x1, x2p)),
-				mod(new(big.Int).Mul(y1, y2p))))))
-		xNum := mod(new(big.Int).Add(
-			mod(new(big.Int).Mul(x1, y2p)), mod(new(big.Int).Mul(x2p, y1))))
-		yNum := mod(new(big.Int).Add(
-			mod(new(big.Int).Mul(y1, y2p)), mod(new(big.Int).Mul(x1, x2p))))
-		xDenInv := new(big.Int).ModInverse(mod(new(big.Int).Add(big.NewInt(1), t)), p)
-		yDenInv := new(big.Int).ModInverse(mod(new(big.Int).Sub(big.NewInt(1), t)), p)
-		return mod(new(big.Int).Mul(xNum, xDenInv)),
-			mod(new(big.Int).Mul(yNum, yDenInv))
-	}
+	// subgroup. Extended coordinates (addExt) need no
+	// modular inverse per addition; the affine form
+	// paid two ModInverse calls per add and made every
+	// key check ~29ms (review 2026-12-28).
 	orderTail, _ := new(big.Int).SetString(
 		"27742317777372353535851937790883648493", 10)
 	subgroupOrder := new(big.Int).Add(
 		new(big.Int).Lsh(big.NewInt(1), 252), orderTail)
-	rx, ry := big.NewInt(0), big.NewInt(1) // identity
-	ax, ay := x, y
+	result := extIdentity()
+	addend := extFromAffine(x, y, p)
 	for i := 0; i < subgroupOrder.BitLen(); i++ {
 		if subgroupOrder.Bit(i) == 1 {
-			rx, ry = add(rx, ry, ax, ay)
+			result = addExt(result, addend, p, d)
 		}
-		ax, ay = add(ax, ay, ax, ay)
+		addend = addExt(addend, addend, p, d)
 	}
-	if rx.Sign() != 0 || ry.Cmp(big.NewInt(1)) != 0 {
+	// Identity in extended form: X = 0 and Y = Z.
+	if result.X.Sign() != 0 || result.Y.Cmp(result.Z) != 0 {
 		return invalid
 	}
 	if hasSmallDiscreteLog(x, y, p, d) {
@@ -600,46 +597,223 @@ func checkPublicKey(publicKey ed25519.PublicKey) error {
 // maxSmallScalar bounds the small-discrete-log refusal
 // in checkPublicKey: A = [a]B or [-a]B for a up to this
 // bound is forgeable by anyone who tries small scalars.
-const maxSmallScalar = 1024
+// With babyStep = m, baby-step giant-step covers
+// a = i*m + j for i in [0, m] and j in [0, m), i.e. up
+// to m*(m+1)-1.
+const babyStep = 1024
+const maxSmallScalar = babyStep*(babyStep+1) - 1
+
+// extPoint is a curve point in extended coordinates
+// (X, Y, Z, T) with x = X/Z, y = Y/Z, T = XY/Z. All
+// coordinates are kept reduced mod p.
+type extPoint struct{ X, Y, Z, T *big.Int }
+
+func extIdentity() extPoint {
+	return extPoint{big.NewInt(0), big.NewInt(1), big.NewInt(1), big.NewInt(0)}
+}
+
+// fieldMask is 2^255-1 and fieldTwoD is 2*d, for
+// mulField and addExt.
+var (
+	fieldMask = new(big.Int).Sub(
+		new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
+	fieldTwoD = func() *big.Int {
+		d, _ := new(big.Int).SetString(
+			"37095705934669439343138083508754565189542113879843219016388785533085940283555", 10)
+		return new(big.Int).Lsh(d, 1)
+	}()
+)
+
+// mulField returns a*b mod p for p = 2^255-19 and
+// |a|, |b| < 2^256 (every caller: reduced coordinates
+// or sums/differences of two of them), by folding the
+// high half back times 19 instead of a general
+// division. It is the hot operation of checkPublicKey;
+// big.Int Mod here made each key check ~66ms.
+func mulField(a, b, p *big.Int) *big.Int {
+	n := new(big.Int).Mul(a, b)
+	neg := n.Sign() < 0
+	if neg {
+		n.Neg(n)
+	}
+	hi := new(big.Int).Rsh(n, 255)
+	lo := new(big.Int).And(n, fieldMask)
+	r := lo.Add(lo, hi.Mul(hi, big.NewInt(19)))
+	hi.Rsh(r, 255)
+	lo.And(r, fieldMask)
+	r = lo.Add(lo, hi.Mul(hi, big.NewInt(19)))
+	if r.Cmp(p) >= 0 {
+		r.Sub(r, p)
+	}
+	if neg && r.Sign() != 0 {
+		r.Sub(p, r)
+	}
+	return r
+}
+
+func extFromAffine(x, y, p *big.Int) extPoint {
+	t := mulField(x, y, p)
+	return extPoint{new(big.Int).Set(x), new(big.Int).Set(y), big.NewInt(1), t}
+}
+
+// addExt adds two extended points (Hisil et al.
+// addition for a = -1 twisted Edwards; complete here
+// because -1 is a square and d is not, so it also
+// handles doubling and P + (-P) = identity).
+// Intermediate sums/differences stay unreduced; mul
+// reduces each product, so values stay bounded. Inputs
+// are never mutated.
+func addExt(p1, p2 extPoint, p, d *big.Int) extPoint {
+	mul := func(a, b *big.Int) *big.Int { return mulField(a, b, p) }
+	A := mul(new(big.Int).Sub(p1.Y, p1.X), new(big.Int).Sub(p2.Y, p2.X))
+	B := mul(new(big.Int).Add(p1.Y, p1.X), new(big.Int).Add(p2.Y, p2.X))
+	C := mul(fieldTwoD, mul(p1.T, p2.T))
+	D := mul(big.NewInt(2), mul(p1.Z, p2.Z))
+	E := new(big.Int).Sub(B, A)
+	F := new(big.Int).Sub(D, C)
+	G := new(big.Int).Add(D, C)
+	H := new(big.Int).Add(B, A)
+	return extPoint{mul(E, F), mul(G, H), mul(F, G), mul(E, H)}
+}
+
+func negExt(pt extPoint, p *big.Int) extPoint {
+	return extPoint{
+		new(big.Int).Mod(new(big.Int).Neg(pt.X), p),
+		new(big.Int).Set(pt.Y),
+		new(big.Int).Set(pt.Z),
+		new(big.Int).Mod(new(big.Int).Neg(pt.T), p),
+	}
+}
+
+// affineKeys batch-normalises extended points to affine
+// (x, y) map keys with one modular inverse for the
+// whole batch (Montgomery's trick). ok is false if any
+// Z is 0 mod p, which no on-curve point produced by
+// addExt can have; callers fail closed.
+func affineKeys(points []extPoint, p *big.Int) ([]string, bool) {
+	mul := func(a, b *big.Int) *big.Int { return mulField(a, b, p) }
+	prefix := make([]*big.Int, len(points))
+	acc := big.NewInt(1)
+	for i, pt := range points {
+		if pt.Z.Sign() == 0 {
+			return nil, false
+		}
+		acc = mul(acc, pt.Z)
+		prefix[i] = acc
+	}
+	inv := new(big.Int).ModInverse(acc, p)
+	if inv == nil {
+		return nil, false
+	}
+	keys := make([]string, len(points))
+	for i := len(points) - 1; i >= 0; i-- {
+		var before *big.Int
+		if i == 0 {
+			before = big.NewInt(1)
+		} else {
+			before = prefix[i-1]
+		}
+		zInv := mul(inv, before)
+		inv = mul(inv, points[i].Z)
+		x := mul(points[i].X, zInv)
+		y := mul(points[i].Y, zInv)
+		var buf [64]byte
+		x.FillBytes(buf[:32])
+		y.FillBytes(buf[32:])
+		keys[i] = string(buf[:])
+	}
+	return keys, true
+}
 
 // hasSmallDiscreteLog reports whether (x, y) is [a]B or
 // [-a]B for 1 <= a <= maxSmallScalar, B the Ed25519
-// base point. Multiples are walked in extended
-// coordinates (X, Y, Z, T) with x = X/Z, y = Y/Z, so
-// the walk needs no modular inverse per step; equality
-// with the target is checked cross-multiplied.
-func hasSmallDiscreteLog(x, y, p, d *big.Int) bool {
-	mod := func(v *big.Int) *big.Int { return new(big.Int).Mod(v, p) }
-	mul := func(a, b *big.Int) *big.Int { return mod(new(big.Int).Mul(a, b)) }
+// base point, by baby-step giant-step: baby points
+// [j]B for j in [0, babyStep), then giant steps
+// A - [i*babyStep]B (and the negated-target walk
+// A + [i*babyStep]B, looked up negated) for i in
+// [0, babyStep]. A match at (i, j) means a = i*babyStep
+// + j. All points are batch-normalised with one
+// inverse, so covering ~2^20 scalars costs ~2*babyStep
+// extended additions per check (the baby table is a
+// process-wide constant, built once), not
+// maxSmallScalar of them.
+// The baby table ([j]B affine keys) and giant-step
+// factors are constants of the curve, built once per
+// process. Cached points are never mutated: addExt and
+// affineKeys only read their inputs.
+var (
+	babyTableOnce  sync.Once
+	babyIndexCache map[string]int
+	babyFactor     extPoint
+	babyNegFactor  extPoint
+	babyTableOK    bool
+)
+
+func buildBabyTable(p, d *big.Int) {
 	// Base point coordinates (RFC 8032): By = 4/5, Bx the
 	// even root. Its encoding is 586666...6666.
 	bx, _ := new(big.Int).SetString(
 		"15112221349535400772501151409588531511454012693041857206046113283949847762202", 10)
 	by, _ := new(big.Int).SetString(
 		"46316835694926478169428394003475163141307993866256225615783033603165251855960", 10)
-	// Extended form of B, and the running multiple.
-	bX, bY, bZ, bT := bx, by, big.NewInt(1), mul(bx, by)
-	cX, cY, cZ, cT := bx, by, big.NewInt(1), mul(bx, by)
-	negX := mod(new(big.Int).Neg(x))
-	for a := 1; a <= maxSmallScalar; a++ {
-		// c == (x, y) or c == (-x, y), cross-multiplied
-		// by Z so no inverse is needed.
-		if mul(y, cZ).Cmp(cY) == 0 &&
-			(mul(x, cZ).Cmp(cX) == 0 || mul(negX, cZ).Cmp(cX) == 0) {
+	base := extFromAffine(bx, by, p)
+	baby := make([]extPoint, 0, babyStep)
+	cur := extIdentity()
+	for j := 0; j < babyStep; j++ {
+		baby = append(baby, cur)
+		cur = addExt(cur, base, p, d)
+	}
+	babyFactor = cur // [babyStep]B
+	babyNegFactor = negExt(cur, p)
+	keys, ok := affineKeys(baby, p)
+	if !ok {
+		return
+	}
+	babyIndexCache = make(map[string]int, babyStep)
+	for j := 0; j < babyStep; j++ {
+		if _, seen := babyIndexCache[keys[j]]; !seen {
+			babyIndexCache[keys[j]] = j
+		}
+	}
+	babyTableOK = true
+}
+
+func hasSmallDiscreteLog(x, y, p, d *big.Int) bool {
+	babyTableOnce.Do(func() { buildBabyTable(p, d) })
+	if !babyTableOK {
+		return true // fail closed: refuse the key
+	}
+	target := extFromAffine(x, y, p)
+	giant := make([]extPoint, 0, 2*(babyStep+1))
+	cur := target
+	for i := 0; i <= babyStep; i++ {
+		giant = append(giant, cur) // A - [i*babyStep]B
+		cur = addExt(cur, babyNegFactor, p, d)
+	}
+	cur = target
+	for i := 0; i <= babyStep; i++ {
+		giant = append(giant, cur) // A + [i*babyStep]B
+		cur = addExt(cur, babyFactor, p, d)
+	}
+	keys, ok := affineKeys(giant, p)
+	if !ok {
+		return true // fail closed: refuse the key
+	}
+	for i := 0; i <= babyStep; i++ {
+		// A = [i*babyStep + j]B.
+		if j, hit := babyIndexCache[keys[i]]; hit && i*babyStep+j > 0 {
 			return true
 		}
-		// c += B (Hisil et al. extended addition, a = -1).
-		// Intermediate sums/differences stay unreduced;
-		// mul reduces each product, so values stay bounded.
-		A := mul(new(big.Int).Sub(cY, cX), new(big.Int).Sub(bY, bX))
-		B := mul(new(big.Int).Add(cY, cX), new(big.Int).Add(bY, bX))
-		C := mul(big.NewInt(2), mul(d, mul(cT, bT)))
-		D := mul(big.NewInt(2), mul(cZ, bZ))
-		E := new(big.Int).Sub(B, A)
-		F := new(big.Int).Sub(D, C)
-		G := new(big.Int).Add(D, C)
-		H := new(big.Int).Add(B, A)
-		cX, cY, cT, cZ = mul(E, F), mul(G, H), mul(E, H), mul(F, G)
+		// -(A + [i*babyStep]B) = [j]B, i.e.
+		// A = [-(i*babyStep + j)]B. Negating an affine
+		// point negates x only.
+		key := []byte(keys[babyStep+1+i])
+		negX := new(big.Int).SetBytes(key[:32])
+		negX.Mod(new(big.Int).Neg(negX), p)
+		negX.FillBytes(key[:32])
+		if j, hit := babyIndexCache[string(key)]; hit && i*babyStep+j > 0 {
+			return true
+		}
 	}
 	return false
 }

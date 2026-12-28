@@ -823,7 +823,27 @@ func normalizeVerdict(v string) string {
 // trial negtest.Generate could not catch it because the
 // converted finding does not carry the rule).
 func normalizeRule(rule string) string {
-	return proofcontract.NormalizeRuleName(foldRuleDisguise(rule))
+	sep := proofcontract.NormalizeRuleName(foldRuleDisguise(rule))
+	dropped := proofcontract.NormalizeRuleName(
+		foldRuleDisguiseDroppingInvisible(rule))
+	if dropped == sep {
+		return sep
+	}
+	known := func(name string) bool {
+		return proofcontract.IsConfirmingRule(name) ||
+			proofcontract.IsNonConfirmingRule(name)
+	}
+	if proofcontract.IsNonConfirmingRule(dropped) &&
+		!proofcontract.IsNonConfirmingRule(sep) {
+		return dropped
+	}
+	if known(sep) {
+		return sep
+	}
+	if known(dropped) {
+		return dropped
+	}
+	return sep
 }
 
 // foldRuleDisguise canonicalises separator spellings of
@@ -838,6 +858,51 @@ func normalizeRule(rule string) string {
 // binds nothing. Mirrors negtest/bolataxonomy.
 func foldRuleDisguise(rule string) string {
 	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
+		if isInvisibleRune(r) {
+			return ' '
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			isEnclosedLetter(r) {
+			return r
+		}
+		return ' '
+	}, rule)
+}
+
+// isInvisibleRune reports whether r renders as nothing:
+// format characters (zero-width space/joiner, soft hyphen,
+// bidi controls, BOM, tag characters) and the invisible
+// specials.
+func isInvisibleRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= '\ufff0' && r <= '\ufff8') || r == '\u180e' ||
+		// Blank fillers render with no glyph but are
+		// letters/symbols by category, not Cf: Hangul
+		// fillers and the braille blank (review
+		// 2026-12-28 second pass).
+		r == '\u115f' || r == '\u1160' || r == '\u3164' ||
+		r == '\uffa0' || r == '\u2800'
+}
+
+// foldRuleDisguiseDroppingInvisible is foldRuleDisguise
+// with invisible runes dropped instead of separator-folded:
+// the other reading of a disguised name. Between words an
+// invisible rune stands where a separator belongs
+// ("shared\u200bbaseline"); inside a word it stands for
+// nothing ("acce\u200bss_refused" reads access_refused).
+// Separator-folding alone split the second spelling into
+// an unknown name, converting a downgraded pack (review
+// 2026-12-28). Visible punctuation still folds to a
+// separator in both readings, so free-text prose binds
+// nothing. Mirrors negtest/bolataxonomy.
+func foldRuleDisguiseDroppingInvisible(rule string) string {
+	return strings.Map(func(r rune) rune {
+		if isInvisibleRune(r) {
+			return -1
+		}
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return -1
 		}
@@ -1066,7 +1131,12 @@ func pathFromURL(raw string) (string, string) {
 // Unlike pathFromURL it tolerates a query/fragment:
 // supplying a template is the documented way to state
 // the query is not load-bearing, but the path must
-// still be the proven one. Reasons never quote the URL.
+// still be the proven one. Every other pathFromURL
+// shape check still applies (review 2026-12-28: binding
+// tolerated a file/ftp scheme, a scheme-relative host
+// and userinfo credentials, so supplying a template
+// bypassed the wave13C accessed-URL checks entirely).
+// Reasons never quote the URL.
 func accessedPathForBinding(raw string) (string, string) {
 	raw = strings.TrimSpace(raw)
 	for i := 0; i < len(raw); i++ {
@@ -1077,6 +1147,20 @@ func accessedPathForBinding(raw string) (string, string) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Opaque != "" {
 		return "", "unparseable accessed URL: the template cannot be bound to it"
+	}
+	if u.User != nil {
+		return "", "accessed URL carries userinfo/credentials: the template cannot be bound to it"
+	}
+	switch {
+	case u.Scheme != "":
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return "", "accessed URL scheme is not http or https: the template cannot be bound to it"
+		}
+		if u.Host == "" {
+			return "", "accessed URL has a scheme but no host: the template cannot be bound to it"
+		}
+	case u.Host != "":
+		return "", "accessed URL is scheme-relative: the template cannot be bound to it"
 	}
 	path := u.EscapedPath()
 	if path == "" || !strings.HasPrefix(path, "/") {
