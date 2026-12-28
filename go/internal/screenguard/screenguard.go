@@ -180,7 +180,7 @@ var (
 	// The .call/.apply spellings carry the event name as
 	// the second argument (apply: first array element).
 	screenEventRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?(\(?\s*document\s*\)?\s*\.\s*)?addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*)` +
+		`((?:window|globalThis|self)\s*\.\s*)?(\(?\s*document\s*\)?\s*\.\s*)?addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*(?:\.\.\.\s*\[\s*)?)` +
 			"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	screenHandlerRe = regexp.MustCompile(
 		`((?:window|globalThis|self)\s*\.\s*)?(\(?\s*document\s*\)?\s*\.\s*)?on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
@@ -215,7 +215,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		// A locally declared document shadows the global:
 		// only global-qualified document shapes count, and
 		// bare addEventListener/onfullscreenchange (window)
@@ -317,7 +317,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 			}
 			eventRe := regexp.MustCompile(`\(?\s*` + q +
-				`\s*\)?\s*\.\s*addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*)` +
+				`\s*\)?\s*\.\s*addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*(?:\.\.\.\s*\[\s*)?)` +
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, m := range eventRe.FindAllStringSubmatchIndex(code, -1) {
 				if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, "+") {

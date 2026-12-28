@@ -1,5 +1,7 @@
 // Package sensorguard inventories Generic Sensors shapes in recorded
-// HTML/JS bodies: Accelerometer/Gyroscope/AmbientLightSensor/Magnetometer.
+// HTML/JS bodies: Accelerometer/Gyroscope/AmbientLightSensor/Magnetometer
+// and (wave-O review) LinearAccelerationSensor/GravitySensor/
+// AbsoluteOrientationSensor/RelativeOrientationSensor.
 //
 // Why it matters: Motion and ambient sensors leak activity, surroundings and
 // keystroke timing side channels; inventoried so a reviewer
@@ -15,6 +17,9 @@
 //   - sensorguard_gyroscope (quiet): new Gyroscope shape.
 //   - sensorguard_ambient_light (quiet): new AmbientLightSensor shape.
 //   - sensorguard_magnetometer (quiet): new Magnetometer shape.
+//   - sensorguard_linear_acceleration / _gravity /
+//     _absolute_orientation / _relative_orientation
+//     (quiet): the remaining Generic Sensor constructors.
 //
 // Category shapes are recorded; argument values, URLs
 // and every other detail never are. Signals, not
@@ -35,11 +40,15 @@ import (
 )
 
 const (
-	VerdictInsecureContext = "sensorguard_insecure_context"
-	VerdictAccelerometer   = "sensorguard_accelerometer"
-	VerdictGyroscope       = "sensorguard_gyroscope"
-	VerdictAmbientLight    = "sensorguard_ambient_light"
-	VerdictMagnetometer    = "sensorguard_magnetometer"
+	VerdictInsecureContext     = "sensorguard_insecure_context"
+	VerdictAccelerometer       = "sensorguard_accelerometer"
+	VerdictGyroscope           = "sensorguard_gyroscope"
+	VerdictAmbientLight        = "sensorguard_ambient_light"
+	VerdictMagnetometer        = "sensorguard_magnetometer"
+	VerdictLinearAcceleration  = "sensorguard_linear_acceleration"
+	VerdictGravity             = "sensorguard_gravity"
+	VerdictAbsoluteOrientation = "sensorguard_absolute_orientation"
+	VerdictRelativeOrientation = "sensorguard_relative_orientation"
 )
 
 // maxBodyScan bounds the body scanned per response.
@@ -71,7 +80,9 @@ func (e Entry) Detail() string {
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
 	switch e.Verdict {
-	case VerdictAccelerometer, VerdictGyroscope, VerdictAmbientLight, VerdictMagnetometer:
+	case VerdictAccelerometer, VerdictGyroscope, VerdictAmbientLight, VerdictMagnetometer,
+		VerdictLinearAcceleration, VerdictGravity,
+		VerdictAbsoluteOrientation, VerdictRelativeOrientation:
 	default:
 		return fmt.Sprintf("%s %s inventoried (%s) — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -167,6 +178,14 @@ var ctorPatterns = []struct {
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `AmbientLightSensor`), VerdictAmbientLight, "new AmbientLightSensor"},
 	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `Magnetometer`), VerdictMagnetometer, "new Magnetometer"},
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `Magnetometer`), VerdictMagnetometer, "new Magnetometer"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `LinearAccelerationSensor`), VerdictLinearAcceleration, "new LinearAccelerationSensor"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `LinearAccelerationSensor`), VerdictLinearAcceleration, "new LinearAccelerationSensor"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `GravitySensor`), VerdictGravity, "new GravitySensor"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `GravitySensor`), VerdictGravity, "new GravitySensor"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AbsoluteOrientationSensor`), VerdictAbsoluteOrientation, "new AbsoluteOrientationSensor"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `AbsoluteOrientationSensor`), VerdictAbsoluteOrientation, "new AbsoluteOrientationSensor"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `RelativeOrientationSensor`), VerdictRelativeOrientation, "new RelativeOrientationSensor"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*` + globalQualifier + `RelativeOrientationSensor`), VerdictRelativeOrientation, "new RelativeOrientationSensor"},
 }
 
 // scanNeedles is the cheap prefilter: every matchable
@@ -178,6 +197,7 @@ var scanNeedles = []string{
 	"accelerometer", "gyroscope", "ambientlight",
 	"magnetometer", "sensor", "window", "globalthis",
 	"self", `\u`, "&#", "javascript", "srcdoc",
+	"eval", "function", "settimeout", "setinterval",
 }
 
 func mayContain(body string) bool {
@@ -201,7 +221,7 @@ var (
 		`(?:new\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*\(\s*(?:\(\s*)*)` +
 			`([A-Za-z_$][A-Za-z0-9_$]*)`)
 	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + globalQualifier +
-		`(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
+		`(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer|LinearAccelerationSensor|GravitySensor|AbsoluteOrientationSensor|RelativeOrientationSensor)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 	aliasCopyRHSRe = regexp.MustCompile(
 		`^\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
 	// const {Accelerometer: A} = window: a renamed
@@ -211,14 +231,18 @@ var (
 	destructureRe = regexp.MustCompile(
 		`\{\s*([^{}]*)\}\s*=\s*\(?\s*(?:window|globalThis|self)\s*\)?\s*(?:[;,\])|&?:]|$)`)
 	destructureEntryRe = regexp.MustCompile(
-		`^(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?$`)
+		`^(Accelerometer|Gyroscope|AmbientLightSensor|Magnetometer|LinearAccelerationSensor|GravitySensor|AbsoluteOrientationSensor|RelativeOrientationSensor)(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?$`)
 )
 
 var sensorVerdicts = map[string]struct{ verdict, shape string }{
-	"Accelerometer":      {VerdictAccelerometer, "new Accelerometer"},
-	"Gyroscope":          {VerdictGyroscope, "new Gyroscope"},
-	"AmbientLightSensor": {VerdictAmbientLight, "new AmbientLightSensor"},
-	"Magnetometer":       {VerdictMagnetometer, "new Magnetometer"},
+	"Accelerometer":             {VerdictAccelerometer, "new Accelerometer"},
+	"Gyroscope":                 {VerdictGyroscope, "new Gyroscope"},
+	"AmbientLightSensor":        {VerdictAmbientLight, "new AmbientLightSensor"},
+	"Magnetometer":              {VerdictMagnetometer, "new Magnetometer"},
+	"LinearAccelerationSensor":  {VerdictLinearAcceleration, "new LinearAccelerationSensor"},
+	"GravitySensor":             {VerdictGravity, "new GravitySensor"},
+	"AbsoluteOrientationSensor": {VerdictAbsoluteOrientation, "new AbsoluteOrientationSensor"},
+	"RelativeOrientationSensor": {VerdictRelativeOrientation, "new RelativeOrientationSensor"},
 }
 
 // scan inventories one body: executable snippets only,
@@ -237,7 +261,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, _ := lexJSStringEvalC(snippet)
 		for _, p := range ctorPatterns {
 			for _, m := range p.re.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {

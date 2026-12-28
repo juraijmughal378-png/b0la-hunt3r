@@ -96,6 +96,7 @@ package ratelimit
 import (
 	"crypto/sha256"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -140,6 +141,9 @@ var sensitiveTokens = map[string]bool{
 	"resend": true, "token": true, "tokens": true,
 	"totp": true, "mfa": true, "passcode": true,
 	"verification": true, "verifications": true,
+	// 2FA and password-change surfaces are guessable
+	// like otp/mfa/reset (2026-12-28).
+	"2fa": true, "password": true,
 }
 
 // excludedTokens mark the login surface, owned by
@@ -154,8 +158,11 @@ var excludedTokens = map[string]bool{
 // matched case-insensitively as substrings. The body
 // itself is never recorded.
 var bodyPhrases = []string{
-	"too many", "rate limit", "rate-limit",
+	"too many",
+	"rate limit", "rate-limit",
 	"rate_limited", "rate limited",
+	// Sibling lockout wordings (2026-12-28 wave AN).
+	"throttled", "quota exceeded",
 }
 
 // Entry is one rate-limit posture signal for one
@@ -795,7 +802,12 @@ func hasBodyPhrase(body string) bool {
 	if len(body) > 256*1024 {
 		body = body[:256*1024]
 	}
-	lower := strings.ToLower(foldLookalikes(body))
+	// HTML entities are the same refusal (Too&#32;many,
+	// too&nbsp;many) — decode before matching (wave AN).
+	body = strings.ReplaceAll(html.UnescapeString(body),
+		"\u00a0", " ")
+	lower := strings.ToLower(foldLookalikes(
+		decodeJSONUnicodeEscapes(body)))
 	for _, phrase := range bodyPhrases {
 		if strings.Contains(lower, phrase) {
 			return true

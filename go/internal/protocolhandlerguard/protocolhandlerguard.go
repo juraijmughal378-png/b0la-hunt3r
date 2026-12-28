@@ -62,15 +62,25 @@ type Entry struct {
 }
 
 // Detail renders the human sentence for the entry.
+// Hand-built entries are scrubbed the same way Analyze
+// scrubs recorded ones (review 2026-12-28): a
+// secret-shaped identity/shape/template never prints
+// verbatim, and negative hits or duplicate statuses do
+// not repeat.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	ids := strings.Join(displayIdentities(e.Identities), ", ")
+	shapes := strings.Join(displayShapes(e.Shapes), ", ")
+	method, template := normalizeMethod(e.Method), displayTemplate(e.Template)
+	hits, statuses := e.Hits, dedupeStatuses(e.Statuses)
+	if hits < 0 {
+		hits = 0
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Protocol Handler (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, hits, ids, statuses)
 	}
 	return fmt.Sprintf("%s %s uses Protocol Handler (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+		method, template, shapes, hits, ids, statuses)
 }
 
 // Analyze inventories Protocol Handler shapes in served responses,
@@ -204,6 +214,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // continues into a variable is not a proven literal.
 func literalFirstArg(code string, i int, literals []string) (string, bool) {
 	rest := strings.TrimLeft(code[i:], " \t\n\r\f\v")
+	// A parenthesised literal (('mail'+'to')) is the
+	// same proven literal (review 2026-12-28b).
+	for strings.HasPrefix(rest, "(") {
+		rest = strings.TrimLeft(rest[1:], " \t\n\r\f\v")
+	}
 	m := literalConcatRe.FindStringIndex(rest)
 	if m == nil || m[0] != 0 {
 		return "", false

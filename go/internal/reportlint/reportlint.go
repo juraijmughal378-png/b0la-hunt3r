@@ -568,23 +568,27 @@ func lintFinding(f Finding, add addFunc) {
 				"CONFIRMED finding carries downgrade class %s; "+
 					"the oracle never reports it as a finding", class)
 		}
-		if f.CleanupVerified != nil && !*f.CleanupVerified {
-			add(SeverityWarning, CodeCleanupNotVerified, id,
-				"cleanup was not verified for this finding; the test "+
-					"object may not have been restored — verify or "+
-					"restore it before handing the target back")
-		}
-		if f.IntegrityLabel != nil {
-			if visibleText(*f.IntegrityLabel) == "" {
-				add(SeverityWarning, CodeMissingIntegrityLabel, id,
-					"CONFIRMED finding carries an empty pack "+
-						"integrity/authenticity label")
-			} else if integrityOverclaim(*f.IntegrityLabel) {
-				add(SeverityError, CodeAuthenticityOverclaim, id,
-					"integrity label claims a verified signature or "+
-						"verified authenticity; no key reaches this "+
-						"gate, so neither can be claimed")
-			}
+	}
+	// Review 2026-12-28b: cleanup and integrity labelling
+	// gate every verdict, not only CONFIRMED — an
+	// unrestored test object and a verified-signature
+	// claim are unsafe/false beside a candidate too.
+	if f.CleanupVerified != nil && !*f.CleanupVerified {
+		add(SeverityWarning, CodeCleanupNotVerified, id,
+			"cleanup was not verified for this finding; the test "+
+				"object may not have been restored — verify or "+
+				"restore it before handing the target back")
+	}
+	if f.IntegrityLabel != nil {
+		if visibleText(*f.IntegrityLabel) == "" {
+			add(SeverityWarning, CodeMissingIntegrityLabel, id,
+				"finding carries an empty pack "+
+					"integrity/authenticity label")
+		} else if integrityOverclaim(*f.IntegrityLabel) {
+			add(SeverityError, CodeAuthenticityOverclaim, id,
+				"integrity label claims a verified signature or "+
+					"verified authenticity; no key reaches this "+
+					"gate, so neither can be claimed")
 		}
 	}
 	for _, ref := range f.EvidenceRefs {

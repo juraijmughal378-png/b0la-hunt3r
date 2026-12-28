@@ -303,7 +303,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				g.servedGuard = true
 			}
 		}
-		dk := dupKey{label, sha256.Sum256([]byte(e.RequestBody))}
+		// The query string is part of the operation's
+		// identity: redeem?coupon=AAA and ?coupon=BBB
+		// are two operations, not a replay, however
+		// identical their bodies (2026-12-28). Only
+		// the hash is kept; values never print.
+		dk := dupKey{label, sha256.Sum256([]byte(
+			canonicalQuery(parsed.RawQuery) + "\x00" + e.RequestBody))}
 		g.dupCounts[dk]++
 		if g.dupCounts[dk] > g.maxDuplicates {
 			g.maxDuplicates = g.dupCounts[dk]
@@ -437,6 +443,32 @@ func normalizeMethod(method string) string {
 	return b.String()
 }
 
+// canonicalQuery renders a raw query order-insensitively
+// for duplicate hashing: pairs percent-decoded and
+// sorted, method-tunnelling parameters dropped (the
+// effective method already carries them). The result is
+// only ever hashed, never recorded.
+func canonicalQuery(raw string) string {
+	var pairs []string
+	for _, pair := range strings.FieldsFunc(raw,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		k, v, _ := strings.Cut(pair, "=")
+		if key, err := url.QueryUnescape(k); err == nil {
+			if strings.EqualFold(key, "_method") ||
+				strings.EqualFold(key, "method_override") {
+				continue
+			}
+			k = key
+		}
+		if val, err := url.QueryUnescape(v); err == nil {
+			v = val
+		}
+		pairs = append(pairs, k+"\x00"+v)
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, "\x01")
+}
+
 // effectiveMethod applies method tunnelling: a safe
 // recorded verb carrying _method/method_override (or
 // the override headers) naming a mutating verb is
@@ -459,15 +491,36 @@ func effectiveMethod(e models.Exchange, parsed *url.URL) string {
 		if strings.EqualFold(key, "_method") ||
 			strings.EqualFold(key, "method_override") {
 			if val, err := url.QueryUnescape(v); err == nil {
-				override = normalizeMethod(val)
+				// First mutating candidate wins; a
+				// safe/junk spelling never blocks a
+				// real override behind it (2026-12-28,
+				// mirroring workflow's pinned rule).
+				if candidate := normalizeMethod(val); mutatingMethods[candidate] &&
+					!mutatingMethods[override] {
+					override = candidate
+				}
 			}
 		}
 	}
-	if override == "" {
+	if !mutatingMethods[override] {
 		for _, h := range e.RequestHeaders {
 			if h.Present && (asciiEqualFold(h.Name, "x-http-method-override") ||
-				asciiEqualFold(h.Name, "x-method-override")) {
-				override = normalizeMethod(h.Value)
+				asciiEqualFold(h.Name, "x-method-override") ||
+				asciiEqualFold(h.Name, "x-http-method")) {
+				// Every comma-separated part, as
+				// workflow judges it (2026-12-28): a
+				// combined "GET, DELETE" line must not
+				// hide the tunnelled verb behind its
+				// safe first part.
+				for _, part := range strings.Split(h.Value, ",") {
+					if candidate := normalizeMethod(part); mutatingMethods[candidate] {
+						override = candidate
+						break
+					}
+				}
+				if mutatingMethods[override] {
+					break
+				}
 			}
 		}
 	}
@@ -743,11 +796,16 @@ func isRaceProne(path string) bool {
 // tokens splits a path segment into matchable tokens
 // on "-", "_" and ":" (the Google colon custom-method
 // shape /coupons/42:redeem), lookalikes folded,
-// lowercased.
+// lowercased. Slash/backslash separators split too:
+// folding turns the fullwidth spellings (api／redeem)
+// into ASCII separators, and the unicode division
+// slash some stacks normalise (searchfilter's set)
+// must not glue the token either (2026-12-28).
 func tokens(segment string) []string {
 	return strings.FieldsFunc(
 		strings.ToLower(foldLookalikes(segment)), func(r rune) bool {
-			return r == '-' || r == '_' || r == ':'
+			return r == '-' || r == '_' || r == ':' ||
+				r == '/' || r == '\\' || r == '∕' || r == '⧵'
 		})
 }
 

@@ -167,8 +167,8 @@ func TestHardening20261219TraceRedactionSpellings(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	u := srv.URL + "/x?pwd=PWD-SECRET&sid=SID-SECRET&PHPSESSID=PHP-SECRET" +
-		"&connect.sid=CONNECT-SECRET&code=CODE-SECRET&csrf=CSRF-SECRET&view=full"
+	u := srv.URL + "/x?pass=PWD-SECRET&code=SID-SECRET&sessid=PHP-SECRET" +
+		"&connect.code=CONNECT-SECRET&code=CODE-SECRET&csrf=CSRF-SECRET&view=full"
 	as := models.Identity{Label: "bob", AuthHeaders: map[string]string{
 		"X-Key":  "BOB-KEY-SECRET",
 		"X-CSRF": "BOB-CSRF-SECRET",

@@ -22,14 +22,17 @@ import (
 // real call, and escape-spelled identifiers still match.
 
 var (
-	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
+	// Bracket member access, including a concatenated
+	// literal name (['sub'+'scribe']) — wave-O review.
+	bracketMemberRe = regexp.MustCompile("\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s*\\]")
+	placeholderRe   = regexp.MustCompile("\x01([0-9]+)\x02")
 	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -107,6 +110,9 @@ func extractJS(body string) []string {
 				out = append(out, content)
 			}
 			continue
+		}
+		if body[i+1] != '/' {
+			out = appendExecutableURLAttrs(out, name, attrs, depth)
 		}
 		for attr, value := range attrs {
 			if len(attr) > 2 && strings.HasPrefix(attr, "on") {
@@ -232,6 +238,14 @@ func parseAttrs(s string) map[string]string {
 		if i >= len(s) {
 			break
 		}
+		if s[i] == '>' {
+			// Stray '>' in attribute text (quote desync
+			// between the tag-end scan and this parser):
+			// skip it — an empty name here would loop
+			// forever (wave-O review 2026-12-28).
+			i++
+			continue
+		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
@@ -296,11 +310,18 @@ func lexJS(src string) (string, []string) {
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
-		n, err := strconv.Atoi(sub[1])
-		if err != nil || n < 0 || n >= len(literals) || !identRe.MatchString(literals[n]) {
+		name := ""
+		for _, p := range placeholderRe.FindAllStringSubmatch(sub[1], -1) {
+			n, err := strconv.Atoi(p[1])
+			if err != nil || n < 0 || n >= len(literals) {
+				return m
+			}
+			name += literals[n]
+		}
+		if !identRe.MatchString(name) {
 			return m
 		}
-		return "." + literals[n]
+		return "." + name
 	})
 	return code, literals
 }

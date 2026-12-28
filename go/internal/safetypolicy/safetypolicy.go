@@ -364,6 +364,35 @@ func hashValue(v string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// repeatedlyQueryUnescape decodes a query/form name or
+// value repeatedly (bounded), so a double-encoded
+// spelling (%2574oken) is judged as the name a
+// twice-decoding server reads — isDestructive already
+// treats double-encoded routes that way (2026-12-28).
+// '+' means space only on the first pass; a literal
+// plus from %2B stays a plus. A malformed first pass
+// yields "" as a single QueryUnescape did.
+func repeatedlyQueryUnescape(s string) string {
+	for i := 0; i < 4; i++ {
+		raw := s
+		if i == 0 {
+			raw = strings.ReplaceAll(raw, "+", " ")
+		}
+		decoded, err := url.QueryUnescape(raw)
+		if err != nil {
+			if i == 0 {
+				return ""
+			}
+			return s
+		}
+		if decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
 // bodySecrets returns sensitive fields in a JSON or
 // form body: normalised field name -> values. Also
 // reports whether a non-empty idempotency key field was
@@ -396,8 +425,8 @@ func bodyScan(body string) (map[string][]string, bool, string) {
 			if !ok {
 				continue
 			}
-			name, _ = url.QueryUnescape(strings.ReplaceAll(name, "+", " "))
-			value, _ = url.QueryUnescape(strings.ReplaceAll(value, "+", " "))
+			name = repeatedlyQueryUnescape(name)
+			value = repeatedlyQueryUnescape(value)
 			n := normalise(name)
 			if (n == "idempotencykey" || n == "idempotency") &&
 				strings.TrimSpace(value) != "" {
@@ -731,8 +760,8 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 				return r == '&' || r == ';'
 			}) {
 				rawName, rawValue, _ := strings.Cut(pair, "=")
-				name, _ := url.QueryUnescape(strings.ReplaceAll(rawName, "+", " "))
-				v, _ := url.QueryUnescape(strings.ReplaceAll(rawValue, "+", " "))
+				name := repeatedlyQueryUnescape(rawName)
+				v := repeatedlyQueryUnescape(rawValue)
 				n := normalise(name)
 				if (n == "idempotencykey" || n == "idempotency") &&
 					strings.TrimSpace(v) != "" {

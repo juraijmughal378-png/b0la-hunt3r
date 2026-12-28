@@ -532,19 +532,42 @@ func deepestFilter(q url.Values) (int, string) {
 		// filter[a][b][c is a malformed key, not nesting
 		// the server accepted as a structure.
 		d := 0
-		depthBracket := 0
-		for _, r := range name {
+		// Only a closed bracket group carrying a
+		// non-empty key nests: filter[][][] and the
+		// list-append shape filter[a][][] are not a
+		// 3-level query builder, exactly as empty dot
+		// segments do not nest (2026-12-28). A nested
+		// group alone does not make its parent a key
+		// either (filter[[a]] is one level).
+		var bracketHasKey []bool
+		runes := []rune(name)
+		for i, r := range runes {
 			switch r {
 			case '[':
-				depthBracket++
+				bracketHasKey = append(bracketHasKey, false)
 			case ']':
-				if depthBracket > 0 {
-					depthBracket--
-					d++
+				if len(bracketHasKey) > 0 {
+					if bracketHasKey[len(bracketHasKey)-1] {
+						d++
+					}
+					bracketHasKey = bracketHasKey[:len(bracketHasKey)-1]
 				}
 			case '.':
-				if depthBracket == 0 {
+				if len(bracketHasKey) > 0 {
+					bracketHasKey[len(bracketHasKey)-1] = true
+				} else if i+1 < len(runes) &&
+					runes[i+1] != '.' && runes[i+1] != '[' &&
+					runes[i+1] != ']' {
+					// Only a dot introducing a
+					// non-empty key segment nests:
+					// filter... and filter[a].. are
+					// malformed keys, not a 3-level
+					// query builder (2026-12-28).
 					d++
+				}
+			default:
+				if len(bracketHasKey) > 0 {
+					bracketHasKey[len(bracketHasKey)-1] = true
 				}
 			}
 		}

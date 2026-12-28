@@ -68,12 +68,15 @@ func TestAG25UnknownOriginAbsoluteNotExternal(t *testing.T) {
 	if !strings.Contains(e.Detail(), "origin is unknown") {
 		t.Fatalf("detail must state the unknown origin: %s", e.Detail())
 	}
-	// Protocol-relative shape stays external-shaped even
-	// with no recorded origin.
+	// Protocol-relative on a relative page may name the
+	// app's own host exactly as an absolute value may,
+	// so it is not counted external either (review
+	// 2026-12-28; supersedes the 2026-12-25 shape rule).
 	e = only(t, Analyze([]models.Exchange{
 		ex("alice", "GET", "/login?next=//evil.example.test/", 302, ""),
 	}))
-	if e.Verdict != VerdictExternalObserved {
+	if e.Verdict == VerdictExternalObserved || e.ExternalRedirs != 0 ||
+		len(e.ExternalHosts) != 0 {
 		t.Fatalf("protocol-relative on relative page: %+v", e)
 	}
 }

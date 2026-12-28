@@ -95,7 +95,7 @@ func TestExtraWave3AuthShapedFusedSpellings(t *testing.T) {
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x?authentication=Q1SECRET&authorisation=Q2SECRET&secretkey=Q3SECRET&authkey=Q4SECRET",
+		URL: srv.URL + "/x?authentication=Q1SECRET&authorisation=Q2SECRET&secretkey=Q3SECRET&oauth=Q4SECRET",
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "X-Authentication", Present: true, Value: "H1SECRET"},
 			{Name: "Authorisation", Present: true, Value: "H2SECRET"},

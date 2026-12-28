@@ -61,10 +61,10 @@
 // oracle — never this inventory — decides.
 //
 // Limits, stated plainly: malformed JSON is not guessed
-// at, a JSON document carried inside a form field's value
-// and multipart bodies are not read, and response bodies
-// are not read at all — a key the server sent is not a
-// surface the client can reach.
+// at, and response bodies are not read at all — a key
+// the server sent is not a surface the client can reach.
+// A JSON document carried inside a form field's value and
+// multipart field names are read (review 2026-12-28).
 //
 // Guardrails: pure and offline, recorded exchanges only,
 // no network I/O, inputs never mutated, and bodies never
@@ -320,6 +320,10 @@ func rawQuery(rawURL string) string {
 // body that opens like JSON but does not parse is left
 // alone rather than guessed at.
 func scanBody(body string, found map[string]bool) {
+	if strings.Contains(strings.ToLower(body), "content-disposition") {
+		scanMultipartFieldNames(body, found)
+		return
+	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" {
 		return
@@ -375,9 +379,16 @@ func scanQuery(query string, found map[string]bool) {
 		return r == '&' || r == ';'
 	})
 	for _, pair := range pairs {
-		rawName, _, hasValue := strings.Cut(pair, "=")
+		rawName, rawValue, hasValue := strings.Cut(pair, "=")
 		name := unescape(rawName)
 		scanName(name, hasValue, found)
+		if hasValue {
+			// A JSON document carried in a form
+			// field's value (data={"__proto__":...})
+			// reaches the same merge as a JSON body
+			// (review 2026-12-28).
+			scanJSONValue(unescape(rawValue), found)
+		}
 		if strings.Contains(name, "%") {
 			if again := unescape(name); again != name {
 				scanName(again, hasValue, found)

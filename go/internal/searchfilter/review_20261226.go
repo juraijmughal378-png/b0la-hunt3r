@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -407,12 +408,23 @@ func reviewDecodePunycode(input string) (string, bool) {
 }
 
 // reviewOriginKey scopes aggregation to one origin;
-// never rendered.
+// never rendered. The port compares numerically and
+// the scheme's default port drops, so :443, :0443 and
+// no port are one origin (2026-12-28, as raceguard's
+// canonical authority already judged).
 func reviewOriginKey(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	return strings.ToLower(u.Scheme) + "|" + reviewHost(u.Hostname()) +
-		"|" + u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if n, err := strconv.Atoi(port); err == nil && n <= 65535 {
+		port = strconv.Itoa(n)
+		if (scheme == "http" || scheme == "ws") && n == 80 ||
+			(scheme == "https" || scheme == "wss") && n == 443 {
+			port = ""
+		}
+	}
+	return scheme + "|" + reviewHost(u.Hostname()) + "|" + port
 }

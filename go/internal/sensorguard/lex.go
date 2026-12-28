@@ -356,7 +356,7 @@ var eventHandlerAttrs = map[string]bool{
 	"onabort": true, "onafterprint": true,
 	"onanimationcancel": true, "onanimationend": true,
 	"onanimationiteration": true, "onanimationstart": true,
-	"onauxclick": true, "onbeforeinput": true,
+	"onauxclick": true, "onbegin": true, "onbeforeinput": true,
 	"onbeforematch": true, "onbeforeprint": true,
 	"onbeforetoggle": true, "onbeforeunload": true,
 	"onblur": true, "oncancel": true, "oncanplay": true,
@@ -458,6 +458,14 @@ func parseAttrs(s string) map[string]string {
 		}
 		if i >= len(s) {
 			break
+		}
+		if s[i] == '>' {
+			// Stray '>' in attribute text (quote desync
+			// between the tag-end scan and this parser):
+			// skip it — an empty name here would loop
+			// forever (wave-O review 2026-12-28).
+			i++
+			continue
 		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {

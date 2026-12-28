@@ -121,6 +121,20 @@ func (s *Scope) Clone() *Scope {
 		return nil
 	}
 	hosts := make(map[string]bool, len(s.AllowedHosts))
+	// Review 2026-12-28: an explicit deny must win over
+	// an allow in a variant spelling ("localhost": false
+	// beside "LOCALHOST": true) — skipping false entries
+	// resurrected the denied host in the snapshot, so
+	// Clone widened scope. Collect normalised denies
+	// first; they veto any allow of the same host.
+	denied := make(map[string]bool)
+	for host, allowed := range s.AllowedHosts {
+		if !allowed {
+			if host = normalizeEntry(host); host != "" {
+				denied[host] = true
+			}
+		}
+	}
 	for host, allowed := range s.AllowedHosts {
 		// Normalise hand-built entries exactly as the
 		// constructors do, and drop entries that can
@@ -132,7 +146,7 @@ func (s *Scope) Clone() *Scope {
 		if !allowed {
 			continue
 		}
-		if host = normalizeEntry(host); host != "" {
+		if host = normalizeEntry(host); host != "" && !denied[host] {
 			hosts[host] = true
 		}
 	}
@@ -234,6 +248,17 @@ func (s *Scope) Check(target string) (string, error) {
 	if host == "" || strings.ContainsAny(host, "*%") ||
 		s == nil || !s.AllowedHosts[host] {
 		return "", &OutOfScopeError{Host: host}
+	}
+	// Review 2026-12-28 second pass: Clone made an
+	// explicit deny win over a variant-spelling allow,
+	// but Check on a hand-built Scope never consulted
+	// the deny — {"localhost": true, "LOCALHOST":
+	// false} approved. A normalised deny vetoes here
+	// too, snapshot or not.
+	for entry, allowed := range s.AllowedHosts {
+		if !allowed && normalizeEntry(entry) == host {
+			return "", &OutOfScopeError{Host: host}
+		}
 	}
 	return target, nil
 }

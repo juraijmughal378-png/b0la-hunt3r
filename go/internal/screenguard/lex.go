@@ -33,7 +33,7 @@ var (
 )
 
 // extractJS returns the executable JS snippets in a body.
-func extractJS(body string) []string {
+func extractJSAt(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -121,6 +121,9 @@ func extractJS(body string) []string {
 				out = append(out, content)
 			}
 			continue
+		}
+		if body[i+1] != '/' {
+			out = appendExecutableURLAttrs(out, name, attrs, depth)
 		}
 		// Only event-handler attributes on opening tags
 		// are executable; attributes on a close tag are
@@ -280,7 +283,7 @@ var eventHandlerAttrs = map[string]bool{}
 func init() {
 	for _, name := range strings.Fields(
 		"abort afterprint animationcancel animationend " +
-			"animationiteration animationstart auxclick beforeinput " +
+			"animationiteration animationstart auxclick begin beforeinput " +
 			"beforematch beforeprint beforetoggle beforeunload blur " +
 			"cancel canplay canplaythrough change click close " +
 			"contextlost contextmenu contextrestored copy cuechange " +
@@ -340,6 +343,14 @@ func parseAttrs(s string) map[string]string {
 		}
 		if i >= len(s) {
 			break
+		}
+		if s[i] == '>' {
+			// Stray '>' in attribute text (quote desync
+			// between the tag-end scan and this parser):
+			// skip it — an empty name here would loop
+			// forever (wave-O review 2026-12-28).
+			i++
+			continue
 		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {

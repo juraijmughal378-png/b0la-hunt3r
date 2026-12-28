@@ -1235,7 +1235,7 @@ func normalizeResult(result Result) Result {
 	}
 	result.Level = cleanLevel(result.Level)
 	message := cleanFreeText(result.Message.Text, maxMessageLen)
-	if message == "" {
+	if strings.TrimSpace(message) == "" {
 		message = "result recorded"
 	}
 	result.Message = Text{message}
@@ -1377,7 +1377,7 @@ func normalizeRule(rule Rule) Rule {
 	rule.ShortDescription = Text{cleanLabel(rule.ShortDescription.Text,
 		"Access-control result "+rule.ID+".")}
 	rule.FullDescription = Text{cleanFreeText(rule.FullDescription.Text, maxMessageLen)}
-	if rule.FullDescription.Text == "" {
+	if strings.TrimSpace(rule.FullDescription.Text) == "" {
 		rule.FullDescription = rule.ShortDescription
 	}
 	rule.DefaultConfiguration.Level = cleanLevel(rule.DefaultConfiguration.Level)

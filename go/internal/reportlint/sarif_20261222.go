@@ -206,10 +206,13 @@ func IssuesToSARIF(issues []Issue) *sarif.Log {
 // SeverityError is "error"; everything else, recognised or
 // not, is "warning". Wave12B: the comparison folds case
 // and surrounding space, so a hand-built "ERROR" is not
-// silently downgraded to a warning.
+// silently downgraded to a warning. Review 2026-12-28b:
+// it also folds disguises (ZWSP/fullwidth) exactly as
+// Pass does, so an issue Pass treats as an error cannot
+// export to code scanning as a warning.
 func sarifLevel(sev IssueSeverity) string {
-	if strings.EqualFold(strings.TrimSpace(string(sev)),
-		string(SeverityError)) {
+	if strings.ToLower(strings.TrimSpace(
+		normalizeForScan(string(sev)))) == string(SeverityError) {
 		return "error"
 	}
 	return "warning"

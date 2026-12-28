@@ -38,6 +38,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
@@ -2584,8 +2585,10 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) || r == 0xfeff {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			// Every format character (word joiner, soft
+			// hyphen, isolates included), not a short
+			// list (review 2026-12-28).
 			return -1
 		}
 		if r >= 0xff01 && r <= 0xff5e {
@@ -2804,6 +2807,17 @@ var destructiveActionWords = map[string]bool{
 	"enable": true, "cancel": true, "void": true,
 	"promote": true, "demote": true, "ban": true,
 	"suspend": true, "lock": true, "unlock": true,
+	// Canonical state-changing GET vocabulary (review
+	// 2026-12-28): confirm/unsubscribe email links,
+	// refund/purge/terminate custom actions.
+	"confirm": true, "unsubscribe": true, "refund": true,
+	"purge": true, "terminate": true, "wipe": true,
+	"erase": true, "impersonate": true, "verify": true,
+	"accept": true, "withdraw": true, "charge": true,
+	"execute": true, "trigger": true, "complete": true,
+	"close": true, "submit": true, "send": true,
+	"follow": true, "unfollow": true, "vote": true,
+	"pay": true,
 }
 
 // destructiveActionShape reports whether a URL path
@@ -2815,39 +2829,132 @@ func DestructiveActionShape(rawURL string) bool {
 	return destructiveActionShape(rawURL)
 }
 
+// actionWords splits s into lowercase words on
+// non-alphanumerics and camelCase boundaries
+// (review 2026-12-28): deleteUser and DELETEAccount name
+// the same action as delete-user, while deleted and
+// editorial stay whole unrelated words.
+func actionWords(s string) []string {
+	var words []string
+	var cur []rune
+	runes := []rune(s)
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range runes {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && r >= 'A' && r <= 'Z' {
+			prev := cur[len(cur)-1]
+			// lower/digit -> Upper, or acronym end
+			// (DELETEAccount: split before the A).
+			if prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' ||
+				prev >= 'A' && prev <= 'Z' && i+1 < len(runes) &&
+					runes[i+1] >= 'a' && runes[i+1] <= 'z' {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return words
+}
+
 func destructiveActionShape(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
 	}
-	words := func(s string) []string {
-		return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-		})
-	}
 	for _, seg := range strings.Split(u.Path, "/") {
-		for _, w := range words(seg) {
+		for _, w := range actionWords(seg) {
 			if destructiveActionWords[w] {
 				return true
 			}
 		}
 	}
-	for name, values := range u.Query() {
-		lname := strings.ToLower(name)
+	// Judge the raw pairs, not u.Query() (review
+	// 2026-12-28): Query drops ';'-separated pairs and
+	// keeps the array spelling action[] as a distinct
+	// name, and cmd/do/_action name the same dispatch
+	// parameter as action/op/operation on common
+	// frameworks.
+	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, _ := strings.Cut(pair, "=")
+		if un, err := url.QueryUnescape(name); err == nil {
+			name = un
+		}
+		if un, err := url.QueryUnescape(value); err == nil {
+			value = un
+		}
+		lname := strings.TrimLeft(strings.ToLower(strings.TrimSpace(name)), "_")
+		if i := strings.IndexByte(lname, '['); i >= 0 {
+			lname = lname[:i]
+		}
 		if destructiveActionWords[lname] {
 			return true
 		}
-		if lname == "action" || lname == "op" || lname == "operation" {
-			for _, v := range values {
-				for _, w := range words(v) {
-					if destructiveActionWords[w] {
-						return true
-					}
+		for _, w := range actionWords(name) {
+			if destructiveActionWords[w] {
+				return true
+			}
+		}
+		switch lname {
+		case "action", "op", "operation", "cmd", "do", "verb",
+			"task", "event", "command", "intent":
+			for _, w := range actionWords(value) {
+				if destructiveActionWords[w] {
+					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// credentialParamName reports whether a parameter name
+// names credential material in any common spelling
+// (review 2026-12-28): separators and case are folded
+// (api_key, api-key, apiKey, x-api-key) and the array
+// spelling (api_key[]) names the same parameter.
+func credentialParamName(name string) bool {
+	if i := strings.IndexByte(name, '['); i >= 0 {
+		name = name[:i]
+	}
+	flat := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+	switch flat {
+	case "apikey", "xapikey", "accesstoken", "authtoken",
+		"refreshtoken", "idtoken", "token", "password",
+		"passwd", "secret", "clientsecret", "sessionid",
+		"jsessionid", "session", "auth", "authorization",
+		"cookie", "privatekey", "credential", "credentials",
+		"bearer", "jwt",
+		// Presigned-URL and session carriers (review
+		// 2026-12-28): a signature decides access just
+		// like a token does.
+		"signature", "sig", "xamzsignature", "xamzcredential",
+		"xamzsecuritytoken", "awsaccesskeyid", "otp", "sid",
+		"phpsessid", "csrftoken", "xsrftoken", "authkey",
+		"sessionkey", "passphrase", "pwd", "samlresponse",
+		"hmac", "authcode", "passcode", "verificationcode",
+		"magiclink", "resetcode":
+		return true
+	}
+	return false
+}
+
+// RecordedCredentialCarrier is the exported form for
+// crawl seed gating.
+func RecordedCredentialCarrier(rawURL, body string) bool {
+	return recordedCredentialCarrier(rawURL, body)
 }
 
 // recordedCredentialCarrier spots credential-shaped
@@ -2857,49 +2964,134 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 		if u.User != nil {
 			return true
 		}
-		for name, values := range u.Query() {
-			ln := strings.ToLower(name)
-			for _, hint := range []string{"api_key", "apikey", "api-key",
-				"access_token", "accesstoken", "token", "password",
-				"secret", "sessionid", "auth"} {
-				if ln == hint {
-					for _, v := range values {
-						if v != "" {
-							return true
-						}
-					}
-				}
+		// Raw pairs, not u.Query(): Query drops
+		// ';'-separated pairs some servers parse, so
+		// ?x=1;api_key=... rode through (2026-12-28).
+		for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok || value == "" {
+				continue
+			}
+			if un, err := url.QueryUnescape(name); err == nil {
+				name = un
+			}
+			if credentialParamName(name) {
+				return true
 			}
 		}
 		for _, seg := range strings.Split(u.EscapedPath(), "/") {
 			for _, param := range strings.Split(seg, ";")[1:] {
 				name, value, ok := strings.Cut(param, "=")
-				if ok && value != "" {
-					switch strings.ToLower(name) {
-					case "api_key", "apikey", "access_token", "token",
-						"password", "secret", "sessionid", "jsessionid":
-						return true
-					}
+				if !ok || value == "" {
+					continue
+				}
+				if un, err := url.PathUnescape(name); err == nil {
+					name = un
+				}
+				if credentialParamName(name) {
+					return true
 				}
 			}
 		}
 	}
-	lower := strings.ToLower(body)
-	for _, key := range []string{
-		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
-		`"access_token"`, `"token"`, `"password"`, `"secret"`,
-		`"authorization"`, `"cookie"`, `"sessionid"`,
-		"api_key=", "apikey=", "access_token=", "password=",
-	} {
-		idx := strings.Index(lower, key)
-		if idx < 0 {
-			continue
+	// Path-segment credential carriers (review
+	// 2026-12-28): /magic/<secret>, /invite/<secret>,
+	// /token/<secret> authenticate/consume as their
+	// owner under whichever identity replays/crawls
+	// them. A short or well-known next segment
+	// (/auth/login) is a page, not a credential.
+	if u, err := url.Parse(rawURL); err == nil {
+		segs := strings.Split(u.EscapedPath(), "/")
+		for i, seg := range segs {
+			decoded, derr := url.PathUnescape(seg)
+			if derr != nil {
+				decoded = seg
+			}
+			words := actionWords(decoded)
+			purpose := false
+			for _, w := range words {
+				switch w {
+				case "magic", "invite", "token", "auth",
+					"verify", "session", "reset", "apikey":
+					purpose = true
+				}
+			}
+			if !purpose || i+1 >= len(segs) {
+				continue
+			}
+			next, derr := url.PathUnescape(segs[i+1])
+			if derr != nil {
+				next = segs[i+1]
+			}
+			if j := strings.IndexByte(next, ';'); j >= 0 {
+				next = next[:j]
+			}
+			switch strings.ToLower(next) {
+			case "", "login", "logout", "refresh", "callback",
+				"authorize", "token", "revoke", "userinfo":
+				continue
+			}
+			if len(next) >= 8 {
+				return true
+			}
 		}
-		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
-		if rest != "" && !strings.HasPrefix(rest, "}") &&
-			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
+	}
+	// Scan the \uXXXX-decoded spelling too: a JSON parser
+	// reads "tok\u0065n" as "token" (2026-12-28). Every
+	// occurrence is judged: an empty first field must not
+	// hide a valued second one.
+	decoded := decodeJSONUnicodeEscapes(body)
+	lower := strings.ToLower(decoded)
+	for _, key := range []string{
+		`"apikey"`, `"api_key"`, `"api-key"`, `"x-api-key"`,
+		`"accesstoken"`, `"access_token"`, `"auth_token"`,
+		`"refresh_token"`, `"id_token"`, `"token"`,
+		`"password"`, `"passwd"`, `"secret"`,
+		`"client_secret"`, `"authorization"`, `"cookie"`,
+		`"sessionid"`, `"session_id"`, `"jsessionid"`,
+		`"private_key"`, `"credential"`, `"credentials"`,
+		`"signature"`, `"csrf_token"`, `"session"`, `"auth"`,
+		`"jwt"`, `"otp"`, `"sid"`, `"passphrase"`,
+		"api_key=", "apikey=", "x-api-key=", "access_token=",
+		"auth_token=", "refresh_token=", "token=", "password=",
+		"client_secret=", "session_id=", "signature=",
+		"secret=", "session=", "auth=", "jwt=", "otp=",
+	} {
+		for search := 0; search < len(lower); {
+			idx := strings.Index(lower[search:], key)
+			if idx < 0 {
+				break
+			}
+			idx += search
+			rest := strings.TrimLeft(decoded[idx+len(key):], " \t\r\n:\"'")
+			search = idx + len(key)
+			if rest == "" || strings.HasPrefix(rest, "}") ||
+				strings.HasPrefix(rest, "&") || strings.HasPrefix(rest, ",") ||
+				strings.HasPrefix(rest, ";") || strings.HasPrefix(rest, "]") {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(rest), "null") &&
+				(len(rest) == 4 || !isASCIIAlnum(rest[4])) {
+				continue
+			}
 			return true
 		}
 	}
+	// XML elements carry the same fields to frameworks
+	// that parse params from XML bodies.
+	if m := xmlCredentialRe.FindStringSubmatch(decoded); m != nil &&
+		strings.TrimSpace(m[1]) != "" {
+		return true
+	}
 	return false
 }
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9'
+}
+
+var xmlCredentialRe = regexp.MustCompile(
+	`(?is)<(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential)(?:\s[^>]*)?>\s*([^<]+?)\s*</(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential)\s*>`)

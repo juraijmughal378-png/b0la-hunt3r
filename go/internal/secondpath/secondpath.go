@@ -569,7 +569,12 @@ func originOf(rawURL string) string {
 	if err != nil || parsed.Hostname() == "" {
 		return ""
 	}
-	host := strings.TrimRight(strings.ToLower(stripFormat(parsed.Hostname())), ".")
+	// IDNA spellings of one host (punycode vs Unicode,
+	// fullwidth, ideographic dots) are one origin
+	// (review 2026-12-28 third pass); homoglyph hosts
+	// stay distinct, per reviewHost.
+	host := reviewHost(strings.TrimRight(
+		strings.ToLower(stripFormat(parsed.Hostname())), "."))
 	if ip := net.ParseIP(host); ip != nil {
 		if ip.IsLoopback() {
 			host = "localhost"
@@ -742,23 +747,33 @@ func hintOf(key string) string {
 	if lowered == "id" || lowered == "ids" {
 		return ""
 	}
+	// The stem folds like a route collection (fullwidth,
+	// homoglyph, format characters): "ｄocument_id" and
+	// "ｕser_id" name their collections exactly as
+	// "document_id"/"user_id" do, for attribution and
+	// for the veto alike (review 2026-12-28 second
+	// pass). Only the stem folds — folding the whole key
+	// would lower-case away the camelCase boundary.
+	stem := func(v string) string {
+		return singularise(foldRouteWord(v))
+	}
 	if strings.HasSuffix(lowered, "_id") {
-		return singularise(strings.TrimSuffix(lowered, "_id"))
+		return stem(key[:len(key)-len("_id")])
 	}
 	if strings.HasSuffix(lowered, "_ids") {
-		return singularise(strings.TrimSuffix(lowered, "_ids"))
+		return stem(key[:len(key)-len("_ids")])
 	}
 	if strings.HasSuffix(key, "Ids") && len(key) > 3 {
-		return singularise(strings.ToLower(key[:len(key)-3]))
+		return stem(key[:len(key)-3])
 	}
 	if strings.HasSuffix(key, "Id") && len(key) > 2 {
-		return singularise(strings.ToLower(key[:len(key)-2]))
+		return stem(key[:len(key)-2])
 	}
 	if hasInitialismSuffix(key, "IDs") {
-		return singularise(strings.ToLower(key[:len(key)-3]))
+		return stem(key[:len(key)-3])
 	}
 	if hasInitialismSuffix(key, "ID") {
-		return singularise(strings.ToLower(key[:len(key)-2]))
+		return stem(key[:len(key)-2])
 	}
 	return ""
 }
@@ -841,6 +856,42 @@ func templateCollection(template string) string {
 	return "/"
 }
 
+// addFloatingRef appends one floating ref, deduping on
+// (id, collection, hint) with bare/hinted merging
+// (review 2026-12-28): a bare "id" and a hinted
+// "document_id" for the same object are one ref carrying
+// the hint, whichever came first — the hint is both the
+// positive evidence Analyze attributes by and, for a
+// user_id naming another resource, the veto a bare
+// long-ID ref must not bypass. Distinct hints for one
+// object stay distinct refs.
+func addFloatingRef(out *[]objectRef, seen map[string]bool, id, collection, hint string) {
+	key := id + "\x00" + collection + "\x00" + hint
+	if seen[key] {
+		return
+	}
+	bareKey := id + "\x00" + collection + "\x00"
+	hintedKey := bareKey + "\x00hinted"
+	if hint == "" && seen[hintedKey] {
+		return
+	}
+	seen[key] = true
+	if hint != "" {
+		seen[hintedKey] = true
+		if seen[bareKey] {
+			for i := range *out {
+				if (*out)[i].id == id &&
+					(*out)[i].collection == collection &&
+					(*out)[i].hint == "" {
+					(*out)[i].hint = hint
+					return
+				}
+			}
+		}
+	}
+	*out = append(*out, objectRef{id: id, collection: collection, hint: hint})
+}
+
 // floatingRefs extracts the object IDs named anywhere else in
 // the exchange — query-string id/*_id values, JSON request-body
 // IDs, JSON response-body IDs — with the route's collection as
@@ -862,13 +913,7 @@ func floatingRefs(ex models.Exchange) []objectRef {
 		if hint == "" && isSensitiveName(collection) {
 			return
 		}
-		id = normID(id)
-		key := id + "\x00" + collection
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, objectRef{id: id, collection: collection, hint: hint})
+		addFloatingRef(&out, seen, normID(id), collection, hint)
 	}
 	if parsed, err := parseURLLoose(ex.URL); err == nil {
 		// Manual pair parsing: a semicolon separator must
@@ -957,13 +1002,7 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 		if hint == "" && isSensitiveName(collection) {
 			return
 		}
-		id = normID(id)
-		key := id + "\x00" + collection
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		*out = append(*out, objectRef{id: id, collection: collection, hint: hint})
+		addFloatingRef(out, seen, normID(id), collection, hint)
 	}
 	switch v := value.(type) {
 	case *jsonx.Object:

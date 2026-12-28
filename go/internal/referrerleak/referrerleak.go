@@ -81,6 +81,13 @@ var sensitiveParams = map[string]bool{
 	"resetcode": true, "authcode": true, "logincode": true,
 	"securitycode": true, "mfacode": true,
 	"credential": true, "credentials": true,
+	// 2026-12-28: bare CSRF/bearer names and invite /
+	// SAML capability parameters (normalised names).
+	"csrf": true, "xsrf": true, "bearer": true,
+	"invitecode": true, "samlresponse": true,
+	// 2026-12-28b: magic-link / recovery / backup.
+	"magiclink": true, "recoverycode": true,
+	"backupcode": true,
 }
 
 func isSensitiveParam(name string) bool {

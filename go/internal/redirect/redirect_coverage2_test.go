@@ -29,9 +29,10 @@ func TestBodyRedirectParamsEdges(t *testing.T) {
 	if got := bodyRedirectParams(`{"links": [{"next": "https://evil.example.test/"}]}`); len(got["next"]) != 1 {
 		t.Fatalf("array params = %v", got)
 	}
-	// A redirect field nested 6 objects deep is past the
-	// walk bound (depth 6) and is not collected.
-	deep := strings.Repeat(`{"a":`, 6) + `{"next": "https://evil.example.test/"}` + strings.Repeat(`}`, 6)
+	// A redirect field nested past the walk bound
+	// (depth 64, raised from 6 in review 2026-12-28)
+	// is not collected.
+	deep := strings.Repeat(`{"a":`, 70) + `{"next": "https://evil.example.test/"}` + strings.Repeat(`}`, 70)
 	if got := bodyRedirectParams(deep); len(got) != 0 {
 		t.Fatalf("over-deep params = %v, want none", got)
 	}

@@ -262,19 +262,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						shape += ":no-crossorigin"
 					}
 					add(ex, template, VerdictResourceHintCrossOrigin, false, shape)
-				case "preload", "modulepreload":
+				case "preload", "modulepreload", "prefetch", "prerender":
+					// Prefetch fetches and prerender
+					// executes the target document
+					// (2026-12-28): http is the same
+					// plaintext-load signal, cross-origin
+					// https is hint inventory. Neither
+					// takes as=/crossorigin semantics.
 					as := asCategoryValue(tag.attrs)
 					if token == "modulepreload" {
 						as = "script"
 					}
 					shape := token + ":" + as + ":" + t.Form + ":" + t.Relation
 					codeLike := token == "modulepreload" ||
-						as == "script" || as == "style" || as == "worker"
+						token == "prefetch" || token == "prerender" ||
+						as == "script" || as == "style" || as == "worker" ||
+						// 2026-12-28b: plaintext fetch/document/
+						// embed/object preload substitution.
+						as == "fetch" || as == "document" ||
+						as == "embed" || as == "object"
 					switch {
 					case t.Scheme == "http" && codeLike && !isLoopbackHost(t.Host):
 						add(ex, template, VerdictHTTPCodePreload, true, shape)
 					case t.Relation == "cross-origin" && !crossorigin &&
-						token != "modulepreload":
+						token != "modulepreload" &&
+						token != "prefetch" && token != "prerender":
 						// Module fetches are CORS-mode by
 						// default, so a modulepreload
 						// without crossorigin is still

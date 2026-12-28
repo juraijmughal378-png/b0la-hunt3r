@@ -37,8 +37,13 @@
 package samlguard
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -232,6 +237,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok {
 				add(ex, template, VerdictUndecodable, false, "")
 				continue
+			}
+			if inflated, ok := inflateSAML(decoded); ok {
+				decoded = inflated
 			}
 			// Comments/CDATA/attribute values/PIs quote
 			// markup; they do not carry it (wave 51).
@@ -567,6 +575,40 @@ func binaryShape(s string) bool {
 	return false
 }
 
+// inflateSAML inflates a redirect-binding message: the
+// HTTP-Redirect binding raw-DEFLATEs the XML before
+// base64, so the decoded bytes are compressed, not
+// markup — judging them as-is filed an unsigned
+// assertion quiet as undecodable (review 2026-12-28b).
+// zlib/gzip spellings some stacks emit are tried too.
+// Only an inflated payload carrying markup replaces the
+// decoded bytes, so deflated non-XML and plain binary
+// keep their undecodable shape. Output is bounded.
+func inflateSAML(decoded string) (string, bool) {
+	if strings.HasPrefix(strings.TrimSpace(decoded), "<") ||
+		strings.HasPrefix(decoded, "\xff\xfe") ||
+		strings.HasPrefix(decoded, "\xfe\xff") {
+		return "", false // already markup (or UTF-16 markup)
+	}
+	openers := []func(io.Reader) (io.ReadCloser, error){
+		func(r io.Reader) (io.ReadCloser, error) { return flate.NewReader(r), nil },
+		zlib.NewReader,
+		func(r io.Reader) (io.ReadCloser, error) { return gzip.NewReader(r) },
+	}
+	for _, open := range openers {
+		rc, err := open(bytes.NewReader([]byte(decoded)))
+		if err != nil {
+			continue
+		}
+		out, err := io.ReadAll(io.LimitReader(rc, maxBodyScan))
+		rc.Close()
+		if err == nil && strings.Contains(string(out), "<") {
+			return string(out), true
+		}
+	}
+	return "", false
+}
+
 // decodeSAML base64-decodes a SAML parameter value,
 // tolerating URL-encoding artefacts (spaces for '+',
 // missing padding, URL-safe alphabet). Bounded input.
@@ -659,7 +701,12 @@ func externalHostFor(relay, targetScheme, targetHostPort string, depth int) stri
 		ref = strings.ReplaceAll(head, "\\", "/") + tail
 	} else if len(ref) >= 2 &&
 		(ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
-		ref = "//" + strings.ReplaceAll(ref[2:], "\\", "/")
+		// Extra leading slashes are still protocol-relative:
+		// browsers resolve ///evil.example.net as the evil
+		// host, so collapse the whole leading run
+		// (review 2026-12-28).
+		ref = "//" + strings.ReplaceAll(
+			strings.TrimLeft(ref, "/\\"), "\\", "/")
 	}
 	parsed, err := url.Parse(decodePercentHost(ref))
 	if err != nil || parsed.Host == "" {

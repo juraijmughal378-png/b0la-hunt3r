@@ -131,14 +131,27 @@ func prepare(found []signals.Signal) cleanReport {
 		// huge input. Anything past the bound cannot
 		// render (fields cap at 512 runes) and modules
 		// differing only past it merge in the summary.
+		// The cut is stated like every other field
+		// truncation (review 2026-12-28), and the cache
+		// key distinguishes a truncated module from an
+		// exact-256-byte module sharing its prefix.
 		moduleKey := s.Module
+		moduleTruncated := false
 		if len(moduleKey) > 256 {
 			moduleKey = moduleKey[:256]
+			moduleTruncated = true
 		}
-		module, ok := moduleCache[moduleKey]
+		cacheKey := moduleKey
+		if moduleTruncated {
+			cacheKey += "\x00truncated"
+		}
+		module, ok := moduleCache[cacheKey]
 		if !ok {
 			module = neutraliseClaimLabel(scrubField(moduleKey, "(no module)"))
-			moduleCache[moduleKey] = module
+			if moduleTruncated {
+				module += " … [truncated]"
+			}
+			moduleCache[cacheKey] = module
 		}
 		byModule[module]++
 		if i < maxSignalsRendered {
@@ -665,9 +678,14 @@ func scrubSecrets(s string) string {
 		"age-secret-key-", "shpat_", "sq0atp-", "xai-", "lin_api_", "pplx-", "tvly-", "whsec_") {
 		s = prefixRe.ReplaceAllString(s, "[redacted]")
 	}
+	// The stem list must cover every labelledRe label:
+	// pass-word/pass word via "pass", one-time/mfa code
+	// via "code"/"mfa", product key via "product"
+	// (review 2026-12-28 third pass — those labels leaked
+	// whenever the value carried no trigger word itself).
 	if containsAny(lower, "authorization", "authenticate", "cookie", "api", "access",
 		"refresh", "id_token", "id-token", "id token", "client",
-		"private", "token", "password", "passphrase", "passwd", "pwd",
+		"private", "token", "pass", "code", "product", "mfa", "pwd",
 		"secret", "session", "sessid", "sid", "csrf", "credential", "otp",
 		"totp", "hotp", "pin", "cvv", "cvc", "signature", "sig", "auth",
 		"signing", "verification", "backup", "recovery", "license",

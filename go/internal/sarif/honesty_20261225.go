@@ -43,7 +43,11 @@ func honestyPropertyKey(key string) bool {
 		"manifestverified", "authenticityverified",
 		"finding", "findings", "reportable",
 		"oracleconfirmed", "secondrunconfirmed",
-		"proofverified":
+		"proofverified",
+		// Glued compounds are the same claim in one
+		// word (review 2026-12-28).
+		"confirmedfinding", "findingconfirmed",
+		"verifiedfinding":
 		return true
 	}
 	return false

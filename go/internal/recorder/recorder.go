@@ -241,21 +241,36 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 	for _, name := range sortedKeys(r.identity.AuthHeaders) {
 		req.Header.Set(name, r.identity.AuthHeaders[name])
 	}
+	// Normalised identity auth names: a case, underscore
+	// or dot variant of the identity's own header
+	// (x-api-key for X-Api-Key) canonicalises onto the
+	// same wire header and must not replace it (review
+	// 2026-12-28: the exact-name check let it through).
+	identityAuth := map[string]bool{}
+	for name := range r.identity.AuthHeaders {
+		identityAuth[normalizeHeaderName(name)] = true
+	}
 	for _, name := range sortedKeys(headers) {
 		// Per-request headers must not override the
 		// identity's auth or routing (review
 		// 2026-12-27): recorded evidence is labelled
 		// with this identity, so another credential
 		// riding under it manufactures cross-identity
-		// proof.
-		switch strings.ToLower(strings.TrimSpace(name)) {
+		// proof. Auth-shaped names are refused even
+		// when this identity does not use them: a
+		// second credential under its label is the
+		// same manufactured proof (2026-12-28).
+		switch normalizeHeaderName(name) {
 		case "authorization", "cookie", "proxy-authorization",
+			"x-api-key", "api-key", "x-auth-token", "auth-token",
+			"x-access-token", "access-token", "x-session-token",
+			"x-session-id", "session-id", "x-auth",
 			"x-original-url", "x-rewrite-url", "x-forwarded-host",
 			"x-forwarded-for", "forwarded", "x-http-method-override",
 			"x-method-override", "x-original-method", "host":
 			continue
 		}
-		if _, isAuth := r.identity.AuthHeaders[name]; isAuth {
+		if identityAuth[normalizeHeaderName(name)] {
 			continue
 		}
 		req.Header.Set(name, headers[name])
@@ -447,7 +462,7 @@ func toRecord(e models.Exchange) exchangeRecord {
 		// exchange cannot smuggle a second label field or a
 		// newline into the export.
 		IdentityLabel: normalizeLabel(e.IdentityLabel),
-		Method:        e.Method,
+		Method:        exportMethod(e.Method),
 		URL:           scrubRecordedURL(e.URL),
 		Status:        e.Status,
 		// Bodies are ownership evidence (canary markers
@@ -459,6 +474,27 @@ func toRecord(e models.Exchange) exchangeRecord {
 		RequestHeaders:  toHeaderRecords(e.RequestHeaders),
 		ResponseHeaders: toHeaderRecords(e.ResponseHeaders),
 	}
+}
+
+// exportMethod keeps a real method token and
+// neutralises anything else (review 2026-12-28 wave
+// AB): a hand-built exchange's method was exported
+// verbatim, so a secret-shaped or newline-carrying
+// method leaked into the export file and then failed
+// LoadExchanges' own token check on round-trip.
+func exportMethod(method string) string {
+	method = strings.TrimSpace(method)
+	if !validMethodToken(method) || len(method) > 32 {
+		return "INVALID"
+	}
+	lower := strings.ToLower(foldNameLookalikes(method))
+	for _, prefix := range []string{"whsec_", "sk-", "sk_live", "rk_live",
+		"ghp_", "github_pat_", "glpat-", "npm_", "hf_", "xoxb-", "xoxe-"} {
+		if strings.Contains(lower, prefix) {
+			return "INVALID"
+		}
+	}
+	return method
 }
 
 // credentialKey reports whether a body field or URL
@@ -515,6 +551,7 @@ func credentialKey(name string) bool {
 		// verification_code / reset_code exported
 		// their values verbatim.
 		"magiclink", "verificationcode", "resetcode",
+		"invitecode", "securitycode", "recoverycode",
 		// Wave-7 review: joined spellings with no
 		// credential segment of their own.
 		"authcode", "backupcode", "signingkey",
@@ -545,6 +582,17 @@ func scrubBodyForExport(body string) string {
 	var doc any
 	if err := dec.Decode(&doc); err == nil {
 		if err := dec.Decode(&struct{}{}); err == io.EOF {
+			if str, isStr := doc.(string); isStr {
+				// A JSON string document never reached the
+				// textual scrubber (2026-12-28).
+				if scrubbed := scrubTextCredentials(str); scrubbed != str {
+					raw, merr := json.Marshal(scrubbed)
+					if merr == nil {
+						return string(raw)
+					}
+				}
+				return body
+			}
 			if scrubJSONCredentials(doc) {
 				var buf bytes.Buffer
 				enc := json.NewEncoder(&buf)
@@ -577,9 +625,24 @@ func scrubJSONCredentials(v any) bool {
 				// containers are redacted whole: a nested
 				// {"value": …} must not dress past the check.
 				if strings.EqualFold(key, "authentication") {
-					if _, isObj := value.(map[string]any); isObj {
+					if obj, isObj := value.(map[string]any); isObj {
 						if scrubJSONCredentials(value) {
 							changed = true
+						}
+						// A generic value/data member inside
+						// an authentication container is the
+						// credential itself (2026-12-28).
+						for _, k := range []string{"value", "data", "key"} {
+							if v, ok := obj[k]; ok {
+								switch v.(type) {
+								case bool, nil:
+								default:
+									if v != "REDACTED" {
+										obj[k] = "REDACTED"
+										changed = true
+									}
+								}
+							}
 						}
 						continue
 					}
@@ -1194,6 +1257,13 @@ func decodeHarBase64(text string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(clean)
 }
 
+// normalizeHeaderName folds case and the '_'/'-'/'.'
+// separator spellings some servers treat as one header.
+func normalizeHeaderName(name string) string {
+	return strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+}
+
 func sortedKeys(m map[string]string) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -1221,7 +1291,51 @@ func scrubRecordedURL(raw string) string {
 	if i := strings.IndexByte(raw, '#'); i >= 0 {
 		raw = raw[:i]
 	}
-	return scrubCredentialURLParams(scrubUserinfo(raw))
+	return scrubCredentialURLParams(scrubCredentialPathSegments(scrubUserinfo(raw)))
+}
+
+// scrubCredentialPathSegments redacts the segment after a
+// credential-purpose segment (/reset-password/<token>,
+// /magic-link/<token>, /invite/<code>): a path-carried
+// credential is the same live secret as ?token=
+// (review 2026-12-28). Ordinary segments stay verbatim.
+func scrubCredentialPathSegments(raw string) string {
+	head, rest := raw, ""
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		head, rest = raw[:i], raw[i:]
+	}
+	segs := strings.Split(head, "/")
+	for i, seg := range segs {
+		name := strings.ToLower(seg)
+		if j := strings.IndexByte(name, ';'); j >= 0 {
+			name = name[:j]
+		}
+		switch name {
+		case "reset-password", "reset", "magic-link", "magic",
+			"invite", "token", "session", "verify", "confirm",
+			"unsubscribe", "api-key", "auth":
+		default:
+			continue
+		}
+		if i+1 >= len(segs) {
+			continue
+		}
+		next := segs[i+1]
+		value := next
+		suffix := ""
+		if j := strings.IndexByte(next, ';'); j >= 0 {
+			value, suffix = next[:j], next[j:]
+		}
+		switch strings.ToLower(value) {
+		case "", "login", "logout", "refresh", "callback",
+			"authorize", "token", "revoke", "userinfo":
+			continue
+		}
+		if len(value) >= 6 {
+			segs[i+1] = "REDACTED" + suffix
+		}
+	}
+	return strings.Join(segs, "/") + rest
 }
 
 // scrubLoadedURL is the exchange-load boundary. Fragment

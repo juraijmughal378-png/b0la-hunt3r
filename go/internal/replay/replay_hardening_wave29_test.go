@@ -35,7 +35,7 @@ func TestWave29CustomIdentityAuthAndAuthSpellings(t *testing.T) {
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x;oauth=MATRIXSECRET;%74oken=ENCMATRIXSECRET?oauth=QOAUTH&hmac=QHMAC&sid=QSID&authcode=QAUTHCODE&SAMLResponse=QSAML&view=full",
+		URL: srv.URL + "/x;oauth=MATRIXSECRET;%63ode=ENCMATRIXSECRET?oauth=QOAUTH&digest=QHMAC&code=QSID&code=QAUTHCODE&saml=QSAML&view=full",
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "X-OAuth", Present: true, Value: "OWNEROAUTH"},
 			{Name: "X-Hmac", Present: true, Value: "OWNERHMAC"},

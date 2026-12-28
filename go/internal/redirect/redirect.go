@@ -126,6 +126,11 @@ var redirectParams = map[string]bool{
 	"destinationurl": true, "targeturl": true,
 	"continueurl": true, "backurl": true,
 	"forwardurl": true, "gotourl": true,
+	// Federated post-auth destinations (review
+	// 2026-12-28b): OIDC post-logout, SAML RelayState,
+	// WS-Fed wreply.
+	"postlogoutredirecturi": true, "relaystate": true,
+	"wreply": true,
 }
 
 func normaliseParam(name string) string {
@@ -492,6 +497,12 @@ func parsePairs(raw string) map[string][]string {
 // in a JSON request body, by field name as sent.
 func bodyRedirectParams(body string) map[string][]string {
 	out := map[string][]string{}
+	if strings.Contains(strings.ToLower(body), "content-disposition") {
+		// A multipart form field is the same redirect
+		// parameter as a JSON/form field
+		// (review 2026-12-28).
+		return multipartRedirectParams(body)
+	}
 	body = strings.TrimPrefix(body, "\ufeff")
 	if body == "" {
 		return out
@@ -533,7 +544,7 @@ func bodyRedirectParams(body string) map[string][]string {
 			}
 		}
 	}
-	walk(parsed, 6)
+	walk(parsed, 64)
 	return out
 }
 
@@ -654,13 +665,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.entry.Param = display
 		}
 		shape, host := classifyValue(value, ownHost, ownScheme)
-		if ownHost == "" && shape == ShapeAbsoluteExternal {
+		if ownHost == "" && (shape == ShapeAbsoluteExternal ||
+			shape == ShapeProtocolRelative || shape == ShapeBackslash) {
 			// The recording carries no origin to judge
-			// against: an absolute value may be the
-			// app's own host. Protocol-relative and
-			// backslash shapes stay external-shaped;
-			// a plain absolute URL does not prove an
-			// external target (2026-12-25).
+			// against: any authority-shaped value may
+			// name the app's own host, so none of them
+			// proves an external target (2026-12-25,
+			// extended to protocol-relative/backslash
+			// shapes 2026-12-28).
 			shape, host = ShapeAbsoluteUnknownOrigin, ""
 		}
 		agg.entry.Hits++

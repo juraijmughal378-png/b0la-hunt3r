@@ -72,6 +72,12 @@ func IsGraphQLQueryBody(body string) bool {
 	if strings.TrimSpace(doc) == "" {
 		return false
 	}
+	// An inline fragment on the Mutation/Subscription root
+	// is the fragment-definition write shape in the other
+	// syntax (review 2026-12-28).
+	if inlineFragmentOnWriteRoot(doc) {
+		return false
+	}
 	// Tokenise definition-level keywords: scan at brace
 	// depth 0 (and paren depth 0, so variable-definition
 	// default objects do not count) for
@@ -252,6 +258,40 @@ func IsGraphQLQueryBody(body string) bool {
 		}
 	}
 	return queries == 1
+}
+
+// inlineFragmentOnWriteRoot reports whether the stripped
+// document carries "... on Mutation" or
+// "... on Subscription". A spread named onMutationFields
+// is one name, not a type condition.
+func inlineFragmentOnWriteRoot(doc string) bool {
+	for i := 0; i+2 < len(doc); i++ {
+		if doc[i:i+3] != "..." {
+			continue
+		}
+		j := i + 3
+		for j < len(doc) && (doc[j] == ' ' || doc[j] == '\t' ||
+			doc[j] == '\n' || doc[j] == '\r' || doc[j] == ',') {
+			j++
+		}
+		if j+2 > len(doc) || doc[j:j+2] != "on" ||
+			j+2 < len(doc) && IsGraphQLNameChar(doc[j+2]) {
+			continue
+		}
+		j += 2
+		for j < len(doc) && (doc[j] == ' ' || doc[j] == '\t' ||
+			doc[j] == '\n' || doc[j] == '\r' || doc[j] == ',') {
+			j++
+		}
+		k := j
+		for k < len(doc) && IsGraphQLNameChar(doc[k]) {
+			k++
+		}
+		if doc[j:k] == "Mutation" || doc[j:k] == "Subscription" {
+			return true
+		}
+	}
+	return false
 }
 
 func isGraphQLNameStart(c byte) bool {
@@ -620,7 +660,8 @@ func walkSafeJSON(dec *json.Decoder, depth int) bool {
 						switch word {
 						case "action", "actions", "operation",
 							"operations", "op", "cmd", "command",
-							"commands", "verb", "intent":
+							"commands", "verb", "intent",
+							"fn", "function", "handler", "act", "do":
 							carrier = true
 						}
 					}

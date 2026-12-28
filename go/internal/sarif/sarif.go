@@ -334,7 +334,7 @@ func verdictResult(item FlaggedVerdict) Result {
 		"allowed": true, "denied": true, "unknown": true,
 	}, "unknown")
 	detail := cleanFreeText(verdict.Detail, maxDetailLen)
-	if detail == "" {
+	if strings.TrimSpace(detail) == "" {
 		detail = "no detail recorded"
 	}
 	method := cleanMethod(item.Method)

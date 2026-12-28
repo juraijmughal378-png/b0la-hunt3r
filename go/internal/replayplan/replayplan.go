@@ -576,6 +576,20 @@ func repeatedlyUnescape(s string, query bool) (string, bool) {
 		}
 		s = decoded
 	}
+	// Still changing after the bound (2026-12-28): the
+	// value cannot be proven safe, so fail closed
+	// instead of reporting the half-decoded form ok —
+	// a token name encoded 5+ times rode the draft.
+	var decoded string
+	var err error
+	if query {
+		decoded, err = url.QueryUnescape(s)
+	} else {
+		decoded, err = url.PathUnescape(s)
+	}
+	if err != nil || decoded != s {
+		return "", false
+	}
 	return s, true
 }
 

@@ -98,11 +98,11 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 			ruleByID[ruleID] = existing
 		}
 		detail := cleanFreeText(in.Detail, maxDetailLen)
-		if detail == "" {
+		if strings.TrimSpace(detail) == "" {
 			detail = "signal recorded; verify before treating as a finding"
 		}
 		message := detail
-		if remediation := cleanFreeText(in.Remediation, maxDetailLen); remediation != "" {
+		if remediation := cleanFreeText(in.Remediation, maxDetailLen); strings.TrimSpace(remediation) != "" {
 			message += " Fix if confirmed: " + remediation
 		}
 		artifact, logical := subjectParts(in.Subject)

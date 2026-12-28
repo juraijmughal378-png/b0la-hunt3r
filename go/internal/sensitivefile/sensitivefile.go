@@ -126,7 +126,7 @@ var backupSuffixes = []string{".bak", ".old", ".swp", ".swo", ".orig", ".backup"
 
 // archiveSuffixes may wrap a named file (backup.sql.gz);
 // the wrapped name still names the kind.
-var archiveSuffixes = []string{".gz", ".zip", ".tar", ".tgz", ".bz2", ".xz", ".rar", ".7z"}
+var archiveSuffixes = []string{".gz", ".zip", ".tar", ".tgz", ".bz2", ".xz", ".rar", ".7z", ".zst", ".br", ".lz4", ".cab"}
 
 var (
 	uuidRe    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -382,6 +382,7 @@ func decodedSegments(parsed *url.URL) []string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		seg = foldSeparatorVariants(normalizeLegacyEncoding(seg))
 		seg = strings.ReplaceAll(seg, "\\", "/")
 		for _, part := range strings.Split(seg, "/") {
 			if i := strings.Index(part, ";"); i >= 0 {
@@ -471,6 +472,13 @@ func fileKind(segments []string) (string, bool) {
 	if kind, ok := namedKind(parent, grandparent, core); ok {
 		return kind, true
 	}
+	// An archive-wrapped backup/dump (backup.zip,
+	// dump.tar.gz) is a backup file; plain /backup and
+	// generic archives (site.zip) stay ordinary
+	// (wave AK second pass).
+	if suffixed && (core == "backup" || core == "dump") {
+		return KindBackup, true
+	}
 	if suffixed && hasBackupSuffix(base) {
 		return KindBackup, true
 	}
@@ -504,6 +512,15 @@ func isShareable(base string) bool {
 // stripSuffix removes one trailing backup or archive
 // suffix, reporting whether one was present.
 func stripSuffix(base string) (string, bool) {
+	// Rotated backups: config.php.bak.1, dump.sql.old.2.
+	for _, suffix := range []string{".bak", ".old", ".save", ".orig"} {
+		if i := strings.LastIndex(base, suffix+"."); i > 0 {
+			tail := base[i+len(suffix)+1:]
+			if tail != "" && len(tail) <= 3 && strings.Trim(tail, "0123456789") == "" {
+				return base[:i], true
+			}
+		}
+	}
 	// Numbered backups: config.php.bak2, dump.sql.old1.
 	for _, suffix := range []string{".bak", ".old"} {
 		if i := strings.LastIndex(base, suffix); i > 0 {
@@ -543,6 +560,15 @@ func hasBackupSuffix(base string) bool {
 				return true
 			}
 		}
+		// Rotated backup (.bak.1) stripped above.
+		if i := strings.LastIndex(base, "."); i > 0 &&
+			strings.Trim(base[i+1:], "0123456789") == "" && base[i+1:] != "" {
+			for _, suffix := range []string{".bak", ".old", ".save", ".orig"} {
+				if strings.HasSuffix(base[:i], suffix) {
+					return true
+				}
+			}
+		}
 		// Numbered backup (.bak2) stripped above.
 		if trimmed := strings.TrimRight(base, "0123456789"); trimmed != base &&
 			(strings.HasSuffix(trimmed, ".bak") || strings.HasSuffix(trimmed, ".old")) {
@@ -562,7 +588,7 @@ func namedKind(parent, grandparent, base string) (string, bool) {
 		return KindGit, true
 	case grandparent == ".git" && parent == "logs" && base == "head":
 		return KindGit, true
-	case parent == ".aws" && base == "credentials":
+	case parent == ".aws" && (base == "credentials" || base == "config"):
 		return KindAWSCredentials, true
 	case parent == ".svn" && base == "entries":
 		return KindGit, true
@@ -573,11 +599,14 @@ func namedKind(parent, grandparent, base string) (string, bool) {
 		return KindCredentials, true
 	case base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc":
 		return KindDotEnv, true
-	case base == "backup.sql" || base == "dump.sql":
+	case base == "backup.sql" || base == "dump.sql" || base == "db.sql" ||
+		base == "database.sql" || base == "mysqldump.sql":
 		return KindSQLDump, true
 	case base == "wp-config.php" || base == "config.php":
 		return KindPHPConfig, true
-	case base == "credentials" || base == "credentials.json" || base == ".htpasswd" ||
+	case base == "credentials" || base == "credentials.json" ||
+		base == "credentials.yaml" || base == "credentials.yml" ||
+		base == "secrets.json" || base == ".htpasswd" ||
 		base == ".npmrc" || base == ".pypirc" || base == ".git-credentials" ||
 		base == ".netrc" || base == ".credentials" ||
 		base == "database.yml" || base == "database.yaml" ||
@@ -596,7 +625,7 @@ func namedKind(parent, grandparent, base string) (string, bool) {
 		return KindLockfile, true
 	case base == ".ds_store":
 		return KindDSStore, true
-	case base == "web.config":
+	case base == "web.config" || base == ".htaccess":
 		return KindWebConfig, true
 	case base == "appsettings.json" ||
 		(strings.HasPrefix(base, "appsettings.") && strings.HasSuffix(base, ".json") &&
@@ -752,7 +781,7 @@ var confusableLatin = map[rune]rune{
 // so an obfuscated label or method is judged as the text
 // it spells (wave9).
 func foldLookalikes(s string) string {
-	s = foldExtraLetters(s)
+	s = foldSeparatorVariants(foldExtraLetters(s))
 	return strings.Map(func(r rune) rune {
 		switch {
 		case unicode.Is(unicode.Cf, r) || r == utf8.RuneError:
@@ -793,6 +822,9 @@ func foldSegmentLookalikes(part string) string {
 		if _, ok := extraFoldRune(r); ok {
 			continue
 		}
+		if isSeparatorVariant(r) {
+			continue
+		}
 		return part
 	}
 	return folded
@@ -819,6 +851,13 @@ var credentialNames = []string{
 // stay route structure) (lane AE).
 func secretSegment(seg string) bool {
 	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
+	// An Authorization scheme plus its value (Bearer <value>,
+	// Basic <value>) is credential material (wave AK second pass).
+	for _, scheme := range []string{"bearer ", "basic "} {
+		if rest, ok := strings.CutPrefix(lower, scheme); ok && strings.TrimSpace(rest) != "" {
+			return true
+		}
+	}
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
@@ -858,6 +897,13 @@ func secretSegment(seg string) bool {
 	// by the token/length rules anyway.
 	if i := strings.IndexAny(lower, "=:"); i > 0 && i < len(lower)-1 && len(lower) <= 512 {
 		return secretSegment(lower[i+1:])
+	}
+	// A percent-encoded secret (%73k-…, double-encoded
+	// %2573k%252d…) is still the secret (wave J).
+	if strings.Contains(lower, "%") && len(lower) <= 512 {
+		if decoded, err := url.PathUnescape(lower); err == nil && decoded != lower {
+			return secretSegment(decoded)
+		}
 	}
 	return false
 }
@@ -906,6 +952,12 @@ func secretShapedLabel(label string) bool {
 	}
 	if at := strings.Index(label, "@"); at > 0 && at < len(label)-1 {
 		return true
+	}
+	// Percent-encoded secret/email label (alice%40…) (wave J).
+	if strings.Contains(label, "%") && len(label) <= 512 {
+		if decoded, err := url.PathUnescape(label); err == nil && decoded != label {
+			return secretShapedLabel(decoded)
+		}
 	}
 	return false
 }
@@ -979,6 +1031,7 @@ func parseBrowserURL(raw string) (*url.URL, error) {
 		}
 		return r
 	}, strings.TrimSpace(raw))
+	clean = normalizeLegacyURLEscapes(clean)
 	// A special scheme without its slashes
 	// (https:example.test/.env, https:/example.test/.env)
 	// still resolves to that host in a browser (wave9).
@@ -1045,6 +1098,7 @@ func canonicalHostPort(scheme, hostport string) string {
 		host = strings.Trim(hostport, "[]")
 	}
 	host = foldHostName(strings.ToLower(strings.TrimRight(host, ".")))
+	host, zone := splitZone(host)
 	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else if v4, ok := parseWHATWGIPv4(host); ok {
@@ -1056,11 +1110,12 @@ func canonicalHostPort(scheme, hostport string) string {
 		for i, label := range labels {
 			if secretSegment(label) || models.IsTokenPathSegment(label) ||
 				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
-				labels[i] = "{redacted}"
+				labels[i] = redactedHash(label)
 			}
 		}
 		host = strings.Join(labels, ".")
 	}
+	host += zone
 	if n, err := strconv.Atoi(port); err == nil {
 		port = strconv.Itoa(n)
 	}
