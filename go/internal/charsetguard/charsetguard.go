@@ -212,6 +212,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			earlyMeta = ""
 		}
 		earlyMetaCat := charsetCategory(earlyMeta)
+		// Review 2026-12-28 second pass: a UTF-8 BOM
+		// outranks transport and prescan declarations
+		// in encoding determination.
+		hasBOM := strings.HasPrefix(body, "\ufeff")
 		seenAdd := map[string]bool{}
 		judge := func(headerCharset string, headerKnown bool) {
 			headerCat := charsetCategory(headerCharset)
@@ -222,6 +226,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 			}
 			switch {
+			case hasBOM:
+				addOnce(VerdictUTF8Early, false, "bom:utf-8")
 			case headerCat == "dangerous" || earlyMetaCat == "dangerous":
 				source := "meta"
 				if headerCat == "dangerous" {
@@ -642,6 +648,10 @@ func charsetCategory(cs string) string {
 		return "utf-8"
 	case n == "utf-7" || n == "utf7" || strings.HasPrefix(n, "x-utf-7") ||
 		n == "x-user-defined" || n == "csunicode11utf7" ||
+		// Review 2026-12-28: labels the Encoding
+		// Standard maps to the replacement encoding.
+		n == "replacement" || n == "iso-2022-cn" ||
+		n == "iso-2022-cn-ext" || n == "hz-gb-2312" ||
 		n == "unicode-1-1-utf-7" || n == "unicode-2-0-utf-7" ||
 		n == "x-unicode-2-0-utf-7":
 		return "dangerous"

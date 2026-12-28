@@ -251,6 +251,16 @@ func SpecOperations(spec map[string]any) []models.Operation {
 				continue
 			}
 			details, ok := rawDetails.(map[string]any)
+			if rawDetails == nil {
+				// An operation declared with an empty
+				// value (YAML `get:` with no body, JSON
+				// `"get": null`) declares the operation
+				// with no fields; skipping it shrank the
+				// coverage denominator (review
+				// 2026-12-28c). A non-map non-null value
+				// still declares nothing recognisable.
+				details, ok = map[string]any{}, true
+			}
 			if !ok {
 				continue
 			}
@@ -525,9 +535,17 @@ func serverPlaceholderAt(s string) (string, int, bool) {
 
 // cleanPathPrefix normalises a raw prefix to "" or
 // "/seg/seg" (no trailing slash), resolving "." and ".."
-// segments. A prefix carrying a query, fragment, control or
-// report-spoofing characters is rejected outright rather than
-// copied into an inventoried route.
+// segments. Encoded spellings of a dot segment ("%2e",
+// ".%2e", "%2e%2e") resolve the same way, as they do
+// everywhere else in this package: left in place they made
+// the joined path fail validRoutePath, so the operation
+// vanished from the inventory instead of being inventoried
+// under its normalised prefix (review 2026-12-28). Other
+// segments keep their written spelling, so an encoded slash
+// stays inside its segment. A prefix carrying a query,
+// fragment, control or report-spoofing characters is
+// rejected outright rather than copied into an inventoried
+// route.
 func cleanPathPrefix(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if strings.ContainsAny(raw, "?#") ||
@@ -537,7 +555,11 @@ func cleanPathPrefix(raw string) (string, bool) {
 	}
 	segments := []string{}
 	for _, segment := range strings.Split(raw, "/") {
-		switch segment {
+		decoded := segment
+		if unescaped, err := url.PathUnescape(segment); err == nil {
+			decoded = unescaped
+		}
+		switch decoded {
 		case "", ".":
 		case "..":
 			if len(segments) > 0 {

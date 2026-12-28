@@ -92,7 +92,7 @@ const maxBodyScan = 256 * 1024
 
 // Comments and an XML prolog may interleave before the
 // root element in either order (wave15).
-var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|/|$))`)
 
 // Entry is one aggregated cspguard signal.
 type Entry struct {
@@ -350,16 +350,21 @@ func originKey(raw string) string {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldHostIDNA(u.Hostname())), ".")
-	host = canonicalOriginHost(host)
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			host = ip4.String()
-		} else {
-			host = ip.String()
+	host := strings.ToLower(foldHostIDNA(u.Hostname()))
+	// One trailing root dot folds; a double dot is an
+	// invalid host, not the valid host, and must not
+	// pool with it (2026-12-28 second pass).
+	if !strings.HasSuffix(host, "..") {
+		host = canonicalOriginHost(strings.TrimSuffix(host, "."))
+		if ip := net.ParseIP(host); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				host = ip4.String()
+			} else {
+				host = ip.String()
+			}
+		} else if canonical, ok := parseWHATWGIPv4(host); ok {
+			host = canonical
 		}
-	} else if canonical, ok := parseWHATWGIPv4(host); ok {
-		host = canonical
 	}
 	port := strings.TrimLeft(u.Port(), "0")
 	if u.Port() != "" && port == "" {
@@ -394,7 +399,7 @@ func rawAuthority(raw string) string {
 	if j := strings.LastIndex(rest, "@"); j >= 0 {
 		rest = rest[j+1:]
 	}
-	return strings.TrimRight(strings.ToLower(rest), ".")
+	return strings.TrimSuffix(strings.ToLower(rest), ".")
 }
 
 // cleanRawURL applies the browser/recorder cleanups a
@@ -556,13 +561,22 @@ func normalizeHeaderName(name string) string {
 // with the same header-name drift folding, instead of
 // the exact-name models lookup (2026-12-26).
 func contentTypeValue(ex models.Exchange) (string, bool) {
+	// Duplicate Content-Type headers combine into one
+	// comma-joined value in a browser; the combination
+	// is unparseable as a media type, so sniffing
+	// decides instead of whichever header came first
+	// (2026-12-28 second pass).
+	var values []string
 	for _, h := range ex.ResponseHeaders {
 		if h.Present && h.Value != "" &&
 			normalizeHeaderName(h.Name) == "content-type" {
-			return h.Value, true
+			values = append(values, h.Value)
 		}
 	}
-	return "", false
+	if len(values) == 0 {
+		return "", false
+	}
+	return strings.Join(values, ", "), true
 }
 
 func judgeShape(ex models.Exchange, template string, shape models.CSPShape,
@@ -740,11 +754,22 @@ func displayTemplate(template string) string {
 		return "/"
 	}
 	parts := []string{}
+	total := 0
 	for _, seg := range strings.Split(template, "/") {
 		if seg == "" {
 			continue
 		}
-		parts = append(parts, displaySegment(seg))
+		shown := displaySegment(seg)
+		total += len(shown) + 1
+		if total > 512 {
+			// Bound the rendered template so a long
+			// recorded route (or hand-built entry)
+			// cannot mint an unbounded Detail line;
+			// aggregation keeps the full template.
+			parts = append(parts, "{redacted}")
+			break
+		}
+		parts = append(parts, shown)
 	}
 	if len(parts) == 0 {
 		return "/"
@@ -791,6 +816,9 @@ func displaySegment(seg string) string {
 		credentialSegmentNames[strings.ToLower(name)] {
 		return "{redacted}"
 	}
+	if isUserPasswordSegment(seg) {
+		return "{redacted}"
+	}
 	// A glued identifier value must not ride through on
 	// the route shape around it: x=<uuid>, 42:<uuid>,
 	// usr-<uuid> and name=<email> fold the value half
@@ -821,7 +849,7 @@ func displaySegment(seg string) string {
 		}
 	}
 	if containsSecretShape(seg) || isEmailShaped(seg) ||
-		credentialPrefixedValue(seg) {
+		credentialPrefixedValue(seg) || credentialNameValue(seg) {
 		return "{redacted}"
 	}
 	if folded, ok := foldGluedUUID(seg); ok {

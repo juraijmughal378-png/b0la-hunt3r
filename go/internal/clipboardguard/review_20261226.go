@@ -248,6 +248,7 @@ func originKeyReview(raw string) string {
 		}
 		return r
 	}, page.Hostname())), ".")
+	host = review28cDecodePunycodeHosts(host)
 	port := page.Port()
 	if n, err := strconv.Atoi(port); err == nil {
 		if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {

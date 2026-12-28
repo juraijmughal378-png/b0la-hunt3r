@@ -210,30 +210,42 @@ func foldExtraDisguise(r rune) (rune, bool) {
 	return r, false
 }
 
-// credentialPrefixedValue reports whether s is a
-// credential name glued to a value by - or _
-// (token-abcdefghij, password-hunter2secret), whose
-// value half must not print as route/host structure.
-// Short word values (password-reset, token-refresh)
-// are ordinary route words and stay (2026-12-26).
-func credentialPrefixedValue(s string) bool {
-	i := strings.IndexAny(s, "-_")
-	if i <= 0 {
-		return false
+// isCredentialSegmentName reports whether a name is a
+// credential name, compound spellings included
+// (client_secret, access-token, sessionKey); ordinary
+// words ending in -key (monkey) stay route structure
+// (cspreportguard parity, 2026-12-28 second pass).
+func isCredentialSegmentName(name string) bool {
+	if credentialSegmentNames[strings.ToLower(name)] {
+		return true
 	}
-	switch strings.ToLower(s[:i]) {
-	case "token", "secret", "password", "passwd",
-		"credential", "credentials", "bearer", "apikey",
-		"privatekey", "sessionid":
-	default:
-		return false
+	norm := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, strings.ToLower(foldLookalikes(name)))
+	for _, suffix := range []string{"token", "secret", "password",
+		"passwd", "credential", "credentials", "apikey",
+		"privatekey", "sessionid", "auth"} {
+		if strings.HasSuffix(norm, suffix) && len(norm) > len(suffix) {
+			return true
+		}
 	}
-	value := s[i+1:]
-	if strings.ContainsAny(value, "-_") {
-		// Hyphenated word chains are route structure
-		// (password-reset-confirmation, pinned wave15).
-		return false
+	if strings.HasSuffix(norm, "key") && len(norm) > 3 {
+		switch norm {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
 	}
+	return false
+}
+
+// credentialValueShaped reports whether a value half is
+// long/digit-bearing enough to be a credential rather
+// than an ordinary route word (reset, refresh, manager).
+func credentialValueShaped(value string) bool {
 	alnum, digit := 0, false
 	for _, r := range value {
 		switch {
@@ -244,6 +256,57 @@ func credentialPrefixedValue(s string) bool {
 		}
 	}
 	return alnum >= 8 || alnum >= 6 && digit
+}
+
+// credentialPrefixedValue reports whether s is a
+// credential name glued to a value by - or _
+// (token-abcdefghij, access-token-abcdefghij,
+// client_secret-abcdefghij), whose value half must not
+// print as route/host structure. Short word values
+// (password-reset, access-token-refresh) and hyphenated
+// word chains (password-reset-confirmation) are
+// ordinary route words and stay.
+func credentialPrefixedValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '-' && s[i] != '_' {
+			continue
+		}
+		left, value := s[:i], s[i+1:]
+		if left == "" || value == "" ||
+			strings.ContainsAny(value, "-_") {
+			continue
+		}
+		if !isCredentialSegmentName(left) &&
+			!strings.EqualFold(left, "bearer") {
+			continue
+		}
+		if credentialValueShaped(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialNameValue reports whether s spells a
+// credential name followed by its value as separate
+// words (token abcdefghij, password: huntersecret),
+// whose value half must not print as identity/route
+// structure. Role labels (token manager) stay.
+func credentialNameValue(s string) bool {
+	fields := strings.Fields(s)
+	for i := 0; i+1 < len(fields); i++ {
+		name := strings.Trim(fields[i], ":=")
+		if !isCredentialSegmentName(name) &&
+			!strings.EqualFold(name, "bearer") {
+			continue
+		}
+		value := strings.Trim(fields[i+1], ":=")
+		if !strings.ContainsAny(value, "-_") &&
+			credentialValueShaped(value) {
+			return true
+		}
+	}
+	return false
 }
 
 // decodePunycodeLabel decodes one xn-- label body

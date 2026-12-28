@@ -2,6 +2,7 @@ package cachestorageguard
 
 import (
 	"html"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -39,9 +40,23 @@ var (
 // it HTML (prose before the first tag stays prose) and
 // a body with no markup is one script.
 func extractJS(body, contentType string) []string {
+	return extractJSDepth(body, contentType, 0)
+}
+
+func extractJSDepth(body, contentType string, depth int) []string {
 	ct := strings.ToLower(contentType)
-	if strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") {
+	if strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript") ||
+		strings.Contains(ct, "jscript") {
 		return []string{body}
+	}
+	// A recorded non-HTML, non-script type (text/plain,
+	// application/json, …) is not an executable document:
+	// a script quoted in it never runs. SVG/XHTML do run
+	// script when navigated to, so they extract as HTML.
+	if essence := strings.TrimSpace(strings.Split(ct, ";")[0]); essence != "" &&
+		!strings.Contains(essence, "html") &&
+		!strings.Contains(essence, "svg") {
+		return nil
 	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	lowerBody := asciiLower(body)
@@ -130,6 +145,29 @@ func extractJS(body, contentType string) []string {
 			if eventHandlerAttrs[attr] {
 				out = append(out, value)
 			}
+			// javascript: URLs execute on activation;
+			// an iframe srcdoc is a nested document
+			// whose scripts run as served.
+			switch attr {
+			case "href", "xlink:href", "action", "formaction":
+				if code, ok := javascriptURL(value); ok {
+					out = append(out, code)
+				}
+			case "src":
+				if name == "iframe" || name == "frame" {
+					if code, ok := javascriptURL(value); ok {
+						out = append(out, code)
+					}
+				}
+			case "srcdoc":
+				// Markup only: plain srcdoc text is a
+				// text node, not a script body. Depth
+				// is bounded against nested srcdocs.
+				if depth < 8 &&
+					strings.HasPrefix(strings.TrimSpace(value), "<") {
+					out = append(out, extractJSDepth(value, "text/html", depth+1)...)
+				}
+			}
 		}
 		i = end + 1
 		if body[i-1] == '>' && name == "plaintext" {
@@ -157,6 +195,25 @@ func extractJS(body, contentType string) []string {
 		return []string{body}
 	}
 	return out
+}
+
+// javascriptURL returns the code of a javascript: URL:
+// tab/LF/CR are removed everywhere by URL parsing and
+// leading C0/space is trimmed, so disguised schemes
+// still execute; the code is percent-decoded.
+func javascriptURL(value string) (string, bool) {
+	value = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(value)
+	value = strings.TrimLeft(value, " \x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
+		"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+	if len(value) < len("javascript:") ||
+		!strings.EqualFold(value[:len("javascript:")], "javascript:") {
+		return "", false
+	}
+	code := value[len("javascript:"):]
+	if decoded, err := url.PathUnescape(code); err == nil {
+		code = decoded
+	}
+	return code, true
 }
 
 // scriptClose finds the index of a real </script close tag
@@ -620,6 +677,12 @@ var eventHandlerAttrs = map[string]bool{
 	"ontouchstart": true, "ontransitionend": true, "onunhandledrejection": true,
 	"onunload": true, "onvolumechange": true, "onwaiting": true,
 	"onwheel": true,
+	// SVG animation and other executable handler
+	// attributes (2026-12-28 review).
+	"onbegin": true, "onend": true, "onrepeat": true,
+	"onanimationcancel": true, "onbeforetoggle": true, "onscrollend": true,
+	"onselectionchange": true, "ontransitioncancel": true, "ontransitionrun": true,
+	"ontransitionstart": true,
 }
 
 // asciiLower lower-cases ASCII letters only, preserving

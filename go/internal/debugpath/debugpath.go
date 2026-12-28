@@ -68,6 +68,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -192,6 +193,30 @@ func scrubEndpoint(endpoint string) string {
 		endpoint = endpoint[:i]
 	}
 	scheme, rest := "", endpoint
+	if !strings.Contains(endpoint, "://") {
+		// A scheme-like prefix without slashes
+		// (javascript:<value>/…, data:…) is free text that
+		// could carry a secret; a host:port authority
+		// (lab.test:8443/…) is structure and survives
+		// (wave AK second pass).
+		head := endpoint
+		if i := strings.Index(head, "/"); i >= 0 {
+			head = head[:i]
+		}
+		if i := strings.Index(head, ":"); i > 0 {
+			prefix, suffix := head[:i], head[i+1:]
+			schemeLike := !strings.Contains(prefix, ".")
+			for _, r := range prefix {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+					r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.') {
+					schemeLike = false
+				}
+			}
+			if schemeLike && strings.Trim(suffix, "0123456789") != "" {
+				return "{redacted}"
+			}
+		}
+	}
 	if i := strings.Index(endpoint, "://"); i >= 0 {
 		// Only http(s) schemes print: a hand-built scheme
 		// is a free-text field that could carry a secret
@@ -240,9 +265,13 @@ func hasControlOrInvalid(s string) bool {
 // spoof a report behind a swapped code point (wave 9,
 // mirroring adminpath).
 func foldLookalikes(s string) string {
-	s = foldExtraLetters(s)
+	s = foldSeparatorVariants(foldExtraLetters(s))
 	return strings.Map(func(r rune) rune {
 		switch {
+		case unicode.Is(unicode.Cf, r):
+			// Format characters incl. tag characters
+			// (U+E0001–U+E007F) are invisible (wave J).
+			return -1
 		case r == 0x2044 || r == 0x2215 || r == 0x29f8:
 			// Unicode slash spellings (fraction/division/
 			// big solidus) are separators to folding
@@ -301,6 +330,13 @@ var credentialNames = []string{
 // stay route structure) (lane AE).
 func secretSegment(seg string) bool {
 	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
+	// An Authorization scheme plus its value (Bearer <value>,
+	// Basic <value>) is credential material (wave AK second pass).
+	for _, scheme := range []string{"bearer ", "basic "} {
+		if rest, ok := strings.CutPrefix(lower, scheme); ok && strings.TrimSpace(rest) != "" {
+			return true
+		}
+	}
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
@@ -341,6 +377,13 @@ func secretSegment(seg string) bool {
 	if i := strings.IndexAny(lower, "=:"); i > 0 && i < len(lower)-1 && len(lower) <= 512 {
 		return secretSegment(lower[i+1:])
 	}
+	// A percent-encoded secret (%73k-…, double-encoded
+	// %2573k%252d…) is still the secret (wave J).
+	if strings.Contains(lower, "%") && len(lower) <= 512 {
+		if decoded, err := url.PathUnescape(lower); err == nil && decoded != lower {
+			return secretSegment(decoded)
+		}
+	}
 	return false
 }
 
@@ -361,6 +404,12 @@ func isAlnumRun(s string) bool {
 // segment: secret-shaped segments redact, the rest go
 // through the shared token/ID folding.
 func foldSegment(seg string) string {
+	// An assignment segment carries a value whatever its
+	// name (x=<value>), mirroring sensitivefile
+	// (wave AK second pass).
+	if strings.Contains(seg, "=") {
+		return "{redacted}"
+	}
 	if strings.Contains(seg, "@") {
 		return "{redacted}"
 	}
@@ -429,6 +478,12 @@ func containsSecretShape(s string) bool {
 		}
 		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
+		}
+	}
+	// Percent-encoded secret/email (alice%40…, %73k-…) (wave J).
+	if strings.Contains(s, "%") && len(s) <= 512 {
+		if decoded, err := url.PathUnescape(s); err == nil && decoded != s {
+			return containsSecretShape(decoded)
 		}
 	}
 	return false
@@ -604,10 +659,15 @@ func segmentKind(segment string) (string, bool) {
 	if segment == "swagger-ui" || strings.HasPrefix(segment, "swagger-ui.") {
 		return KindSwagger, true
 	}
+	stem := segment
 	if dot := strings.Index(segment, "."); dot > 0 {
-		if stem := segment[:dot]; debugSegments[stem] {
-			return stem, true
-		}
+		stem = segment[:dot]
+	}
+	if debugSegments[stem] {
+		return stem, true
+	}
+	if kind, ok := aliasKind(stem); ok {
+		return kind, true
 	}
 	return "", false
 }
@@ -659,6 +719,7 @@ func canonicalSegments(parsed *url.URL) []string {
 		if decoded, err := url.PathUnescape(seg); err == nil {
 			seg = decoded
 		}
+		seg = normalizeLegacyEncoding(seg)
 		// Lookalike spellings (fullwidth/Cyrillic segment,
 		// fullwidth slash separator) reach the same
 		// handler on folding frameworks (wave 9).
@@ -784,12 +845,32 @@ func normalizeMethod(method string) string {
 // rejects escapes in the host). The decoded host must be
 // plain host characters.
 func parseBrowserURL(raw string) (*url.URL, error) {
+	// Browsers strip leading C0 controls and spaces
+	// (wave AK second pass, mirroring sensitivefile).
+	raw = strings.TrimLeft(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	clean := foldHostName(foldExtraLetters(strings.Map(func(r rune) rune {
 		if r == '\t' || r == '\n' || r == '\r' {
 			return -1
 		}
 		return r
 	}, strings.TrimSpace(raw))))
+	clean = normalizeLegacyURLEscapes(clean)
+	// A special scheme without its slashes
+	// (https:example.test/actuator, https:/example.test/…,
+	// excess slashes) still resolves to that host in a
+	// browser (wave AK second pass).
+	if i := strings.Index(clean, ":"); i > 0 {
+		if scheme := strings.ToLower(clean[:i]); scheme == "http" || scheme == "https" {
+			rest := strings.TrimLeft(clean[i+1:], "/\\")
+			authority := rest
+			if end := strings.IndexAny(rest, "/?#\\"); end >= 0 {
+				authority = rest[:end]
+			}
+			if authority != "" && !strings.HasPrefix(authority, ".") {
+				clean = scheme + "://" + rest
+			}
+		}
+	}
 	if i := strings.Index(clean, ":"); i > 0 {
 		scheme := strings.ToLower(clean[:i])
 		if scheme == "http" || scheme == "https" {
@@ -841,18 +922,27 @@ func canonicalHostPort(scheme, hostport string) string {
 		host = strings.Trim(hostport, "[]")
 	}
 	host = strings.ToLower(strings.TrimRight(foldHostName(host), "."))
-	if containsSecretShape(host) {
-		// A secret-shaped hostname must not print in the
-		// Endpoint itself (Detail already redacted it);
-		// the hash keeps distinct hosts distinct rows
-		// (wave 37).
-		sum := sha256.Sum256([]byte(host))
-		host = "{redacted}~" + hex.EncodeToString(sum[:4])
-	} else if ip := net.ParseIP(host); ip != nil {
+	host, zone := splitZone(host)
+	if ip := net.ParseIP(host); ip != nil {
 		host = ip.String()
 	} else if v4, ok := parseWHATWGIPv4(host); ok {
 		host = v4
+	} else {
+		// A secret/token label anywhere in the host (not
+		// only the first label: x.AKIA….test, a token
+		// subdomain) must not print; the hash keeps
+		// distinct hosts distinct rows (waves 37, J).
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if secretSegment(label) || containsSecretShape(label) ||
+				models.IsTokenPathSegment(label) ||
+				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
+				labels[i] = redactedHash(label)
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
+	host += zone
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}

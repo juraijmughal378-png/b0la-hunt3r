@@ -333,7 +333,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		if !snippetMayMatch(snippet, "redential", "avigator") {
+		// Encoded/indirect execution may carry no
+		// credential word in the snippet itself
+		// (eval(atob("…")), import("data:…")).
+		if !snippetMayMatch(snippet, "redential", "avigator",
+			"eval", "Function", "atob", "fromCharCode",
+			"import", "document.write") {
 			continue
 		}
 		code, literals := lexJS(snippet)
@@ -342,6 +347,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verdict, shape string), depth int) {
+	code = normalizeVariableMembers(code, literals)
+	code = normalizeComputedMembers(code, literals)
 	scanStringEval(code, literals, page, emit, depth)
 	type span struct{ start, end int }
 	var callSpans []span
@@ -388,6 +395,14 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 			spanEnd = argsStart + effectiveEnd
 		}
 		callSpans = append(callSpans, span{start, spanEnd})
+		var declStart, declEnd int
+		effective, declStart, declEnd = expandSimpleVars(code, effective, start)
+		if declStart >= 0 {
+			// A credential constructed into a variable and
+			// then stored is one flow, classified by the
+			// store call, not counted again standalone.
+			callSpans = append(callSpans, span{declStart, declEnd})
+		}
 		if method == "get" {
 			scanGet(effective, literals, page, emit)
 		} else {
@@ -469,6 +484,7 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		if !ok || insideCall(m[0]) {
 			continue
 		}
+		args, _, _ = expandSimpleVars(code, args, m[0])
 		emitConstruct(name, args)
 	}
 	var reflectConstructMatches [][]int
@@ -483,6 +499,7 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		open := strings.IndexByte(code[m[0]+paren:m[1]], '(')
 		args, _ := callArgs(code, m[0]+paren+open+1)
 		inner, _ := argAt(args, 1)
+		inner, _, _ = expandSimpleVars(code, inner, m[0])
 		emitConstruct(code[m[2]:m[3]], inner)
 	}
 	for _, alias := range aliases.ctorList {
@@ -501,6 +518,7 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 				continue
 			}
 			args, _ := callArgs(code, m[3])
+			args, _, _ = expandSimpleVars(code, args, m[0])
 			emitConstruct(alias.kind, args)
 		}
 	}
@@ -544,6 +562,8 @@ func scanStringEval(code string, literals []string, page *url.URL,
 			scanInner(body)
 		}
 	}
+	scanIndirectStringEval(code, literals, scanInner)
+	scanIndirectStringEvalB(code, literals, scanInner)
 }
 
 // literalExprValue resolves a literal or literal
@@ -585,7 +605,7 @@ var shadowNames = map[string]bool{
 func findAliases(code string) aliasSet {
 	set := aliasSet{ctors: map[string]string{}}
 	if !strings.Contains(code, "const") && !strings.Contains(code, "let") &&
-		!strings.Contains(code, "var") {
+		!strings.Contains(code, "var") && !strings.Contains(code, "=") {
 		return set
 	}
 	seen := map[string]bool{}
@@ -627,7 +647,10 @@ func findAliases(code string) aliasSet {
 		}
 		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
 			name, alias, _ := strings.Cut(entry, ":")
-			name, alias = strings.TrimSpace(name), strings.TrimSpace(alias)
+			// A computed key ({['credentials']:c}) arrives
+			// as .credentials after bracket normalisation.
+			name = strings.TrimPrefix(strings.TrimSpace(name), ".")
+			alias = strings.TrimSpace(alias)
 			if alias == "" {
 				alias = name
 			}
@@ -648,6 +671,8 @@ func findAliases(code string) aliasSet {
 			}
 		}
 	}
+	extendAliases(code, &set)
+	extendAliasesB(code, &set)
 	return set
 }
 
@@ -658,6 +683,12 @@ func findAliases(code string) aliasSet {
 func aliasInvalidated(code, alias string, from, to int) bool {
 	if to <= from {
 		return false
+	}
+	// A container alias (a[0], o.c) is also invalidated
+	// by reassigning its base container.
+	if i := strings.IndexAny(alias, ".["); i > 0 &&
+		aliasInvalidated(code, alias[:i], from, to) {
+		return true
 	}
 	segment := code[from:to]
 	assignRe := regexp.MustCompile(`(?:^|[^\w$.])` + regexp.QuoteMeta(alias) +

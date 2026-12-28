@@ -485,7 +485,8 @@ func scanTags(body string) ([]htmlTag, []string) {
 			}
 			if name == "script" {
 				if _, hasSrc := attrs["src"]; !hasSrc &&
-					executableScriptType(attrs["type"]) {
+					executableScriptType(attrs["type"]) &&
+					!nomoduleBlocked(attrs) {
 					scripts = append(scripts, content)
 				}
 			}
@@ -511,6 +512,18 @@ func rawTextClose(lower, name string, from int) int {
 		}
 		from = after
 	}
+}
+
+// nomoduleBlocked reports a classic script a
+// module-supporting browser skips outright: nomodule
+// present and type not module (review 2026-12-28
+// second pass). Nomodule has no effect on a module
+// script, which still executes.
+func nomoduleBlocked(attrs map[string]string) bool {
+	if _, ok := attrs["nomodule"]; !ok {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(attrs["type"]), "module")
 }
 
 func executableScriptType(typ string) bool {
@@ -770,6 +783,16 @@ func segmentParts(seg string) []string {
 func hasResponseCaptchaMarker(body string) bool {
 	tags, scripts := scanTags(body)
 	for _, tag := range tags {
+		// Review 2026-12-28: data-sitekey together with
+		// data-callback is the invisible reCAPTCHA /
+		// hCaptcha widget shape (the provider class is
+		// added by script). A bare data-sitekey alone
+		// stays uncounted (pinned hardening shape).
+		if _, ok := tag.attrs["data-sitekey"]; ok {
+			if _, ok := tag.attrs["data-callback"]; ok {
+				return true
+			}
+		}
 		for _, attr := range []string{"class", "id"} {
 			for _, token := range strings.FieldsFunc(tag.attrs[attr],
 				func(r rune) bool {
@@ -794,6 +817,7 @@ func hasResponseCaptchaMarker(body string) bool {
 		// run a challenge: neither is a marker (wave15).
 		if tag.name == "script" &&
 			executableScriptType(tag.attrs["type"]) &&
+			!nomoduleBlocked(tag.attrs) &&
 			providerSrc(tag.attrs["src"]) {
 			return true
 		}

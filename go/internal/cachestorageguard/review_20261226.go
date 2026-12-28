@@ -148,6 +148,8 @@ func reviewLabel(label string) string {
 	if label == "" {
 		return ""
 	}
+	// Case twins are one identity (2026-12-28 review).
+	label = strings.ToLower(label)
 	if reviewContainsSecret(label) || len([]rune(label)) > 64 {
 		return reviewRedactedHash(label)
 	}
@@ -438,12 +440,14 @@ func decodePunycodeLabel(label string) (string, bool) {
 // Homoglyph hosts stay distinct.
 func reviewOrigin(page *url.URL) string {
 	host := strings.TrimSuffix(strings.ToLower(foldHostName(page.Hostname())), ".")
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		host == "::1" || strings.HasPrefix(host, "127.") {
+	if isLoopbackHost(host) {
 		host = "localhost"
 	}
 	scheme := strings.ToLower(page.Scheme)
-	port := page.Port()
+	port := strings.TrimLeft(page.Port(), "0")
+	if page.Port() != "" && port == "" {
+		port = "0"
+	}
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
 		port = ""
 	}

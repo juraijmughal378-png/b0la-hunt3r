@@ -160,8 +160,13 @@ func TestIntegrityDuplicateMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Findings[0].Integrity.Manifest != ManifestConflicting {
-		t.Fatalf("conflict not labelled: %+v", r.Findings[0].Integrity)
+	// Wave D 2026-12-28: the conflicting merge demotes
+	// the pack to triage in Build too, not only at
+	// render time, so the label rides ExcludedIntegrity.
+	if len(r.Findings) != 0 || len(r.Excluded) != 1 ||
+		r.ExcludedIntegrity[0].Manifest != ManifestConflicting {
+		t.Fatalf("conflict not demoted/labelled: findings=%d excluded=%d integrity=%+v",
+			len(r.Findings), len(r.Excluded), r.ExcludedIntegrity)
 	}
 	if md := Markdown(r); !strings.Contains(md, "duplicate copies disagreed on manifest status") {
 		t.Fatal("conflict not rendered")

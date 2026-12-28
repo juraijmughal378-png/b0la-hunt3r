@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -146,6 +147,10 @@ func (p VarianceProfile) Equivalent(a, b string) (bool, []string, error) {
 func flattenJSON(body string) (map[string]string, error) {
 	var v any
 	dec := json.NewDecoder(strings.NewReader(body))
+	// Numbers keep their literal (2026-12-28): float64
+	// decoding merged distinct integers above 2^53, so a
+	// one-unit balance change read as no difference.
+	dec.UseNumber()
 	if err := dec.Decode(&v); err != nil {
 		return nil, fmt.Errorf("not valid JSON")
 	}
@@ -165,17 +170,39 @@ func flattenJSON(body string) (map[string]string, error) {
 				out[path] = "{}"
 			}
 			for k, child := range t {
-				walk(path+"/"+k, child, depth+1)
+				walk(path+"/"+escapeVarianceKey(k), child, depth+1)
 			}
 		case []any:
 			if len(t) == 0 {
 				out[path] = "[]"
 			}
+			// Record the length (2026-12-28): elements
+			// share one [] path and repeat values are
+			// suppressed there, so without a length leaf
+			// [1,1] vs [1] and [{"x":1},{"y":2}] vs
+			// [{"x":1,"y":2}] flattened identically. A
+			// length that varies across baselines is
+			// learned volatile like any other leaf;
+			// nested arrays sharing a path keep every
+			// length, in order.
+			lenPath := path + "#len"
+			if prev, ok := out[lenPath]; ok {
+				out[lenPath] = prev + "\x00" + strconv.Itoa(len(t))
+			} else {
+				out[lenPath] = strconv.Itoa(len(t))
+			}
 			for _, child := range t {
 				walk(path+"[]", child, depth+1)
 			}
 		default:
-			raw, _ := json.Marshal(t)
+			var raw []byte
+			if num, ok := t.(json.Number); ok {
+				// Canonical by value (1, 1.0, 1e2 merge)
+				// without float rounding.
+				raw = []byte(normalizeNumber(num).String())
+			} else {
+				raw, _ = json.Marshal(t)
+			}
 			// Array leaves share a path: keep every value.
 			if prev, ok := out[path]; ok && prev != string(raw) {
 				out[path] = prev + "\x00" + string(raw)
@@ -186,6 +213,19 @@ func flattenJSON(body string) (map[string]string, error) {
 	}
 	walk("", v, 0)
 	return out, nil
+}
+
+// escapeVarianceKey escapes the path metacharacters in one
+// object key (2026-12-28): unescaped, a literal "a/b" key
+// collided with nested a.b and "a[]" with an array element,
+// so structurally different bodies flattened identically.
+// Ordinary keys are unchanged, so learned paths keep their
+// spelling.
+var varianceKeyEscaper = strings.NewReplacer(
+	"~", "~0", "/", "~1", "[", "~2", "]", "~3", "#", "~4")
+
+func escapeVarianceKey(key string) string {
+	return varianceKeyEscaper.Replace(key)
 }
 
 var privateKeyHints = []string{

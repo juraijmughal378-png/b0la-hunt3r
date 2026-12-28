@@ -1099,6 +1099,11 @@ func containsSecretShape(s string) bool {
 		"sk-live-", "sk_live_", "rk_live_", "whsec_", "npm_",
 		"hf_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+		// Review 2026-12-28 (wave X): sibling guard lanes
+		// already carried this family; this list was stale
+		// and echoed such labels verbatim.
+		"sk-proj-", "sk_test_", "xoxs-", "xoxe-", "dop_v1_",
+		"pypi-", "shpat_", "ya29.",
 		"-----begin",
 	} {
 		if strings.Contains(lower, prefix) {

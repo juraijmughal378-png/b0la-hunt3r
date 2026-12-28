@@ -100,6 +100,8 @@ type Input struct {
 	// (perm-diff CLI 201 accounting). Nil renders no
 	// section.
 	CoverageDiff *CoverageDiffSummary
+	// CoverageTrend renders perm-trend CLI 202 section.
+	CoverageTrend *CoverageTrendSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -280,6 +282,7 @@ type Report struct {
 	IncludeTaxonomy bool
 	Coverage        *CoverageSummary
 	CoverageDiff    *CoverageDiffSummary
+	CoverageTrend   *CoverageTrendSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -333,6 +336,7 @@ func Build(in Input) (Report, error) {
 		MLRanking:       copyMLRanking(in.MLRanking),
 		Coverage:        copyCoverage(in.Coverage),
 		CoverageDiff:    copyCoverageDiff(in.CoverageDiff),
+		CoverageTrend:   copyCoverageTrend(in.CoverageTrend),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -349,6 +353,9 @@ func Build(in Input) (Report, error) {
 		return Report{}, err
 	}
 	if err := r.CoverageDiff.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.CoverageTrend.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -478,6 +485,34 @@ func Build(in Input) (Report, error) {
 			r.AccessedAs = pack.Identities.AccessedAs
 		}
 	}
+	// Wave D 2026-12-28: a duplicate copy's integrity
+	// labelling merges after the first copy passed the
+	// confirmation bar, and the merge can land on
+	// invalid/conflicting (verified vs invalid, or
+	// not-supplied vs invalid). Such a finding is
+	// triage in Build's Findings too, not only at
+	// render time — API consumers count Findings
+	// directly (review 2026-12-26).
+	kept := r.Findings[:0]
+	for _, f := range r.Findings {
+		if findingRenderable(f) {
+			kept = append(kept, f)
+			continue
+		}
+		if sev := canonicalSeverity(f.Pack.Finding.Severity); r.BySeverity[sev] <= 1 {
+			delete(r.BySeverity, sev)
+		} else {
+			r.BySeverity[sev]--
+		}
+		if r.ByClass[f.Class] <= 1 {
+			delete(r.ByClass, f.Class)
+		} else {
+			r.ByClass[f.Class]--
+		}
+		r.Excluded = append(r.Excluded, f.Pack)
+		r.ExcludedIntegrity = append(r.ExcludedIntegrity, f.Integrity)
+	}
+	r.Findings = kept
 	sort.SliceStable(r.Findings, func(i, j int) bool {
 		a, b := r.Findings[i], r.Findings[j]
 		ra := severityRank[canonicalSeverity(a.Pack.Finding.Severity)]
@@ -1533,6 +1568,9 @@ func Markdown(r Report) string {
 	}
 	if r.CoverageDiff != nil {
 		b.WriteString(renderCoverageDiffMD(r.CoverageDiff))
+	}
+	if r.CoverageTrend != nil {
+		b.WriteString(renderCoverageTrendMD(r.CoverageTrend))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

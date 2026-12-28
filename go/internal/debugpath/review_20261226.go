@@ -14,7 +14,7 @@ var smallCapFold = map[rune]rune{
 	'ɢ': 'g', 'ʜ': 'h', 'ɪ': 'i', 'ᴊ': 'j', 'ᴋ': 'k', 'ʟ': 'l',
 	'ᴍ': 'm', 'ɴ': 'n', 'ᴏ': 'o', 'ᴘ': 'p', 'ꞯ': 'q', 'ʀ': 'r',
 	'ꜱ': 's', 'ᴛ': 't', 'ᴜ': 'u', 'ᴠ': 'v', 'ᴡ': 'w', 'ʏ': 'y',
-	'ᴢ': 'z', 'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e',
+	'ᴢ': 'z', 'ſ': 's', 'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e',
 	'ᶠ': 'f', 'ᵍ': 'g', 'ʰ': 'h', 'ⁱ': 'i', 'ʲ': 'j', 'ᵏ': 'k',
 	'ˡ': 'l', 'ᵐ': 'm', 'ⁿ': 'n', 'ᵒ': 'o', 'ᵖ': 'p', 'ʳ': 'r',
 	'ˢ': 's', 'ᵗ': 't', 'ᵘ': 'u', 'ᵛ': 'v', 'ʷ': 'w', 'ˣ': 'x',
@@ -28,6 +28,15 @@ var smallCapFold = map[rune]rune{
 // fold to -1 (dropped). ok=false leaves the rune alone.
 func extraFoldRune(r rune) (rune, bool) {
 	switch {
+	case r == 0x115f || r == 0x1160 || r == 0x17b4 || r == 0x17b5 ||
+		r >= 0x180b && r <= 0x180d || r == 0xffa0:
+		// Default-ignorable fillers ride inside a word
+		// without changing it (wave J).
+		return -1, true
+	case r >= 0xfe00 && r <= 0xfe0f || r >= 0xe0100 && r <= 0xe01ef:
+		// Variation selectors are invisible default-ignorable
+		// marks (wave AK second pass).
+		return -1, true
 	case r >= 0x0300 && r <= 0x036f || r >= 0x1ab0 && r <= 0x1aff ||
 		r >= 0x1dc0 && r <= 0x1dff || r >= 0x20d0 && r <= 0x20ff ||
 		r >= 0xfe20 && r <= 0xfe2f:

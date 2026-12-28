@@ -96,7 +96,7 @@ const (
 // "<html" spelled inside JSON/text is data, not a page,
 // and head/body fragments are pages. Comments and an
 // XML prolog may interleave before the root element.
-var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|$))`)
+var htmlSniffRe = regexp.MustCompile(`(?is)^\x{feff}?(?:\s*(?:<!--.*?-->|<\?xml[^>]*\?>))*\s*(?:<!doctype\s+html(?:\s|>)|<(?:html|head|body)(?:\s|>|/|$))`)
 
 // Entry is one aggregated cspreportguard signal. Shapes
 // carries "source:directive:category" only — never
@@ -124,6 +124,9 @@ func (e Entry) Detail() string {
 		if cleaned := cleanIdentity(id); cleaned != "" && !seen[cleaned] {
 			seen[cleaned] = true
 			cleanIDs = append(cleanIDs, cleaned)
+			if len(cleanIDs) == 64 {
+				break
+			}
 		}
 	}
 	ids := strings.Join(cleanIDs, ", ")
@@ -133,9 +136,20 @@ func (e Entry) Detail() string {
 		if cleaned := cleanShape(shape); !seen[cleaned] {
 			seen[cleaned] = true
 			cleanShapes = append(cleanShapes, cleaned)
+			if len(cleanShapes) == 64 {
+				break
+			}
 		}
 	}
 	shapes := strings.Join(cleanShapes, ", ")
+	// Cap and clamp, so a hand-built entry cannot mint an
+	// unbounded or negative Detail line (2026-12-28).
+	if len(e.Statuses) > 64 {
+		e.Statuses = e.Statuses[:64]
+	}
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
 	if method := cleanMethod(e.Method); method != "" {
 		e.Method = method
 	} else {
@@ -181,6 +195,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -191,13 +206,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	// one directive) is one hit carrying both shapes,
 	// not two. Reset per exchange below.
 	curSeen := map[string]bool{}
+	curOrigin := ""
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := cleanMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{curOrigin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
 				entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
+				origin:     curOrigin,
 				identities: map[string]bool{},
 				statuses:   map[int]bool{},
 				shapes:     map[string]bool{},
@@ -233,6 +250,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
 				"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
 				"\x1c\x1d\x1e\x1f ")
+		if i := strings.Index(pageRaw, "://"); i > 0 {
+			pageRaw = pageRaw[:i+3] + decodeHostAuthority(pageRaw[i+3:])
+		} else if strings.HasPrefix(pageRaw, "//") {
+			pageRaw = "//" + decodeHostAuthority(pageRaw[2:])
+		}
 		page, err := url.Parse(pageRaw)
 		if err != nil || page.Host == "" {
 			continue
@@ -242,6 +264,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		template := templateOf(ex.URL)
+		curOrigin = originKey(page)
 		judged := false // any judgeable/presence shape seen
 		metaSeen := false
 		curSeen = map[string]bool{}
@@ -267,11 +290,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 
 		cspHeaderRedacted := false
+		var reportingValues []string
 		for _, h := range ex.ResponseHeaders {
 			if !h.Present {
 				continue
 			}
-			name := strings.ToLower(strings.TrimSpace(h.Name))
+			name := normalizeHeaderName(h.Name)
 			switch name {
 			case "content-security-policy",
 				"content-security-policy-report-only":
@@ -285,7 +309,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				} else if judgePolicy(ex, template, page, "header", h.Value, true, add) {
 					judged = true
 				}
-			case "reporting-endpoints", "report-to":
+			case "reporting-endpoints":
+				// Duplicate headers combine as one
+				// structured-fields dictionary (last
+				// key wins), judged after the loop.
+				reportingValues = append(reportingValues, h.Value)
+			case "report-to":
 				var eps []string
 				if strings.TrimSpace(h.Value) != "" {
 					// Unredacted input: judge the
@@ -310,6 +339,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 
+		if reportingValues != nil {
+			judged = true
+			var present []string
+			for _, v := range reportingValues {
+				if strings.TrimSpace(v) != "" {
+					present = append(present, v)
+				}
+			}
+			var eps []string
+			if len(present) > 0 {
+				eps = reportingHeaderEndpoints(
+					"reporting-endpoints", strings.Join(present, ","))
+			}
+			if len(eps) == 0 {
+				shape := "header:reporting-endpoints:present-redacted"
+				if len(present) > 0 {
+					shape = "header:reporting-endpoints:present-no-endpoint"
+				}
+				add(ex, template, VerdictReportingHeaderPresent,
+					false, shape)
+			} else {
+				for _, ep := range eps {
+					judgeEndpoint(ex, template, page,
+						"header:reporting-endpoints", ep, add)
+				}
+			}
+		}
+
 		if !judged {
 			switch {
 			case cspHeaderRedacted:
@@ -322,25 +379,37 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 
-	out := []Entry{}
+	type ranked struct {
+		entry  Entry
+		origin string
+	}
+	rankedOut := make([]ranked, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rankedOut = append(rankedOut, ranked{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rankedOut, func(i, j int) bool {
+		a, b := rankedOut[i], rankedOut[j]
+		if a.entry.Loud != b.entry.Loud {
+			return a.entry.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.entry.Method != b.entry.Method {
+			return a.entry.Method < b.entry.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.entry.Template != b.entry.Template {
+			return a.entry.Template < b.entry.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.entry.Verdict != b.entry.Verdict {
+			return a.entry.Verdict < b.entry.Verdict
+		}
+		return a.origin < b.origin
 	})
+	out := make([]Entry, 0, len(rankedOut))
+	for _, r := range rankedOut {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
@@ -625,8 +694,11 @@ func judgeEndpoint(ex models.Exchange, template string, page *url.URL,
 	pageScheme := strings.ToLower(page.Scheme)
 
 	// Protocol-relative: //host, \\host, \/host, /\host.
+	// Surplus slashes are ignored by the special-scheme
+	// authority parser: ///host is //host.
 	if len(raw) >= 2 && isSlashByte(raw[0]) && isSlashByte(raw[1]) {
-		rest := strings.ReplaceAll(raw[2:], `\`, "/")
+		rest := strings.TrimLeft(
+			strings.ReplaceAll(raw[2:], `\`, "/"), "/")
 		u, ok := parseAuthority(pageScheme, rest)
 		if !ok {
 			unparseable()
@@ -901,9 +973,9 @@ func classifyEndpoint(ex models.Exchange, template string, page *url.URL,
 
 // canonicalHost folds host spellings of one authority:
 // case, trailing root dot, percent-escapes, IPv6 literal
-// spellings, inet_aton IPv4 spellings, and loopback
-// spellings (rendered localhost; *.localhost keeps its
-// own name, as it is a different origin).
+// spellings and inet_aton IPv4 spellings. Distinct
+// loopback hosts (localhost, 127.0.0.1, 127.0.0.2) are
+// different origins and stay distinct.
 func canonicalHost(host string) string {
 	// At most one trailing root dot folds (wave15:
 	// trimming before and after unescaping folded
@@ -912,10 +984,37 @@ func canonicalHost(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = strings.ToLower(decoded)
 	}
-	host = strings.TrimSuffix(host, ".")
-	if isLoopbackHost(host) && !strings.HasSuffix(host, ".localhost") {
-		return "localhost"
+	// IDNA-only fold (2026-12-28): fullwidth and unicode
+	// full stops name the same host; a homograph host is
+	// a different origin and must not fold to the Latin
+	// host it imitates. Punycode labels decode so the
+	// punycode and unicode spellings are one origin.
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == 0x3002 || r == 0xff0e || r == 0xff61:
+			return '.'
+		case isFormatRune(r):
+			return -1
+		}
+		return r
+	}, host)
+	if strings.Contains(host, "xn--") {
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if strings.HasPrefix(label, "xn--") {
+				if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+					labels[i] = decoded
+				}
+			}
+		}
+		host = strings.Join(labels, ".")
 	}
+	host = strings.TrimSuffix(host, ".")
+	// Loopback spellings are not one origin: localhost,
+	// 127.0.0.1 and 127.0.0.2 stay distinct (only true
+	// alternate spellings fold, via the IP rules below).
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
 	}
@@ -1029,6 +1128,11 @@ func templateOf(raw string) string {
 		"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f"+
 			"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b"+
 			"\x1c\x1d\x1e\x1f ")
+	if i := strings.Index(raw, "://"); i > 0 {
+		raw = raw[:i+3] + decodeHostAuthority(raw[i+3:])
+	} else if strings.HasPrefix(raw, "//") {
+		raw = "//" + decodeHostAuthority(raw[2:])
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Path == "" {
 		return "/"

@@ -455,6 +455,41 @@ func isPluralIDLike(field string) bool {
 	return false
 }
 
+// fieldKey folds spelling variants of one identifier
+// field (order_id / orderId / order-ids) to one namespace
+// key, so provenance can tell an order_id disclosure from
+// a user_id use of the same bare number (review
+// 2026-12-28c).
+func fieldKey(field string) string {
+	f := strings.TrimLeft(strings.ToLower(cleanFieldName(field)), "$@")
+	f = strings.Map(func(r rune) rune {
+		if r == '_' || r == '-' || r == '.' {
+			return -1
+		}
+		return r
+	}, f)
+	for _, pair := range [][2]string{
+		{"uuids", "uuid"}, {"guids", "guid"},
+		{"uids", "uid"}, {"ids", "id"},
+	} {
+		if strings.HasSuffix(f, pair[0]) {
+			return f[:len(f)-len(pair[0])] + pair[1]
+		}
+	}
+	return f
+}
+
+// genericField reports a namespace-free id field name
+// (id, uuid, $oid): it names no resource, so it matches
+// a disclosure or use in any specific namespace.
+func genericField(field string) bool {
+	switch fieldKey(field) {
+	case "id", "uuid", "guid", "uid", "oid":
+		return true
+	}
+	return false
+}
+
 // idSuffix renders the id-shaped tail kept when a field
 // name folds, so the report still says what kind of field
 // it was without printing the name itself.
@@ -1255,15 +1290,27 @@ func candidateValues(raw string) []string {
 
 // usedValues returns the strong identifier values an exchange
 // sends: path segments, query keys/values and id-like
-// request-body fields — JSON or form-encoded (the last
-// keyed by field name; path/query use ""). Values are
-// canonicalised so spelling variants match disclosures.
-func usedValues(ex models.Exchange) map[string]string {
-	used := map[string]string{} // value -> field ("" for path/query)
+// request-body fields — JSON or form-encoded. Each value
+// maps to every field it was sent under ("" for a
+// field-less path/query use, the field name for body and
+// id-like query keys), so a use in one namespace cannot
+// chain to a disclosure in another (review 2026-12-28c).
+// Values are canonicalised so spelling variants match
+// disclosures.
+func usedValues(ex models.Exchange) map[string][]string {
+	used := map[string][]string{} // value -> fields
+	addField := func(value, field string) {
+		for _, kept := range used[value] {
+			if kept == field {
+				return
+			}
+		}
+		used[value] = append(used[value], field)
+	}
 	add := func(raw, field string) {
 		for _, candidate := range candidateValues(raw) {
 			if strongValue(candidate) {
-				used[canonicalValue(candidate)] = field
+				addField(canonicalValue(candidate), field)
 			}
 			// An encoded spelling of a disclosed ID is
 			// still a use of it: containsValueVariant
@@ -1271,7 +1318,7 @@ func usedValues(ex models.Exchange) map[string]string {
 			// as recoverable for redaction, so matching
 			// must recognise them too (2026-12-23).
 			for _, decoded := range decodedUseValues(candidate) {
-				used[canonicalValue(decoded)] = field
+				addField(canonicalValue(decoded), field)
 			}
 		}
 	}
@@ -1295,8 +1342,15 @@ func usedValues(ex models.Exchange) map[string]string {
 			if idShapedSegment(key) || strings.ContainsAny(key, "0123456789") {
 				add(key, "")
 			}
+			// An id-like query key names the namespace
+			// (?user_id=…), like a body field; query
+			// values are a list, so plural keys count.
+			field := ""
+			if isIDLike(key) || isPluralIDLike(key) {
+				field = cleanFieldName(key)
+			}
 			for _, v := range vals {
-				add(v, "")
+				add(v, field)
 			}
 		}
 	}
@@ -1305,9 +1359,9 @@ func usedValues(ex models.Exchange) map[string]string {
 	if fields, ok := parseBody(ex.RequestBody); ok {
 		for field, vals := range fields {
 			for _, v := range vals {
-				used[v] = field
+				addField(v, field)
 				for _, decoded := range decodedUseValues(v) {
-					used[canonicalValue(decoded)] = field
+					addField(canonicalValue(decoded), field)
 				}
 			}
 		}
@@ -1386,6 +1440,17 @@ func (e Entry) Detail() string {
 	uses := max(e.Uses, 0)
 	served := min(max(e.Served, 0), uses)
 	refused := min(max(e.Refused, 0), uses-served)
+	if uses == 0 || identityKey(e.SourceIdentity) == identityKey(e.UsingIdentity) {
+		// No use, or the same identity on both sides
+		// (lookalike spellings included): no
+		// cross-identity chain is evidenced, so Detail
+		// must not assert one (review 2026-12-28).
+		return fmt.Sprintf("%s / %s on %s: %d use(s), %d served, %d refused — no cross-identity chained disclosure is evidenced by this entry",
+			cleanDisplay(normalizeLabel(e.UsingIdentity), 64),
+			cleanDisplay(normalizeLabel(e.SourceIdentity), 64),
+			cleanDisplay(templateOf(e.Template), 256),
+			uses, served, refused)
+	}
 	return fmt.Sprintf("%s used a %s value first disclosed to %s (never in its own responses) on %s: %d use(s), %d served, %d refused — public objects disclose IDs legitimately, so ownership decides",
 		cleanDisplay(normalizeLabel(e.UsingIdentity), 64),
 		cleanDisplay(sanitizeField(e.Field, ""), 64),
@@ -1396,11 +1461,22 @@ func (e Entry) Detail() string {
 
 // Analyze inventories chained disclosures in recording order.
 func Analyze(exchanges []models.Exchange) []Entry {
+	// fieldDisclosure is the provenance of one value in
+	// one field namespace: who it was first disclosed to
+	// there, and who has seen it there.
+	type fieldDisclosure struct {
+		source    string
+		sourceKey string
+		field     string
+		seenBy    map[string]bool
+	}
 	type disclosure struct {
 		firstSource    string
 		firstSourceKey string
 		field          string
 		seenBy         map[string]bool
+		fields         map[string]*fieldDisclosure
+		generic        *fieldDisclosure
 	}
 	// entryRecord keeps the provenance identity keys beside
 	// the display entry: aggregation and ordering use the
@@ -1418,39 +1494,78 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		key := identityKey(ex.IdentityLabel)
 		// Uses are checked against disclosures from earlier
 		// exchanges only, so an identity is never chained to
-		// its own response in the same exchange.
-		for value := range usedValues(ex) {
+		// its own response in the same exchange. One value
+		// sent under several spellings of one namespace in
+		// one exchange is one use of that entry.
+		counted := map[string]bool{}
+		for value, useFields := range usedValues(ex) {
 			d, ok := disclosed[value]
-			if !ok || d.seenBy[key] {
+			if !ok {
 				continue
 			}
-			template := templateOfValue(ex.URL, value)
-			// An identity label embedding the value itself,
-			// in any spelling, must not print it.
-			source, using := d.firstSource, identity
-			if containsValueVariant(source, value) {
-				source = "{redacted}"
-			}
-			if containsValueVariant(using, value) {
-				using = "{redacted}"
-			}
-			entryKey := strings.Join([]string{d.firstSourceKey, key, template, d.field}, "\x00")
-			record, exists := entries[entryKey]
-			if !exists {
-				record = &entryRecord{
-					entry:     &Entry{SourceIdentity: source, UsingIdentity: using, Template: template, Field: d.field},
-					sourceKey: d.firstSourceKey,
-					usingKey:  key,
+			// A specific field names the namespace; a
+			// field-less or generic spelling of the same
+			// value in the same exchange adds nothing.
+			hasSpecific := false
+			for _, f := range useFields {
+				if f != "" && !genericField(f) {
+					hasSpecific = true
 				}
-				entries[entryKey] = record
 			}
-			entry := record.entry
-			entry.Uses++
-			switch {
-			case ex.Status >= 200 && ex.Status < 300:
-				entry.Served++
-			case ex.Status == 401 || ex.Status == 403 || ex.Status == 404:
-				entry.Refused++
+			for _, useField := range useFields {
+				if hasSpecific && (useField == "" || genericField(useField)) {
+					continue
+				}
+				source, sourceKey, field := d.firstSource, d.firstSourceKey, d.field
+				if useField != "" && !genericField(useField) {
+					// Namespace-checked use: it chains
+					// only to a disclosure in the same
+					// namespace (or a generic one) that
+					// the caller was never shown there.
+					fd := d.fields[fieldKey(useField)]
+					if fd == nil {
+						fd = d.generic
+					}
+					if fd == nil || fd.seenBy[key] ||
+						(d.generic != nil && d.generic.seenBy[key]) {
+						continue
+					}
+					source, sourceKey, field = fd.source, fd.sourceKey, fd.field
+				} else if d.seenBy[key] {
+					continue
+				}
+				template := templateOfValue(ex.URL, value)
+				// An identity label embedding the value itself,
+				// in any spelling, must not print it.
+				using := identity
+				if containsValueVariant(source, value) {
+					source = "{redacted}"
+				}
+				if containsValueVariant(using, value) {
+					using = "{redacted}"
+				}
+				entryKey := strings.Join([]string{sourceKey, key, template, field}, "\x00")
+				if counted[value+"\x00"+entryKey] {
+					continue
+				}
+				counted[value+"\x00"+entryKey] = true
+				record, exists := entries[entryKey]
+				if !exists {
+					record = &entryRecord{
+						entry:     &Entry{SourceIdentity: source, UsingIdentity: using, Template: template, Field: field},
+						sourceKey: sourceKey,
+						usingKey:  key,
+					}
+					entries[entryKey] = record
+				}
+				entry := record.entry
+				entry.Uses++
+				switch {
+				case ex.Status >= 200 && ex.Status < 300:
+					entry.Served++
+				case ex.Status == 401 || ex.Status == 403 || ex.Status == 404:
+					entry.Refused++
+				}
 			}
 		}
 		if ex.Status >= 200 && ex.Status < 300 {
@@ -1465,10 +1580,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					for _, value := range fields[field] {
 						d, exists := disclosed[value]
 						if !exists {
-							d = &disclosure{firstSource: identity, firstSourceKey: key, field: sanitizeField(field, value), seenBy: map[string]bool{}}
+							d = &disclosure{firstSource: identity, firstSourceKey: key, field: sanitizeField(field, value), seenBy: map[string]bool{}, fields: map[string]*fieldDisclosure{}}
 							disclosed[value] = d
 						}
 						d.seenBy[key] = true
+						fk := fieldKey(field)
+						fd, exists := d.fields[fk]
+						if !exists {
+							fd = &fieldDisclosure{source: identity, sourceKey: key, field: sanitizeField(field, value), seenBy: map[string]bool{}}
+							d.fields[fk] = fd
+							if genericField(field) && d.generic == nil {
+								d.generic = fd
+							}
+						}
+						fd.seenBy[key] = true
 					}
 				}
 			}

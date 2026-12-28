@@ -769,10 +769,52 @@ func scrubSegment(seg string) string {
 		(isCredentialName(name) || isColonCredentialName(name)) {
 		return "{redacted}"
 	}
+	if isUserPasswordSegment(seg) {
+		return "{redacted}"
+	}
 	if folded, ok := foldIDSegment(seg); ok {
 		return folded
 	}
 	return models.FoldPathSegment(seg)
+}
+
+// isUserPasswordSegment reports whether a segment is a
+// user:password- or user=password-shaped pair whose
+// password half must not print merely because the user
+// half is not a known credential name
+// (alice:huntersecret, alice=hunter-secret). Short
+// route pairs (en:us, monkey=banana) and digit-led
+// pairs (42:cancel, 12:30) stay route structure
+// (2026-12-28; equals spelling and hyphen/underscore
+// passwords 2026-12-28b).
+func isUserPasswordSegment(seg string) bool {
+	i := strings.IndexAny(seg, ":=")
+	if i <= 0 {
+		return false
+	}
+	left, right := seg[:i], seg[i+1:]
+	if right == "" || isAllDigits(left) {
+		return false
+	}
+	for _, r := range left {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	alnum, digit := 0, false
+	for _, r := range right {
+		switch {
+		case r >= '0' && r <= '9':
+			alnum, digit = alnum+1, true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			alnum++
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return alnum >= 8 || alnum >= 6 && digit
 }
 
 // foldIDSegment folds identifier spellings the bare
@@ -820,7 +862,12 @@ func hasLetter(s string) bool {
 // scrubTemplate applies segment hygiene to a whole
 // template (hand-built entries included).
 func scrubTemplate(template string) string {
-	parts := strings.Split(foldLookalikes(template), "/")
+	// Backslashes are path separators to a browser, so
+	// a hand-built \login\alice:huntersecret template
+	// scrubs segment by segment like the recorded
+	// spelling (2026-12-28b).
+	parts := strings.Split(strings.ReplaceAll(
+		foldLookalikes(template), "\\", "/"), "/")
 	for i, part := range parts {
 		if part == "" || part == "{id}" || part == "{redacted}" {
 			continue
@@ -991,7 +1038,8 @@ func normalizeLabel(label string) string {
 	}
 	label = strings.ToLower(fields[0])
 	if containsSecretShape(label) || strings.Contains(label, "@") ||
-		isCredentialPairLabel(label) ||
+		credentialPrefixedValue(label) ||
+		isCredentialPairLabel(label) || isUserPasswordSegment(label) ||
 		utf8.RuneCountInString(label) > 64 {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])

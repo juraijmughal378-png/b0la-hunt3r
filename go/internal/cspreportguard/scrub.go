@@ -35,8 +35,14 @@ func foldLookalikes(s string) string {
 			b.WriteRune(r - 0xfee0)
 		case r == '\u3000':
 			b.WriteByte(' ')
+		case r == '\u3002' || r == '\uff0e' || r == '\uff61':
+			b.WriteByte('.')
 		default:
 			if folded, ok := homoglyphs[r]; ok {
+				b.WriteRune(folded)
+			} else if folded, ok := foldMathCircled(r); ok {
+				b.WriteRune(folded)
+			} else if folded, ok := foldExtraDisguise(r); ok {
 				b.WriteRune(folded)
 			} else {
 				b.WriteRune(r)
@@ -69,6 +75,11 @@ func isFormatRune(r rune) bool {
 		return true
 	case r >= 0xfe00 && r <= 0xfe0f:
 		return true
+	case r == 0x034f || r == 0x115f || r == 0x1160 ||
+		r == 0x17b4 || r == 0x17b5 || r == 0xffa0 ||
+		r >= 0xe0020 && r <= 0xe007f ||
+		r >= 0xe0100 && r <= 0xe01ef:
+		return true
 	}
 	return false
 }
@@ -77,11 +88,14 @@ func isFormatRune(r rune) bool {
 // credential shape anywhere: a known provider prefix
 // glued into other text, or a token-shaped field.
 func containsSecretShape(s string) bool {
+	s = foldLookalikes(s)
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
 		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_",
 		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin",
+		"sk-", "sk_live_", "rk_live_", "whsec_", "npm_",
+		"hf_", "pypi-", "xoxe-", "ghp-", "gho-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
@@ -105,10 +119,14 @@ func containsSecretShape(s string) bool {
 }
 
 func isEmailShaped(s string) bool {
-	at := strings.LastIndex(s, "@")
-	return at > 0 && at < len(s)-1 &&
-		strings.Contains(s[at+1:], ".") &&
-		!strings.ContainsAny(s, " \t")
+	// No dot required after the @: alice@intranet is
+	// still address-shaped (2026-12-28), in any field.
+	for _, field := range strings.Fields(s) {
+		if at := strings.LastIndex(field, "@"); at > 0 && at < len(field)-1 {
+			return true
+		}
+	}
+	return false
 }
 
 func shortHash(s string) string {
@@ -125,12 +143,22 @@ func shortHash(s string) string {
 // credential; over-long labels cap with a hash suffix.
 // An empty result is not an identity.
 func cleanIdentity(label string) string {
+	// Commas/semicolons cannot forge a multi-identity
+	// list in Detail (2026-12-28).
+	label = strings.NewReplacer(",", " ", ";", " ").Replace(label)
 	folded := strings.ToLower(strings.Join(
 		strings.Fields(foldLookalikes(label)), " "))
 	if folded == "" {
 		return ""
 	}
-	if containsSecretShape(folded) || isEmailShaped(folded) {
+	credentialPrefixed := false
+	for _, field := range strings.Fields(folded) {
+		if credentialPrefixedValue(field) {
+			credentialPrefixed = true
+		}
+	}
+	if containsSecretShape(folded) || isEmailShaped(folded) || credentialPrefixed ||
+		credentialNameValue(folded) {
 		return "{redacted}~" + shortHash(folded)
 	}
 	if utf8.RuneCountInString(folded) > 128 {
@@ -176,6 +204,12 @@ func cleanMethod(method string) string {
 // module suppress a meta policy or a missing-policy
 // verdict on it (wave15).
 func mediaEssence(ct string) string {
+	ct = strings.Map(func(r rune) rune {
+		if r == 0x2215 || r == 0x2044 || r == 0x29f5 {
+			return '/'
+		}
+		return r
+	}, foldLookalikes(ct))
 	essence, _, _ := strings.Cut(ct, ";")
 	essence = strings.TrimSpace(essence)
 	typ, sub, ok := strings.Cut(essence, "/")
@@ -204,8 +238,29 @@ func isMediaToken(s string) bool {
 // explicitNonHTML reports whether a captured content type
 // says this body is not an HTML document. An unparseable
 // essence decides nothing (wave15, see mediaEssence).
+// contentTypeValue reads the recorded Content-Type with
+// header-name drift folding (2026-12-28).
+func contentTypeValue(ex models.Exchange) (string, bool) {
+	// Duplicate Content-Type headers combine into one
+	// comma-joined value in a browser; the combination
+	// is unparseable as a media type, so sniffing
+	// decides instead of whichever header came first
+	// (2026-12-28 second pass).
+	var values []string
+	for _, h := range ex.ResponseHeaders {
+		if h.Present && h.Value != "" &&
+			normalizeHeaderName(h.Name) == "content-type" {
+			values = append(values, h.Value)
+		}
+	}
+	if len(values) == 0 {
+		return "", false
+	}
+	return strings.Join(values, ", "), true
+}
+
 func explicitNonHTML(ex models.Exchange) bool {
-	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	ct, ok := contentTypeValue(ex)
 	if !ok {
 		return false
 	}
@@ -214,7 +269,7 @@ func explicitNonHTML(ex models.Exchange) bool {
 }
 
 func isHTML(ex models.Exchange, body string) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
+	if ct, ok := contentTypeValue(ex); ok {
 		if essence := mediaEssence(ct); essence != "" {
 			return essence == "text/html"
 		}
@@ -230,11 +285,22 @@ func displayTemplate(template string) string {
 		return "/"
 	}
 	parts := []string{}
+	total := 0
 	for _, seg := range strings.Split(template, "/") {
 		if seg == "" {
 			continue
 		}
-		parts = append(parts, displaySegment(seg))
+		shown := displaySegment(seg)
+		total += len(shown) + 1
+		if total > 512 {
+			// Bound the rendered template so a long
+			// recorded route (or hand-built entry)
+			// cannot mint an unbounded Detail line;
+			// aggregation keeps the full template.
+			parts = append(parts, "{redacted}")
+			break
+		}
+		parts = append(parts, shown)
 	}
 	if len(parts) == 0 {
 		return "/"
@@ -264,7 +330,7 @@ func displaySegment(seg string) string {
 	if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") &&
 		len(seg) > 2 {
 		inner := seg[1 : len(seg)-1]
-		if containsSecretShape(inner) ||
+		if containsSecretShape(inner) || credentialPrefixedValue(inner) ||
 			models.IsTokenPathSegment(inner) {
 			return "{redacted}"
 		}
@@ -274,11 +340,14 @@ func displaySegment(seg string) string {
 		return seg
 	}
 	if name, _, ok := strings.Cut(seg, "="); ok &&
-		credentialSegmentNames[strings.ToLower(name)] {
-		return strings.ToLower(name) + "={redacted}"
+		isCredentialSegmentName(name) {
+		return strings.ToLower(foldLookalikes(name)) + "={redacted}"
 	}
 	if name, _, ok := strings.Cut(seg, ":"); ok &&
-		credentialSegmentNames[strings.ToLower(name)] {
+		isCredentialSegmentName(name) {
+		return "{redacted}"
+	}
+	if isUserPasswordSegment(seg) {
 		return "{redacted}"
 	}
 	// A glued identifier value must not ride through on
@@ -310,7 +379,8 @@ func displaySegment(seg string) string {
 			return left + ":{redacted}"
 		}
 	}
-	if containsSecretShape(seg) {
+	if containsSecretShape(seg) || isEmailShaped(seg) ||
+		credentialPrefixedValue(seg) || credentialNameValue(seg) {
 		return "{redacted}"
 	}
 	if folded, ok := foldGluedUUID(seg); ok {
@@ -415,4 +485,31 @@ func cleanShape(shape string) string {
 		return "{redacted}"
 	}
 	return shape
+}
+
+// foldMathCircled folds mathematical alphanumeric and
+// circled/parenthesised letters to the ASCII letter
+// they imitate (cspguard parity, 2026-12-28).
+func foldMathCircled(r rune) (rune, bool) {
+	for _, base := range []rune{
+		0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0,
+		0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+		0x1d608, 0x1d63c, 0x1d670,
+	} {
+		if r >= base && r < base+26 {
+			return 'A' + r - base, true
+		}
+		if r >= base+26 && r < base+52 {
+			return 'a' + r - base - 26, true
+		}
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf:
+		return 'A' + r - 0x24b6, true
+	case r >= 0x24d0 && r <= 0x24e9:
+		return 'a' + r - 0x24d0, true
+	case r >= 0x249c && r <= 0x24b5:
+		return 'a' + r - 0x249c, true
+	}
+	return r, false
 }

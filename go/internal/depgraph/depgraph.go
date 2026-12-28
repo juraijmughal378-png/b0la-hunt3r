@@ -364,15 +364,31 @@ func ProducerIDFields(spec map[string]any, operation models.Operation) map[strin
 
 func producerIDFields(spec map[string]any, operation models.Operation) map[string]bool {
 	components := map[string]any{}
+	// Swagger 2.0 reusable schemas live under
+	// definitions; OpenAPI 3 components win a clash.
+	if definitions, ok := spec["definitions"].(map[string]any); ok {
+		for name, schema := range definitions {
+			if schemaMap, ok := schema.(map[string]any); ok {
+				schema = rewriteSwaggerRefs(schemaMap, 0)
+			}
+			components[name] = schema
+		}
+	}
 	if comps, ok := spec["components"].(map[string]any); ok {
 		if schemas, ok := comps["schemas"].(map[string]any); ok {
-			components = schemas
+			for name, schema := range schemas {
+				if schemaMap, ok := schema.(map[string]any); ok {
+					schema = rewriteSwaggerRefs(schemaMap, 0)
+				}
+				components[name] = schema
+			}
 		}
 	}
 	fields := make(map[string]bool)
 	schemas := responseSchemas(spec, operation)
 	for _, schema := range schemas {
-		for pair := range exposure.DeclaredFieldPairs(schema, components) {
+		for pair := range exposure.DeclaredFieldPairs(
+			rewriteSwaggerRefs(schema, 0), components) {
 			if producerPathOK(pair.Path) && isIDLike(pair.Name) {
 				fields[pair.Name] = true
 			}
@@ -467,6 +483,44 @@ func producerIDFields(spec map[string]any, operation models.Operation) map[strin
 	return fields
 }
 
+// rewriteSwaggerRefs copies a schema with Swagger 2.0
+// #/definitions/ refs respelled as #/components/schemas/
+// refs, the only local-ref shape DeclaredFieldPairs
+// expands (2026-12-28). Depth-bounded; the original
+// schema is untouched for the type/writeOnly walk,
+// whose resolver reads either spelling.
+func rewriteSwaggerRefs(node map[string]any, depth int) map[string]any {
+	if node == nil || depth > 128 {
+		return node
+	}
+	out := make(map[string]any, len(node))
+	for key, value := range node {
+		switch v := value.(type) {
+		case string:
+			if key == "$ref" && strings.HasPrefix(v, "#/definitions/") {
+				v = "#/components/schemas/" +
+					strings.TrimPrefix(v, "#/definitions/")
+			}
+			out[key] = v
+		case map[string]any:
+			out[key] = rewriteSwaggerRefs(v, depth+1)
+		case []any:
+			items := make([]any, len(v))
+			for i, item := range v {
+				if itemMap, ok := item.(map[string]any); ok {
+					items[i] = rewriteSwaggerRefs(itemMap, depth+1)
+				} else {
+					items[i] = item
+				}
+			}
+			out[key] = items
+		default:
+			out[key] = value
+		}
+	}
+	return out
+}
+
 // scalarIDType reports whether a schema type can carry an
 // identifier: string/integer/number, an untyped schema, or
 // a 3.1 type list containing one of those. Boolean, object,
@@ -518,6 +572,29 @@ func operationDetails(spec map[string]any, operation models.Operation) map[strin
 			}
 		}
 	}
+	if item == nil {
+		// coverage prepends the servers/basePath prefix
+		// to the operation path; the paths keys do not
+		// carry it. The longest key that is a suffix of
+		// the operation path is its path item
+		// (2026-12-28) — exact matches above win, so a
+		// spec declaring both /posts and /api/posts
+		// still resolves each to its own item.
+		best := ""
+		for _, key := range keys {
+			trimmed := strings.TrimSpace(key)
+			if trimmed != "" && trimmed != operation.Path &&
+				strings.HasSuffix(operation.Path, trimmed) &&
+				len(trimmed) > len(best) {
+				best = trimmed
+				item, _ = paths[key].(map[string]any)
+			}
+		}
+	}
+	// A path item (or operation) declared by local $ref
+	// inventories the referenced declaration, as
+	// coverage already resolves it.
+	item = resolveRefNode(spec, item)
 	want := strings.ToLower(strings.TrimSpace(operation.Method))
 	methodKeys := make([]string, 0, len(item))
 	for key := range item {
@@ -527,16 +604,42 @@ func operationDetails(spec map[string]any, operation models.Operation) map[strin
 	for _, key := range methodKeys {
 		if key == want {
 			details, _ := item[key].(map[string]any)
-			return details
+			return resolveRefNode(spec, details)
 		}
 	}
 	for _, key := range methodKeys {
 		if strings.ToLower(strings.TrimSpace(key)) == want {
 			details, _ := item[key].(map[string]any)
-			return details
+			return resolveRefNode(spec, details)
 		}
 	}
 	return nil
+}
+
+// resolveRefNode follows a local $ref chain (bounded),
+// sibling keywords winning over the target's.
+func resolveRefNode(spec, node map[string]any) map[string]any {
+	for depth := 0; node != nil && depth < 8; depth++ {
+		ref, ok := node["$ref"].(string)
+		if !ok {
+			return node
+		}
+		target := resolveLocalRef(spec, ref)
+		if target == nil {
+			return node
+		}
+		merged := make(map[string]any, len(target)+len(node))
+		for k, v := range target {
+			merged[k] = v
+		}
+		for k, v := range node {
+			if k != "$ref" {
+				merged[k] = v
+			}
+		}
+		node = merged
+	}
+	return node
 }
 
 // responseSchemas returns every JSON schema an operation's 2xx
@@ -581,7 +684,9 @@ func responseSchemas(spec map[string]any, operation models.Operation) []map[stri
 }
 
 // jsonContentSchemas picks every JSON schema from a response
-// node, resolving local response $refs first — including a
+// node (OpenAPI 3 content, or the Swagger 2.0 schema
+// declared directly under the status, 2026-12-28),
+// resolving local response $refs first — including a
 // chain (response -> response -> content, wave 20),
 // bounded and cycle-safe so a self-referencing pair
 // terminates with no schemas instead of hanging.
@@ -617,6 +722,9 @@ func jsonContentSchemas(spec map[string]any, response any) []map[string]any {
 		if schema, _ := mediaMap["schema"].(map[string]any); schema != nil {
 			schemas = append(schemas, schema)
 		}
+	}
+	if schema, _ := entry["schema"].(map[string]any); schema != nil {
+		schemas = append(schemas, schema)
 	}
 	return schemas
 }
@@ -718,7 +826,26 @@ func producerCanFeed(producerOp, consumer models.Operation, param string) bool {
 		return norm == "id" || norm == "uuid" || norm == "guid"
 	}
 	paramNorm := normalise(param)
-	for _, segment := range segments(producerOp.Path) {
+	// collectionBefore is the literal segment preceding
+	// a parameter occurrence: the collection whose
+	// object the parameter identifies.
+	collectionBefore := func(path, wantNorm string) (string, bool) {
+		segs := segments(path)
+		for i, segment := range segs {
+			for _, p := range segmentParams(segment) {
+				if normalise(p) == wantNorm {
+					if i == 0 {
+						return "", true
+					}
+					return canonicalSegment(segs[i-1]), true
+				}
+			}
+		}
+		return "", false
+	}
+	consumerCollection, _ := collectionBefore(consumer.Path, paramNorm)
+	producerSegs := segments(producerOp.Path)
+	for i, segment := range producerSegs {
 		for _, required := range segmentParams(segment) {
 			requiredNorm := normalise(required)
 			if requiredNorm == paramNorm {
@@ -726,14 +853,93 @@ func producerCanFeed(producerOp, consumer models.Operation, param string) bool {
 			}
 			// A bare {id} consumer and a named required
 			// parameter (or the reverse) name the same
-			// object identifier.
+			// object identifier — but only within the
+			// same collection: a bare parent {id} under
+			// /posts is not the commentId a nested
+			// create produces under /comments, and
+			// blocking it killed that edge while the
+			// {postId} spelling produced it
+			// (2026-12-28).
 			if isIDLike(required) && isIDLike(param) &&
 				(bare(requiredNorm) || bare(paramNorm)) {
-				return false
+				requiredCollection := ""
+				if i > 0 {
+					requiredCollection = canonicalSegment(producerSegs[i-1])
+				}
+				if requiredCollection == consumerCollection {
+					return false
+				}
 			}
 		}
 	}
 	return true
+}
+
+// nestedBareIDMismatch reports whether a bare id field
+// from a producer nested under a parent parameter is
+// being claimed for a different collection's parameter:
+// POST /posts/{postId}/comments returning {id} produces
+// a comment id, not a tag id, so it must not feed
+// /posts/{postId}/tags/{tagId} merely because both sit
+// under the shared /posts prefix (2026-12-28). A
+// non-nested producer's bare id (POST /posts) and a
+// named field are judged by paramMatches alone, and a
+// same-template producer still feeds its own route.
+func nestedBareIDMismatch(producerOp, consumer models.Operation, param, field string) bool {
+	bare := func(norm string) bool {
+		return norm == "id" || norm == "uuid" || norm == "guid"
+	}
+	if !bare(normalise(field)) || bare(normalise(param)) ||
+		templateSignature(producerOp.Path) == templateSignature(consumer.Path) {
+		return false
+	}
+	producerSegs := segments(producerOp.Path)
+	lastParam := -1
+	for i, segment := range producerSegs {
+		if len(segmentParams(segment)) > 0 {
+			lastParam = i
+		}
+	}
+	if lastParam < 0 {
+		return false
+	}
+	// The nested collection is the first literal after
+	// the last required parameter, or — when the
+	// producer ends at the parameter itself
+	// (GET /posts/{postId}) — the collection that
+	// parameter identifies.
+	producerCollection := ""
+	switch {
+	case lastParam+1 < len(producerSegs):
+		producerCollection = producerSegs[lastParam+1]
+	case lastParam > 0:
+		producerCollection = producerSegs[lastParam-1]
+	}
+	consumerCollection := ""
+	consumerSegs := segments(consumer.Path)
+	for i, segment := range consumerSegs {
+		for _, p := range segmentParams(segment) {
+			if normalise(p) == normalise(param) && i > 0 {
+				consumerCollection = consumerSegs[i-1]
+			}
+		}
+	}
+	if producerCollection == "" || consumerCollection == "" ||
+		len(segmentParams(producerCollection)) > 0 ||
+		len(segmentParams(consumerCollection)) > 0 {
+		return false
+	}
+	// Singular/plural spellings are one collection
+	// (vehicles/vehicle, categories/category).
+	collectionStem := func(segment string) string {
+		stem := strings.ToLower(canonicalSegment(segment))
+		if strings.HasSuffix(stem, "ies") {
+			return strings.TrimSuffix(stem, "ies") + "y"
+		}
+		return strings.TrimSuffix(stem, "s")
+	}
+	return collectionStem(producerCollection) !=
+		collectionStem(consumerCollection)
 }
 
 // BuildDependencyGraph returns the producer -> consumer edges of
@@ -805,7 +1011,8 @@ func BuildDependencyGraph(spec map[string]any) DependencyGraph {
 						continue
 					}
 					for field := range p.fields {
-						if paramMatches(param, field) {
+						if paramMatches(param, field) &&
+							!nestedBareIDMismatch(p.operation, consumer, param, field) {
 							candidates[param] = append(candidates[param], field)
 						}
 					}

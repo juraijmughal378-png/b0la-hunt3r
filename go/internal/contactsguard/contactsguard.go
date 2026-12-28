@@ -57,14 +57,20 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28bCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
-	if e.Verdict == VerdictInsecureContext {
+	switch e.Verdict {
+	case VerdictInsecureContext:
 		return fmt.Sprintf("%s %s uses Contact Picker (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictSelect, VerdictProperties:
+		return fmt.Sprintf("%s %s uses Contact Picker (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s uses Contact Picker (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
-	return fmt.Sprintf("%s %s uses Contact Picker (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 }
 
 // Analyze inventories Contact Picker shapes in served responses,
@@ -90,9 +96,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28bOriginKey(page)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := review28bMethod(ex.Method)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -104,7 +111,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := review28bLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -129,13 +138,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
 
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*navigator`
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*`
+// globalQualifier is a chain of global-object spellings
+// (review 2026-12-28b): frame qualifiers top/parent/
+// frames/opener and indexed frames (frames[0], window[0])
+// reach the same navigator on a same-origin frame.
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*`
+const navigatorQualifier = globalQualifier + `navigator`
 
 // literalExpr is a string literal, a '+' concatenation,
 // or a template literal with literal interpolations
@@ -187,7 +207,7 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
+	return !isIdentByte(c) && c != '.' && c != ']' && c < 0x80
 }
 
 // parsePage: browsers percent-decode the host before
@@ -361,6 +381,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 			emitMethod(code[m[2]:m[3]])
 		}
 	}
+	scanReflectApply(code, emitMethod)
 	for _, m := range contactsFeatureRe.FindAllStringSubmatchIndex(code, -1) {
 		if boundaryBefore(code, m[0]) && literalName(literals, code[m[2]:m[3]]) == "contacts" {
 			emit(VerdictSelect, "navigator.contacts")
@@ -451,7 +472,7 @@ func collectAliases(code string) (nav, contacts []string, bound, method map[stri
 			return
 		}
 		switch name {
-		case "navigator", "window", "globalThis", "self":
+		case "navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener":
 			return
 		}
 		seen[kind+"\x00"+name] = true

@@ -80,6 +80,7 @@ func (e Entry) Detail() string {
 func Analyze(exchanges []models.Exchange) []Entry {
 	type agg struct {
 		entry      Entry
+		origin     string
 		identities map[string]bool
 		statuses   map[int]bool
 		shapes     map[string]bool
@@ -100,10 +101,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{reviewOrigin(page), method, template, verdict}, "\x00")
+			origin := reviewOrigin(page)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
+					origin:     origin,
 					entry:      Entry{Template: template, Method: method, Verdict: verdict, Loud: loud},
 					identities: map[string]bool{},
 					statuses:   map[int]bool{},
@@ -120,32 +123,73 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				g.shapes[shape] = true
 			}
 		}
-		contentType, _ := models.HeaderValue(ex.ResponseHeaders, "content-type")
-		scan(body, contentType, page, add)
+		scan(body, contentTypeOf(ex.ResponseHeaders), page, add)
 	}
-	out := []Entry{}
+	// Rows carry their origin so the sort is total: two
+	// origins can share every rendered field, and map
+	// iteration order must never leak into the output
+	// (2026-12-28 review).
+	type row struct {
+		entry  Entry
+		origin string
+	}
+	rows := make([]row, 0, len(groups))
 	for _, g := range groups {
 		g.entry.Identities = sortedKeys(g.identities)
 		g.entry.Statuses = sortedStatuses(g.statuses)
 		g.entry.Shapes = sortedKeys(g.shapes)
-		out = append(out, g.entry)
+		rows = append(rows, row{g.entry, g.origin})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Loud != out[j].Loud {
-			return out[i].Loud
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := rows[i].entry, rows[j].entry
+		if a.Loud != b.Loud {
+			return a.Loud
 		}
-		if out[i].Method != out[j].Method {
-			return out[i].Method < out[j].Method
+		if a.Method != b.Method {
+			return a.Method < b.Method
 		}
-		if out[i].Template != out[j].Template {
-			return out[i].Template < out[j].Template
+		if a.Template != b.Template {
+			return a.Template < b.Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if a.Verdict != b.Verdict {
+			return a.Verdict < b.Verdict
+		}
+		return rows[i].origin < rows[j].origin
 	})
+	out := make([]Entry, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, r.entry)
+	}
 	return out
 }
 
-var cacheMethodRe = regexp.MustCompile(globalQualifier + `caches\s*\.\s*(open|match)\s*\(`)
+// Parenthesised spellings ((caches).open, (caches.open)(…))
+// are the same call and must not evade the scan.
+var cacheMethodRe = regexp.MustCompile(globalQualifier + `caches\s*\)?\s*\.\s*(open|match)\s*\)?\s*\(`)
+
+func contentTypeOf(headers []models.HeaderRecord) string {
+	for _, h := range headers {
+		if !h.Present || h.Value == "" {
+			continue
+		}
+		name := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, strings.ToLower(reviewFoldString(h.Name)))
+		if name != "contenttype" {
+			continue
+		}
+		for _, r := range h.Value {
+			if r < 0x20 && r != '\t' || r >= 0x7f && r <= 0x9f {
+				return ""
+			}
+		}
+		return reviewFoldString(h.Value)
+	}
+	return ""
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert. The
@@ -183,9 +227,10 @@ func scan(body, contentType string, page *url.URL, add func(verdict string, loud
 }
 
 // globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+// (window., globalThis. or self., parenthesised or not);
+// bracket access is normalised to dot form by lexJS
+// before matching.
+const globalQualifier = `(?:\(+\s*(?:window|globalThis|self)\s*\)+\s*\.\s*|(?:window|globalThis|self)\s*\.\s*)?`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
@@ -261,7 +306,9 @@ func normalizeMethod(method string) string { return reviewMethod(method) }
 // bounds on each part. A public name that merely
 // resolves to loopback is not loopback here.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	// Fullwidth/ideographic-dot spellings IDNA-map to
+	// the plain host, as aggregation already folds them.
+	host = strings.TrimSuffix(strings.ToLower(foldHostName(host)), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}

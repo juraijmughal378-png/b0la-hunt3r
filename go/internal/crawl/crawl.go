@@ -368,6 +368,15 @@ func seedCarrierUnsafe(seed string) bool {
 	if replay.DestructiveActionShape(seed) {
 		return true
 	}
+	// Credential-carrier seeds (review 2026-12-28): a
+	// seed URL carrying api_key/auth_token/jsessionid
+	// would be visited as every identity, so the seed's
+	// credential — not each identity's session — decides
+	// whose data returns under each identity's label.
+	// Replay already refuses the recorded shape.
+	if replay.RecordedCredentialCarrier(seed, "") {
+		return true
+	}
 	if i := strings.IndexByte(seed, '#'); i >= 0 {
 		seed = seed[:i]
 	}
@@ -469,7 +478,7 @@ func (c *Crawler) checkSeeds(label string, urls []string) error {
 	for _, seed := range urls {
 		if seedCarrierUnsafe(seed) {
 			return seedError(label, seed, errors.New(
-				"seed carries a method-override or GraphQL mutation carrier: refusing plain-GET crawl"))
+				"seed carries a method-override, GraphQL mutation, destructive-action or credential carrier: refusing plain-GET crawl"))
 		}
 	}
 	return nil

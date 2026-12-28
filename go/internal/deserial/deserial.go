@@ -105,6 +105,11 @@ const (
 	MarkerDotNetBinaryFormatter = "dotnet_binary_formatter"
 	MarkerYAMLUnsafeTag         = "yaml_python_object_tag"
 	MarkerPythonPickle          = "python_pickle"
+	MarkerRubyMarshal           = "ruby_marshal"
+	MarkerJSONTypeName          = "json_type_name"
+	MarkerNodeSerialize         = "node_serialize_function"
+	MarkerYAMLObjectTag         = "yaml_object_tag"
+	MarkerJavaXMLDecoder        = "java_xml_decoder"
 )
 
 var (
@@ -190,7 +195,9 @@ func (e Entry) Detail() string {
 	switch marker {
 	case MarkerJavaSerialized, MarkerPHPSerializedObject,
 		MarkerDotNetBinaryFormatter, MarkerYAMLUnsafeTag,
-		MarkerPythonPickle:
+		MarkerPythonPickle, MarkerRubyMarshal,
+		MarkerJSONTypeName, MarkerNodeSerialize,
+		MarkerYAMLObjectTag, MarkerJavaXMLDecoder:
 	default:
 		marker = "{redacted}"
 	}
@@ -346,7 +353,7 @@ func detectMarkers(body string) []string {
 	seen := map[[32]byte]bool{}
 	var scan func(string, int)
 	scan = func(text string, depth int) {
-		if text == "" || depth > 3 || len(found) == 5 {
+		if text == "" || depth > 3 || len(found) == 10 {
 			return
 		}
 		key := sha256.Sum256([]byte(text))
@@ -387,6 +394,11 @@ func detectMarkers(body string) []string {
 		MarkerDotNetBinaryFormatter,
 		MarkerYAMLUnsafeTag,
 		MarkerPythonPickle,
+		MarkerRubyMarshal,
+		MarkerJSONTypeName,
+		MarkerNodeSerialize,
+		MarkerYAMLObjectTag,
+		MarkerJavaXMLDecoder,
 	} {
 		if found[marker] {
 			out = append(out, marker)
@@ -505,6 +517,23 @@ func scanBody(body string, found map[string]bool) {
 	}
 	if pickleTextRe.MatchString(body) || hasRawPickle(body) || hasBase64Pickle(body) {
 		found[MarkerPythonPickle] = true
+	}
+	// Further type-reconstruction formats
+	// (review 2026-12-28).
+	if hasRubyMarshal(body) {
+		found[MarkerRubyMarshal] = true
+	}
+	if hasJSONTypeName(body) {
+		found[MarkerJSONTypeName] = true
+	}
+	if strings.Contains(body, "_$$ND_FUNC$$_") {
+		found[MarkerNodeSerialize] = true
+	}
+	if yamlObjectTagRe.MatchString(body) {
+		found[MarkerYAMLObjectTag] = true
+	}
+	if hasJavaXMLDecoder(body) {
+		found[MarkerJavaXMLDecoder] = true
 	}
 }
 

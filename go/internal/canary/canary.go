@@ -1002,7 +1002,10 @@ func MaskMarkers(s string) string {
 	// non-ASCII). Without one, no spelling can match. This
 	// runs per scrubbed string in report rendering, where
 	// markers are the rare case.
-	if !strings.ContainsAny(s, "%&\\") && !containsFoldASCII(s, "canary") &&
+	// '<' (HTML-tag split) and NUL (raw UTF-16 echo) can
+	// split every marker word, so neither "canary" nor an
+	// encoding introducer need appear (review 2026-12-28).
+	if !strings.ContainsAny(s, "%&\\<\x00") && !containsFoldASCII(s, "canary") &&
 		!hasQuotedPrintableUnit(s) {
 		// A base64/hex echo of the marker contains
 		// neither "canary" nor an encoding introducer;
@@ -1022,13 +1025,14 @@ func MaskMarkers(s string) string {
 		}
 		view[i] = b
 	}
-	if !containsBytes(view, []byte("b0la")) {
-		return maskEncodedAfterLiteral(s, preserved, starts, ends)
-	}
+	// No contiguous-"b0la" gate: a tag/NUL split inside
+	// the word (b0<span>la, UTF-16 b\x000\x00l\x00a) is
+	// still the marker (review 2026-12-28); the matcher
+	// itself anchors on 'b'.
 	var out strings.Builder
 	last := 0
 	changed := false
-	for i := 0; i+4 <= len(view); {
+	for i := 0; i < len(view); {
 		hexBody, matchEnd, ok := matchMarkerView(view, i)
 		if !ok {
 			i++
@@ -1802,20 +1806,46 @@ func containsBytes(b, needle []byte) bool {
 // and the view index just past the match.
 func matchMarkerView(view []byte, i int) (string, int, bool) {
 	rest := view[i:]
-	if len(rest) < 4 || string(rest[:4]) != "b0la" {
+	if len(rest) == 0 || rest[0] != 'b' {
 		return "", i, false
 	}
-	j := 4
-	for j < len(rest) && isMarkerSeparator(rest[j]) {
-		j++
+	// HTML tags/comments and NUL bytes (a raw UTF-16LE/BE
+	// echo puts one beside every character) may split the
+	// marker anywhere — inside "b0la"/"canary" as well as
+	// between parts and hex digits (review 2026-12-28,
+	// wave X). The exact word + 32-hex shape still has
+	// to be there once the splits are skipped.
+	j := 0
+	expect := func(word string) bool {
+		for k := 0; k < len(word); k++ {
+			if k > 0 {
+				j = skipMarkerSplits(rest, j)
+			}
+			if j >= len(rest) || rest[j] != word[k] {
+				return false
+			}
+			j++
+		}
+		return true
 	}
-	if j+6 > len(rest) || string(rest[j:j+6]) != "canary" {
+	skipSeparators := func() {
+		for {
+			j = skipMarkerSplits(rest, j)
+			if j < len(rest) && isMarkerSeparator(rest[j]) {
+				j++
+				continue
+			}
+			return
+		}
+	}
+	if !expect("b0la") {
 		return "", i, false
 	}
-	j += 6
-	for j < len(rest) && isMarkerSeparator(rest[j]) {
-		j++
+	skipSeparators()
+	if !expect("canary") {
+		return "", i, false
 	}
+	skipSeparators()
 	var hexBody [MarkerEntropyBytes * 2]byte
 	for n := 0; n < len(hexBody); n++ {
 		if n > 0 {
@@ -1824,8 +1854,13 @@ func matchMarkerView(view []byte, i int) (string, int, bool) {
 			// the same body, provided a hex digit follows
 			// the run (wave 14B).
 			k := j
-			for k < len(rest) && isMarkerSeparator(rest[k]) {
-				k++
+			for {
+				k = skipMarkerSplits(rest, k)
+				if k < len(rest) && isMarkerSeparator(rest[k]) {
+					k++
+					continue
+				}
+				break
 			}
 			if k < len(rest) && isHexByte(rest[k]) {
 				j = k
@@ -1838,6 +1873,85 @@ func matchMarkerView(view []byte, i int) (string, int, bool) {
 		j++
 	}
 	return string(hexBody[:]), i + j, true
+}
+
+// skipMarkerSplits skips HTML tags/comments and NUL
+// bytes at view[j:] — the splits a rendered page or a
+// UTF-16 echo puts inside a marker without changing what
+// it reads as.
+func skipMarkerSplits(view []byte, j int) int {
+	for j < len(view) {
+		if view[j] == 0 {
+			j++
+			continue
+		}
+		if end, ok := htmlTagEnd(view, j); ok {
+			j = end
+			continue
+		}
+		return j
+	}
+	return j
+}
+
+// htmlTagEnd reports whether view[j:] starts an HTML tag
+// or comment (<b>, </span>, <span class="x">, <!--x-->)
+// and returns the index just past it. The scan is
+// bounded so a stray '<' in benign text stays cheap and
+// a '<' with no closing '>' is not a tag.
+func htmlTagEnd(view []byte, j int) (int, bool) {
+	const maxTag = 512
+	if j+1 >= len(view) || view[j] != '<' {
+		return j, false
+	}
+	limit := j + maxTag
+	if limit > len(view) {
+		limit = len(view)
+	}
+	if j+3 < len(view) && string(view[j:j+4]) == "<!--" {
+		for k := j + 4; k+2 < limit; k++ {
+			if string(view[k:k+3]) == "-->" {
+				return k + 3, true
+			}
+		}
+		return j, false
+	}
+	k := j + 1
+	if view[k] == '/' {
+		k++
+	} else if view[k] == '!' || view[k] == '?' {
+		k++
+	} else if !('a' <= view[k] && view[k] <= 'z') {
+		return j, false
+	}
+	if k >= len(view) || !('a' <= view[k] && view[k] <= 'z') {
+		// <!DOCTYPE ...> / <?...?> have no tag name to
+		// check beyond the introducer.
+		if view[j+1] != '!' && view[j+1] != '?' {
+			return j, false
+		}
+	} else {
+		for k < limit && (isAlphanumericByte(view[k]) ||
+			view[k] == '-' || view[k] == ':' || view[k] == '_') {
+			k++
+		}
+	}
+	var quote byte
+	for ; k < limit; k++ {
+		switch {
+		case quote != 0:
+			if view[k] == quote {
+				quote = 0
+			}
+		case view[k] == '"' || view[k] == '\'':
+			quote = view[k]
+		case view[k] == '>':
+			return k + 1, true
+		case view[k] == '<':
+			return j, false
+		}
+	}
+	return j, false
 }
 
 // isMarkerSeparator reports whether a view byte can

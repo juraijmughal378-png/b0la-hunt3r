@@ -77,6 +77,7 @@ func singleLine(s string) string {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28cCleanEntry(e)
 	ids := singleLine(strings.Join(e.Identities, ", "))
 	shapes := singleLine(strings.Join(e.Shapes, ", "))
 	method := singleLine(e.Method)
@@ -115,9 +116,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28cOriginKey(page)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := review28cMethod(ex.Method)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -129,7 +131,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := review28cLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -155,7 +159,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
@@ -347,6 +358,7 @@ func scanCode(code string, emit func(shape string)) {
 		}
 	}
 	events := aliasEvents(code, shadowed)
+	scanExtractedMethods(code, shadowed, events, emit)
 	// Reflect.apply forms (direct and through an alias).
 	for _, m := range reflectRe.FindAllStringSubmatchIndex(code, -1) {
 		match := code[m[0]:m[1]]

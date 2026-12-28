@@ -20,8 +20,8 @@
 //   - OPTIONS exchanges (preflight-shaped traffic), grouped
 //     by endpoint template, and
 //   - origin/Origin parameters visible in the query string
-//     or request body (JSON, form-encoded, XML or
-//     multipart) whose value
+//     or request body (JSON, form-encoded, XML,
+//     multipart or YAML/TOML line-key) whose value
 //     appears verbatim in the response body.
 //
 // Verdicts, in reporting order:
@@ -381,6 +381,13 @@ func originValues(parsed *url.URL, requestBody string) []string {
 		values = append(values, multipartOriginValues(trimmed)...)
 		return values
 	}
+	if vals := lineKeyOriginValues(trimmed); len(vals) > 0 {
+		// A YAML/TOML line-key body (origin: … or
+		// origin = "…") is read by servers as the
+		// same parameter; form-mining it invents
+		// pairs and misses the value (2026-12-28b).
+		return append(values, vals...)
+	}
 	if form, _ := url.ParseQuery(strings.ReplaceAll(trimmed, ";", "&")); form != nil {
 		for name, vals := range form {
 			if isOriginParam(name) {
@@ -391,9 +398,42 @@ func originValues(parsed *url.URL, requestBody string) []string {
 	return values
 }
 
+// YAML needs whitespace after the colon (origin:https
+// is one plain scalar, not a mapping) and TOML quotes
+// its string values; an unquoted key=value line stays
+// form-encoded, so form pairs are never stolen here.
+var (
+	yamlOriginRe = regexp.MustCompile(`(?m)^[ \t]*-?[ \t]*["']?([A-Za-z0-9_.\-]+)["']?[ \t]*:[ \t]+(.+?)[ \t]*\r?$`)
+	tomlOriginRe = regexp.MustCompile(`(?m)^[ \t]*["']?([A-Za-z0-9_.\-]+)["']?[ \t]*=[ \t]*["']([^"']+)["']`)
+)
+
+func lineKeyOriginValues(body string) []string {
+	var values []string
+	for _, m := range yamlOriginRe.FindAllStringSubmatch(body, -1) {
+		if !isOriginParam(m[1]) {
+			continue
+		}
+		v := m[2]
+		if i := strings.Index(v, " #"); i >= 0 {
+			v = v[:i]
+		}
+		v = strings.Trim(strings.TrimSpace(v), `"'[],`)
+		if v != "" {
+			values = append(values, v)
+		}
+	}
+	for _, m := range tomlOriginRe.FindAllStringSubmatch(body, -1) {
+		if isOriginParam(m[1]) {
+			values = append(values, m[2])
+		}
+	}
+	return values
+}
+
 var (
 	xmlElementRe    = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>([^<]+)</[^\s>/]+\s*>`)
 	xmlAttrRe       = regexp.MustCompile(`([^\s=/>]+)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	xmlCDATARe      = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>\s*<!\[CDATA\[(.*?)\]\]>\s*</[^\s>/]+\s*>`)
 	multipartNameRe = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
 )
 
@@ -416,6 +456,15 @@ func xmlOriginValues(body string) []string {
 			name = name[i+1:]
 		}
 		return isOriginParam(name)
+	}
+	// A CDATA section is element text a server reads
+	// verbatim (no entity decoding inside it); the plain
+	// element regex cannot see past the "<![" opener
+	// (2026-12-28).
+	for _, m := range xmlCDATARe.FindAllStringSubmatch(body, -1) {
+		if originName(m[1]) {
+			values = append(values, strings.TrimSpace(m[2]))
+		}
 	}
 	for _, m := range xmlElementRe.FindAllStringSubmatch(body, -1) {
 		if originName(m[1]) {
@@ -594,6 +643,7 @@ func normaliseHost(scheme, host string) string {
 		labels := strings.Split(hostname, ".")
 		for i, label := range labels {
 			if len(label) > 63 || containsSecretShape(label) ||
+				credentialPrefixedValue(label) ||
 				models.IsTokenPathSegment(label) {
 				labels[i] = "{redacted}"
 			}
@@ -691,6 +741,44 @@ func isCredentialPairSegment(seg string) bool {
 		return true
 	}
 	return false
+}
+
+// isUserPasswordPair reports whether s is a generic
+// user:password / user=password pair whose value half
+// must not print merely because the user half is not a
+// known credential name (alice:huntersecret,
+// alice=hunter-secret). Short route pairs (en:us,
+// monkey=banana, lang=english) and digit-led pairs
+// stay route structure (2026-12-28b, cookieprefix
+// wave-G parity extended to the equals spelling).
+func isUserPasswordPair(s string) bool {
+	i := strings.IndexAny(s, ":=")
+	if i <= 0 {
+		return false
+	}
+	left, right := s[:i], s[i+1:]
+	if numericRe.MatchString(left) {
+		return false
+	}
+	for _, r := range left {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	alnum, digit := 0, false
+	for _, r := range right {
+		switch {
+		case r >= '0' && r <= '9':
+			alnum, digit = alnum+1, true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			alnum++
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return alnum >= 8 || alnum >= 6 && digit
 }
 
 // parseBrowserIPv4 parses the inet_aton IPv4 spellings
@@ -979,7 +1067,13 @@ func displayLabel(label string) string {
 		return ""
 	}
 	label = strings.ToLower(label)
-	if containsSecretShape(label) || isEmailShaped(label) {
+	credentialPrefixed := false
+	for _, field := range strings.Fields(label) {
+		if credentialPrefixedValue(field) || isUserPasswordPair(field) {
+			credentialPrefixed = true
+		}
+	}
+	if containsSecretShape(label) || isEmailShaped(label) || credentialPrefixed {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
@@ -1180,7 +1274,7 @@ var credentialPrefixes = []string{
 // substrings anywhere; each separator-delimited field
 // is also judged token-shaped.
 func containsSecretShape(s string) bool {
-	if isCredentialPairSegment(s) {
+	if isCredentialPairSegment(s) || isUserPasswordPair(s) {
 		return true
 	}
 	lower := strings.ToLower(foldLookalikes(s))

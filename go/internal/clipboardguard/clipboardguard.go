@@ -206,8 +206,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // Member patterns require a real global reference: an
-// optional global-object qualifier (window., globalThis.
-// or self., repeatable as in window.window.), checked
+// optional global-object qualifier (window., globalThis.,
+// self., top., parent., frames., opener. or frames[N].,
+// repeatable as in window.window. — frame spellings
+// reach a same-origin frame's global), checked
 // with boundaryBefore so no identifier character or dot
 // precedes it — $navigator, x.navigator,
 // x.globalThis.navigator and mydocument lookalikes stay
@@ -215,7 +217,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // match, so a nested call directly after '(' still
 // counts. Bracket access and optional chaining are
 // normalised by lexJS before this.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)*`
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
 
 // callSuffix is a direct call, a .call/.apply
 // indirection, or an immediately-invoked .bind: all
@@ -245,7 +247,7 @@ const identPat = `[A-Za-z_$][A-Za-z0-9_$]*`
 //	qual document.cookie / location sources with a
 //	non-identifier trailing character
 //
-// where qual is (window|globalThis|self)\s*\.\s*
+// where qual is the globalQualifier pattern above,
 // repeated. Candidate iteration replicates FindAll's
 // leftmost, non-overlapping consumption exactly (see
 // forEachCandidateMatch). Differential tests pin the
@@ -638,7 +640,7 @@ func scanCode(code string, literals []string, add func(verdict string, loud bool
 		}
 	}
 	if strings.Contains(code, "clipboard") {
-		starts := keywordStarts(code, "window", "globalThis", "self", "navigator")
+		starts := keywordStarts(code, "window", "globalThis", "self", "top", "parent", "frames", "opener", "navigator")
 		// Each method set is its own pass with its own
 		// consumption, as the separate patterns were.
 		for _, methods := range [][]string{
@@ -730,7 +732,7 @@ func scanCode(code string, literals []string, add func(verdict string, loud bool
 		})
 	}
 	if strings.Contains(code, "execCommand") {
-		starts := keywordStarts(code, "window", "globalThis", "self", "document")
+		starts := keywordStarts(code, "window", "globalThis", "self", "top", "parent", "frames", "opener", "document")
 		for _, call := range []bool{false, true} {
 			capture, isLiteral := "", false
 			forEachCandidateMatch(code, starts, func(start int) (int, bool) {
@@ -761,7 +763,7 @@ func scanCode(code string, literals []string, add func(verdict string, loud bool
 	var cookieAt []int
 	if strings.Contains(code, "cookie") {
 		cookieAt = sourceStarts(code,
-			keywordStarts(code, "window", "globalThis", "self", "document"),
+			keywordStarts(code, "window", "globalThis", "self", "top", "parent", "frames", "opener", "document"),
 			func(start int) (int, bool) { return matchCookieSource(code, start) })
 	}
 	for _, name := range aliases.cookie {
@@ -772,7 +774,7 @@ func scanCode(code string, literals []string, add func(verdict string, loud bool
 	if strings.Contains(code, "location") || strings.Contains(code, "URL") ||
 		strings.Contains(code, "documentURI") {
 		locationAt = locationStarts(code,
-			keywordStarts(code, "window", "globalThis", "self", "document", "location"))
+			keywordStarts(code, "window", "globalThis", "self", "top", "parent", "frames", "opener", "document", "location"))
 	}
 	for _, name := range aliases.location {
 		locationAt = append(locationAt, identStarts(code, name)...)
@@ -946,7 +948,7 @@ func collectAliases(code string) aliasSets {
 			return
 		}
 		switch name {
-		case "navigator", "window", "globalThis", "self", "document", "location":
+		case "navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "document", "location":
 			return
 		}
 		seen[[2]string{kind, name}] = true
@@ -1146,13 +1148,28 @@ func isRegexSpace(c byte) bool {
 
 // parseGlobalQualifier consumes the globalQualifier
 // pattern at i: repetitions of
-// (window|globalThis|self) \s* '.' \s*.
+// (window|globalThis|self|top|parent|frames|opener)
+// \s* '.' \s* or frames \s* '[' \s* [0-9]+ \s* ']'
+// \s* '.' \s*.
 func parseGlobalQualifier(code string, i int) int {
 	for {
 		advanced := false
-		for _, word := range []string{"window", "globalThis", "self"} {
+		for _, word := range []string{"window", "globalThis", "self",
+			"top", "parent", "frames", "opener"} {
 			if strings.HasPrefix(code[i:], word) {
 				j := skipRegexSpace(code, i+len(word))
+				if word == "frames" && j < len(code) && code[j] == '[' {
+					k := skipRegexSpace(code, j+1)
+					digits := k
+					for k < len(code) && code[k] >= '0' && code[k] <= '9' {
+						k++
+					}
+					if k > digits {
+						if k = skipRegexSpace(code, k); k < len(code) && code[k] == ']' {
+							j = skipRegexSpace(code, k+1)
+						}
+					}
+				}
 				if j < len(code) && code[j] == '.' {
 					i = skipRegexSpace(code, j+1)
 					advanced = true

@@ -449,7 +449,14 @@ func cleanIdentity(label string) string {
 	if folded == "" {
 		return ""
 	}
-	if containsSecretShape(folded) || isEmailShaped(folded) {
+	credentialPrefixed := false
+	for _, field := range strings.Fields(folded) {
+		if credentialPrefixedValue(field) {
+			credentialPrefixed = true
+		}
+	}
+	if containsSecretShape(folded) || isEmailShaped(folded) || credentialPrefixed ||
+		credentialNameValue(folded) {
 		return "{redacted}~" + shortHash(folded)
 	}
 	if utf8.RuneCountInString(folded) > 128 {
@@ -505,4 +512,43 @@ func cleanSegment(seg string) string {
 		}
 	}
 	return b.String()
+}
+
+// isUserPasswordSegment reports whether a segment is a
+// user:password-shaped colon pair whose password half
+// must not print merely because the user half is not a
+// known credential name (alice:huntersecret). Short
+// route pairs (en:us) and digit-led pairs (42:cancel)
+// stay route structure (2026-12-28).
+func isUserPasswordSegment(seg string) bool {
+	left, right, ok := strings.Cut(seg, ":")
+	if !ok || left == "" || right == "" ||
+		strings.ContainsAny(right, "-_") {
+		return false
+	}
+	leftDigits := true
+	for _, r := range left {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+		if r < '0' || r > '9' {
+			leftDigits = false
+		}
+	}
+	if leftDigits {
+		return false
+	}
+	alnum, digit := 0, false
+	for _, r := range right {
+		switch {
+		case r >= '0' && r <= '9':
+			alnum, digit = alnum+1, true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			alnum++
+		default:
+			return false
+		}
+	}
+	return alnum >= 8 || alnum >= 6 && digit
 }

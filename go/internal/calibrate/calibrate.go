@@ -152,25 +152,26 @@ type key struct {
 // plus an excluded unlabelled signal, nor dodge the
 // conflicting-truth check. Rendered entries keep the
 // original spelling (scrubbed, see scrubEntry).
-func foldKey(module, subject string) key {
-	// Case stays significant (pinned): the fold lowercases,
-	// so the per-letter case pattern rides along — a
-	// lookalike twin in the same case matches, a case
-	// near-miss still does not.
-	casePattern := func(s string) string {
-		var b strings.Builder
-		for _, r := range s {
-			switch {
-			case unicode.IsUpper(r):
-				b.WriteByte('U')
-			case unicode.IsLower(r):
-				b.WriteByte('l')
-			default:
-				b.WriteByte('.')
-			}
+// casePattern records the per-letter case pattern of s.
+// Case stays significant (pinned): the fold lowercases,
+// so the pattern rides along — a lookalike twin in the
+// same case matches, a case near-miss still does not.
+func casePattern(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case unicode.IsUpper(r):
+			b.WriteByte('U')
+		case unicode.IsLower(r):
+			b.WriteByte('l')
+		default:
+			b.WriteByte('.')
 		}
-		return b.String()
 	}
+	return b.String()
+}
+
+func foldKey(module, subject string) key {
 	return key{proofcontract.FoldIdentityLabel(module) + "|" + casePattern(module),
 		proofcontract.FoldIdentityLabel(subject) + "|" + casePattern(subject)}
 }
@@ -534,7 +535,13 @@ func sortEntries(entries []Entry) {
 		if entries[i].CaseID != entries[j].CaseID {
 			return entries[i].CaseID < entries[j].CaseID
 		}
-		return entries[i].Verdict < entries[j].Verdict
+		if entries[i].Verdict != entries[j].Verdict {
+			return entries[i].Verdict < entries[j].Verdict
+		}
+		// Scrubbing can collapse distinct entries onto
+		// one sort key; Detail keeps the order total and
+		// deterministic (review 2026-12-28).
+		return entries[i].Detail < entries[j].Detail
 	})
 }
 
@@ -608,19 +615,34 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		verdict string
 		loud    bool
 	}
-	seenSignals := map[signalKey]struct{}{}
+	seenSignals := map[signalKey]int{}
 	for _, raw := range signals {
 		s, err := normaliseSignal(raw)
 		if err != nil {
 			return Report{}, err
 		}
 		k := foldKey(s.Module, s.Subject)
-		sk := signalKey{k, s.Verdict, *s.Loud}
-		if _, duplicate := seenSignals[sk]; duplicate {
+		// The verdict dedupes under the same lookalike
+		// fold as module+subject: a twin spelling of one
+		// verdict is that verdict, not a second signal
+		// (review 2026-12-28c).
+		sk := signalKey{k, proofcontract.FoldIdentityLabel(s.Verdict) +
+			"|" + casePattern(s.Verdict), *s.Loud}
+		if idx, duplicate := seenSignals[sk]; duplicate {
 			report.DuplicateSignals++
+			// Canonical representative: the smallest
+			// spelling wins regardless of input order,
+			// as for duplicate cases and module rows.
+			kept := observedByKey[k][idx]
+			if s.Module < kept.Module ||
+				(s.Module == kept.Module && s.Subject < kept.Subject) ||
+				(s.Module == kept.Module && s.Subject == kept.Subject &&
+					s.Verdict < kept.Verdict) {
+				observedByKey[k][idx] = s
+			}
 			continue
 		}
-		seenSignals[sk] = struct{}{}
+		seenSignals[sk] = len(observedByKey[k])
 		observedByKey[k] = append(observedByKey[k], s)
 	}
 	// Deterministic verdict order inside each subject;
@@ -634,20 +656,49 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		})
 	}
 
-	metricsByModule := map[string]*Metrics{}
+	// Module rows aggregate under the same lookalike fold
+	// as matching (review 2026-12-28): a Cyrillic twin of
+	// a module is that module, not a second visually
+	// identical row with split metrics. The display name
+	// is the smallest spelling seen, so input order
+	// cannot change it; it is scrubbed on output below.
+	type moduleAgg struct {
+		display string
+		metrics Metrics
+	}
+	metricsByModule := map[string]*moduleAgg{}
 	metricsFor := func(module string) *Metrics {
-		if metricsByModule[module] == nil {
-			metricsByModule[module] = &Metrics{}
+		k := foldKey(module, "").module
+		agg := metricsByModule[k]
+		if agg == nil {
+			agg = &moduleAgg{display: module}
+			metricsByModule[k] = agg
+		} else if module < agg.display {
+			agg.display = module
 		}
-		return metricsByModule[module]
+		return &agg.metrics
+	}
+
+	// distinctVerdicts lists a subject's verdicts once
+	// each (the set dedupes on verdict+loudness, so one
+	// verdict can appear loud and quiet, in twin
+	// spellings; the fold decides sameness, as in dedup).
+	distinctVerdicts := func(set []Signal) []string {
+		verdicts := make([]string, 0, len(set))
+		seen := map[string]bool{}
+		for _, o := range set {
+			folded := proofcontract.FoldIdentityLabel(o.Verdict) +
+				"|" + casePattern(o.Verdict)
+			if !seen[folded] {
+				seen[folded] = true
+				verdicts = append(verdicts, o.Verdict)
+			}
+		}
+		return verdicts
 	}
 
 	for k, c := range truthByKey {
 		observedSet, found := observedByKey[k]
-		observed := Signal{}
-		if found {
-			observed = observedSet[0]
-		}
 		moduleMetrics := metricsFor(c.Module)
 		switch {
 		case c.Expected == ExpectedSignal && found:
@@ -655,19 +706,8 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 			moduleMetrics.TruePositives++
 			if c.ExpectedVerdict != "" {
 				matched := false
-				verdicts := make([]string, 0, len(observedSet))
+				verdicts := distinctVerdicts(observedSet)
 				for _, o := range observedSet {
-					// The set is deduplicated on
-					// verdict+loudness, so one verdict
-					// can appear twice (loud and quiet);
-					// the mismatch lists verdicts, not
-					// signal variants — "noise,noise"
-					// reads as two different verdicts.
-					// Observed order is verdict-sorted,
-					// so duplicates are adjacent.
-					if len(verdicts) == 0 || verdicts[len(verdicts)-1] != o.Verdict {
-						verdicts = append(verdicts, o.Verdict)
-					}
 					if proofcontract.FoldIdentityLabel(o.Verdict) == proofcontract.FoldIdentityLabel(c.ExpectedVerdict) {
 						matched = true
 					}
@@ -689,8 +729,13 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		case c.Expected == ExpectedQuiet && found:
 			report.Overall.FalsePositives++
 			moduleMetrics.FalsePositives++
+			// Name every verdict observed on the subject,
+			// as verdict mismatches do: naming only the
+			// first hides the rest of the noise
+			// (review 2026-12-28).
 			report.FalsePositives = append(report.FalsePositives, Entry{
-				CaseID: c.ID, Module: c.Module, Subject: c.Subject, Verdict: observed.Verdict, Detail: c.Note,
+				CaseID: c.ID, Module: c.Module, Subject: c.Subject,
+				Verdict: strings.Join(distinctVerdicts(observedSet), ","), Detail: c.Note,
 			})
 		default:
 			report.Overall.TrueNegatives++
@@ -722,11 +767,24 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 	for module := range metricsByModule {
 		modules = append(modules, module)
 	}
-	sort.Strings(modules)
+	// Order by the scrubbed display name (what the reader
+	// sees), fold key breaking ties scrubbing creates.
+	sort.Slice(modules, func(i, j int) bool {
+		a := scrubEntryText(metricsByModule[modules[i]].display)
+		b := scrubEntryText(metricsByModule[modules[j]].display)
+		if a != b {
+			return a < b
+		}
+		return modules[i] < modules[j]
+	})
 	for _, module := range modules {
-		metrics := metricsByModule[module]
-		finishMetrics(metrics)
-		report.Modules = append(report.Modules, ModuleReport{Module: module, Metrics: *metrics})
+		agg := metricsByModule[module]
+		finishMetrics(&agg.metrics)
+		// Module rows are report output: scrub the name
+		// as entries are scrubbed, or a secret-shaped
+		// module leaks here alone (review 2026-12-28).
+		report.Modules = append(report.Modules, ModuleReport{
+			Module: scrubEntryText(agg.display), Metrics: agg.metrics})
 	}
 	for _, entries := range [][]Entry{report.FalsePositives,
 		report.FalseNegatives, report.VerdictMismatches,

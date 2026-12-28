@@ -300,8 +300,13 @@ func (r Report) Summary() string {
 			total = 0
 		}
 		passed = min(max(passed, 0), total)
-		falseEqual = min(max(falseEqual, 0), total)
-		falseDifferent = min(max(falseDifferent, 0), total)
+		// The two failure directions together cannot
+		// exceed the failures (2026-12-28): clamping
+		// each to Total alone rendered 1 false-equal
+		// AND 1 false-different for a single pair.
+		failures := total - passed
+		falseEqual = min(max(falseEqual, 0), failures)
+		falseDifferent = min(max(falseDifferent, 0), failures-falseEqual)
 		accuracy := 0.0
 		if total > 0 {
 			accuracy = float64(passed) / float64(total)

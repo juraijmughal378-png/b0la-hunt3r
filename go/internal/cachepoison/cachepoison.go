@@ -204,10 +204,7 @@ func (e Entry) Detail() string {
 			}
 		}
 	}
-	statuses := e.Statuses
-	if len(statuses) > 64 {
-		statuses = statuses[:64]
-	}
+	statuses := cleanStatuses(e.Statuses)
 	hits := e.Hits
 	if hits < 0 {
 		hits = 0
@@ -232,6 +229,24 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("shared-cacheable response on a private-looking path; %s", seen)
 	}
 	return seen
+}
+
+// cleanStatuses dedupes and drops impossible statuses
+// so a hand-built Detail cannot inflate its line.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
 }
 
 func joinStatuses(statuses []int) string {
@@ -426,7 +441,52 @@ func parseRecordedURL(raw string) (*url.URL, error) {
 			return retry, nil
 		}
 	}
+	if err != nil || u.Host == "" {
+		// Browsers percent-decode the host before
+		// resolving it; Go's parser rejects escapes
+		// there, so a host that only parses after
+		// decoding is decoded and re-parsed (the
+		// decoded host must be plain host characters).
+		if retry, ok := decodePercentHost(raw); ok {
+			return retry, nil
+		}
+	}
 	return u, err
+}
+
+// decodePercentHost re-parses raw with a percent-decoded
+// authority host, or reports false when the host carries
+// no escapes or decodes to non-host characters.
+func decodePercentHost(raw string) (*url.URL, bool) {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return nil, false
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		authority, suffix = rest[:end], rest[end:]
+	}
+	userinfo, hostport := "", authority
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	decoded, err := url.PathUnescape(hostport)
+	if err != nil || decoded == hostport {
+		return nil, false
+	}
+	for _, r := range decoded {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9' || r == '.' || r == '-' ||
+			r == '_' || r == ':' || r == '[' || r == ']') {
+			return nil, false
+		}
+	}
+	retry, err := url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+	if err != nil || retry.Host == "" {
+		return nil, false
+	}
+	return retry, true
 }
 
 // presentUnkeyed returns the sorted unkeyed header names
@@ -565,7 +625,8 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 		// fold: "ｐublic", "pub<zwsp>lic" and, critically,
 		// "no-store<zwsp>" / "private<zwsp>" must judge as
 		// the directive they spell, in both directions.
-		name = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(foldLookalikes(name))), "_", "-")
+		name = strings.NewReplacer("_", "-", ".", "-").Replace(
+			strings.ToLower(strings.TrimSpace(foldLookalikes(name))))
 		value = strings.Trim(strings.TrimSpace(foldLookalikes(value)), `"`)
 		switch name {
 		case "no-store":
@@ -665,7 +726,8 @@ func parseDeltaSeconds(value string) int {
 func pragmaNoCache(headers []models.HeaderRecord) bool {
 	for _, value := range headerValues(headers, "pragma") {
 		for _, part := range strings.Split(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(foldLookalikes(part)), "no-cache") {
+			if strings.EqualFold(strings.NewReplacer("_", "-", ".", "-").Replace(
+				strings.TrimSpace(foldLookalikes(part))), "no-cache") {
 				return true
 			}
 		}
@@ -765,6 +827,17 @@ func decodeReflectedURLText(text string) string {
 	// Browsers remove tab/LF/CR everywhere in a URL, so
 	// https://<tab>evil.example navigates to the evil
 	// host; the scan keys it the same way.
+	// Named tab/newline entities decode in an attribute,
+	// then URL parsing removes the character itself.
+	text = strings.ReplaceAll(text, "&Tab;", "\t")
+	text = strings.ReplaceAll(text, "&NewLine;", "\n")
+	// Named references for host punctuation decode in an
+	// attribute too: &period; spells the own host's dots
+	// (not a foreign single label) and &commat; turns the
+	// own host into userinfo before a foreign host.
+	text = strings.ReplaceAll(text, "&period;", ".")
+	text = strings.ReplaceAll(text, "&commat;", "@")
+	text = strings.ReplaceAll(text, "&percnt;", "%")
 	text = wsStripReplacer.Replace(text)
 	text = strings.ReplaceAll(text, `\/`, `/`)
 	text = strings.ReplaceAll(text, `:\\`, `://`)
@@ -1132,7 +1205,7 @@ func normalizeLabel(label string) string {
 		// not re-hash into a different identity.
 		return label
 	}
-	if containsSecretShape(label) || strings.Contains(label, "@") {
+	if containsSecretShape(label) || strings.ContainsAny(label, "@,;") {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
@@ -1430,7 +1503,9 @@ func headerValueSafe(value string) bool {
 
 var (
 	unicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
-	numericEntityRe = regexp.MustCompile(`&#(?:x([0-9a-fA-F]+)|([0-9]+));`)
+	// The semicolon is optional: HTML attribute parsing
+	// still decodes a numeric reference without it.
+	numericEntityRe = regexp.MustCompile(`&#(?:x([0-9a-fA-F]+)|([0-9]+));?`)
 )
 
 // decodeASCIIEscape decodes one \uXXXX / numeric-entity
@@ -1449,7 +1524,11 @@ func decodeASCIIEscape(match string) string {
 		}
 	}
 	n, err := strconv.ParseInt(digits, base, 32)
-	if err != nil || n < 0x21 || n > 0x7e {
+	// Tab/LF/CR decode too: URL parsing then removes
+	// them, so &#9; / \u0009 inside a reflected URL
+	// does not break the host (the ws strip below
+	// removes the decoded character).
+	if err != nil || n > 0x7e || n < 0x21 && n != '\t' && n != '\n' && n != '\r' {
 		return match
 	}
 	return string(rune(n))

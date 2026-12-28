@@ -527,8 +527,10 @@ func formulaCore(rest string) (string, bool) {
 		if isCellRef(body) || isSheetRef(body) || quotedRef(body) {
 			return "equals", true
 		}
+		// Review 2026-12-28b: comparison-only formulas
+		// ("=2>1", "+2<>1") carry no arithmetic operator.
 		if (isAlphaNum(body[0]) || body[0] == '(') &&
-			(strings.ContainsAny(body, "+-*/^&(),") || isLetter(body[0])) {
+			(strings.ContainsAny(body, "+-*/^&(),<>=") || isLetter(body[0])) {
 			return "equals", true
 		}
 	case '+', '-':
@@ -545,7 +547,10 @@ func formulaCore(rest string) (string, bool) {
 			return class, true
 		}
 		if (isAlphaNum(body[0]) || body[0] == '(') &&
-			strings.ContainsAny(body, "+-*/^(),") {
+			// Review 2026-12-28: DDE pipe payloads
+			// (+cmd|'calc'!A0) carry no arithmetic
+			// operator, only the pipe.
+			strings.ContainsAny(body, "+-*/^(),|<>=") {
 			return class, true
 		}
 	case '@':
@@ -556,7 +561,7 @@ func formulaCore(rest string) (string, bool) {
 			return "at", true
 		}
 		if body != "" && isLetter(body[0]) &&
-			strings.ContainsAny(body, "(+-*/") {
+			strings.ContainsAny(body, "(+-*/|") {
 			return "at", true
 		}
 	}
@@ -575,7 +580,7 @@ func formulaOperand(inner string) bool {
 		return true
 	}
 	return (isAlphaNum(inner[0]) || inner[0] == '(') &&
-		strings.ContainsAny(inner, "+-*/^&(),")
+		strings.ContainsAny(inner, "+-*/^&(),<>=")
 }
 
 // isParenNumber reports a parenthesised plain number
