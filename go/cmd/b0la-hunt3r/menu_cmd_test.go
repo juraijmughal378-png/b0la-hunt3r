@@ -94,12 +94,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"12\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"13\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 11 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 12 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -340,5 +340,16 @@ func TestMenuPermDiff(t *testing.T) {
 	}
 	if code, _, _ := runMenuTimeout(t, "11\n../../../examples/perm-diff-baseline.json\n"); code != 2 {
 		t.Fatalf("[11] baseline then EOF exit = %d, want 2", code)
+	}
+}
+
+// [12] routes to perm-trend (CLI 202).
+func TestMenu12PermTrend(t *testing.T) {
+	code, out, errOut := runMenu("12\n../../../examples/perm-trend-1.json\n../../../examples/perm-trend-2.json\n../../../examples/perm-trend-3.json\n")
+	if code != 0 {
+		t.Fatalf("[12] exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	if !strings.Contains(out, "[12] Permutation trend (perm-trend)") || !strings.Contains(out, "permutation coverage trend") {
+		t.Fatalf("[12] output:\n%s", out)
 	}
 }

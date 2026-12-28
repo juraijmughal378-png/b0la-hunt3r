@@ -20,7 +20,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[11] menu, reads one choice from stdin, and routes it. It is
+// [1]-[12] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -48,6 +48,7 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[9] Permutation plan (permplan)"+reset)
 	fmt.Fprintln(stdout, cyan+"[10] Permutation coverage (perm-coverage)"+reset)
 	fmt.Fprintln(stdout, cyan+"[11] Permutation diff (perm-diff)"+reset)
+	fmt.Fprintln(stdout, cyan+"[12] Permutation trend (perm-trend)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
@@ -94,10 +95,16 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 		baseline := ask("Baseline coverage report file: ")
 		current := ask("Current coverage report file: ")
 		return cmdPermDiff([]string{baseline, current}, stdout, stderr)
+	case "12":
+		// perm-trend (CLI 202): three snapshots in order.
+		first := ask("First coverage report file: ")
+		second := ask("Second coverage report file: ")
+		third := ask("Third coverage report file: ")
+		return cmdPermTrend([]string{first, second, third}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 11 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 12 (0 to exit)."+reset)
 		return 1
 	}
 }

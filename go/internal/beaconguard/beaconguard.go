@@ -183,15 +183,18 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 
 var (
 	beaconCallRe = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`)
+	// .bind(thisArg)(url) executes sendBeacon too; a URL
+	// pre-bound as bind's second argument is the queued URL.
+	beaconBindCallRe = regexp.MustCompile(`navigator\s*(?:(?:\?\.\s*|\.\s*)sendBeacon|(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`)
 	// Local bindings of the name navigator: declarations,
 	// parameters (function/arrow), destructuring and
 	// array-pattern bindings, catch bindings, imports.
 	shadowDeclRe = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*navigator\b|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\bnavigator\b|\bimport\s*\{[^}]*\bnavigator\b|\bnavigator\s*=>|\([^)]*\bnavigator\b[^)]*\)\s*=>|\b(?:const|let|var)\s*(?:\{(?:[^}]*?,)?\s*navigator\s*(?:[,}=])|\{[^}]*:\s*navigator\s*(?:[,}=])|\[(?:[^\]]*?,)?\s*navigator\s*(?:[,=\]]))|\bcatch\s*\(\s*\{[^}]*\bnavigator\b`)
 	// Declarations that bind the platform object itself
 	// do not shadow it.
-	declGlobalRe  = regexp.MustCompile(`\b(?:const|let|var)\s+(?:navigator\s*=\s*(?:window|self|globalThis)\s*\.\s*navigator\b|\{\s*navigator\s*(?:=[^}]*)?\}\s*=\s*(?:window|self|globalThis)\b)`)
-	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b(\s*(?:\?\.\s*|\.\s*)sendBeacon|\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])?`)
-	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{\s*sendBeacon\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*((?:window|self|globalThis)\s*\.\s*)?navigator\b`)
+	declGlobalRe  = regexp.MustCompile(`\b(?:const|let|var)\s+(?:navigator\s*=\s*(?:(?:(?:window|self|globalThis|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*navigator\b|\{\s*navigator\s*(?:=[^}]*)?\}\s*=\s*(?:(?:window|self|globalThis|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*))`)
+	aliasRecvRe   = regexp.MustCompile(`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:(?:(?:window|self|globalThis|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)navigator\b(\s*(?:\?\.\s*|\.\s*)sendBeacon|\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])?`)
+	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{\s*sendBeacon\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*((?:(?:(?:window|self|globalThis|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)navigator\b`)
 )
 
 // navigatorShadowed reports whether the snippet declares
@@ -208,10 +211,17 @@ func navigatorShadowed(code string) bool {
 	return shadowDeclRe.MatchString(code)
 }
 
+// qualifierChainRe is a global/frame qualifier chain
+// ending just before a navigator match: window.,
+// top., frames[0]., window[0][1]. (2026-12-28c).
+var qualifierChainRe = regexp.MustCompile(
+	`(?:(?:window|self|globalThis|top|parent|frames|opener|contentWindow)(?:\s*\[\s*[0-9]+\s*\])*\s*\??\.\s*)+$`)
+
 // qualifierOK reports whether a navigator match at pos is
 // the platform object: bare, or qualified by a global
 // object spelling. foo.navigator is somebody else's
-// property.
+// property, and a chain glued to a member (foo.top.) or
+// a longer identifier (mywindow[0].) is not the global.
 func qualifierOK(code string, pos int, shadowed bool) bool {
 	p := pos - 1
 	for p >= 0 && (code[p] == ' ' || code[p] == '\t' || code[p] == '\n' || code[p] == '\r') {
@@ -220,24 +230,14 @@ func qualifierOK(code string, pos int, shadowed bool) bool {
 	if p < 0 || code[p] != '.' {
 		return !shadowed
 	}
-	// Word before the dot (skipping a ?. spelling).
-	q := p - 1
-	if q >= 0 && code[q] == '?' {
-		q--
+	loc := qualifierChainRe.FindStringIndex(code[:pos])
+	if loc == nil {
+		return false
 	}
-	for q >= 0 && (code[q] == ' ' || code[q] == '\t' || code[q] == '\n' || code[q] == '\r') {
-		q--
+	if loc[0] > 0 && (isIdentByte(code[loc[0]-1]) || code[loc[0]-1] == '.') {
+		return false
 	}
-	end := q + 1
-	for q >= 0 && isIdentByte(code[q]) {
-		q--
-	}
-	switch code[q+1 : end] {
-	case "window", "self", "globalThis", "top", "parent",
-		"frames", "opener", "contentWindow":
-		return true
-	}
-	return false
+	return true
 }
 
 func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bool, shape string)) {
@@ -285,6 +285,21 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 			record(literal)
 		}
 	}
+	for _, m := range beaconBindCallRe.FindAllStringSubmatchIndex(code, -1) {
+		if identBefore(code, m[0]) || !qualifierOK(code, m[0], shadowed) {
+			continue
+		}
+		if m[2] >= 0 {
+			if name, ok := placeholderValue(code, m[2], m[3], literals); !ok || name != "sendBeacon" {
+				continue
+			}
+		}
+		if literal, ok := literalAfterFirstArg(code, m[4]+1, false, literals); ok {
+			record(literal)
+		} else if literal, ok := literalArg(code, m[1], literals); ok {
+			record(literal)
+		}
+	}
 	// Aliases: const n = navigator; n.sendBeacon(...)
 	// const sb = navigator.sendBeacon; sb(...)
 	// const {sendBeacon: sb} = navigator; sb(...)
@@ -295,7 +310,7 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 	}
 	var aliases []alias
 	for _, m := range aliasRecvRe.FindAllStringSubmatchIndex(code, -1) {
-		qualified := m[4] >= 0
+		qualified := m[5] > m[4]
 		if shadowed && !qualified {
 			continue
 		}
@@ -312,7 +327,7 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 		aliases = append(aliases, alias{name, fn, m[1]})
 	}
 	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
-		qualified := m[4] >= 0
+		qualified := m[5] > m[4]
 		if shadowed && !qualified {
 			continue
 		}
@@ -327,19 +342,22 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 			re      *regexp.Regexp
 			call    bool // .call/.apply spelling, group 1
 			bracket bool // ['sendBeacon'] spelling, group 1
+			bind    bool // .bind(thisArg)(url) spelling, group 1 = bind parens
 		}
 		name := regexp.QuoteMeta(a.name)
 		var patterns []usePattern
 		if a.fn {
 			patterns = []usePattern{
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\(`), false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\(`), false, false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
 			}
 		} else {
 			patterns = []usePattern{
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`), false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\]\s*(?:\?\.)?\s*\(`), false, true},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`), false, false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\]\s*(?:\?\.)?\s*\(`), false, true, false},
+				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
 			}
 		}
 		// Reassignments that replace the alias value.
@@ -386,7 +404,13 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 				if reassignedBefore(m[0]) {
 					continue
 				}
-				if pattern.call {
+				if pattern.bind {
+					if literal, ok := literalAfterFirstArg(code, m[2]+1, false, literals); ok {
+						record(literal)
+					} else if literal, ok := literalArg(code, m[1], literals); ok {
+						record(literal)
+					}
+				} else if pattern.call {
 					if literal, ok := literalAfterFirstArg(code, m[1], code[m[2]:m[3]] == "apply", literals); ok {
 						record(literal)
 					}

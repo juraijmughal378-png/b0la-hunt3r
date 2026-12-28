@@ -625,3 +625,10 @@ alice's thing 42 content).
   `regressions: 1` with confirmed delta 0 (no netting).
   Offline accounting; no traffic, no finding.
   `b0la-hunt3r perm-diff examples/perm-diff-baseline.json examples/perm-diff-current.json`
+- `perm-trend-1.json` + `perm-trend-2.json` +
+  `perm-trend-3.json` — the `perm-trend` subcommand
+  (CLI 202, 2026-12-28) multi-snapshot trend: coverage
+  11.11% -> 16.67% -> 11.11% with one confirmed flap
+  (confirmed -> not_confirmed -> confirmed). Offline
+  accounting; no traffic, no finding.
+  `b0la-hunt3r perm-trend examples/perm-trend-1.json examples/perm-trend-2.json examples/perm-trend-3.json`

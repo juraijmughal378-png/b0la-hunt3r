@@ -3471,3 +3471,23 @@ not verified, plan coverage is not app coverage, a
 removed row is not evidence of a fix, no regression is
 not a clean bill of health; pin the baseline in trusted
 storage.
+
+## 2026-12-28 — Coverage trend / flapping rows (CLI 202)
+
+`perm-trend` (CLI 202, `go/internal/permtrend`, menu
+[12]) accounts 3-52 perm-coverage snapshots in the order
+given. A two-snapshot diff nets away flapping
+(confirmed -> not_confirmed -> confirmed) and coverage
+sawtooth; the trend states per-row state histories,
+confirmed/coverage flaps, never-netted step totals
+(reusing `permdiff.Compare` per adjacent pair),
+state-changing confirmed counts (research 2026-12-28,
+arXiv:2605.25865: action-level BOLA 41.7% of confirmed),
+and CI gates (`--fail-on-flap`,
+`--fail-on-any-regression`, `--fail-on-coverage-drop`,
+`--fail-on-final-confirmed`, `--min-final-coverage`).
+`ParseTrend` strictly recounts steps/histories/gates;
+`client-report --coverage-trend` renders MD+HTML.
+Honesty: order/authenticity not verified, absent is not
+fixed, a flap is recorded-verdict instability, not proof
+a bug returned; offline, no traffic, no finding.

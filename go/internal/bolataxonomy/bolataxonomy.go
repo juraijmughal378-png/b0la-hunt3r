@@ -316,6 +316,9 @@ func foldRuleDisguise(s string) string {
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			return -1
 		}
+		if isInvisibleRune(r) {
+			return ' '
+		}
 		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
 			isEnclosedLetter(r) {
 			return r
@@ -343,12 +346,90 @@ func isEnclosedLetter(r rune) bool {
 	return false
 }
 
+// isInvisibleRune reports whether r renders as nothing:
+// format characters (zero-width space/joiner, soft hyphen,
+// bidi controls, BOM, tag characters) and the invisible
+// specials. Such a rune inside a word is not a separator a
+// reader sees; it is nothing at all.
+func isInvisibleRune(r rune) bool {
+	return unicode.Is(unicode.Cf, r) ||
+		(r >= '\ufff0' && r <= '\ufff8') || r == '\u180e' ||
+		// Blank fillers render with no glyph but are
+		// letters/symbols by category, not Cf: Hangul
+		// fillers and the braille blank (review
+		// 2026-12-28 second pass).
+		r == '\u115f' || r == '\u1160' || r == '\u3164' ||
+		r == '\uffa0' || r == '\u2800'
+}
+
+// foldRuleDisguiseDroppingInvisible is foldRuleDisguise
+// with invisible runes dropped instead of separator-folded:
+// the other reading of a disguised name. Between words an
+// invisible rune stands where a separator belongs
+// ("shared\u200bbaseline"); inside a word it stands for
+// nothing ("acce\u200bss_refused" reads access_refused).
+// Separator-folding alone split the second spelling into
+// an unknown name, so a downgraded finding minted a family
+// (review 2026-12-28). Visible punctuation still folds to
+// a separator in both readings, so free-text prose keeps
+// its extra words and binds nothing.
+func foldRuleDisguiseDroppingInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		if isInvisibleRune(r) {
+			return -1
+		}
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			isEnclosedLetter(r) {
+			return r
+		}
+		return ' '
+	}, s)
+}
+
 // normalisedRule is the canonical form guard checks
 // compare against: disguise-folded, then normalised by
 // proofcontract (case, fullwidth, lookalikes, separator
-// runs to single underscores).
+// runs to single underscores). Both readings of an
+// invisible rune are tried (separator and dropped); a
+// name that reads as a known rule or reason code under
+// either binds, with a non-confirming reading winning
+// over a confirming one. An unknown name returns the
+// separator reading, as before.
 func normalisedRule(s string) string {
-	return proofcontract.NormalizeRuleName(foldRuleDisguise(s))
+	sep := proofcontract.NormalizeRuleName(foldRuleDisguise(s))
+	dropped := proofcontract.NormalizeRuleName(
+		foldRuleDisguiseDroppingInvisible(s))
+	if dropped == sep {
+		return sep
+	}
+	known := func(name string) bool {
+		if proofcontract.IsConfirmingRule(name) ||
+			proofcontract.IsNonConfirmingRule(name) {
+			return true
+		}
+		switch name {
+		case "shared_by_design", "shared_by_design_not_downgraded",
+			"invalid_descriptor", "non_confirming_rule",
+			"action_derived_from_method", "method_action_mismatch",
+			"precedence":
+			return true
+		}
+		return false
+	}
+	if proofcontract.IsNonConfirmingRule(dropped) &&
+		!proofcontract.IsNonConfirmingRule(sep) {
+		return dropped
+	}
+	if known(sep) {
+		return sep
+	}
+	if known(dropped) {
+		return dropped
+	}
+	return sep
 }
 
 var knownLocations = map[string]bool{

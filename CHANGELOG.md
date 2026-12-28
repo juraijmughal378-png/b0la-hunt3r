@@ -1,5 +1,44 @@
 # Changelog
 
+## 2026-12-28 (Week 4 Oracle day 6, local-only) — coverage trend, adversarial waves
+
+- **perm-trend (CLI 202)**: 3-52 perm-coverage snapshots
+  in given order; confirmed/coverage flapping rows
+  (confirmed -> not_confirmed -> confirmed nets to
+  nothing in a two-snapshot diff), coverage sawtooth,
+  never-netted step regressions/improvements/new
+  confirmed, state-changing confirmed counts (research
+  arXiv:2605.25865: action-level BOLA 41.7%), CI gates
+  (`--fail-on-flap`, `--fail-on-any-regression`,
+  `--fail-on-coverage-drop`, `--fail-on-final-confirmed`,
+  `--min-final-coverage`). Strict ParseTrend recount
+  (snapshot counts vs histories, gate reasons exact);
+  menu [12]; client-report `--coverage-trend` MD+HTML.
+  Example triple: 36 planned, coverage
+  11.11% -> 16.67% -> 11.11%, 1 confirmed flap.
+  Offline; order/authenticity not verified, absent is
+  not fixed, a flap is recorded-verdict instability.
+- **Adversarial waves** (failing test first, minimal
+  fix, positive controls) across oracle/stateverify/
+  bfla/evidence/packverify/proofcontract (soft deletes,
+  snowflake IDs, double-encoded disguises, garbage
+  HTML/SARIF bar), replay/crawl/recorder/mutation/
+  ownership/tenantid/oauth/massassign (destructive and
+  credential carriers, host-scoped ownership),
+  GraphQL/enumeration/globalid/actionlevel/taxonomy/
+  negtest, client-report/report-lint/evidence-index/
+  packsign/specsecurity/accessmatrix/bench-manifest/
+  autorize-import/verdictbench/mlrank, permplan/
+  perm-coverage/perm-diff, and the guard/inventory
+  packages (origin pooling, secret-label redaction,
+  frame qualifiers, browser-spelled URLs, shadowed
+  globals, string-eval surfaces). Full Go suite PASS
+  (219 internal packages + cmd ok; one menu test fixed
+  for [12] then cmd re-run PASS); 10,238 Go tests,
+  198 fuzz, 124 benchmarks, CLI 202, menu [1]-[12].
+  Gaps unchanged: real DVGA (needs approval), real
+  Autorize benchmark, first client.
+
 ## 2026-12-27 (Week 4 Oracle day 5, local-only) — coverage diff regression gate, adversarial waves
 
 - **perm-diff (CLI 201)**: baseline-vs-current diff of two

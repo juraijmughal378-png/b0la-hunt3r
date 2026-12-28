@@ -174,7 +174,7 @@ var (
 	batteryFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + navigatorQualifier + `\b`)
 	managerFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)`)
 	// batteryFnAliasRe tracks `const gb = navigator.getBattery`
 	// (no call) and destructureAliases the destructured
 	// spelling, so a later gb() still inventories.
@@ -196,7 +196,7 @@ var (
 	managerInstanceofRe = regexp.MustCompile(
 		`instanceof\s+(?:\(\s*)?` + globalQualifier + `BatteryManager`)
 	managerQualifiedRe = regexp.MustCompile(
-		`(?:window|globalThis|self)\s*\.\s*BatteryManager`)
+		`(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*BatteryManager`)
 	// batteryAliasRe tracks a variable assigned from
 	// navigator.getBattery() (awaited or a .then parameter)
 	// so its change-event shapes still inventory, while an
@@ -238,6 +238,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = reviewShadowNavigator(code)
 		for _, m := range batteryDirectRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emit(VerdictGetBattery, "navigator.getBattery")
@@ -578,14 +579,15 @@ func assignmentOnly(code string, i int) bool {
 }
 
 // navigatorQualifier is navigator, optionally qualified
-// by the global object (window., globalThis. or self.);
-// bracket access is normalised to dot form by lexJS.
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
+// by a global/frame object chain (window., top.,
+// frames[0]., window[0]. — 2026-12-28c); bracket
+// access is normalised to dot form by lexJS.
+const navigatorQualifier = `(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*navigator`
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+// globalQualifier is an optional global/frame-object
+// qualifier chain; bracket access is normalised to
+// dot form by lexJS before matching.
+const globalQualifier = `(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike

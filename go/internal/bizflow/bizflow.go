@@ -204,6 +204,18 @@ var chains = map[string][]string{
 	"password-reset": {"forgot", "reset"},
 }
 
+// chainStepToken folds a flow token to the chain step it
+// names: flowOf maps pay/billing to the payment flow, so
+// they are the payment step too — matching the literal
+// "payment" token only let a served /pay skip the
+// step-skip signal (review 2026-12-28c).
+func chainStepToken(tok string) string {
+	if tok == "pay" || tok == "billing" {
+		return "payment"
+	}
+	return tok
+}
+
 // normalizeLabel collapses an identity label's
 // whitespace, dropping zero-width/format characters and
 // blanking controls, so padded spellings aggregate and
@@ -724,6 +736,26 @@ func (e Entry) Detail() string {
 	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		hits, identityList, joinStatuses(dedupeInts(e.Statuses)))
+	// Evidence guards (review 2026-12-28): a verdict whose
+	// own evidence fields are absent (no price field, an
+	// unknown quantity shape, no step, no retry shape or
+	// identity) must not assert its claim.
+	unsupported := e.Verdict == VerdictClientPriced &&
+		(e.Field == "" || e.Field == "{redacted}" || hits <= 0) ||
+		e.Verdict == VerdictNegativeQty &&
+			(e.Field == "" || e.Field == "{redacted}" || hits <= 0 ||
+				e.Shape != "negative" && e.Shape != "zero") ||
+		e.Verdict == VerdictStepSkip &&
+			(e.Step == "" || len(identities) == 0 || hits <= 0) ||
+		e.Verdict == VerdictRepeatedUse && e.Hits >= RepeatedThreshold &&
+			(len(identities) == 0 ||
+				e.RetryShape != "identical" && e.RetryShape != "varied") ||
+		e.Verdict == VerdictDistributedUse &&
+			len(identities) >= DistributedThreshold && hits < len(identities)
+	if unsupported {
+		return fmt.Sprintf("%s %s is a %s flow (%s) — inventoried quiet: a sensitive business flow the audit should cover with misuse cases (edited prices, concurrent redemption, direct step calls)",
+			e.Method, e.Template, e.Flow, seen)
+	}
 	if e.Verdict == VerdictRepeatedUse && e.Hits < RepeatedThreshold ||
 		e.Verdict == VerdictDistributedUse && len(identities) < DistributedThreshold {
 		return fmt.Sprintf("%s %s is a %s flow (%s) — inventoried quiet: the recorded counts are below the repeated/distributed threshold",
@@ -740,7 +772,7 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s served the %q step of the %s flow with no earlier step in this identity's trace, while another identity's trace shows the earlier step (%s) — signal only: a multi-step flow may be skippable (a reset reached from an emailed link is the legitimate shape); fix if confirmed: keep workflow state server-side and allow only listed transitions",
 			e.Method, e.Template, e.Step, e.Flow, seen)
 	case VerdictRepeatedUse:
-		return fmt.Sprintf("%s %s is a %s flow hit %d times by one identity with %s request bodies (%s) — signal only: repetition at this rate is automation-shaped for a one-time flow (identical bodies may be a client retry loop — check idempotency keys before treating it as abuse); fix if confirmed: limit the flow per account and per instrument, with cooldowns and abuse monitoring",
+		return fmt.Sprintf("%s %s is a %s flow hit %d times by each listed identity with %s request bodies (%s) — signal only: repetition at this rate is automation-shaped for a one-time flow (identical bodies may be a client retry loop — check idempotency keys before treating it as abuse); fix if confirmed: limit the flow per account and per instrument, with cooldowns and abuse monitoring",
 			e.Method, e.Template, e.Flow, e.Hits, e.RetryShape, seen)
 	case VerdictDistributedUse:
 		return fmt.Sprintf("%s %s is a %s flow hit by %d distinct identities with no single identity reaching the repeat threshold (%s) — signal only: the spread across identities is the distributed-automation shape (a botnet stays under every per-identity limit); recordings carry no timestamps so rate cannot be judged; fix if confirmed: limit the flow per account and per instrument, correlate identities by device/payment linkage, and monitor aggregate velocity",
@@ -831,7 +863,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		for chain, steps := range chains {
 			for _, step := range steps {
 				for _, tok := range toks {
-					if tok != step {
+					if chainStepToken(tok) != step {
 						continue
 					}
 					if !st.present[chain+"\x00"+step] {

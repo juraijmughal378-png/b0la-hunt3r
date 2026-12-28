@@ -723,3 +723,12 @@ was touched today; unit/lab proof only.
 - Still open, unchanged: real DVGA, real Autorize
   benchmark, first client. None of the above was
   exercised against a live third-party target.
+
+- **`perm-trend` (CLI 202, `internal/permtrend`, menu
+  [12], 2026-12-28)**: 3-52 snapshots in given order;
+  confirmed/coverage flapping rows, coverage sawtooth,
+  never-netted step totals, state-changing confirmed
+  counts (arXiv:2605.25865 action-level 41.7%), CI gates,
+  strict ParseTrend recount, client-report
+  `--coverage-trend` MD+HTML. Offline accounting only;
+  order/authenticity not verified, absent is not fixed.

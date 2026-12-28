@@ -164,6 +164,16 @@ var writeActionWords = map[string]bool{
 	"activate": true, "deactivate": true, "suspend": true,
 	"assign": true, "invite": true, "accept": true,
 	"decline": true, "confirm": true, "reset": true,
+	// Destructive synonyms a read-like head must not
+	// launder into a read: /export/purge, /search/wipe,
+	// validateAndErase (review 2026-12-28).
+	"purge": true, "wipe": true, "erase": true,
+	"drop": true, "terminate": true, "disable": true,
+	"enable": true, "lock": true, "unlock": true,
+	"unshare": true, "detach": true, "unlink": true,
+	"void": true, "refund": true, "charge": true,
+	"grant": true, "block": true, "unblock": true,
+	"ban": true,
 }
 
 // actionTokens splits a sub-action spelling on
@@ -230,6 +240,9 @@ var sensitiveCollections = map[string]bool{
 	"bearer": true, "jwt": true, "sid": true,
 	"apikey": true, "authorization": true,
 	"authentication": true,
+	// /oauth/<uuid> names credential material exactly
+	// like /sessions/<uuid> (review 2026-12-28).
+	"oauth": true, "oauth2": true,
 }
 
 func isSensitiveCollection(segment string) bool {
@@ -359,23 +372,65 @@ func containsSecretShape(s string) bool {
 	return false
 }
 
-// normalizeLabel folds an identity label to its first
-// field, lookalike/format-folded and lower-cased: padded
-// or lookalike spellings of one identity aggregate
-// instead of fabricating a cross-identity write, and no
-// label can inject Detail lines. The result is the
-// identity key; displayLabel renders it safely.
+// normalizeLabel folds an identity label, lookalike/
+// format-folded and lower-cased: padded or lookalike
+// spellings of one identity aggregate instead of
+// fabricating a cross-identity write, and no label can
+// inject Detail lines. The full folded label is the key
+// (review 2026-12-28, enumeration parity): first-field
+// keying merged "alice smith" and "alice jones" into one
+// account and hid the cross-identity write. Control-
+// character padding ("alice\nmallory") is injection, so
+// only the first field counts there. displayLabel
+// renders the key safely.
 func normalizeLabel(label string) string {
-	label = strings.Map(func(r rune) rune {
+	folded := strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return ' '
 		}
+		if d, ok := foldDigitRune(r); ok {
+			return d
+		}
 		return foldLookalikeRune(r)
 	}, label)
-	if fields := strings.Fields(label); len(fields) > 0 {
-		return strings.ToLower(fields[0])
+	fields := strings.Fields(folded)
+	if len(fields) == 0 {
+		return ""
 	}
-	return ""
+	for _, r := range label {
+		if r < 0x20 || r == 0x7f {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return strings.ToLower(strings.Join(fields, " "))
+}
+
+// foldDigitRune folds non-ASCII decimal digits to the
+// ASCII digit they render as: Arabic-Indic, Devanagari
+// and kin, and the mathematical digit blocks. A digit
+// spelling of one object ID (or identity) must not split
+// it in two and hide a cross-identity write (review
+// 2026-12-28; enumeration folds Arabic-Indic).
+func foldDigitRune(r rune) (rune, bool) {
+	for _, zero := range []rune{
+		0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66,
+		0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+		0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090,
+		0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+		0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0,
+		0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0x104a0,
+		0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0,
+		0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
+		0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50,
+		0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50,
+		0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6,
+		0x1e140, 0x1e2f0,
+	} {
+		if r >= zero && r <= zero+9 {
+			return '0' + r - zero, true
+		}
+	}
+	return r, false
 }
 
 // displayLabel renders an identity key without leaking
@@ -625,6 +680,9 @@ func pathSegments(rawURL string) []string {
 			if r < 0x20 || r == 0x7f {
 				return -1
 			}
+			if d, ok := foldDigitRune(r); ok {
+				return d
+			}
 			return foldLookalikeRune(r)
 		}, seg)
 		switch seg {
@@ -775,6 +833,10 @@ var (
 	hexIDRe      = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
 	signedIDRe   = regexp.MustCompile(`^[+-]\d+$`)
 	digitsRe     = regexp.MustCompile(`\d+`)
+	// Slug ID (9-hello-world): the numeric head is the
+	// object, the title is spelling. A digit-led suffix
+	// is a date or range, never a slug (enumeration rule).
+	slugIDRe = regexp.MustCompile(`^(\d+)-[A-Za-z].*$`)
 )
 
 // canonicalObjectID recognises one path segment as an
@@ -871,6 +933,15 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 			return d
 		})
 		return strings.ReplaceAll(strings.ToLower(parts), "-", "_"), "", true
+	case slugIDRe.MatchString(seg):
+		// Retitling a slug does not move the write to a
+		// different object (review 2026-12-28).
+		head := slugIDRe.FindStringSubmatch(seg)[1]
+		head = strings.TrimLeft(head, "0")
+		if head == "" {
+			head = "0"
+		}
+		return head, "", true
 	case models.IsOpaqueIDSegment(seg):
 		return seg, "", true
 	}
@@ -933,6 +1004,53 @@ func encodeTemplateSegment(segment string) string {
 	return perfReplacer1.Replace(segment)
 }
 
+// isCredentialName reports a name=value name that
+// carries credential material, whatever the value.
+func isCredentialName(name string) bool {
+	normalised := strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r == '.' {
+			return -1
+		}
+		return r
+	}, strings.ToLower(name))
+	switch normalised {
+	case "password", "passwd", "pwd", "token", "secret",
+		"apikey", "auth", "session", "cookie", "bearer",
+		"credential", "jsessionid", "sid", "csrf", "otp",
+		"accesstoken", "authtoken", "refreshtoken",
+		"clientsecret", "privatekey":
+		return true
+	}
+	return false
+}
+
+// namedValueSegment reports a name=value / name:value
+// segment whose name is an ordinary identifier (not a
+// credential name): the value names a subtree — a
+// tenant, an org — and is part of object identity.
+func namedValueSegment(seg string) bool {
+	i := strings.IndexAny(seg, "=:")
+	if i <= 0 || i == len(seg)-1 || isCredentialName(seg[:i]) {
+		return false
+	}
+	for j, r := range seg[:i] {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_':
+		case j > 0 && (r >= '0' && r <= '9' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// credentialPairSegment reports a name=value /
+// name:value segment carrying a credential value.
+func credentialPairSegment(seg string) bool {
+	i := strings.IndexAny(seg, "=:")
+	return i > 0 && i < len(seg)-1 && isCredentialName(seg[:i])
+}
+
 // familyOf derives the object family from a URL: the
 // canonical origin, the template up to and including
 // the last ID-shaped segment (/api/documents/9/share →
@@ -991,6 +1109,20 @@ func familyOf(rawURL string) (origin, template, collection, objectID, subaction 
 		parts = append(parts, displaySegment(segments[i]))
 		if canonical[i] != "" {
 			ids = append(ids, canonical[i])
+		} else if namedValueSegment(segments[i]) {
+			// tenant=acme/docs/9 and tenant=globex/docs/9
+			// are different objects: the template folds
+			// the value to tenant={redacted}, so without
+			// it in the tuple bob's globex write
+			// fabricated a cross-identity success on
+			// alice's acme object (review 2026-12-28
+			// second pass). Hashed: the tuple keys
+			// identity, never prints. A credential pair
+			// (session=…) is not object identity and
+			// stays out, so rotating it cannot split
+			// one object.
+			sum := sha256.Sum256([]byte(segments[i]))
+			ids = append(ids, "seg="+hex.EncodeToString(sum[:8]))
 		}
 	}
 	collection = "/"
@@ -1119,20 +1251,51 @@ func (f Family) Detail() string {
 	}
 	// Counts that refute the verdict downgrade the claim
 	// to inconclusive; negative counts clamp at zero
-	// (review 2026-12-26).
+	// (review 2026-12-26). Positive counts refuting the
+	// verdict outright — a recorded success under a
+	// refused claim, cross writes under own-only — move
+	// the claim to what the counts support (review
+	// 2026-12-28). Zero counts are unset in a hand-built
+	// struct, not refutation.
 	verdict := f.Verdict
 	switch verdict {
 	case VerdictCrossWriteSucceeded:
 		if f.CrossWriteSuccesses <= 0 {
 			verdict = VerdictCrossWriteInconclusive
 		}
-	case VerdictCrossWriteRefused, VerdictCrossWriteInconclusive:
-		if f.CrossWrites <= 0 {
+	case VerdictCrossWriteRefused:
+		switch {
+		case f.CrossWrites <= 0:
 			verdict = VerdictUnexercised
+		case f.CrossWriteSuccesses > 0:
+			verdict = VerdictCrossWriteSucceeded
+		}
+	case VerdictCrossWriteInconclusive:
+		switch {
+		case f.CrossWrites <= 0:
+			verdict = VerdictUnexercised
+		case f.CrossWriteSuccesses > 0:
+			verdict = VerdictCrossWriteSucceeded
+		case f.CrossWriteRefusals > 0 &&
+			f.CrossWriteRefusals == f.CrossWrites:
+			verdict = VerdictCrossWriteRefused
 		}
 	case VerdictOwnOnly:
-		if f.Writes <= 0 {
+		switch {
+		case f.Writes <= 0:
 			verdict = VerdictUnexercised
+		case f.CrossWriteSuccesses > 0:
+			verdict = VerdictCrossWriteSucceeded
+		case f.CrossWrites > 0:
+			verdict = VerdictCrossWriteInconclusive
+		}
+	case VerdictUnexercised:
+		if f.CrossWriteSuccesses > 0 {
+			verdict = VerdictCrossWriteSucceeded
+		} else if f.CrossWrites > 0 {
+			verdict = VerdictCrossWriteInconclusive
+		} else if f.Writes > 0 {
+			verdict = VerdictOwnOnly
 		}
 	}
 	clamp := func(n int) int {
@@ -1141,9 +1304,29 @@ func (f Family) Detail() string {
 		}
 		return n
 	}
-	template := detailSafe(f.Template)
+	// A hand-built template carrying a raw object ID must
+	// not print it: ID-shaped segments fold to {id}
+	// exactly as Analyze renders them, and a token-shaped
+	// origin label redacts (review 2026-12-28;
+	// enumeration Detail re-folds its family segments).
+	parts := strings.Split(detailSafe(f.Template), "/")
+	for i, part := range parts {
+		if part == "" || part == "{id}" || part == "{redacted}" {
+			continue
+		}
+		if credentialPairSegment(part) {
+			// Analyze redacts a password=/token=
+			// segment; a hand-built template carrying
+			// one must not print the value (review
+			// 2026-12-28 second pass).
+			parts[i] = "{redacted}"
+		} else if _, _, isID := canonicalObjectID(part); isID {
+			parts[i] = "{id}"
+		}
+	}
+	template := strings.Join(parts, "/")
 	if f.Origin != "" {
-		template = detailSafe(f.Origin) + template
+		template = displayOrigin(detailSafe(f.Origin)) + template
 	}
 	coverage := "no state-changing verb was ever exercised"
 	if len(verbs) > 0 {

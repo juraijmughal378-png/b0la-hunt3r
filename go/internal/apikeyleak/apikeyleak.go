@@ -127,6 +127,10 @@ const (
 	PatternHuggingFaceToken  = "huggingface_token"
 	PatternGroqAPIKey        = "groq_api_key"
 	PatternSlackWebhook      = "slack_webhook"
+	PatternDiscordWebhook    = "discord_webhook"
+	PatternTelegramBotToken  = "telegram_bot_token"
+	PatternLinearAPIKey      = "linear_api_key"
+	PatternSquareAccessToken = "square_access_token"
 	PatternLabelledSecret    = "labelled_secret_field"
 )
 
@@ -170,6 +174,16 @@ var providerPatterns = []patternDef{
 	// credential: anyone holding it can post
 	// (2026-12-26).
 	{PatternSlackWebhook, []string{"hooks.slack.com"}, regexp.MustCompile(`\bhttps://hooks\.slack\.com/services/T[A-Za-z0-9]{8,}/B[A-Za-z0-9]{8,}/[A-Za-z0-9]{24}\b`)},
+	// A Discord incoming-webhook URL is likewise itself
+	// the credential, and a Telegram bot token
+	// (<bot id>:<35-char secret>) is one bare, with no
+	// label needed (2026-12-28).
+	{PatternDiscordWebhook, []string{"discord"}, regexp.MustCompile(`\bhttps://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{17,20}/[A-Za-z0-9_-]{30,}`)},
+	{PatternTelegramBotToken, []string{":"}, regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_-]{35,}`)},
+	// Distinct-prefix provider keys (2026-12-28b):
+	// Linear personal API keys and Square access tokens.
+	{PatternLinearAPIKey, []string{"lin_api_"}, regexp.MustCompile(`\blin_api_[A-Za-z0-9]{40}\b`)},
+	{PatternSquareAccessToken, []string{"sq0atp-"}, regexp.MustCompile(`\bsq0atp-[A-Za-z0-9_-]{22}\b`)},
 	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[ \t]*\n[A-Za-z][A-Za-z-]*:[^\n]*)*(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
@@ -652,10 +666,9 @@ func scan(text, location string) []occurrence {
 		}
 	}
 	lowered := strings.ToLower(text)
-	if !strings.Contains(lowered, "key") && !strings.Contains(lowered, "secret") &&
-		!strings.Contains(lowered, "token") {
-		return out
-	}
+	hasLabelWord := strings.Contains(lowered, "key") ||
+		strings.Contains(lowered, "secret") ||
+		strings.Contains(lowered, "token")
 	addLabelled := func(value string) {
 		value = strings.TrimRight(value, ".,;!")
 		// Stripe test keys and publishable keys are not
@@ -678,7 +691,11 @@ func scan(text, location string) []occurrence {
 		}
 		add(PatternLabelledSecret, value)
 	}
-	for _, m := range labelledRe.FindAllStringSubmatchIndex(text, -1) {
+	var labelledMatches [][]int
+	if hasLabelWord {
+		labelledMatches = labelledRe.FindAllStringSubmatchIndex(text, -1)
+	}
+	for _, m := range labelledMatches {
 		addLabelled(text[m[2]:m[3]])
 		// A labelled array (api_keys: ["a", "b"]) labels
 		// every element: continue past each comma until
@@ -702,6 +719,11 @@ func scan(text, location string) []occurrence {
 			rest = trimmed[next[3]:]
 		}
 	}
+	// Whole-value base64/hex encodings of a credential
+	// (2026-12-28): decoded scan-time only, hashed by
+	// add/addLabelled, never retained.
+	scanEmbeddedCredentials(text, addLabelled)
+	scanEncodedValues(text, add, addLabelled)
 	return out
 }
 
@@ -946,6 +968,10 @@ var loweredKeyShapeRe = regexp.MustCompile(
 		`|hf_[a-z0-9]{34,}` +
 		`|gsk_[a-z0-9]{40,}` +
 		`|hooks\.slack\.com/services/t[a-z0-9]{8,}/b[a-z0-9]{8,}/[a-z0-9]{24}` +
+		`|(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{17,20}/[a-z0-9_-]{30,}` +
+		`|\d{8,10}:[a-z0-9_-]{35,}` +
+		`|lin_api_[a-z0-9]{40}` +
+		`|sq0atp-[a-z0-9_-]{22}` +
 		`|private[-_ ]key`)
 
 // carriesKeyShape reports whether text contains a
@@ -1087,7 +1113,10 @@ var (
 	htmlNumericRe = regexp.MustCompile(`&#([xX][0-9a-fA-F]+|[0-9]+);?`)
 	// A block comment between the quoted halves is
 	// whitespace to a JS parser: "sk-"/*x*/+"…" joins.
-	concatRe = regexp.MustCompile("[\"'`]\\s*(?:/\\*(?s:.*?)\\*/\\s*)?\\+\\s*(?:/\\*(?s:.*?)\\*/\\s*)?[\"'`]")
+	// PHP dot concat ("sk-" . "…") and adjacent string
+	// literals ("sk-" "…", Python/C) join the same way
+	// (2026-12-28).
+	concatRe = regexp.MustCompile("[\"'`]\\s*(?:/\\*(?s:.*?)\\*/\\s*)?(?:\\+|\\.)?\\s*(?:/\\*(?s:.*?)\\*/\\s*)?[\"'`]")
 )
 
 // htmlNamedEntities are the named references an HTML
@@ -1150,6 +1179,7 @@ func decodeVariants(text string) string {
 		}
 		return r
 	}, out)
+	out = joinArrayLiterals(out)
 	out = concatRe.ReplaceAllString(out, "")
 	return out
 }
@@ -1188,6 +1218,39 @@ func backslashDecode(text string) string {
 		}
 		rest := text[i+1:]
 		switch {
+		case rest[0] == '\n':
+			// Line continuation joins the halves.
+			i += 2
+			continue
+		case rest[0] == '\r':
+			i += 2
+			if i < len(text) && text[i] == '\n' {
+				i++
+			}
+			continue
+		case rest[0] == 'U' && len(rest) >= 9:
+			// Python code-point escape \U0000005f.
+			if n, err := strconv.ParseUint(rest[1:9], 16, 32); err == nil && n <= 0x7e {
+				b.WriteByte(byte(n))
+				i += 10
+				continue
+			}
+			b.WriteByte(text[i])
+			i++
+		case rest[0] >= '0' && rest[0] <= '7':
+			// Octal escape: \137 is underscore.
+			end := 0
+			for end < len(rest) && end < 3 &&
+				rest[end] >= '0' && rest[end] <= '7' {
+				end++
+			}
+			if n, err := strconv.ParseUint(rest[:end], 8, 32); err == nil && n >= 0x20 && n <= 0x7e {
+				b.WriteByte(byte(n))
+				i += 1 + end
+				continue
+			}
+			b.WriteByte(text[i])
+			i++
 		case rest[0] == 'u' && len(rest) >= 4 && rest[1] == '{':
 			// JS code-point escape \u{41}.
 			if end := strings.IndexByte(rest, '}'); end > 2 {

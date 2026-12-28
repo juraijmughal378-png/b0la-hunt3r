@@ -40,11 +40,14 @@ package accessmatrix
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/ownership"
 )
 
@@ -316,6 +319,24 @@ func isSequentialRunes(runes []rune) bool {
 // body: the marker without recording padding.
 func canaryNeedle(marker string) string {
 	return strings.TrimSpace(marker)
+}
+
+// canaryInResponse reports whether the response carries the
+// needle anywhere it can disclose content: the body, or a
+// present response header's value (Content-Disposition
+// filename, ETag, a debug header). Body-only searching
+// missed header disclosure and read a leak inconclusive
+// (review 2026-12-28).
+func canaryInResponse(exchange models.Exchange, needle string) bool {
+	if strings.Contains(exchange.ResponseBody, needle) {
+		return true
+	}
+	for _, h := range exchange.ResponseHeaders {
+		if h.Present && strings.Contains(h.Value, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // canonicalObjectID folds ID spellings that name the same
@@ -754,10 +775,17 @@ func BuildAccessMatrix(ownership *ownership.OwnershipMap, identities []string, o
 // detail path of a list-learned object, or the
 // collection/aggregate bridges ResponseContainsObject
 // already trusts. A nested owner.id or foreign-key family
-// never downgrades.
+// never downgrades. Families are host-blind, so a shared
+// family counts only when the marking was earned on the
+// object's own origin (wave AG, 2026-12-28): the same
+// route+ID public on another origin must not downgrade a
+// private object here.
 func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 	family := ownership.EndpointFamily(obj.SourceEndpoint, obj.ObjectID)
 	for _, sharedFamily := range own.SharedFamilies(obj.ObjectID) {
+		if !sharedFamilyOnObjectOrigin(own, obj, sharedFamily) {
+			continue
+		}
 		if sharedFamily == family {
 			return true
 		}
@@ -780,6 +808,36 @@ func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 	return false
 }
 
+// sharedFamilyOnObjectOrigin reports whether the shared
+// marking for sharedFamily was earned on obj's origin.
+// SharedFamilies returns display families with the origin
+// scope stripped, so the scope is re-checked through
+// IsSharedAt at a synthesised endpoint on obj's origin in
+// that family: IsSharedAt matches only a marking whose
+// scope equals the endpoint's (or is unknown, the
+// relative-URL fallback ownership itself uses). The
+// "{id}" placeholder becomes a synthetic numeric segment,
+// which EndpointFamily folds back to "{id}" whatever
+// spelling obj's own ID uses.
+func sharedFamilyOnObjectOrigin(own *ownership.OwnershipMap, obj models.OwnedObject, sharedFamily string) bool {
+	base, _, _ := strings.Cut(sharedFamily, "#")
+	segments := strings.Split(base, "/")
+	for i, segment := range segments {
+		if segment == "{id}" {
+			segments[i] = "42"
+		}
+	}
+	origin := ""
+	if fields := strings.Fields(obj.SourceEndpoint); len(fields) > 0 {
+		if parsed, err := url.Parse(fields[len(fields)-1]); err == nil &&
+			parsed.Host != "" {
+			origin = parsed.Scheme + "://" + parsed.Host
+		}
+	}
+	endpoint := "GET " + origin + "/" + strings.Join(segments, "/")
+	return own.IsSharedAt(obj.ObjectID, endpoint)
+}
+
 // ResponseContainsObject reports whether exchange's response
 // actually carries the object's content — the check that keeps
 // verdicts from resting on status alone. With a canary marker,
@@ -792,23 +850,38 @@ func isSharedObject(own *ownership.OwnershipMap, obj models.OwnedObject) bool {
 // the body. A 2xx response whose body never identifies the object
 // (empty shell, metadata-only, an error payload) does not count,
 // which is exactly what makes "2xx but no content" inconclusive
-// rather than a violation in ClassifyAccess.
+// rather than a violation in ClassifyAccess. The ID-based
+// check is origin-scoped (wave AG, 2026-12-28): families are
+// host-blind, so the same route+ID on another origin is a
+// different object and its bare ID proves nothing here; a
+// canary marker, being a unique token, still counts from
+// any origin, and a relative URL on either side carries no
+// origin evidence and keeps pooling.
 func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bool {
 	if usableCanary(obj.CanaryMarker) {
 		needle := canaryNeedle(obj.CanaryMarker)
 		// Reflection control (review 2026-12-27): a
 		// marker arriving via the request itself proves
-		// echo, not access.
-		if strings.Contains(exchange.URL, needle) ||
-			strings.Contains(exchange.RequestBody, needle) {
+		// echo, not access. Wave D 2026-12-28: the
+		// request side uses the oracle's downgrade-only
+		// control matcher, not exact substring — a
+		// marker carried percent-encoded, JSON-escaped,
+		// base64 or case-folded and echoed decoded is
+		// still reflection, and exact matching counted
+		// it as leaked content.
+		if oracle.ContainsControlValue(exchange.URL, needle) ||
+			oracle.ContainsControlValue(exchange.RequestBody, needle) {
 			return false
 		}
 		for _, h := range exchange.RequestHeaders {
-			if strings.Contains(h.Value, needle) {
+			if oracle.ContainsControlValue(h.Value, needle) {
 				return false
 			}
 		}
-		return strings.Contains(exchange.ResponseBody, needle)
+		return canaryInResponse(exchange, needle)
+	}
+	if originsDiffer(obj, exchange) {
+		return false
 	}
 	if exchange.ResponseBody == "" {
 		return false
@@ -1127,35 +1200,51 @@ func refExplainScore(family string, ref models.ObjectRef) int {
 	return 0
 }
 
-// hostKey normalises a URL's host for comparison: lower-case
-// hostname, with a non-default port kept and the scheme's
-// default port dropped. "" when the URL carries no host.
-func hostKey(rawURL string) string {
+// originKey normalises a URL's origin for comparison,
+// mirroring the ownership map's origin scope (wave AB):
+// scheme, lower-case hostname with trailing dot dropped
+// and loopback spellings folded, non-default port kept
+// and the scheme's default port dropped. "" when the
+// URL carries no host.
+func originKey(rawURL string) string {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Hostname() == "" {
 		return ""
 	}
-	host := strings.ToLower(parsed.Hostname())
-	port := parsed.Port()
-	if port == "" ||
-		(strings.EqualFold(parsed.Scheme, "http") && port == "80") ||
-		(strings.EqualFold(parsed.Scheme, "https") && port == "443") {
-		return host
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() {
+			host = "localhost"
+		} else {
+			host = ip.String()
+		}
 	}
-	return host + ":" + port
+	port := parsed.Port()
+	if n, err := strconv.Atoi(port); err == nil {
+		port = strconv.Itoa(n)
+		if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
+			port = ""
+		}
+	}
+	origin := scheme + "://" + host
+	if port != "" {
+		origin += ":" + port
+	}
+	return origin
 }
 
-// hostsDiffer reports whether the exchange hit a different
-// host than the object's source endpoint ("<METHOD> <url>").
-// A relative URL on either side carries no host evidence and
-// never differs.
-func hostsDiffer(obj models.OwnedObject, exchange models.Exchange) bool {
+// originsDiffer reports whether the exchange hit a
+// different origin than the object's source endpoint
+// ("<METHOD> <url>"). A relative URL on either side
+// carries no origin evidence and never differs.
+func originsDiffer(obj models.OwnedObject, exchange models.Exchange) bool {
 	fields := strings.Fields(obj.SourceEndpoint)
 	if len(fields) == 0 {
 		return false
 	}
-	source := hostKey(fields[len(fields)-1])
-	hit := hostKey(exchange.URL)
+	source := originKey(fields[len(fields)-1])
+	hit := originKey(exchange.URL)
 	return source != "" && hit != "" && source != hit
 }
 
@@ -1207,8 +1296,8 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		// from another collection (or one explained only
 		// via the collection bridge); among equally
 		// direct candidates, one learned from the
-		// exchange's own host wins over a same-path
-		// namesake on another host, then first-seen order
+		// exchange's own origin wins over a same-path
+		// namesake on another origin, then first-seen order
 		// decides. When the most direct candidate already
 		// earned a verdict from an earlier ref of this
 		// exchange (path ID plus body ID naming the same
@@ -1222,7 +1311,7 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			}
 		}
 		var obj *models.OwnedObject
-		bestHostOK := false
+		bestOriginOK := false
 		for i, candidate := range candidates {
 			if verdicted[objectKey(candidate)] {
 				continue
@@ -1231,10 +1320,10 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			if refExplainScore(family, ref) != bestScore || bestScore == 0 {
 				continue
 			}
-			hostOK := !hostsDiffer(candidate, exchange)
-			if obj == nil || (hostOK && !bestHostOK) {
+			originOK := !originsDiffer(candidate, exchange)
+			if obj == nil || (originOK && !bestOriginOK) {
 				obj = &candidates[i]
-				bestHostOK = hostOK
+				bestOriginOK = originOK
 			}
 		}
 		if obj == nil {
@@ -1252,10 +1341,12 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 			// TRACE / CONNECT exchange (CORS preflight,
 			// diagnostics) is refused or answered without
 			// touching the object, and a refusal from a
-			// different host than the object's source
+			// different origin than the object's source
 			// endpoint says nothing about this object.
 			// Content-bearing responses keep their verdict
-			// above: leaked content is leaked anywhere.
+			// above: a canary marker is unique content
+			// and leaks from anywhere (bare-ID content
+			// is already origin-scoped).
 			if method := strings.ToUpper(strings.TrimFunc(exchange.Method,
 				func(r rune) bool {
 					return unicode.IsControl(r) || unicode.IsSpace(r) ||
@@ -1264,9 +1355,9 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 				method == "TRACE" || method == "CONNECT" {
 				verdict.Verdict = "inconclusive"
 				verdict.Detail = fmt.Sprintf("HTTP %d on a %s request does not test object access", exchange.Status, method)
-			} else if hostsDiffer(*obj, exchange) {
+			} else if originsDiffer(*obj, exchange) {
 				verdict.Verdict = "inconclusive"
-				verdict.Detail = fmt.Sprintf("HTTP %d came from a different host than the object's source endpoint, so it does not test this object", exchange.Status)
+				verdict.Detail = fmt.Sprintf("HTTP %d came from a different origin than the object's source endpoint, so it does not test this object", exchange.Status)
 			}
 		}
 		verdicts = append(verdicts, verdict)
@@ -1275,7 +1366,7 @@ func VerdictsForExchange(matrix *AccessMatrix, own *ownership.OwnershipMap, exch
 		if !usableCanary(obj.CanaryMarker) || verdicted[objectKey(obj)] {
 			continue
 		}
-		if !strings.Contains(exchange.ResponseBody, canaryNeedle(obj.CanaryMarker)) {
+		if !canaryInResponse(exchange, canaryNeedle(obj.CanaryMarker)) {
 			continue
 		}
 		// Reflection control (review 2026-12-27): an

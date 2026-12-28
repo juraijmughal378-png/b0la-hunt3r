@@ -610,6 +610,16 @@ func originOf(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		parsed, err = url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
+	}
+	if err != nil {
+		// A percent-encoded host (https://%61pp.test) is
+		// rejected by net/url but resolved by browsers to
+		// the decoded host; decode the host once and retry
+		// so it groups with its plain spelling instead of
+		// splitting the route (review 2026-12-28c).
+		if decoded, ok := decodePercentHost(rawURL); ok {
+			parsed, err = url.Parse(decoded)
+		}
 		if err != nil {
 			return ""
 		}
@@ -642,6 +652,47 @@ func originOf(rawURL string) string {
 		return scheme + "://" + host
 	}
 	return scheme + "://" + host + ":" + port
+}
+
+// decodePercentHost percent-decodes the host of an
+// absolute URL once, returning the rewritten URL. A
+// decoded host carrying URL structure (/, @, :, controls)
+// or a further escape is not a host a browser would
+// resolve, so it reports false and the caller keeps the
+// unknown origin.
+func decodePercentHost(rawURL string) (string, bool) {
+	i := strings.Index(rawURL, "://")
+	if i < 0 {
+		return "", false
+	}
+	rest := rawURL[i+3:]
+	authority, tail := rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		authority, tail = rest[:j], rest[j:]
+	}
+	userinfo := ""
+	if j := strings.LastIndex(authority, "@"); j >= 0 {
+		userinfo, authority = authority[:j+1], authority[j+1:]
+	}
+	host, port := authority, ""
+	if j := strings.LastIndex(authority, ":"); j >= 0 &&
+		!strings.Contains(authority, "[") {
+		host, port = authority[:j], authority[j:]
+	}
+	if !strings.Contains(host, "%") {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(host)
+	if err != nil || decoded == "" ||
+		strings.ContainsAny(decoded, "%/?#@:\\[]") {
+		return "", false
+	}
+	for _, r := range decoded {
+		if r <= 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return rawURL[:i+3] + userinfo + decoded + port + tail, true
 }
 
 // Route is one privileged route's record in the recordings.
@@ -699,8 +750,16 @@ func (r Route) Detail() string {
 	switch {
 	case r.Verdict == VerdictOpen && r.Successes > 0 && r.Refusals == 0 && len(identities) > 0:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "))
+	case r.Verdict == VerdictOpen && r.Successes > 0 && len(identities) > 0:
+		// Analyze's write-open shape: a refusal on one
+		// method/identity beside a served success. The
+		// refusal must be reported, not erased into
+		// "neither success nor refusal" (review 2026-12-28).
+		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s despite %d refusal(s) — the served path shows no evidence of the role check the refused path has; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "), r.Refusals)
 	case r.Verdict == VerdictRefused && r.Refusals > 0:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and refused %d time(s) — some check exists on the route", template, segment, r.Refusals)
+	case r.Successes > 0 || r.Refusals > 0:
+		return fmt.Sprintf("%s carries a privileged segment (%s) and showed %d success(es) and %d refusal(s), but the recorded evidence does not settle its role check", template, segment, max(r.Successes, 0), max(r.Refusals, 0))
 	default:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and showed neither success nor refusal — the recordings say nothing about its role check", template, segment)
 	}

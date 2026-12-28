@@ -15,7 +15,9 @@ and quickstart, then:
   [perm-coverage](perm-coverage.md) execution-coverage
   accounting (CLI 200, untested rows explicit) and
   [perm-diff](perm-diff.md) baseline-vs-current coverage
-  diff / regression gate (CLI 201, offline).
+  diff / regression gate (CLI 201, offline) and
+  [perm-trend](perm-trend.md) multi-snapshot trend /
+  flapping-row detection (CLI 202, offline).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -28,7 +30,8 @@ and quickstart, then:
   §25: taxonomy, negtest incl. `--workflow`, report-lint
   incl. `--sarif`, soft200-judge, verify-pack,
   profile-diff, calibration corpora; §28 evidence-index,
-  §29 permplan, §30 perm-coverage, §31 perm-diff), with
+  §29 permplan, §30 perm-coverage, §31 perm-diff,
+  §32 perm-trend), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool

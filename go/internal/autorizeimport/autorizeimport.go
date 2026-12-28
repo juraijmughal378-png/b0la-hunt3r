@@ -800,12 +800,13 @@ func classifyField(name string) fieldKind {
 func isCredentialFieldName(normalised string) bool {
 	switch normalised {
 	case "pwd", "sid", "otp", "pin", "authz", "connectsid",
-		"private", "key", "refresh", "signature":
+		"private", "key", "refresh", "signature", "xauth":
 		return true
 	}
 	for _, frag := range []string{
 		"jwt", "csrf", "xsrf", "accesskey", "signingkey",
-		"authheader", "passphrase", "passcode", "totp",
+		"authheader", "authorisation", "authentication",
+		"authkey", "passphrase", "passcode", "totp",
 		"sessiondata", "sessionvalue", "sessionkey",
 		"sessionid", "sessid", "signature", "otpcode",
 		"verificationcode",

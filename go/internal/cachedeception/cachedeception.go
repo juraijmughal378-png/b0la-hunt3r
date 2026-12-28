@@ -133,6 +133,16 @@ var privateFieldParts = map[string]bool{
 	"email": true, "emails": true,
 	"balance": true, "balances": true,
 	"token": true, "tokens": true,
+	// Concatenated spellings split into no known part
+	// (2026-12-28 review): emailaddress is the email
+	// field, accesstoken the token field.
+	"emailaddress": true, "useremail": true,
+	"accesstoken": true, "authtoken": true,
+	"refreshtoken": true, "sessiontoken": true,
+	"bearertoken": true, "usertoken": true,
+	"accountbalance": true, "walletbalance": true,
+	"currentbalance": true, "availablebalance": true,
+	"totalbalance": true,
 }
 
 // Entry is one (method, endpoint template, suffix)
@@ -172,9 +182,7 @@ func (e Entry) Detail() string {
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 64 {
-		e.Statuses = e.Statuses[:64]
-	}
+	e.Statuses = cleanStatuses(e.Statuses)
 	e.Suffix = scrubSuffix(e.Suffix)
 	endpoint := scrubEndpoint(e.Endpoint)
 	method := normalizeMethod(e.Method)
@@ -189,9 +197,14 @@ func (e Entry) Detail() string {
 	case VerdictStaticSuffixServed:
 		return fmt.Sprintf("%s: private-looking path with static suffix %s served a 2xx response but no 200 carried private-looking JSON (%d hit(s), identities %s, statuses %s) — shape only, consistent with a normal asset under a private-looking prefix; headers are not judged by this module, so check cacheability live before treating it as exposure",
 			subject, e.Suffix, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
-	default: // VerdictStaticSuffixRefused
+	case VerdictStaticSuffixRefused:
 		return fmt.Sprintf("%s: private-looking path with static suffix %s showed no 2xx serve in the recordings (statuses %s) — the deception spelling was not served",
 			subject, e.Suffix, joinStatuses(e.Statuses))
+	default:
+		// An unknown verdict is unjudged, never the
+		// refused claim (2026-12-28 review).
+		return fmt.Sprintf("%s: unjudged verdict, no claim made (%d hit(s), identities %s, statuses %s)",
+			subject, e.Hits, strings.Join(e.Identities, ", "), joinStatuses(e.Statuses))
 	}
 }
 
@@ -320,6 +333,24 @@ func foldMathCircled(r rune) (rune, bool) {
 		return 'a' + r - 0x249c, true
 	}
 	return r, false
+}
+
+// cleanStatuses dedupes and drops impossible statuses
+// so a hand-built Detail cannot inflate its line.
+func cleanStatuses(statuses []int) []int {
+	seen := map[int]bool{}
+	out := []int{}
+	for _, s := range statuses {
+		if s < 100 || s > 599 || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) == 64 {
+			break
+		}
+	}
+	return out
 }
 
 func joinStatuses(statuses []int) string {
@@ -583,11 +614,24 @@ func privateSegmentParts(segment string) bool {
 	return false
 }
 
-func privateSegmentName(segment string) bool {
+// segmentBaseName strips the dressings an origin may
+// truncate at: a ;-parameter, an encoded delimiter glued
+// to the name (/account%3f.css, %23, %00 — decoded here
+// to ?, # or NUL), and trailing dot/space (account./ on
+// IIS/Windows origins).
+func segmentBaseName(segment string) string {
 	name := segment
 	if semi := strings.Index(name, ";"); semi >= 0 {
 		name = name[:semi]
 	}
+	if i := strings.IndexAny(name, "?#\x00\r\n"); i >= 0 {
+		name = name[:i]
+	}
+	return strings.TrimRight(name, ". \t")
+}
+
+func privateSegmentName(segment string) bool {
+	name := segmentBaseName(segment)
 	if dot := strings.LastIndex(name, "."); dot >= 0 && staticSuffixes[strings.ToLower(name[dot:])] {
 		name = name[:dot]
 	}
@@ -615,8 +659,9 @@ func endpointTemplate(parsed *url.URL, segments []string) string {
 		switch {
 		case numericRe.MatchString(seg) || uuidRe.MatchString(seg):
 			rendered = append(rendered, "{id}")
-		case privateSegments[strings.ToLower(seg)]:
-			rendered = append(rendered, strings.ToLower(seg))
+		case privateSegments[strings.ToLower(segmentBaseName(seg))]:
+			rendered = append(rendered,
+				strings.ToLower(segmentBaseName(seg)))
 		case len([]rune(seg)) > 128 || secretSegment(seg):
 			rendered = append(rendered, "{redacted}")
 		default:
@@ -745,6 +790,7 @@ func privateFieldName(name string) bool {
 		// e part followed by a mail part; that pair is
 		// the email field those APIs emit.
 		matched := privateFieldParts[lowered] ||
+			concatenatedPrivateSuffix(lowered) ||
 			(prev == "e" && (lowered == "mail" || lowered == "mails"))
 		if lowered != "" {
 			prev = lowered
@@ -772,6 +818,26 @@ func privateFieldName(name string) bool {
 		}
 	}
 	return flush()
+}
+
+// concatenatedPrivateSuffix reports a field part whose
+// private word is glued on as a suffix with no separator
+// or camel boundary to split on: primaryemail, csrftoken,
+// ledgerbalance (2026-12-28b). Prefix lookalikes stay
+// quiet (tokenizer, emailish), as does voicemail, a
+// different noun.
+func concatenatedPrivateSuffix(part string) bool {
+	if part == "voicemail" || part == "voicemails" {
+		return false
+	}
+	for _, suffix := range []string{
+		"email", "emails", "token", "tokens", "balance", "balances",
+	} {
+		if len(part) > len(suffix) && strings.HasSuffix(part, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys(set map[string]bool) []string {
@@ -823,7 +889,7 @@ func normalizeLabel(label string) string {
 	// recording can carry an email or credential in it;
 	// those never print (distinct labels stay distinct
 	// via a short hash, as in cachepoison).
-	if strings.Contains(label, "@") || secretSegment(label) {
+	if strings.ContainsAny(label, "@,;") || secretSegment(label) {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
@@ -855,6 +921,9 @@ func isRedactedLabel(label string) bool {
 // shape, or a credential name=value / name: pair whose
 // value would otherwise print verbatim in the endpoint.
 func secretSegment(seg string) bool {
+	if credentialPrefixedValue(seg) {
+		return true
+	}
 	lower := strings.ToLower(seg)
 	for _, prefix := range []string{
 		"sk-live-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
@@ -887,6 +956,43 @@ func secretSegment(seg string) bool {
 		}
 	}
 	return models.IsTokenPathSegment(seg)
+}
+
+// credentialPrefixedValue reports whether s is a
+// credential name glued to a value by - or _
+// (token-abcdefghij, password-hunter2secret), whose
+// value half must not print as identity, route or host
+// structure. Short word values (password-reset,
+// token-refresh) are ordinary route words and stay
+// (2026-12-28b, frameguard parity).
+func credentialPrefixedValue(s string) bool {
+	i := strings.IndexAny(s, "-_")
+	if i <= 0 {
+		return false
+	}
+	switch strings.ToLower(s[:i]) {
+	case "token", "secret", "password", "passwd",
+		"credential", "credentials", "bearer", "apikey",
+		"privatekey", "sessionid":
+	default:
+		return false
+	}
+	value := s[i+1:]
+	if strings.ContainsAny(value, "-_") {
+		// Hyphenated word chains are route structure
+		// (password-reset-confirmation).
+		return false
+	}
+	alnum, digit := 0, false
+	for _, r := range value {
+		switch {
+		case r >= '0' && r <= '9':
+			alnum, digit = alnum+1, true
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+			alnum++
+		}
+	}
+	return alnum >= 8 || alnum >= 6 && digit
 }
 
 // scrubSuffix keeps only a real deception suffix in

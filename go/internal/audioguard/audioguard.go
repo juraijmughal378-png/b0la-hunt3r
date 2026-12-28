@@ -151,7 +151,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // Capture groups: 1 = global qualifier name (may be
 // empty), 2 = constructor name as spelled. Both are
 // checked against snippet-local shadowing in scan.
-const ctorQualifier = `(?:(window|globalThis|self)\s*\.\s*)?`
+// top, parent, frames and opener are window objects
+// (an indexed window is a child frame, window[0]
+// being frames[0]), so they qualify the platform
+// constructor like window does (2026-12-28c).
+const ctorQualifier = `(?:(window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)?`
 
 var ctorPatterns = []struct {
 	re      *regexp.Regexp
@@ -203,7 +207,7 @@ var (
 	// Destructured constructor: const {AudioContext: AC}
 	// = window; (source must be a global object spelling).
 	aliasDestructureRe = regexp.MustCompile(
-		`\b(?:const|let|var)\s*\{\s*((?:webkit)?AudioContext|OfflineAudioContext)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*(window|globalThis|self)\b`)
+		`\b(?:const|let|var)\s*\{\s*((?:webkit)?AudioContext|OfflineAudioContext)\s*(?::\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^}]*)?\}\s*=\s*(window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*`)
 )
 
 // shadowRes are snippet-local binding shapes for the
@@ -219,7 +223,7 @@ var shadowRes = func() map[string][]*regexp.Regexp {
 	for _, name := range []string{
 		"AudioContext", "webkitAudioContext",
 		"OfflineAudioContext", "window", "globalThis",
-		"self", "Reflect",
+		"self", "Reflect", "top", "parent", "frames", "opener",
 	} {
 		out[name] = []*regexp.Regexp{
 			regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b`),

@@ -168,6 +168,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		!isLoopbackHost(page.Hostname())
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
+		code = review28cShadowNavigator(code)
 		// Trigger prefilter (2026-12-21 speed): every
 		// pattern needs one of these names in lexed code.
 		if !strings.Contains(code, "bluetooth") &&
@@ -207,11 +208,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 
 // globalQualifier is an optional, possibly repeated
 // global-object qualifier (window., globalThis., self.,
-// top., parent., frames., opener. or frames[N]. —
-// window.window., window.frames[0]. and frame spellings
-// reach a global); bracket access is normalised to dot
-// form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
+// top., parent., frames., opener. or an indexed frame
+// spelling — window[0]., self[0]., frames[0].,
+// window[0][1]. — window.window., window.frames[0]. and
+// frame spellings reach a global; an indexed window is
+// a child frame, window[0] being frames[0]); bracket
+// access is normalised to dot form by lexJS before
+// matching.
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])+\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike

@@ -487,6 +487,10 @@ func firstBaseHref(body string) (string, bool) {
 		integration bool
 	}
 	var stack []context
+	// Review 2026-12-28 second pass: inside a <select>
+	// the parser is in "in select" insertion mode,
+	// where a <base> token is ignored outright.
+	inSelect := false
 	inForeign := func() bool {
 		for i := len(stack) - 1; i >= 0; i-- {
 			if stack[i].integration {
@@ -535,6 +539,9 @@ func firstBaseHref(body string) (string, bool) {
 			}
 			name := lower[i+2 : j]
 			i = skipTagRest(body, j)
+			if name == "select" && !inForeign() {
+				inSelect = false
+			}
 			for k := len(stack) - 1; k >= 0; k-- {
 				if stack[k].name == name {
 					stack = stack[:k]
@@ -585,16 +592,25 @@ func firstBaseHref(body string) (string, bool) {
 				continue // foreign element: never a document base
 			}
 		}
+		if inSelect && (name == "input" || name == "keygen" ||
+			name == "textarea") {
+			inSelect = false // these pop the select element
+		}
 		switch {
-		case name == "plaintext":
+		case name == "plaintext" && !inSelect:
 			return "", false // the rest is text
+		case name == "select":
+			// A nested <select> start tag is treated
+			// as its end tag in "in select" mode.
+			inSelect = !inSelect
 		case name == "base":
-			if href, present := attrs["href"]; present {
+			if href, present := attrs["href"]; present && !inSelect {
 				return href, true
 			}
 			// target-only base does not re-root; keep looking
 		case name == "svg" || name == "math":
-			if !selfClosing {
+			// Ignored in "in select" mode, like base.
+			if !selfClosing && !inSelect {
 				stack = append(stack, context{name: name})
 			}
 		case name == "template":
@@ -1048,7 +1064,16 @@ func normalizeRef(ref string) string {
 	}
 	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
 		special = true
-		ref = "//" + ref[2:]
+		// Review 2026-12-28: four or more leading
+		// slashes still name an authority to a browser
+		// (////evil.example.test/ loads from that
+		// host), not a same-origin path.
+		rest := ref[2:]
+		if len(rest) >= 2 && (rest[0] == '/' || rest[0] == '\\') &&
+			(rest[1] == '/' || rest[1] == '\\') {
+			rest = strings.TrimLeft(rest, "/\\")
+		}
+		ref = "//" + rest
 	}
 	if special {
 		head, tail := ref, ""

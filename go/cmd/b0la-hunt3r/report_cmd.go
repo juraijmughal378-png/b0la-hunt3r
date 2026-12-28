@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clientreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidenceindex"
@@ -16,6 +17,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permdiff"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permtrend"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
@@ -368,7 +370,7 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	values := map[string]string{}
 	includeTaxonomy := false
 	var packPaths []string
@@ -380,7 +382,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -445,6 +447,19 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		in.CoverageDiff = diff
+	}
+	if values["--coverage-trend"] != "" {
+		raw, err := os.ReadFile(values["--coverage-trend"])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read coverage-trend input: %s\n", errNoEcho(err, values["--coverage-trend"]))
+			return 2
+		}
+		trend, err := coverageTrendSummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.CoverageTrend = trend
 	}
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
@@ -600,4 +615,37 @@ func stateOrDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// coverageTrendSummaryFromJSON converts perm-trend --json
+// after strict ParseTrend recount; hand-edited refused.
+func coverageTrendSummaryFromJSON(raw []byte) (*clientreport.CoverageTrendSummary, error) {
+	t, err := permtrend.ParseTrend(raw)
+	if err != nil {
+		return nil, fmt.Errorf("coverage-trend input refused: %w", err)
+	}
+	sum := &clientreport.CoverageTrendSummary{
+		Snapshots: len(t.Snapshots), FinalCoverage: t.FinalCoverage,
+		MinCoverage: t.MinCoverage, MaxCoverage: t.MaxCoverage,
+		CoverageDrops: t.CoverageDrops, Sawtooth: t.Sawtooth,
+		Regressions: t.TotalRegressions, Improvements: t.TotalImprovements,
+		NewConfirmed: t.TotalNewConfirmed, FlappingRows: t.FlappingRows,
+		ConfirmedFlaps: t.ConfirmedFlaps, CoverageFlaps: t.CoverageFlaps,
+		EverConfirmed: t.EverConfirmedRows, FinalConfirmed: t.FinalConfirmedRows,
+		StateChangingEver: t.StateChangingEverConfirmed, StateChangingFinal: t.StateChangingFinalConfirmed,
+		GateEvaluated: t.Gate.Evaluated, GateTripped: t.Gate.Tripped, GateReasons: t.Gate.Reasons,
+	}
+	for _, h := range t.Histories {
+		if !h.ConfirmedFlap && !h.CoverageFlap {
+			continue
+		}
+		kind := "coverage"
+		if h.ConfirmedFlap {
+			kind = "confirmed"
+		}
+		sum.FlapLines = append(sum.FlapLines, fmt.Sprintf(
+			"[%s] %s %s owner=%s accessed-as=%s states=%s",
+			kind, h.Method, h.Path, h.Owner, h.AccessedAs, strings.Join(h.States, " -> ")))
+	}
+	return sum, nil
 }

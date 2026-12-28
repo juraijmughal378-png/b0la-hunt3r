@@ -1394,7 +1394,7 @@ for operators who do not remember subcommand names:
 /tmp/b0la-hunt3r menu
 ```
 
-It prints options `[1]`–`[11]` plus `[0]` Exit, reads
+It prints options `[1]`–`[12]` plus `[0]` Exit, reads
 one choice from stdin, and routes it: `[1]` Analyze
 recordings, `[2]` Validate config and `[9]`
 Permutation plan (`permplan`, §29) prompt for a file
@@ -1411,7 +1411,7 @@ subcommand, so `[4]` shows the `client-report` usage);
 not loop — after the routed command finishes, the
 process exits with that command's exit code. An
 unrecognised choice prints `Invalid choice. Please
-enter 1 to 11 (0 to exit).` and exits 1.
+enter 1 to 12 (0 to exit).` and exits 1.
 `menu` takes no arguments: any extra arg (including
 `--help`) is a usage error, `usage: b0la-hunt3r menu`
 on stderr, exit 2, and the menu does not start. EOF
@@ -1561,6 +1561,23 @@ plan is not evidence it was fixed, and no regression
 is not a clean bill of health. Hand-edited snapshot
 arithmetic is refused before diffing. See
 `docs/perm-diff.md`.
+
+## 32. Coverage trend: `perm-trend` (2026-12-28)
+
+Three or more snapshots in chronological order; flapping
+rows (confirmed -> not_confirmed -> confirmed) and
+coverage sawtooth that endpoints net away.
+
+```text
+/tmp/b0la-hunt3r perm-trend examples/perm-trend-1.json examples/perm-trend-2.json examples/perm-trend-3.json
+/tmp/b0la-hunt3r perm-trend --fail-on-flap examples/perm-trend-1.json examples/perm-trend-2.json examples/perm-trend-3.json; echo $?
+```
+
+Expected for the bundled triple (verified 2026-12-28):
+coverage 11.11% -> 16.67% -> 11.11%, `flapping rows: 1`
+(confirmed flap), plain exit 0, `--fail-on-flap` exit 1,
+input errors exit 2. Order/authenticity not verified;
+absent is not fixed. See `docs/perm-trend.md`.
 
 ## Where next
 

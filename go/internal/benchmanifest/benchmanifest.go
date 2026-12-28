@@ -143,10 +143,13 @@ func (c Case) key() string {
 // differing only by case, space or separator
 // ("case-1" / "case_1" / "case1") are one ID —
 // sealing both would leave the set ambiguous in
-// one shape and unscorable in another.
+// one shape and unscorable in another. The space
+// foldLabel collapses internal whitespace to is a
+// separator too: "alice smith" and "alice-smith"
+// are one identity label, not two.
 func foldID(id string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '-' || r == '_' || r == '.' {
+		if r == '-' || r == '_' || r == '.' || r == ' ' {
 			return -1
 		}
 		return r
@@ -268,7 +271,26 @@ func (m Manifest) Validate() []string {
 		// bake the padding into the seal.
 		problems = append(problems, "protocol_hash is not a sha256 hex digest (64 hex chars)")
 	}
-	if !strings.HasPrefix(m.Version, "corpus-skeleton") {
+	// Strata/placeholder exemption only for the exact
+	// offline skeleton shape (review 2026-12-27, wave D
+	// 2026-12-28): a live manifest renaming itself
+	// corpus-skeleton-* must not opt out of either —
+	// the placeholder gate was still prefix-based, so a
+	// renamed manifest validated and scored with the
+	// all-zero hash and 1970 placeholder seal.
+	isSkeleton := m.Version == "corpus-skeleton-1" &&
+		m.ProtocolHash == strings.Repeat("0", 64) &&
+		m.SealedAt == "1970-01-01T00:00:00Z" &&
+		len(m.Cases) <= maxCases
+	if isSkeleton {
+		for _, c := range m.Cases {
+			if c.Lab != "offline-corpus" {
+				isSkeleton = false
+				break
+			}
+		}
+	}
+	if !isSkeleton {
 		if m.ProtocolHash == strings.Repeat("0", 64) {
 			problems = append(problems, "protocol_hash is the all-zero placeholder")
 		}
@@ -379,21 +401,6 @@ func (m Manifest) Validate() []string {
 			}
 		}
 		strata[c.AccessType]++
-	}
-	// Strata exemption only for the exact offline
-	// skeleton shape (review 2026-12-27): a live
-	// manifest renaming itself corpus-skeleton-* must
-	// not opt out of strata validation.
-	isSkeleton := m.Version == "corpus-skeleton-1" &&
-		m.ProtocolHash == strings.Repeat("0", 64) &&
-		m.SealedAt == "1970-01-01T00:00:00Z"
-	if isSkeleton {
-		for _, c := range m.Cases {
-			if c.Lab != "offline-corpus" {
-				isSkeleton = false
-				break
-			}
-		}
 	}
 	if len(m.Cases) >= 10 && !isSkeleton {
 		for _, access := range []string{"read", "write", "delete", "list-leak", "function-level"} {

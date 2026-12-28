@@ -18,7 +18,8 @@ packages, 8,950 Go test functions (counts dated
 2026-12-25, per that day's `CHANGELOG.md` entry). Update
 2026-12-26: CLI 200 (`perm-coverage`, menu [10]).
 Update 2026-12-27: CLI 201 (`perm-diff`, menu [11]),
-218 internal packages; final test counts in that day's
+218 internal packages. Update 2026-12-28: CLI 202
+(`perm-trend`, menu [12]), 219 internal packages; final test counts in that day's
 `CHANGELOG.md` entry. This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here

@@ -581,9 +581,6 @@ func idsPropertyKind(schema map[string]any, spec map[string]any, depth int) (str
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if !isIDsName(name) {
-			continue
-		}
 		prop, _ := props[name].(map[string]any)
 		if prop != nil {
 			prop = resolveSchema(prop, spec, 5)
@@ -597,7 +594,14 @@ func idsPropertyKind(schema map[string]any, spec map[string]any, depth int) (str
 		if items == nil {
 			continue
 		}
-		if kind := itemKindOf(items, spec); kind != "" {
+		kind := itemKindOf(items, spec)
+		// An ids-named property may carry ID scalars or
+		// id-objects; under any other name only an
+		// array of id-objects is a batch shape
+		// ({"items":[{"id":1}]}, which the recordings
+		// half already counts) — a scalar array under
+		// a plain name (tags) is not (2026-12-28).
+		if kind != "" && (isIDsName(name) || kind == ItemIDObjects) {
 			return kind, true
 		}
 	}
@@ -967,45 +971,169 @@ func batchSize(body string) int {
 	if body == "" || len(body) > maxBatchBodyScan {
 		return 0
 	}
-	parsed, err := jsonx.Parse([]byte(body))
+	// Duplicate keys judged worst-first: parsers
+	// disagree on first vs last, so every occurrence of
+	// an ids array is read and the largest counts
+	// (2026-12-28; apicost/amplify duplicate rule). A
+	// last-wins parse measured {"ids":[1..5],"ids":[6]}
+	// as a batch of one.
+	root, err := parseDupJSON(body)
 	if err != nil {
 		return 0
 	}
 	best := 0
-	if arr, ok := parsed.([]any); ok {
+	if root.kind == 'a' {
 		// Bare-array body: IDs directly, or objects
 		// carrying id.
-		if n := idArrayLen(arr, "ids"); n > best {
+		if n := dupIDArrayLen(root, "ids"); n > best {
 			best = n
 		}
-		if n := idArrayLen(arr, ""); n > best {
+		if n := dupIDArrayLen(root, ""); n > best {
 			best = n
 		}
 	}
-	var walk func(value any, depth int)
-	walk = func(value any, depth int) {
-		if depth <= 0 {
+	var walk func(node *dupNode, depth int)
+	walk = func(node *dupNode, depth int) {
+		if node == nil || depth <= 0 {
 			return
 		}
-		switch v := value.(type) {
-		case *jsonx.Object:
-			for _, key := range v.Keys {
-				item := v.Values[key]
-				if arr, ok := item.([]any); ok {
-					if n := idArrayLen(arr, key); n > best {
+		switch node.kind {
+		case 'o':
+			for i, key := range node.keys {
+				item := node.vals[i]
+				if item.kind == 'a' {
+					if n := dupIDArrayLen(item, key); n > best {
 						best = n
 					}
 				}
 				walk(item, depth-1)
 			}
-		case []any:
-			for _, item := range v {
+		case 'a':
+			for _, item := range node.arr {
 				walk(item, depth-1)
 			}
 		}
 	}
-	walk(parsed, 64)
+	walk(root, 64)
 	return best
+}
+
+// dupNode is a duplicate-preserving JSON tree: object
+// keys keep every occurrence in document order.
+type dupNode struct {
+	kind   byte // 'o' object, 'a' array, 's' scalar
+	keys   []string
+	vals   []*dupNode
+	arr    []*dupNode
+	scalar any // string, json.Number, bool or nil
+}
+
+func parseDupJSON(body string) (*dupNode, error) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	root, err := parseDupValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("extra data after JSON value")
+	}
+	if tok, err := dec.Token(); err == nil {
+		return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+	}
+	return root, nil
+}
+
+func parseDupValue(dec *json.Decoder, depth int) (*dupNode, error) {
+	if depth > 1000 {
+		return nil, fmt.Errorf("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			node := &dupNode{kind: 'o'}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				key, _ := keyTok.(string)
+				val, err := parseDupValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				node.keys = append(node.keys, key)
+				node.vals = append(node.vals, val)
+			}
+			_, err := dec.Token()
+			return node, err
+		case '[':
+			node := &dupNode{kind: 'a'}
+			for dec.More() {
+				val, err := parseDupValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				node.arr = append(node.arr, val)
+			}
+			_, err := dec.Token()
+			return node, err
+		}
+		return nil, fmt.Errorf("unexpected delimiter %v", t)
+	default:
+		return &dupNode{kind: 's', scalar: tok}, nil
+	}
+}
+
+// dupIDArrayLen is idArrayLen over a duplicate-preserving
+// array node: every element an ID-shaped scalar under an
+// ids/*_ids key, or every element an object carrying an
+// ID-shaped id/_id field (any duplicate occurrence).
+func dupIDArrayLen(arr *dupNode, key string) int {
+	if len(arr.arr) == 0 {
+		return 0
+	}
+	if isIDsName(key) {
+		scalars := true
+		for _, item := range arr.arr {
+			if item.kind != 's' {
+				scalars = false
+				break
+			}
+			if _, ok := idString(item.scalar); !ok {
+				scalars = false
+				break
+			}
+		}
+		if scalars {
+			return len(arr.arr)
+		}
+	}
+	for _, item := range arr.arr {
+		if item.kind != 'o' {
+			return 0
+		}
+		carries := false
+		for i, k := range item.keys {
+			if k != "id" && k != "_id" {
+				continue
+			}
+			if v := item.vals[i]; v.kind == 's' {
+				if _, ok := idString(v.scalar); ok {
+					carries = true
+				}
+			}
+		}
+		if !carries {
+			return 0
+		}
+	}
+	return len(arr.arr)
 }
 
 // idArrayLen counts the IDs in one JSON array: every element
@@ -1204,7 +1332,14 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 		}
 		if ex.Status >= 200 && ex.Status < 300 {
 			t.saw2xx = true
-			t.successIDs[identity] = true
+			// An unlabeled exchange is an unknown
+			// caller, not a distinct identity named
+			// "": pooling it as one fabricated a
+			// differing decision beside a named
+			// refusal (2026-12-28).
+			if identity != "" {
+				t.successIDs[identity] = true
+			}
 		}
 		if ex.Status >= 400 && ex.Status < 500 {
 			t.saw4xx = true
@@ -1221,7 +1356,9 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) []BulkOp {
 			// differing by caller.
 			switch ex.Status {
 			case 401, 403:
-				t.authRefused[identity] = true
+				if identity != "" {
+					t.authRefused[identity] = true
+				}
 			case 405, 429:
 			default:
 				t.sawItem4xx = true

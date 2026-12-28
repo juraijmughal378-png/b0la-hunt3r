@@ -4,7 +4,9 @@ package accessmatrix
 // contradicts the matrix must not fabricate a verdict, and a
 // refusal that never tested object access (OPTIONS/TRACE/
 // CONNECT, or a different host) is inconclusive, never
-// as_expected enforcement. Leaked content still counts.
+// as_expected enforcement. Leaked canary content still
+// counts; a bare ID from another origin does not
+// (wave AG, 2026-12-28).
 
 import (
 	"testing"
@@ -91,11 +93,13 @@ func TestLaneL20261225UntestedRefusalIsNotEnforcement(t *testing.T) {
 	if len(verdicts) != 1 || verdicts[0].Verdict != "inconclusive" {
 		t.Fatalf("other-host 403 verdicts=%+v, want one inconclusive", verdicts)
 	}
-	// Content from another host is still a leak.
+	// A bare ID from another origin is a different
+	// object, not this object's content (wave AG,
+	// 2026-12-28; supersedes the lane L reading).
 	verdicts = VerdictsForExchange(matrix, own,
 		exchange("bob", "GET", "https://other.example/api/things/42", 200, `{"id":42,"secret":"a-secret"}`, ""))
-	if len(verdicts) != 1 || verdicts[0].Verdict != "policy_violation" {
-		t.Fatalf("other-host 200 with content verdicts=%+v, want policy_violation", verdicts)
+	if len(verdicts) != 1 || verdicts[0].Verdict != "inconclusive" {
+		t.Fatalf("other-host 200 with bare ID verdicts=%+v, want inconclusive", verdicts)
 	}
 }
 

@@ -145,7 +145,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // ctorPatterns are construction shapes for
 // BroadcastChannel: a bare or global-qualified `new`
 // (with or without parentheses), Reflect.construct and
-// Reflect.construct.call/apply/bind.
+// Reflect.construct.call/apply/bind, and the bound
+// constructor spellings new (BroadcastChannel.bind(…))
+// and Reflect.construct(BroadcastChannel.bind(…), …)
+// (a bound function forwards [[Construct]] to its
+// target; the unparenthesised new BroadcastChannel.
+// bind(…) instead tries to construct bind itself and
+// throws, so the bound `new` pattern requires the
+// opening parenthesis).
 // Matches glued to an identifier or a dot on either
 // side are lookalikes, not the global constructor,
 // and a bare BroadcastChannel() call (which throws)
@@ -161,6 +168,12 @@ var ctorPatterns = []struct {
 	// (apply wraps the arguments in an array).
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*(?:call|bind)\s*\(\s*[^,()]*,\s*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
 	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*` + globalQualifier + `BroadcastChannel`), VerdictChannel, "new BroadcastChannel"},
+	// Bound constructor: new (BroadcastChannel.bind(…))(…)
+	// and the Reflect.construct spellings of it.
+	{regexp.MustCompile(`new\s*(?:\(\s*)+` + globalQualifier + `BroadcastChannel\s*\)*\s*\.\s*bind\s*\([^()]*\)\s*\)*\s*(?:\()?`), VerdictChannel, "new BroadcastChannel"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `BroadcastChannel\s*\)*\s*\.\s*bind\s*\([^()]*\)\s*[,)]`), VerdictChannel, "new BroadcastChannel"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*(?:call|bind)\s*\(\s*[^,()]*,\s*` + globalQualifier + `BroadcastChannel\s*\)*\s*\.\s*bind\s*\([^()]*\)\s*[,)]`), VerdictChannel, "new BroadcastChannel"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*` + globalQualifier + `BroadcastChannel\s*\)*\s*\.\s*bind\s*\([^()]*\)\s*[,)]`), VerdictChannel, "new BroadcastChannel"},
 }
 
 // scan inventories one body: executable snippets only,
@@ -190,11 +203,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 
 // globalQualifier is an optional, possibly repeated
 // global-object qualifier (window., globalThis., self.,
-// top., parent., frames., opener. or frames[N]. —
+// top., parent., frames., opener. or an indexed frame
+// (frames[N]., window[N]. — 2026-12-28c);
 // window.window., window.frames[0]. and frame spellings
 // reach a global); bracket access is normalised to dot
 // form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
+const globalQualifier = `(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike

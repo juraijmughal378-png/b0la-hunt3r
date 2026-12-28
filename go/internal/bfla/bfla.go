@@ -69,6 +69,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/identities"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
@@ -309,6 +310,32 @@ func hashOf(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// encodedRedactForms returns the decodable spellings of
+// a redact value (base64 family, hex, percent-encoding)
+// that differ from the value itself.
+func encodedRedactForms(v string) []string {
+	if len(v) < oracle.MinPrivateValueLen {
+		return nil
+	}
+	forms := []string{
+		base64.StdEncoding.EncodeToString([]byte(v)),
+		base64.RawStdEncoding.EncodeToString([]byte(v)),
+		base64.URLEncoding.EncodeToString([]byte(v)),
+		base64.RawURLEncoding.EncodeToString([]byte(v)),
+		hex.EncodeToString([]byte(v)),
+		strings.ToUpper(hex.EncodeToString([]byte(v))),
+		url.QueryEscape(v),
+		url.PathEscape(v),
+	}
+	out := forms[:0]
+	for _, form := range forms {
+		if form != "" && form != v && !containsString(out, form) {
+			out = append(out, form)
+		}
+	}
+	return out
+}
+
 // validate refuses, before any traffic, every input
 // shape that cannot yield deterministic proof or that
 // would break the safety contract.
@@ -332,9 +359,14 @@ func (in Input) validate() error {
 	}
 	for _, label := range []string{in.Admin.Label, in.Low.Label} {
 		// Case variants collide with the synthetic leg
-		// labels in reports just as surely as exact ones.
-		if strings.EqualFold(label, UnauthenticatedLabel) ||
-			strings.EqualFold(label, recordedLabel) {
+		// labels in reports just as surely as exact ones,
+		// and so do fullwidth/lookalike spellings of them
+		// (review 2026-12-28: "ｕnauthenticated" read as
+		// the synthetic control leg in every report).
+		if proofcontract.FoldIdentityLabel(label) ==
+			proofcontract.FoldIdentityLabel(UnauthenticatedLabel) ||
+			proofcontract.FoldIdentityLabel(label) ==
+				proofcontract.FoldIdentityLabel(recordedLabel) {
 			return fmt.Errorf("%w: identity label %q is reserved", ErrInvalidInput, label)
 		}
 	}
@@ -569,11 +601,16 @@ func recordedURLCredential(raw string) error {
 		return fmt.Errorf("%w: recorded request URL carries userinfo credentials; identities supply auth, the recorded URL must not", ErrInvalidInput)
 	}
 	for name, values := range u.Query() {
+		// Double-encoded names (%2574oken) decode
+		// once in Query(); judge the spelling a
+		// second decoding reveals too (review
+		// 2026-12-28 second pass).
+		name = queryUnescapeRepeated(name)
 		if !authShaped(name) {
 			continue
 		}
 		for _, v := range values {
-			if v != "" && v != "b0la-marker" {
+			if v != "" && queryUnescapeRepeated(v) != "b0la-marker" {
 				return fmt.Errorf("%w: recorded request URL query parameter %q carries credential material; identities supply auth, the recorded URL must not", ErrInvalidInput, name)
 			}
 		}
@@ -585,9 +622,7 @@ func recordedURLCredential(raw string) error {
 			if !ok || value == "" || value == "b0la-marker" {
 				continue
 			}
-			if decoded, err := url.PathUnescape(name); err == nil {
-				name = decoded
-			}
+			name = queryUnescapeRepeated(name)
 			if authShaped(name) {
 				return fmt.Errorf("%w: recorded request URL matrix parameter %q carries credential material; identities supply auth, the recorded URL must not", ErrInvalidInput, name)
 			}
@@ -764,9 +799,7 @@ func tunnelVerbsIn(pairs string) []string {
 		return r == '&' || r == ';'
 	}) {
 		name, value, _ := strings.Cut(pair, "=")
-		if un, err := url.QueryUnescape(name); err == nil {
-			name = un
-		}
+		name = queryUnescapeRepeated(name)
 		name = strings.TrimSpace(name)
 		if i := strings.IndexByte(name, '['); i >= 0 {
 			name = name[:i]
@@ -774,9 +807,7 @@ func tunnelVerbsIn(pairs string) []string {
 		if !tunnelName(name) {
 			continue
 		}
-		if un, err := url.QueryUnescape(value); err == nil {
-			value = un
-		}
+		value = queryUnescapeRepeated(value)
 		if v := strings.ToUpper(strings.TrimSpace(value)); v != "" {
 			out = append(out, v)
 		}
@@ -784,11 +815,58 @@ func tunnelVerbsIn(pairs string) []string {
 	return out
 }
 
+// foldAuthName folds a credential-bearing name to what
+// a reader (or a lenient backend) sees: invisible
+// format/combining characters dropped, fullwidth ASCII
+// folded. Review 2026-12-28: "?ｔoken=" and
+// "?tok\u200ben=" in a recorded URL carried the admin
+// credential past the recorded-URL check proofcontract
+// had already bound in pack URLs.
+func foldAuthName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			continue
+		}
+		switch {
+		case r >= 'ａ' && r <= 'ｚ':
+			r = 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			r = 'a' + (r - 'Ａ')
+		case r >= '０' && r <= '９':
+			r = '0' + (r - '０')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // authShaped matches credential-bearing header names by
 // whole segment, so "author"/"secretary" stay ordinary
 // while x_api_key, x-password and x-credential count.
+// Bracketed/nested spellings (token[], user[password])
+// and camel-glued key compounds (AccessKey, SigningKey)
+// count too (review 2026-12-28); metadata compounds
+// (token_type, password_hint) name no credential.
 func authShaped(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
+	folded := foldAuthName(name)
+	n := strings.ToLower(folded)
+	switch strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(n) {
+	case "token_type", "password_hint", "auth_type",
+		"credential_type", "session_type":
+		return false
+	}
+	if parts := strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '[' || r == ']'
+	}); len(parts) > 1 || (len(parts) == 1 && parts[0] != folded) {
+		for _, part := range parts {
+			if authShaped(part) {
+				return true
+			}
+		}
+		return false
+	}
 	switch n {
 	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer",
 		// Identity-assertion headers (mirrors the replay
@@ -809,7 +887,7 @@ func authShaped(name string) bool {
 		return true
 	}
 	segments := strings.FieldsFunc(n, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.'
+		return r == '-' || r == '_' || r == '.' || r == ' '
 	})
 	for i, seg := range segments {
 		switch seg {
@@ -871,7 +949,54 @@ func authShaped(name string) bool {
 			}
 		}
 	}
+	// Camel-glued compounds split into words before the
+	// segment logic lower-cases them away: AccessKey,
+	// SigningKey and awsSecretAccessKey name the key
+	// they carry, while authorId / secretaryId /
+	// tokenizerConfig / keyboard stay ordinary words.
+	for _, seg := range strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	}) {
+		words := camelWords(seg)
+		if len(words) < 2 {
+			continue
+		}
+		for _, word := range words {
+			switch strings.ToLower(word) {
+			case "token", "secret", "session", "auth", "apikey",
+				"password", "passwd", "credential", "credentials",
+				"cookie", "authorization", "bearer", "jwt",
+				"signature", "otp", "private", "key", "role",
+				"roles", "identity", "principal", "passphrase",
+				"pwd", "passcode", "csrf", "xsrf", "oauth",
+				"oidc", "saml", "hmac", "totp", "mfa", "sid",
+				"sess", "sig", "impersonate", "behalf":
+				return true
+			}
+		}
+	}
 	return false
+}
+
+// camelWords splits one name segment on camelCase humps
+// (accessKey -> access, Key; APIKey -> API, Key).
+func camelWords(seg string) []string {
+	runes := []rune(seg)
+	var words []string
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		if !unicode.IsUpper(runes[i]) {
+			continue
+		}
+		prev := runes[i-1]
+		nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+		if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+			(unicode.IsUpper(prev) && nextLower) {
+			words = append(words, string(runes[start:i]))
+			start = i
+		}
+	}
+	return append(words, string(runes[start:]))
 }
 
 // stripAuthScheme removes a leading auth scheme word
@@ -1057,15 +1182,85 @@ func proofInRequest(req models.Exchange, proof string) bool {
 	return false
 }
 
+// queryUnescapeRepeated percent-decodes until the
+// spelling stabilises, bounded (review 2026-12-28
+// second pass): %2574oken folds to token, the name a
+// second decoding reveals. A malformed escape stops
+// the walk with the last good spelling.
+func queryUnescapeRepeated(s string) string {
+	for round := 0; round < 4; round++ {
+		un, err := url.QueryUnescape(s)
+		if err != nil || un == s {
+			return s
+		}
+		s = un
+	}
+	return s
+}
+
+// pctDecodeScan percent-decodes valid %XX escapes for
+// scanning only, leaving invalid ones untouched so one
+// stray % cannot hide an encoded field elsewhere.
+func pctDecodeScan(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	hexVal := func(c byte) (int, bool) {
+		switch {
+		case '0' <= c && c <= '9':
+			return int(c - '0'), true
+		case 'a' <= c && c <= 'f':
+			return int(c-'a') + 10, true
+		case 'A' <= c && c <= 'F':
+			return int(c-'A') + 10, true
+		}
+		return 0, false
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexVal(s[i+1]); ok1 {
+				if lo, ok2 := hexVal(s[i+2]); ok2 {
+					b.WriteByte(byte(hi<<4 | lo))
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // decodeUnicodeEscapes resolves JSON \uXXXX escapes
 // (including surrogate pairs) so an escaped proof
-// value cannot hide in a recorded body.
+// value cannot hide in a recorded body. Decoding is
+// layered and repeated, bounded (review 2026-12-28
+// second pass): a double-escaped key first becomes
+// the single-escaped spelling, then the plain name —
+// what a second decoding reveals.
 func decodeUnicodeEscapes(s string) string {
-	if !strings.Contains(s, `\u`) {
+	for round := 0; round < 4; round++ {
+		decoded := decodeUnicodeEscapesOnce(s)
+		if decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
+func decodeUnicodeEscapesOnce(s string) string {
+	if !strings.Contains(s, `\`) {
 		return s
 	}
 	var b strings.Builder
 	for i := 0; i < len(s); {
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '\\' {
+			b.WriteByte('\\')
+			i += 2
+			continue
+		}
 		if s[i] == '\\' && i+6 <= len(s) && s[i+1] == 'u' {
 			if r, ok := parseHex4(s[i+2 : i+6]); ok {
 				i += 6
@@ -1516,10 +1711,35 @@ func Run(ctx context.Context, in Input) (Result, error) {
 				}
 			}
 		}
+		// The credential spellings credentialValues knows
+		// (name=value and attribute-stripped forms) join
+		// too: a body echoing only the session value
+		// inside "session=<value>" is still the secret.
+		for variant := range credentialValues(id, true) {
+			if len(variant) >= oracle.MinPrivateValueLen &&
+				!containsString(p.res.RedactValues, variant) {
+				p.res.RedactValues = append(p.res.RedactValues, variant)
+			}
+		}
 	}
 	if proof := in.fixedProof(); proof != "" {
 		p.res.ProofHash = hashOf(proof)
 		p.res.RedactValues = append(p.res.RedactValues, proof)
+	}
+	// Encoded spellings of every redact value join the
+	// list (review 2026-12-28): a trace body carrying
+	// the private proof value base64/hex/percent-encoded
+	// is the secret in a decodable spelling, and the
+	// exact-substring masker printed it raw. Canary
+	// markers are already masked in every spelling by
+	// MaskCanaries; this binds the private/identity
+	// values the same way.
+	for _, v := range append([]string{}, p.res.RedactValues...) {
+		for _, form := range encodedRedactForms(v) {
+			if !containsString(p.res.RedactValues, form) {
+				p.res.RedactValues = append(p.res.RedactValues, form)
+			}
+		}
 	}
 	p.res.CleanupApplicable = in.stateMode()
 	p.res.CleanupVerified = true
@@ -1784,7 +2004,8 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 	// downgrades it, but a single-run CONFIRMED candidate
 	// naming one identity on both sides is already false).
 	if d.OwnerLabel == "" || d.AccessedAs == "" ||
-		strings.EqualFold(d.OwnerLabel, d.AccessedAs) {
+		proofcontract.FoldIdentityLabel(d.OwnerLabel) ==
+			proofcontract.FoldIdentityLabel(d.AccessedAs) {
 		d.Verdict, d.Rule = oracle.Inconclusive, oracle.RuleSameIdentity
 		d.Reason = "admin and low-privilege labels must be distinct named identities; a self-replay proves nothing"
 		return d
@@ -1823,6 +2044,35 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 		// proof/effect flag alone confirms nothing.
 		d.Verdict, d.Rule = oracle.Inconclusive, RuleTransportError
 		d.Reason = "low-privilege replay recorded no response; cannot judge function-level authorization"
+		return d
+	}
+	// An inconsistent low-leg record confirms nothing
+	// (review 2026-12-28, mirroring oracle.Judge): a
+	// skipped leg never presented the low identity, a
+	// status outside the HTTP range is not a response
+	// record, and a proof value recorded beside a
+	// no-body status (1xx interim, 204/205, 304) is a
+	// merged/fabricated record, however strong the
+	// proof flag looks. A state effect read back after
+	// a 204 delete stays genuine: the effect is judged
+	// from the admin read-back, not the action body.
+	if low.Skipped && !low.PreStateWrong && !low.VerifyUnreadable {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleControlFailed
+		d.Reason = "low-privilege leg was skipped; no low-privilege presentation was judged"
+		return d
+	}
+	if !(low.Status == 0 && (low.PreStateWrong || low.VerifyUnreadable)) &&
+		(low.Status < 100 || low.Status > 599) {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleTransportError
+		d.Reason = fmt.Sprintf("no valid HTTP response recorded for the low-privilege leg (status %d); cannot judge function-level authorization", low.Status)
+		return d
+	}
+	if (obs.ProofKind == ProofCanary || obs.ProofKind == ProofPrivate) &&
+		low.ProofPresent &&
+		(low.Status < 200 || low.Status == 204 ||
+			low.Status == 205 || low.Status == 304) {
+		d.Verdict, d.Rule = oracle.Inconclusive, RuleTransportError
+		d.Reason = fmt.Sprintf("status %d carries no response body, but a proof value was recorded for the low-privilege leg; inconsistent evidence record, cannot judge", low.Status)
 		return d
 	}
 
@@ -2034,28 +2284,166 @@ func isRefusal(status int, baselineOK bool) bool {
 	return false
 }
 
+// jsonBodyKeyRe finds every JSON object key in a
+// recorded body, duplicates included: servers disagree
+// on first-vs-last duplicate wins, so a secret hiding
+// behind an empty first "token" still rides the replay
+// (review 2026-12-28).
+var jsonBodyKeyRe = regexp.MustCompile(`"([^"\\]{1,128})"\s*:`)
+
 // bodyCarriesCredential mirrors stateverify's recorded-
-// body credential bar.
+// body credential bar. Every key occurrence is judged
+// (JSON keys and form fields, unicode escapes decoded
+// first), not just the first spelling of a short list:
+// refresh_token, client_secret, form token= and
+// {"\u0074oken":...} all carried a recorded credential
+// past the old substring scan.
+//
+// Review 2026-12-28 second pass: double-encoded
+// carriers (%2574oken=…, a double-escaped JSON key, an
+// escape-of-percent form assignment) decoded only
+// halfway and slipped past, so the scan also runs over
+// bounded decoded variants (unicode escapes and
+// percent, composed).
 func bodyCarriesCredential(body string) bool {
-	lower := strings.ToLower(body)
-	for _, key := range []string{
-		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
-		`"access_token"`, `"token"`, `"password"`, `"secret"`,
-		`"authorization"`, `"cookie"`, `"sessionid"`,
-		"api_key=", "apikey=", "access_token=", "password=",
-	} {
-		idx := strings.Index(lower, key)
-		if idx < 0 {
+	seen := map[string]bool{body: true}
+	frontier := []string{body}
+	for round := 0; round < 4 && len(seen) < 16; round++ {
+		var next []string
+		for _, v := range frontier {
+			if bodyCarriesCredentialPlain(v) {
+				return true
+			}
+			for _, dec := range []string{
+				decodeUnicodeEscapes(v), pctDecodeScan(v),
+			} {
+				if dec != v && !seen[dec] && len(seen) < 16 {
+					seen[dec] = true
+					next = append(next, dec)
+				}
+			}
+		}
+		frontier = next
+	}
+	for _, v := range frontier {
+		if bodyCarriesCredentialPlain(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func bodyCarriesCredentialPlain(body string) bool {
+	decoded := decodeUnicodeEscapes(body)
+	for _, m := range jsonBodyKeyRe.FindAllStringSubmatchIndex(decoded, -1) {
+		if !bodyCredentialKey(decoded[m[2]:m[3]]) {
 			continue
 		}
-		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
-		if rest != "" && !strings.HasPrefix(rest, "}") &&
-			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
-			// A {{marker}} plant is the canary, not a credential.
-			if strings.HasPrefix(rest, "{{marker}}") {
-				continue
-			}
+		if credentialValuePresent(decoded[m[1]:]) {
 			return true
+		}
+	}
+	for _, pair := range strings.FieldsFunc(decoded, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		name = queryUnescapeRepeated(name)
+		if !bodyCredentialKey(strings.TrimSpace(name)) {
+			continue
+		}
+		value = queryUnescapeRepeated(value)
+		if credentialValuePresent(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialValuePresent reports whether the text after
+// a credential key carries an actual value. Empty,
+// null, a {{marker}} canary plant and redacted
+// placeholders are not credentials.
+func credentialValuePresent(rest string) bool {
+	rest = strings.TrimLeft(rest, " \t\r\n:\"'")
+	if rest == "" || strings.HasPrefix(rest, "}") ||
+		strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, ",") ||
+		strings.HasPrefix(rest, "&") || strings.HasPrefix(rest, "{{marker}}") {
+		return false
+	}
+	lower := strings.ToLower(rest)
+	for _, placeholder := range []string{
+		"null", "redacted", "<redacted>", "[redacted]", "***",
+	} {
+		if strings.HasPrefix(lower, placeholder) {
+			return false
+		}
+	}
+	return true
+}
+
+// bodyCredentialKey judges a recorded-body field name.
+// It is narrower than authShaped: a role/identity/private
+// payload field is the function being invoked, not auth
+// material, and a bare "key" is an ordinary KV field —
+// but a qualified key (access_key, AccessKey,
+// signingKey) and every token/password/secret/session
+// spelling names the credential it carries. Metadata
+// compounds (token_type, grant_type) stay ordinary.
+func bodyCredentialKey(name string) bool {
+	folded := foldAuthName(name)
+	n := strings.ToLower(folded)
+	normalised := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(n)
+	switch normalised {
+	case "token_type", "password_hint", "auth_type",
+		"credential_type", "session_type", "grant_type":
+		return false
+	}
+	if parts := strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '[' || r == ']'
+	}); len(parts) > 1 || (len(parts) == 1 && parts[0] != folded) {
+		for _, part := range parts {
+			if bodyCredentialKey(part) {
+				return true
+			}
+		}
+		return false
+	}
+	words := []string{}
+	for _, seg := range strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	}) {
+		for _, word := range camelWords(seg) {
+			words = append(words, strings.ToLower(word))
+		}
+		// Glued lowercase compounds: accesstoken,
+		// sessionid, xapikey.
+		lower := strings.ToLower(seg)
+		if strings.HasSuffix(lower, "token") ||
+			strings.HasPrefix(lower, "session") ||
+			strings.Contains(lower, "apikey") {
+			return true
+		}
+	}
+	for i, word := range words {
+		switch word {
+		case "token", "password", "passwd", "pwd", "passcode", "pass",
+			"secret", "session", "auth", "authorization",
+			"cookie", "credential", "credentials", "jwt",
+			"bearer", "signature", "apikey", "csrf", "xsrf",
+			"otp", "passphrase", "sid", "sess", "sig":
+			return true
+		case "key":
+			if i > 0 {
+				switch words[i-1] {
+				case "api", "access", "secret", "private",
+					"signing", "master", "encryption",
+					"session", "auth", "client":
+					return true
+				}
+			}
 		}
 	}
 	return false

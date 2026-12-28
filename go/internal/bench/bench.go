@@ -177,8 +177,26 @@ func hasHostileChars(s string) bool {
 		return true
 	}
 	return strings.ContainsFunc(s, func(r rune) bool {
-		return r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) ||
-			r == '\u2028' || r == '\u2029'
+		// C1 controls (U+0080-U+009F) too: U+009B is CSI
+		// and U+0085 is NEL, so they forge/reorder echoed
+		// lines exactly as C0 controls do (2026-12-28
+		// review).
+		return r < 0x20 || r >= 0x7f && r <= 0x9f ||
+			unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' ||
+			// Zero-width marks outside Cf: variation
+			// selectors, the combining grapheme joiner,
+			// Mongolian/Khmer inherent marks and the
+			// Hangul fillers render as nothing in an
+			// echoed path (2026-12-28c review). Visible
+			// combining accents stay legal.
+			r == '\u034f' ||
+			r >= '\u17b4' && r <= '\u17b5' ||
+			r >= '\u180b' && r <= '\u180f' ||
+			r == '\u115f' || r == '\u1160' ||
+			r == '\u3164' || r == '\uffa0' ||
+			r >= '\ufe00' && r <= '\ufe0f' ||
+			r >= '\U000e0100' && r <= '\U000e01ef'
 	})
 }
 

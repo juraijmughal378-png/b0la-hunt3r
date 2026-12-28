@@ -225,8 +225,25 @@ func resourceRoot(path string) string {
 	for len(path) > 1 && strings.HasSuffix(path, "/") {
 		path = path[:len(path)-1]
 	}
+	// An action-suffix route acts on the object before it:
+	// POST /users/{id}/delete is a write on the user the
+	// guarded GET /users/{id} reads, not a separate
+	// resource with no read baseline (review 2026-12-28).
+	if i := lastTopLevelSlash(path); i > 0 {
+		seg := strings.ToLower(path[i+1:])
+		for _, ext := range []string{".json", ".xml"} {
+			seg = strings.TrimSuffix(seg, ext)
+		}
+		switch seg {
+		case "delete", "remove", "destroy", "transfer",
+			"approve", "reject", "publish", "archive",
+			"restore", "activate", "deactivate", "suspend",
+			"ban", "grant", "revoke", "share", "invite":
+			path = path[:i]
+		}
+	}
 	for {
-		i := strings.LastIndex(path, "/")
+		i := lastTopLevelSlash(path)
 		if i < 0 {
 			return path
 		}
@@ -239,6 +256,54 @@ func resourceRoot(path string) string {
 			return "/"
 		}
 	}
+}
+
+// splitPathSegments splits a path on separator slashes
+// only: a slash inside a parameter regex constraint
+// (:id([^/]+), {id:[^/]+}) is pattern syntax, not a
+// separator, and splitting there grouped the write as a
+// different resource from its guarded read (review
+// 2026-12-28).
+func splitPathSegments(path string) []string {
+	parts := []string{}
+	depth, start := 0, 0
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '(', '{':
+			depth++
+		case ')', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '/':
+			if depth == 0 {
+				parts = append(parts, path[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, path[start:])
+}
+
+// lastTopLevelSlash is strings.LastIndex(path, "/")
+// restricted to separator slashes (see splitPathSegments).
+func lastTopLevelSlash(path string) int {
+	depth, last := 0, -1
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '(', '{':
+			depth++
+		case ')', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '/':
+			if depth == 0 {
+				last = i
+			}
+		}
+	}
+	return last
 }
 
 // isParamSegment reports whether a path segment carries a
@@ -420,7 +485,7 @@ func altParamParts(seg string) (prefix, name, suffix string, ok bool) {
 func cleanPath(raw string) (string, bool) {
 	path := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-			r == '\ue000' { // regex-backslash placeholder sentinel
+			r == '\ue000' || r == '\ue001' { // regex placeholder sentinels
 			return -1
 		}
 		switch r {
@@ -441,9 +506,10 @@ func cleanPath(raw string) (string, bool) {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
 	}
-	// A backslash inside a regex constraint (:id(\d+)) is
-	// pattern syntax, not a separator spelling (wave38).
-	path = protectRegexBackslashes(path)
+	// A backslash or slash inside a regex constraint
+	// (:id(\d+), :id([^/]+)) is pattern syntax, not a
+	// separator spelling (wave38; slash review 2026-12-28).
+	path = protectRegexSeparators(path)
 	path = strings.ReplaceAll(path, "\\", "/")
 	// Encoded slash/backslash are the same separator
 	// spelling (wave10: /api%2Fusers grouped apart from
@@ -493,7 +559,8 @@ func cleanPath(raw string) (string, bool) {
 	if len(parts) == 0 {
 		return "/", true
 	}
-	return strings.ReplaceAll("/"+strings.Join(parts, "/"), "\ue000", "\\"), true
+	return strings.NewReplacer("\ue000", "\\", "\ue001", "/").
+		Replace("/" + strings.Join(parts, "/")), true
 }
 
 // uriTemplateRe matches an RFC 6570 operator expression
@@ -516,14 +583,15 @@ func normalizeURITemplate(path string) string {
 	})
 }
 
-// protectRegexBackslashes swaps raw and percent-encoded
-// backslashes inside parentheses or braces for a
-// private-use placeholder, restored at the end of
+// protectRegexSeparators swaps raw and percent-encoded
+// backslashes and slashes inside parentheses or braces
+// for private-use placeholders, restored at the end of
 // cleanPath, so the separator folding cannot split an
-// Express regex constraint such as :id(\d+) or a Spring
-// constraint such as {id:\d+} (wave 5C) into two
-// segments.
-func protectRegexBackslashes(path string) string {
+// Express regex constraint such as :id(\d+) or
+// :id([^/]+), or a Spring constraint such as {id:\d+}
+// or {id:[^/]+} (wave 5C; slash review 2026-12-28),
+// into two segments.
+func protectRegexSeparators(path string) string {
 	if !strings.ContainsAny(path, "({") {
 		return path
 	}
@@ -542,10 +610,21 @@ func protectRegexBackslashes(path string) string {
 				b.WriteRune('\ue000')
 				continue
 			}
+		case '/':
+			if depth > 0 {
+				b.WriteRune('\ue001')
+				continue
+			}
 		case '%':
 			if depth > 0 && i+2 < len(path) &&
 				strings.EqualFold(path[i:i+3], "%5c") {
 				b.WriteRune('\ue000')
+				i += 2
+				continue
+			}
+			if depth > 0 && i+2 < len(path) &&
+				strings.EqualFold(path[i:i+3], "%2f") {
+				b.WriteRune('\ue001')
 				i += 2
 				continue
 			}
@@ -944,7 +1023,7 @@ var (
 // {userId} (or %7Bid%7D) in another groups and dedupes
 // together; the reported path keeps its original names.
 func normalizedPath(path string) string {
-	parts := strings.Split(path, "/")
+	parts := splitPathSegments(path)
 	for i, seg := range parts {
 		if prefix, _, suffix, ok := altParamParts(seg); ok {
 			seg = prefix + "{}" + suffix

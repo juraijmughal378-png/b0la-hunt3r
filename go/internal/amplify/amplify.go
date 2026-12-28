@@ -521,6 +521,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(e.URL)
 		m := measureExchange(e, u)
+		if graphqlErrorsOnly(e.ResponseBody) {
+			// GraphQL-over-HTTP answers validation
+			// failures 200 with errors and no data:
+			// nothing executed, so no alias/batch
+			// shape was served (2026-12-28). A REST
+			// array pack in the same exchange is a
+			// different shape and still counts.
+			m.batch, m.aliases, m.sensitiveRepeats = 0, 0, 0
+			m.batchDangerous, m.sensitiveField = false, ""
+		}
 		method := normalizeMethod(e.Method)
 
 		if m.sensitiveRepeats >= sensitiveRepeats {
@@ -578,6 +588,79 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// graphqlErrorsOnly reports whether a response body is
+// a GraphQL errors-only result (object, or batch array
+// of objects, each carrying errors and no data): the
+// operation was rejected before execution. Partial
+// execution (data beside errors) and unrecorded or
+// unparseable bodies are not errors-only.
+func graphqlErrorsOnly(body string) bool {
+	parsed, ok := parseGraphQLResponse(body)
+	if !ok {
+		return false
+	}
+	switch t := parsed.(type) {
+	case map[string]any:
+		return errorsOnlyItem(t)
+	case []any:
+		if len(t) == 0 {
+			return false
+		}
+		for _, item := range t {
+			if !errorsOnlyItem(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// graphqlErrorsOnlyMask returns, for a batch response
+// array, which slots are errors-only (rejected before
+// execution), in batch order. Nil when the body is not
+// a recorded batch response array.
+func graphqlErrorsOnlyMask(body string) []bool {
+	parsed, ok := parseGraphQLResponse(body)
+	if !ok {
+		return nil
+	}
+	arr, isArr := parsed.([]any)
+	if !isArr || len(arr) == 0 {
+		return nil
+	}
+	mask := make([]bool, len(arr))
+	for i, item := range arr {
+		mask[i] = errorsOnlyItem(item)
+	}
+	return mask
+}
+
+func parseGraphQLResponse(body string) (any, bool) {
+	body = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if body == "" || len(body) > maxBodyScan {
+		return nil, false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func errorsOnlyItem(v any) bool {
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	errs, ok := obj["errors"].([]any)
+	if !ok || len(errs) == 0 {
+		return false
+	}
+	data, present := obj["data"]
+	return !present || data == nil
+}
+
 // measureExchange packs one exchange into its measure:
 // GraphQL batch size, alias total across every operation
 // in the request, the most-repeated sensitive field, and
@@ -610,7 +693,7 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 			groups = formGroups
 			m.batch = formBatch
 		} else if raw, ok := rawGraphQLDocument(body); ok {
-			groups = [][]gqlOp{{{raw, ""}}}
+			groups = [][]gqlOp{{{query: raw}}}
 		} else {
 			var parsed any
 			if err := json.Unmarshal([]byte(body), &parsed); err == nil {
@@ -633,12 +716,38 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 		// url.ParseQuery otherwise drops whole.
 		values, _ := url.ParseQuery(strings.ReplaceAll(u.RawQuery, ";", "&"))
 		if queries := formValues(values, "query"); anyNonEmpty(queries) {
-			groups = [][]gqlOp{envelopeVariants(queries, formValues(values, "operationName"))}
+			groups = [][]gqlOp{envelopeVariants(queries,
+				formValues(values, "operationName"), formBoolVariables(values))}
+		}
+	}
+
+	// A partial batch: operations whose response slot is
+	// errors-only were rejected before execution and must
+	// not pool into the served batch size, alias total or
+	// sensitive repeats (2026-12-28). The mask applies
+	// only when response slots line up one-to-one with
+	// the measured operations; anything else is judged
+	// as recorded.
+	rejected := map[int]bool{}
+	if m.batch > 0 && len(groups) == m.batch {
+		if mask := graphqlErrorsOnlyMask(e.ResponseBody); len(mask) == m.batch {
+			served := 0
+			for i, errorsOnly := range mask {
+				if errorsOnly {
+					rejected[i] = true
+				} else {
+					served++
+				}
+			}
+			m.batch = served
 		}
 	}
 
 	fieldCounts := map[string]int{}
-	for _, group := range groups {
+	for gi, group := range groups {
+		if rejected[gi] {
+			continue
+		}
 		// Judge duplicate variants worst-first: the
 		// variant with the most sensitive repeats (then
 		// most aliases) is the operation measured.
@@ -646,7 +755,8 @@ func measureExchange(e models.Exchange, u *url.URL) measure {
 		bestSensitive := -1
 		var bestCounts map[string]int
 		for _, q := range group {
-			expanded := expandDocument(q.query, q.opName)
+			expanded := expandDocument(
+				resolveDirectiveVariables(q.query, q.vars), q.opName)
 			if m.batch > 0 && (isMutationOperation(expanded) ||
 				sensitiveFieldPresent(expanded)) {
 				m.batchDangerous = true
@@ -785,7 +895,13 @@ func rawGraphQLDocument(body string) (string, bool) {
 // 0. ok is false when the body is not a GraphQL
 // envelope (a mixed array falls through to the REST-pack
 // measure).
-type gqlOp struct{ query, opName string }
+type gqlOp struct {
+	query, opName string
+	// vars are the envelope's Boolean variables, for
+	// resolving @skip/@include(if: $var) before judging
+	// what executed (2026-12-28).
+	vars map[string]bool
+}
 
 // envelopeVariants cross-products duplicate query and
 // operationName values into variants of one operation,
@@ -796,7 +912,7 @@ type gqlOp struct{ query, opName string }
 // multiply into millions of measured documents.
 const maxEnvelopeVariants = 64
 
-func envelopeVariants(queries, opNames []string) []gqlOp {
+func envelopeVariants(queries, opNames []string, vars map[string]bool) []gqlOp {
 	if len(queries) == 0 {
 		return nil
 	}
@@ -825,10 +941,89 @@ func envelopeVariants(queries, opNames []string) []gqlOp {
 			if len(variants) >= maxEnvelopeVariants {
 				return variants
 			}
-			variants = append(variants, gqlOp{q, op})
+			variants = append(variants, gqlOp{q, op, vars})
 		}
 	}
 	return variants
+}
+
+// boolVariables extracts the Boolean entries of a
+// variables object (already-decoded map or JSON text):
+// only they can resolve a @skip/@include condition.
+func boolVariables(raw any) map[string]bool {
+	var obj map[string]any
+	switch v := raw.(type) {
+	case map[string]any:
+		obj = v
+	case string:
+		if json.Unmarshal([]byte(v), &obj) != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	vars := map[string]bool{}
+	for name, value := range obj {
+		if b, ok := value.(bool); ok {
+			vars[name] = b
+		}
+	}
+	return vars
+}
+
+// formBoolVariables reads the variables field of a
+// form/query envelope (JSON text) for its Booleans.
+func formBoolVariables(values url.Values) map[string]bool {
+	for _, raw := range formValues(values, "variables") {
+		if vars := boolVariables(raw); vars != nil {
+			return vars
+		}
+	}
+	return nil
+}
+
+var (
+	varDefaultRe = regexp.MustCompile(
+		`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Boolean!?\s*=\s*(true|false)\b`)
+	directiveVarRe = regexp.MustCompile(
+		`@(skip|include)\s*\(\s*if\s*:\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*,?\s*\)`)
+)
+
+// resolveDirectiveVariables rewrites @skip/@include
+// conditions driven by a variable whose Boolean value
+// the envelope supplied, or the document declared as a
+// default, to the literal form the skipped-field
+// removal already judges. An unsupplied variable stays
+// unknown and its fields still count (pinned wave-9
+// rule); envelope values override defaults, and
+// conflicting defaults resolve to unknown.
+func resolveDirectiveVariables(query string, vars map[string]bool) string {
+	clean := blankStringsAndComments(query)
+	known := map[string]bool{}
+	conflicted := map[string]bool{}
+	for _, m := range varDefaultRe.FindAllStringSubmatch(clean, -1) {
+		value := m[2] == "true"
+		if prev, ok := known[m[1]]; ok && prev != value {
+			conflicted[m[1]] = true
+			delete(known, m[1])
+		} else if !conflicted[m[1]] {
+			known[m[1]] = value
+		}
+	}
+	for name, value := range vars {
+		known[name] = value
+	}
+	if len(known) == 0 {
+		return query
+	}
+	return directiveVarRe.ReplaceAllStringFunc(clean, func(match string) string {
+		m := directiveVarRe.FindStringSubmatch(match)
+		value, ok := known[m[2]]
+		if !ok {
+			return match
+		}
+		return "@" + m[1] + "(if: " + strconv.FormatBool(value) + ")"
+	})
 }
 
 // formValues collects a form/query parameter under any
@@ -888,7 +1083,7 @@ func formEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 		return nil, 0, false
 	}
 	return [][]gqlOp{envelopeVariants(queries,
-		formValues(values, "operationName"))}, 0, true
+		formValues(values, "operationName"), formBoolVariables(values))}, 0, true
 }
 
 var multipartNameRe = regexp.MustCompile(
@@ -950,6 +1145,8 @@ func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 	// recorded. ok is false only on malformed JSON.
 	parseObject := func() (variants []gqlOp, persisted, ok bool) {
 		var queries, opNames []string
+		vars := map[string]bool{}
+		conflicted := map[string]bool{}
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -965,6 +1162,33 @@ func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 				strings.EqualFold(key, "operationName"):
 				persisted = true
 			}
+			if strings.EqualFold(key, "variables") {
+				// Boolean variables resolve variable-driven
+				// @skip/@include. Duplicate variables keys
+				// that disagree leave the variable unknown
+				// (worst-first: its fields still count).
+				var obj map[string]any
+				var text string
+				if json.Unmarshal(raw, &obj) == nil {
+					for name, value := range boolVariables(obj) {
+						if prev, seen := vars[name]; seen && prev != value {
+							conflicted[name] = true
+							delete(vars, name)
+						} else if !conflicted[name] {
+							vars[name] = value
+						}
+					}
+				} else if json.Unmarshal(raw, &text) == nil {
+					for name, value := range boolVariables(text) {
+						if prev, seen := vars[name]; seen && prev != value {
+							conflicted[name] = true
+							delete(vars, name)
+						} else if !conflicted[name] {
+							vars[name] = value
+						}
+					}
+				}
+			}
 			var str string
 			if json.Unmarshal(raw, &str) != nil {
 				continue
@@ -979,7 +1203,7 @@ func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 		if _, err := dec.Token(); err != nil { // closing brace
 			return nil, false, false
 		}
-		return envelopeVariants(queries, opNames), persisted, true
+		return envelopeVariants(queries, opNames, vars), persisted, true
 	}
 	var groups [][]gqlOp
 	batch := 0
@@ -1028,7 +1252,7 @@ func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 				groups = append(groups, variants)
 				queryGroups++
 			case persisted:
-				groups = append(groups, []gqlOp{{"", ""}})
+				groups = append(groups, []gqlOp{{}})
 				persistedGroups++
 			default:
 				// An object that is neither a query nor a

@@ -179,6 +179,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			start, end           int
 			id                   string
 			method, autocomplete string
+			getOverride          bool
 		}
 		var spans []span
 		for _, f := range scanForms(body) {
@@ -190,10 +191,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if formAC != "on" && formAC != "off" {
 				formAC = ""
 			}
-			spans = append(spans, span{f.start, f.end, attrs["id"],
-				strings.ToLower(trimASCII(attrs["method"])), formAC})
+			spans = append(spans, span{start: f.start, end: f.end,
+				id: attrs["id"], autocomplete: formAC,
+				method: strings.ToLower(trimASCII(attrs["method"]))})
 		}
 		disabledSpans := disabledFieldsetSpans(body)
+		// Review 2026-12-28: mark forms an enabled
+		// submitter would send by GET (formmethod).
+		for _, sub := range getSubmitters(body, disabledSpans) {
+			for i := range spans {
+				if sub.named {
+					if sub.formID != "" && spans[i].id == sub.formID {
+						spans[i].getOverride = true
+					}
+				} else if sub.start >= spans[i].start &&
+					sub.start < spans[i].end {
+					spans[i].getOverride = true
+					break
+				}
+			}
+		}
 		for _, loc := range inputRe.FindAllStringIndex(body, -1) {
 			if inDisabledFieldset(disabledSpans, loc[0]) {
 				continue // not submitted, not autofilled
@@ -207,6 +224,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				for _, s := range spans {
 					if formID != "" && s.id == formID {
 						formMethod, formAC, inForm = s.method, s.autocomplete, true
+						if s.getOverride {
+							formMethod = "get"
+						}
 						break
 					}
 				}
@@ -214,6 +234,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				for _, s := range spans {
 					if loc[0] >= s.start && loc[1] <= s.end {
 						formMethod, formAC, inForm = s.method, s.autocomplete, true
+						if s.getOverride {
+							formMethod = "get"
+						}
 						break
 					}
 				}

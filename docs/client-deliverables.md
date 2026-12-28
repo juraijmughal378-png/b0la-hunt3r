@@ -247,3 +247,9 @@ triage-only.
   verified by the diff; a removed row is not evidence
   of a fix, and no regression is not a clean bill of
   health.
+- `perm-trend` (CLI 202, 2026-12-28) accounts 3+
+  perm-coverage snapshots in order: flapping rows,
+  coverage sawtooth, never-netted regressions,
+  state-changing confirmed counts, CI gates, and
+  `client-report --coverage-trend` (MD+HTML). Offline;
+  order/authenticity not verified, absent is not fixed.

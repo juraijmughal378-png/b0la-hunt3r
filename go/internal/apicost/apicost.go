@@ -136,6 +136,10 @@ var paginationParams = map[string]bool{
 	"after": true, "before": true, "skip": true,
 	"pagenumber": true, "pagetoken": true, "nexttoken": true,
 	"continuationtoken": true, "start": true,
+	// Stripe/GitHub cursor spellings (2026-12-28);
+	// normalisation strips the underscores.
+	"startingafter": true, "endingbefore": true,
+	"nextcursor": true, "prevcursor": true,
 }
 
 // listFields are object keys under which a list response
@@ -346,6 +350,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		identities map[string]bool
 		statuses   map[int]bool
 		served     bool
+		// servedMax is the largest observation actually
+		// served 2xx: a refused larger attempt beside a
+		// served smaller one evidences a cap, and the
+		// served verdict must not claim the refused
+		// maximum was served (2026-12-28).
+		servedMax    int64
+		hasServedMax bool
 	}
 	groups := map[string]*agg{}
 	record := func(method, endpoint string, ob observation, identity string, status int) {
@@ -366,6 +377,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		if ob.servedBy || (status >= 200 && status < 300) {
 			a.served = true
+			if !a.hasServedMax || ob.observed > a.servedMax {
+				a.servedMax, a.hasServedMax = ob.observed, true
+			}
 		}
 	}
 
@@ -423,6 +437,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	out := []Entry{}
 	for _, a := range groups {
 		e := a.entry
+		if a.served && a.hasServedMax {
+			e.MaxObserved = a.servedMax
+		}
 		e.Identities = sortedKeys(a.identities)
 		e.Statuses = sortedStatuses(a.statuses)
 		switch {
@@ -532,7 +549,39 @@ func observe(ex models.Exchange) []observation {
 	} else if len(ex.ResponseBody) >= LargeResponseThreshold {
 		out = append(out, observation{kind: KindLargeResponse, observed: int64(len(ex.ResponseBody))})
 	}
-	for _, query := range graphqlQueries(ex) {
+	// GraphQL-over-HTTP answers validation failures 200
+	// with errors and no data: nothing executed, so the
+	// query's depth/aliases were not served (2026-12-28).
+	// A 4xx errors body keeps its observation — that is
+	// refusal evidence, judged below.
+	graphqlRejected := ex.Status >= 200 && ex.Status < 300 &&
+		graphqlErrorsOnly(ex.ResponseBody)
+	queries := graphqlQueries(ex)
+	if graphqlRejected {
+		queries = nil
+	} else if ex.Status >= 200 && ex.Status < 300 {
+		// A partial batch: an operation rejected in its
+		// response slot (errors, no data) executed
+		// nothing and must not pool its depth/aliases
+		// into the served verdict (2026-12-28, amplify's
+		// rule). The mask applies only when response
+		// slots line up one-to-one with the batch
+		// operations; anything else is judged as recorded.
+		body := strings.TrimSpace(strings.TrimPrefix(
+			strings.TrimSpace(ex.RequestBody), "\ufeff"))
+		if strings.HasPrefix(body, "[") {
+			if mask := graphqlErrorsOnlyMask(ex.ResponseBody); len(mask) == len(queries) {
+				kept := queries[:0]
+				for i, q := range queries {
+					if !mask[i] {
+						kept = append(kept, q)
+					}
+				}
+				queries = kept
+			}
+		}
+	}
+	for _, query := range queries {
 		if d := braceDepth(query); d >= GraphQLDepthThreshold {
 			out = append(out, observation{kind: KindGraphQLDepth, observed: int64(d)})
 		}
@@ -825,6 +874,83 @@ func graphqlQueries(ex models.Exchange) []string {
 		}
 	}
 	return out
+}
+
+// graphqlErrorsOnly reports whether a response body is
+// a GraphQL errors-only result (object, or batch array
+// of objects, each carrying errors and no data): the
+// operation was rejected before execution. Partial
+// execution (data beside errors) and unrecorded or
+// unparseable bodies are not errors-only.
+func graphqlErrorsOnly(body string) bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if trimmed == "" {
+		return false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return false
+	}
+	errorsOnly := func(v any) bool {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return false
+		}
+		errs, ok := obj["errors"].([]any)
+		if !ok || len(errs) == 0 {
+			return false
+		}
+		data, present := obj["data"]
+		return !present || data == nil
+	}
+	switch t := parsed.(type) {
+	case map[string]any:
+		return errorsOnly(t)
+	case []any:
+		if len(t) == 0 {
+			return false
+		}
+		for _, item := range t {
+			if !errorsOnly(item) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// graphqlErrorsOnlyMask returns, for a batch response
+// array, which slots are errors-only (rejected before
+// execution), in batch order. Nil when the body is not
+// a recorded batch response array.
+func graphqlErrorsOnlyMask(body string) []bool {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if trimmed == "" {
+		return nil
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil
+	}
+	arr, isArr := parsed.([]any)
+	if !isArr || len(arr) == 0 {
+		return nil
+	}
+	mask := make([]bool, len(arr))
+	for i, item := range arr {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		errs, ok := obj["errors"].([]any)
+		if !ok || len(errs) == 0 {
+			continue
+		}
+		data, present := obj["data"]
+		mask[i] = !present || data == nil
+	}
+	return mask
 }
 
 // isRawGraphQL reports whether a request body is raw
@@ -1359,7 +1485,9 @@ func meaningfulPagination(norm, value string) bool {
 	}
 	switch norm {
 	case "cursor", "after", "before", "pagetoken",
-		"nexttoken", "continuationtoken":
+		"nexttoken", "continuationtoken",
+		"startingafter", "endingbefore",
+		"nextcursor", "prevcursor":
 		return true
 	}
 	n, ok := parseCount(value)
