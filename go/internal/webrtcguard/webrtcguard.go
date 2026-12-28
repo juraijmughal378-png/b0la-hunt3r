@@ -43,6 +43,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -707,6 +708,12 @@ func credentialValue(rest string, literals []string) bool {
 	if rest == "" {
 		return false
 	}
+	// A || / ?? chain composed only of known empty or
+	// falsy literals ('' || '', null ?? '', '' ?? 'x')
+	// evaluates to an empty credential, not a secret.
+	if credentialExprState(rest, literals) == credentialEmpty {
+		return false
+	}
 	if idx := placeholderIdxRe.FindStringSubmatchIndex(rest); idx != nil &&
 		idx[0] == 0 {
 		value := literalValue(literals, rest[idx[2]:idx[3]])
@@ -752,6 +759,190 @@ func credentialValue(rest string, literals []string) bool {
 		return false
 	}
 	return true
+}
+
+// Credential expression states for the || / ?? chain
+// evaluation in credentialValue.
+const (
+	credentialUnknown = iota
+	credentialEmpty
+	credentialNonEmpty
+)
+
+// credentialExprState evaluates a || / ?? chain of
+// literal operands: known-empty only when every path
+// through the chain yields an empty/falsy literal
+// (” || ”, null ?? ”), known-non-empty when the
+// deciding operand is a non-empty literal, and unknown
+// otherwise (a dynamic operand may carry a secret).
+func credentialExprState(expr string, literals []string) int {
+	expr = strings.TrimSpace(expr)
+	for strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")") &&
+		len(expr) > 1 {
+		expr = strings.TrimSpace(expr[1 : len(expr)-1])
+	}
+	if cond, then, els, ok := splitTernary(expr); ok {
+		if truthy, known := constantTruthy(cond, literals); known {
+			if truthy {
+				return credentialExprState(then, literals)
+			}
+			return credentialExprState(els, literals)
+		}
+		if credentialExprState(then, literals) == credentialEmpty &&
+			credentialExprState(els, literals) == credentialEmpty {
+			return credentialEmpty
+		}
+		return credentialUnknown
+	}
+	if left, op, right, ok := splitLogical(expr); ok {
+		state, nullish := credentialOperandState(left, literals)
+		switch {
+		case state == credentialNonEmpty:
+			return credentialNonEmpty
+		case op == "??" && state == credentialEmpty && !nullish:
+			return credentialEmpty // '' ?? 'x' keeps ''
+		case state == credentialEmpty:
+			return credentialExprState(right, literals)
+		default:
+			return credentialUnknown
+		}
+	}
+	state, _ := credentialOperandState(expr, literals)
+	return state
+}
+
+// splitTernary splits cond ? then : else at the top
+// level, skipping ?? and ?. and counting nested
+// ternaries in the then branch.
+func splitTernary(expr string) (string, string, string, bool) {
+	depth, q := 0, -1
+	for i := 0; i < len(expr); i++ {
+		switch expr[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case '?':
+			if depth != 0 || i+1 < len(expr) &&
+				(expr[i+1] == '?' || expr[i+1] == '.') {
+				if i+1 < len(expr) && expr[i+1] == '?' {
+					i++
+				}
+				continue
+			}
+			q = i
+		}
+		if q >= 0 {
+			break
+		}
+	}
+	if q < 0 {
+		return "", "", "", false
+	}
+	depth, nested := 0, 0
+	for i := q + 1; i < len(expr); i++ {
+		switch expr[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case '?':
+			if depth == 0 && i+1 < len(expr) &&
+				expr[i+1] != '?' && expr[i+1] != '.' {
+				nested++
+			} else if i+1 < len(expr) && expr[i+1] == '?' {
+				i++
+			}
+		case ':':
+			if depth == 0 {
+				if nested == 0 {
+					return expr[:q], expr[q+1 : i], expr[i+1:], true
+				}
+				nested--
+			}
+		}
+	}
+	return "", "", "", false
+}
+
+// constantTruthy judges a ternary condition that is a
+// known literal: keyword/number/string truthiness, with
+// leading ! inverted. Anything else is unknown.
+func constantTruthy(cond string, literals []string) (bool, bool) {
+	cond = strings.TrimSpace(cond)
+	for strings.HasPrefix(cond, "(") && strings.HasSuffix(cond, ")") &&
+		len(cond) > 1 {
+		cond = strings.TrimSpace(cond[1 : len(cond)-1])
+	}
+	if strings.HasPrefix(cond, "!") && !strings.HasPrefix(cond, "!=") {
+		truthy, known := constantTruthy(cond[1:], literals)
+		return !truthy, known
+	}
+	switch cond {
+	case "true":
+		return true, true
+	case "false", "null", "undefined", "NaN", "void 0", "void(0)":
+		return false, true
+	}
+	if state, _ := credentialOperandState(cond, literals); state != credentialUnknown {
+		// A literal operand: non-empty string truthy,
+		// empty/falsy literal falsy (0 included).
+		return state == credentialNonEmpty, true
+	}
+	if n, err := strconv.ParseFloat(cond, 64); err == nil {
+		return n != 0, true
+	}
+	return false, false
+}
+
+// credentialOperandState classifies one operand: a
+// literal (or literal concatenation), a falsy/nullish
+// keyword literal, or unknown. Fetch credentials modes
+// count as empty, matching credentialValue.
+func credentialOperandState(expr string, literals []string) (int, bool) {
+	expr = strings.TrimSpace(expr)
+	switch expr {
+	case "undefined", "null", "void 0", "void(0)":
+		return credentialEmpty, true
+	case "false", "0", "0.0", "NaN", "!1":
+		return credentialEmpty, false
+	}
+	value := ""
+	for _, part := range strings.Split(expr, "+") {
+		part = strings.TrimSpace(part)
+		idx := placeholderIdxRe.FindStringSubmatchIndex(part)
+		if idx == nil || idx[0] != 0 || idx[1] != len(part) {
+			return credentialUnknown, false
+		}
+		value += literalValue(literals, part[idx[2]:idx[3]])
+	}
+	if value == "" || value == "include" || value == "omit" ||
+		value == "same-origin" || strings.Contains(value, "\x00") {
+		return credentialEmpty, false
+	}
+	return credentialNonEmpty, false
+}
+
+// splitLogical splits expr at its first top-level ||
+// or ?? operator (mixing the two unparenthesised is a
+// syntax error, so one operator kind decides).
+func splitLogical(expr string) (string, string, string, bool) {
+	depth := 0
+	for i := 0; i+1 < len(expr); i++ {
+		switch expr[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		default:
+			if depth == 0 && expr[i] == expr[i+1] &&
+				(expr[i] == '|' || expr[i] == '?') &&
+				(i+2 >= len(expr) || expr[i+2] != '=') {
+				return expr[:i], expr[i : i+2], expr[i+2:], true
+			}
+		}
+	}
+	return "", "", "", false
 }
 
 // splitTopLevel splits an object body on commas that are

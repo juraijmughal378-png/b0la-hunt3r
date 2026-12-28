@@ -3,7 +3,6 @@ package usbguard
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"net/url"
 	"strings"
 	"unicode"
 
@@ -408,15 +407,4 @@ func reviewDecodePunycode(input string) (string, bool) {
 		i++
 	}
 	return strings.ToLower(string(output)), true
-}
-
-// reviewOriginKey scopes aggregation to one origin;
-// never rendered.
-func reviewOriginKey(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	return strings.ToLower(u.Scheme) + "|" + reviewHost(u.Hostname()) +
-		"|" + u.Port()
 }

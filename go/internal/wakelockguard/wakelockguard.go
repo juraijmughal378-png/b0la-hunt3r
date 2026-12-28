@@ -219,6 +219,7 @@ func isIdentByte(c byte) bool {
 // host that only parses after decoding is decoded and
 // re-parsed (decoded host must be plain host characters).
 func parsePage(raw string) (*url.URL, error) {
+	raw = review28bCleanPageURL(raw)
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil

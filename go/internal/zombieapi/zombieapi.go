@@ -967,6 +967,20 @@ func registrableDomain(host string) string {
 	if len(parts) <= 2 {
 		return hostname
 	}
+	// API Gateway hosts are tenant-per-subdomain with a
+	// region label inside the suffix
+	// (<api-id>.execute-api.<region>.amazonaws.com), so
+	// no fixed sharedSuffixes entry can name them: the
+	// whole host is the registrable domain, and v1 on
+	// one customer's API never pools with v2 on
+	// another's (2026-12-28).
+	for i, label := range parts {
+		if label == "execute-api" && i >= 1 &&
+			(strings.HasSuffix(hostname, ".amazonaws.com") ||
+				strings.HasSuffix(hostname, ".amazonaws.com.cn")) {
+			return hostname
+		}
+	}
 	for _, suffix := range sharedSuffixes {
 		if strings.HasSuffix(hostname, "."+suffix) {
 			n := strings.Count(suffix, ".") + 2
@@ -1013,10 +1027,31 @@ func isNonProdHost(host string) bool {
 	}
 	for _, label := range parts[:len(parts)-domainLabels] {
 		// Underscore-affixed labels (staging_eu,
-		// api_staging) carry the marker as one part.
-		for _, part := range strings.Split(label, "_") {
+		// api_staging) carry the marker as one part,
+		// as do hyphen components in any position
+		// (api-staging-eu, 2026-12-28). Whole
+		// components only: contest is not test.
+		parts := strings.FieldsFunc(label,
+			func(r rune) bool { return r == '_' || r == '-' })
+		for i, part := range parts {
 			if nonProdMarkers[part] {
 				return true
+			}
+			// Hyphenated/underscored spellings of a
+			// glued marker (pre-prod, non_prod,
+			// api-pre-prod-eu) split into pieces
+			// that are not markers alone; the
+			// adjacent pair rejoined is
+			// (2026-12-28).
+			if i+1 < len(parts) &&
+				(part == "pre" || part == "non") && parts[i+1] == "prod" {
+				return true
+			}
+			for marker := range nonProdMarkers {
+				if rest, ok := strings.CutPrefix(part, marker); ok &&
+					rest != "" && numericRe.MatchString(rest) {
+					return true
+				}
 			}
 		}
 		if nonProdMarkers[label] {

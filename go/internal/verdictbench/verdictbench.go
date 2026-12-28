@@ -359,6 +359,26 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 			return Report{}, fmt.Errorf("duplicate case ID %q", c.ID)
 		}
 		seen[foldConfusable(c.ID)] = true
+		// Both judges must score the identical case
+		// (review 2026-12-28): the oracle replay is the
+		// same cross response the similarity pair
+		// carries, and a stated owner baseline is the
+		// owner response's status (0 = unknown). A
+		// divergent pair manufactures one tool's TP
+		// beside the other's FN from two different
+		// responses. Fresh is exempt: it is by design a
+		// different, cache-busted replay. Bodies are
+		// never echoed in the error.
+		if c.Oracle.Replay.Exchange.Status != c.Cross.Status ||
+			c.Oracle.Replay.Exchange.ResponseBody != c.Cross.Body {
+			return Report{}, fmt.Errorf(
+				"case %q: oracle replay diverges from similarity cross response", c.ID)
+		}
+		if c.Oracle.OwnerStatus != 0 &&
+			c.Oracle.OwnerStatus != c.Owner.Status {
+			return Report{}, fmt.Errorf(
+				"case %q: oracle owner status diverges from owner response", c.ID)
+		}
 	}
 	if now == nil {
 		now = time.Now

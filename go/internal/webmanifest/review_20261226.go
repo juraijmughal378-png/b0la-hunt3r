@@ -289,20 +289,28 @@ func reviewClampNonNeg(n int) int {
 }
 
 // reviewOrigin canonicalises scheme://host for grouping
-// only (never rendered): lower-case, trailing dot and
-// default port dropped, loopback spellings folded.
-// Homoglyph hosts stay distinct.
+// only (never rendered): IDNA spellings fold (fullwidth,
+// punycode, trailing dot, WHATWG IPv4), the default port
+// drops however spelled, and loopback spellings fold.
+// Homoglyph hosts stay distinct: only the fullwidth
+// block folds here, never reviewFoldString's lookalikes
+// (review 2026-12-28).
 func reviewOrigin(page *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(reviewFoldString(page.Hostname())), ".")
+	host := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == '。' || r == '｡':
+			return '.'
+		}
+		return r
+	}, page.Hostname())
+	host = canonicalHost(host)
 	if isLoopbackHost(host) {
 		host = "localhost"
 	}
 	scheme := strings.ToLower(page.Scheme)
-	port := page.Port()
-	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
-		port = ""
-	}
-	if port != "" {
+	if port := normalizedPort(page); port != "" {
 		host += ":" + port
 	}
 	return scheme + "://" + host

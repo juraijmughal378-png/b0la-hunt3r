@@ -263,12 +263,20 @@ func scan(rawBody string, page *url.URL,
 	// alias is reassigned, does not count.
 	ei := 0
 	for i := 0; i < len(body); {
-		j := strings.Index(body[i:], "new")
-		if j < 0 {
+		// Construction sites: new Worker(…) and
+		// Reflect.construct(Worker, […]) (review
+		// 2026-12-28d), whichever comes first.
+		jNew := strings.Index(body[i:], "new")
+		jRef := strings.Index(body[i:], "Reflect")
+		if jNew < 0 && jRef < 0 {
 			break
 		}
-		at := i + j
-		i = at + 3
+		isReflect := jRef >= 0 && (jNew < 0 || jRef < jNew)
+		at, keyword := i+jNew, "new"
+		if isReflect {
+			at, keyword = i+jRef, "Reflect"
+		}
+		i = at + len(keyword)
 		for ei < len(events) && events[ei].at < at {
 			applyAliasEvent(body, state, events[ei])
 			ei++
@@ -277,9 +285,16 @@ func scan(rawBody string, page *url.URL,
 			continue
 		}
 		if i < len(body) && isIdentByte(body[i]) {
-			continue // newWorker and friends
+			continue // newWorker / Reflect2 and friends
 		}
-		kind, argPos, ok := parseConstruction(body, i, state)
+		var kind string
+		var argPos int
+		var ok bool
+		if isReflect {
+			kind, argPos, ok = parseReflectConstruction(body, i, state)
+		} else {
+			kind, argPos, ok = parseConstruction(body, i, state)
+		}
 		if !ok {
 			continue
 		}
@@ -464,23 +479,75 @@ func parseConstruction(s string, i int, state *scanState) (string, int, bool) {
 	return kind, end + 1, true
 }
 
+// parseReflectConstruction reads .construct(Ctor, [arg…])
+// after a Reflect keyword ending at i, returning the kind
+// and the first argument-array element start.
+func parseReflectConstruction(s string, i int, state *scanState) (string, int, bool) {
+	member, end, ok := parseMemberName(s, i)
+	if !ok || member != "construct" {
+		return "", i, false
+	}
+	end = skipSpace(s, end)
+	if end >= len(s) || s[end] != '(' {
+		return "", i, false
+	}
+	kind, end, ok := parseCtorExpr(s, end+1, state)
+	if !ok {
+		return "", i, false
+	}
+	end = skipSpace(s, end)
+	if end >= len(s) || s[end] != ',' {
+		return "", i, false
+	}
+	end = skipSpace(s, end+1)
+	if end >= len(s) || s[end] != '[' {
+		return "", i, false
+	}
+	return kind, end + 1, true
+}
+
 // parseWorkerArg reads the first constructor argument at i:
 // a literal (optionally parenthesised/concatenated), a
 // URL.createObjectURL(...) call (blob), or a literal
-// new URL(...) with an optional literal or page base.
-// Anything dynamic is rejected, never guessed.
+// new URL(...) with an optional literal or page base —
+// each optionally parenthesised as a whole. Anything
+// dynamic is rejected, never guessed.
 func parseWorkerArg(s string, i int, state *scanState) (script, base string, blob, ok bool) {
 	i = skipSpace(s, i)
-	if parseCreateObjectURL(s, i, state) {
-		return "", "", true, true
-	}
-	if script, base, ok := parseNewURLArg(s, i, state); ok {
-		return script, base, false, true
-	}
-	parens := 0
-	for i < len(s) && s[i] == '(' {
+	parens, j := 0, i
+	for j < len(s) && s[j] == '(' {
 		parens++
-		i = skipSpace(s, i+1)
+		j = skipSpace(s, j+1)
+	}
+	if parens > 0 {
+		// Parentheses around the whole argument do not
+		// change its value: (new URL("http://…")) is
+		// the same worker script as the bare call, and
+		// (URL.createObjectURL(b)) the same blob. The
+		// wrapping parens must close and end the
+		// argument, so (new URL(…)).href stays dynamic.
+		if end, cok := parseCreateObjectURLCall(s, j, state); cok {
+			end, cok = closeParens(s, end, parens)
+			if cok && literalArgEnds(s, end) {
+				return "", "", true, true
+			}
+			return "", "", false, false
+		}
+		if script, base, end, uok := parseNewURLArgEnd(s, j, state); uok {
+			end, uok = closeParens(s, end, parens)
+			if uok && literalArgEnds(s, end) {
+				return script, base, false, true
+			}
+			return "", "", false, false
+		}
+		i = j
+	} else {
+		if parseCreateObjectURL(s, i, state) {
+			return "", "", true, true
+		}
+		if script, base, ok := parseNewURLArg(s, i, state); ok {
+			return script, base, false, true
+		}
 	}
 	value, end, ok := parseLiteralConcat(s, i)
 	if !ok {
@@ -499,34 +566,87 @@ func parseWorkerArg(s string, i int, state *scanState) (script, base string, blo
 	return value, "", false, true
 }
 
+// closeParens consumes exactly n closing parentheses at
+// or after end, returning the index just past them.
+func closeParens(s string, end, n int) (int, bool) {
+	for ; n > 0; n-- {
+		end = skipSpace(s, end)
+		if end >= len(s) || s[end] != ')' {
+			return end, false
+		}
+		end++
+	}
+	return end, true
+}
+
+// parseCreateObjectURLCall is parseCreateObjectURL plus
+// the index just past the call's closing parenthesis, so
+// a parenthesised call can be checked to end the whole
+// worker argument. String literals inside the call are
+// skipped whole; a template interpolation inside it is
+// not modelled and the parenthesised form is rejected
+// rather than guessed.
+func parseCreateObjectURLCall(s string, i int, state *scanState) (int, bool) {
+	open, ok := createObjectURLOpen(s, i, state)
+	if !ok {
+		return i, false
+	}
+	depth := 0
+	for j := open; j < len(s) && j-open <= maxLiteralScan; j++ {
+		switch s[j] {
+		case '\'', '"', '`':
+			_, end, sok := parseJSString(s, j)
+			if !sok {
+				return i, false
+			}
+			j = end - 1
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return j + 1, true
+			}
+		}
+	}
+	return i, false
+}
+
 // parseCreateObjectURL reports whether s[i:] is a
 // URL.createObjectURL( call on the global URL object, in
 // dot, bracket or qualified spelling.
 func parseCreateObjectURL(s string, i int, state *scanState) bool {
+	_, ok := createObjectURLOpen(s, i, state)
+	return ok
+}
+
+// createObjectURLOpen returns the index of the call's
+// opening parenthesis.
+func createObjectURLOpen(s string, i int, state *scanState) (int, bool) {
 	name, end := readIdent(s, i)
 	switch {
 	case name == "URL":
 		if state.shadowed[name] || state.badGlobals[name] {
-			return false
+			return i, false
 		}
 	case globalObjects[name]:
 		if state.shadowed[name] || state.badGlobals[name] {
-			return false
+			return i, false
 		}
 		member, mend, ok := parseMemberName(s, end)
 		if !ok || member != "URL" {
-			return false
+			return i, false
 		}
 		end = mend
 	default:
-		return false
+		return i, false
 	}
 	member, mend, ok := parseMemberName(s, end)
 	if !ok || member != "createObjectURL" {
-		return false
+		return i, false
 	}
 	mend = skipSpace(s, mend)
-	return mend < len(s) && s[mend] == '('
+	return mend, mend < len(s) && s[mend] == '('
 }
 
 // parseNewURLArg reads new URL("literal"[, base]) as the
@@ -535,36 +655,49 @@ func parseCreateObjectURL(s string, i int, state *scanState) bool {
 // document.URL/baseURI, or no base) resolves against the
 // page; any other base is dynamic and rejected.
 func parseNewURLArg(s string, i int, state *scanState) (script, base string, ok bool) {
-	if !strings.HasPrefix(s[i:], "new") ||
-		(i+3 < len(s) && isIdentByte(s[i+3])) {
+	script, base, end, ok := parseNewURLArgEnd(s, i, state)
+	if !ok || !literalArgEnds(s, end) {
 		return "", "", false
 	}
+	return script, base, true
+}
+
+// parseNewURLArgEnd is parseNewURLArg plus the index just
+// past the call's closing parenthesis, without requiring
+// the call to end the argument (a parenthesised call is
+// checked by the caller).
+func parseNewURLArgEnd(s string, i int, state *scanState) (script, base string, end int, ok bool) {
+	if !strings.HasPrefix(s[i:], "new") ||
+		(i+3 < len(s) && isIdentByte(s[i+3])) {
+		return "", "", i, false
+	}
 	j := skipSpace(s, i+3)
-	name, end := readIdent(s, j)
+	name, nameEnd := readIdent(s, j)
+	end = nameEnd
 	switch {
 	case name == "URL":
 		if state.shadowed[name] || state.badGlobals[name] {
-			return "", "", false
+			return "", "", i, false
 		}
 	case globalObjects[name]:
 		if state.shadowed[name] || state.badGlobals[name] {
-			return "", "", false
+			return "", "", i, false
 		}
 		member, mend, mok := parseMemberName(s, end)
 		if !mok || member != "URL" {
-			return "", "", false
+			return "", "", i, false
 		}
 		end = mend
 	default:
-		return "", "", false
+		return "", "", i, false
 	}
 	end = skipSpace(s, end)
 	if end >= len(s) || s[end] != '(' {
-		return "", "", false
+		return "", "", i, false
 	}
 	script, end, ok = parseLiteralConcat(s, end+1)
 	if !ok {
-		return "", "", false
+		return "", "", i, false
 	}
 	end = skipSpace(s, end)
 	if end < len(s) && s[end] == ',' {
@@ -574,13 +707,13 @@ func parseNewURLArg(s string, i int, state *scanState) (script, base string, ok 
 		} else if bend, bok := parsePageBase(s, rest); bok {
 			end = skipSpace(s, bend)
 		} else {
-			return "", "", false
+			return "", "", i, false
 		}
 	}
-	if end >= len(s) || s[end] != ')' || !literalArgEnds(s, end+1) {
-		return "", "", false
+	if end >= len(s) || s[end] != ')' {
+		return "", "", i, false
 	}
-	return script, base, true
+	return script, base, end + 1, true
 }
 
 // parsePageBase reads a base expression that names the
@@ -818,7 +951,8 @@ func literalArgEnds(body string, end int) bool {
 		body[end] == '\n' || body[end] == '\r') {
 		end++
 	}
-	return end < len(body) && (body[end] == ',' || body[end] == ')')
+	return end < len(body) && (body[end] == ',' || body[end] == ')' ||
+		body[end] == ']') // ] ends a Reflect.construct arg array
 }
 
 func firstGroup(groups []string) string {

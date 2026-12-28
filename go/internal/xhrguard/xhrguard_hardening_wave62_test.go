@@ -184,11 +184,11 @@ func TestWave62LoopbackAndHostSpellingsNotLoud(t *testing.T) {
 	if len(entries) != 1 || entries[0].Verdict != VerdictCrossOrigin || entries[0].Loud {
 		t.Fatalf("entries = %+v, want quiet cross-origin", entries)
 	}
-	// Special-scheme spellings a browser resolves to the
-	// other host, and a percent-encoded cross host, are loud.
+	// Spellings a browser resolves to the other host, and
+	// a percent-encoded cross host, are loud. (Same-scheme
+	// https:host without a double slash is a relative path
+	// on the page origin — see review_20261228_test.go.)
 	for _, target := range []string{
-		"https:evil.example.test/api",
-		"https:/evil.example.test/api",
 		"///evil.example.test/api",
 		"https://%65vil.example.test/api",
 	} {

@@ -100,7 +100,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := reviewMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict, reviewOriginKey(ex.URL)}, "\x00")
+			key := strings.Join([]string{method, template, verdict, reviewCanonicalOriginKey(ex.URL)}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -146,10 +146,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // globalChain is a (possibly empty, possibly repeated)
 // global-object qualifier chain: window., globalThis.,
-// self., top. or parent.; bracket access is normalised
-// to dot form by lexJS before matching. The chain is
-// captured so a shadowed qualifier can stay quiet.
-const globalChain = `((?:(?:window|globalThis|self|top|parent)\s*\.\s*)*)`
+// self., top. or parent., plus the frame qualifiers
+// frames./opener. and indexed frames (frames[0].,
+// window[0]., top[0][1]. — review 2026-12-28b), which
+// reach the same navigator; bracket access is
+// normalised to dot form by lexJS before matching. The
+// chain is captured so a shadowed qualifier can stay
+// quiet.
+const globalChain = `((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*)`
 
 var (
 	usbCallRe = regexp.MustCompile(globalChain +
@@ -219,7 +223,8 @@ func chainShadowed(chain string, shadowed map[string]bool) bool {
 var qualifierShadowRes = func() map[string][]*regexp.Regexp {
 	out := map[string][]*regexp.Regexp{}
 	for _, name := range []string{
-		"window", "globalThis", "self", "top", "parent", "Reflect",
+		"window", "globalThis", "self", "top", "parent",
+		"frames", "opener", "Reflect",
 	} {
 		for _, p := range []string{
 			`\b(?:const|let|var|function|class)\s*\*?\s*` + name + `\b`,

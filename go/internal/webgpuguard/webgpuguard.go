@@ -138,8 +138,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // navigator.gpu (bare or window/globalThis/self-
 // qualified); member lookalikes stay inert via the
 // boundary check.
+// A parenthesised receiver is the same object (review
+// 2026-12-28d): (navigator).gpu.requestAdapter() and
+// (navigator.gpu).requestAdapter() count like the plain
+// spelling. The opening parens are part of the match, so
+// foo(navigator.gpu).requestAdapter() — a call result —
+// fails boundaryBefore at the paren glued to foo.
 var adapterRe = regexp.MustCompile(
-	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu\s*\.\s*requestAdapter\s*\(`)
+	`(?:(?:\(\s*)+(?:(?:window|globalThis|self)\s*\.\s*)?navigator(?:\s*\))+\s*\.\s*gpu` +
+		`|(?:\(\s*)+(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu(?:\s*\))+` +
+		`|(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu)` +
+		`\s*\.\s*requestAdapter\s*\(`)
 
 // deviceRe matches a requestDevice call on some receiver
 // (a GPUAdapter in real code). Receivers that are
@@ -147,6 +156,313 @@ var adapterRe = regexp.MustCompile(
 // (bluetooth/usb/hid/serial) are other APIs sharing the
 // method name and stay inert — see deviceReceiverOK.
 var deviceRe = regexp.MustCompile(`\.\s*requestDevice\s*\(`)
+
+// Tracked-alias shapes: const gpu = navigator.gpu or
+// const nav = navigator (or a destructured spelling), so a
+// later gpu.requestAdapter() / nav.gpu.requestAdapter()
+// still inventories, while an untracked receiver stays
+// inert. A locally shadowed navigator is not the global.
+var (
+	gpuAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\)?\s*\.\s*gpu\b`)
+	navAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+	gpuDestructureRe = regexp.MustCompile(
+		`\{\s*gpu(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+	navDestructureRe = regexp.MustCompile(
+		`\{\s*navigator(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+	gpuFromNavRe = regexp.MustCompile(
+		`\{\s*gpu(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
+	// assignRe matches a plain or compound assignment to a
+	// bare identifier, capturing the operator; the caller
+	// rejects == and =>.
+	assignRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?=|=)`)
+	gpuUseRe = regexp.MustCompile(
+		`(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)|([A-Za-z_$][A-Za-z0-9_$]*))` +
+			`\s*\.\s*requestAdapter\s*\(`)
+	navUseRe = regexp.MustCompile(
+		`(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)|([A-Za-z_$][A-Za-z0-9_$]*))` +
+			`\s*\.\s*gpu\s*\.\s*requestAdapter\s*\(`)
+	forRebindRe    = regexp.MustCompile(`\bfor\s*\(\s*(?:await\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:of|in)\b`)
+	incDecRe       = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	qualifiedNavRe = regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*navigator\b`)
+)
+
+// Tracked-alias categories: which object a binding holds.
+const (
+	catGPU = iota // navigator.gpu
+	catNav        // navigator
+)
+
+// scanAdapterAliases inventories requestAdapter calls
+// through tracked navigator/gpu aliases in one lexed
+// snippet. Events run in source order: a use counts only
+// while its binding still holds the object; reassignment
+// from an untracked value invalidates it, and an exact
+// copy of a tracked alias stays tracked.
+func scanAdapterAliases(code string, navShadowed bool, emit func(verdict, shape string)) {
+	type aliasEvent struct {
+		pos       int
+		name      string
+		kind      int // 0 define, 1 invalidate, 2 use, 3 assign
+		cat       int // category defined/used (kind 0/2)
+		from      string
+		fromCat   int // category from must hold, or -1
+		fromGPUOf string
+		op        string
+	}
+	var events []aliasEvent
+	defPositions := map[int]bool{}
+	var destructureSpans [][2]int
+	define := func(pos int, name string, cat int) {
+		events = append(events, aliasEvent{pos: pos, name: name, kind: 0, cat: cat, fromCat: -1})
+		defPositions[pos] = true
+	}
+	for _, m := range gpuAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		if rest := strings.TrimSpace(strings.TrimLeft(
+			strings.TrimSpace(code[m[1]:]), ")")); strings.HasPrefix(rest, ".") {
+			continue // member alias (…gpu.requestAdapter), not the gpu object
+		}
+		if navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]]) {
+			continue
+		}
+		define(m[0], code[m[2]:m[3]], catGPU)
+	}
+	for _, m := range navAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		if rest := strings.TrimSpace(strings.TrimLeft(
+			strings.TrimSpace(code[m[1]:]), ")")); strings.HasPrefix(rest, ".") {
+			continue // gpu/member alias, judged elsewhere
+		}
+		if navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]]) {
+			continue
+		}
+		define(m[0], code[m[2]:m[3]], catNav)
+	}
+	for _, m := range gpuDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) ||
+			(navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]])) {
+			continue
+		}
+		alias := "gpu"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		define(m[0], alias, catGPU)
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
+	for _, m := range navDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) {
+			continue
+		}
+		alias := "navigator"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		define(m[0], alias, catNav)
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
+	// const {gpu: g} = nav, where nav is a tracked
+	// navigator alias: conditional define.
+	for _, m := range gpuFromNavRe.FindAllStringSubmatchIndex(code, -1) {
+		source := code[m[4]:m[5]]
+		if source == "navigator" || source == "window" ||
+			source == "globalThis" || source == "self" ||
+			!boundaryBefore(code, m[0]) {
+			continue
+		}
+		alias := "gpu"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		events = append(events, aliasEvent{pos: m[0], name: alias,
+			kind: 0, cat: catGPU, from: source, fromCat: catNav})
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
+	for _, m := range assignRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || defPositions[m[0]] {
+			continue
+		}
+		op := code[m[4]:m[5]]
+		if op == "=" && m[1] < len(code) &&
+			(code[m[1]] == '=' || code[m[1]] == '>') {
+			continue // == comparison or => arrow
+		}
+		inDestructure := false
+		for _, span := range destructureSpans {
+			if m[0] >= span[0] && m[0] < span[1] {
+				inDestructure = true
+			}
+		}
+		if inDestructure {
+			continue
+		}
+		// Only an exact copy (RHS is one bare or
+		// parenthesised identifier, or ident.gpu, then a
+		// terminator) carries the binding.
+		from, fromGPUOf := "", ""
+		if op == "=" {
+			rhs := strings.TrimSpace(code[m[1]:])
+			rhs = strings.TrimPrefix(rhs, "(")
+			end := 0
+			for end < len(rhs) && isIdentByte(rhs[end]) {
+				end++
+			}
+			if end > 0 {
+				rest := strings.TrimSpace(rhs[end:])
+				if strings.HasPrefix(rest, ".") {
+					member := strings.TrimSpace(rest[1:])
+					mend := 0
+					for mend < len(member) && isIdentByte(member[mend]) {
+						mend++
+					}
+					tail := strings.TrimSpace(member[mend:])
+					tail = strings.TrimSpace(strings.TrimPrefix(tail, ")"))
+					if member[:mend] == "gpu" &&
+						(tail == "" || strings.ContainsRune(";,})]", rune(tail[0]))) {
+						fromGPUOf = rhs[:end]
+					}
+				}
+				rest = strings.TrimSpace(strings.TrimPrefix(rest, ")"))
+				if rest == "" || strings.ContainsRune(";,})]", rune(rest[0])) {
+					from = rhs[:end]
+				}
+			}
+		}
+		events = append(events, aliasEvent{pos: m[0],
+			name: code[m[2]:m[3]], kind: 3, from: from,
+			fromGPUOf: fromGPUOf, op: op})
+	}
+	for _, m := range forRebindRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 1})
+		}
+	}
+	for _, m := range incDecRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[2] >= 0 && boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 1})
+		} else if m[4] >= 0 && boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0], name: code[m[4]:m[5]], kind: 1})
+		}
+	}
+	pickName := func(m []int) string {
+		if m[2] >= 0 {
+			return code[m[2]:m[3]]
+		}
+		return code[m[4]:m[5]]
+	}
+	for _, m := range gpuUseRe.FindAllStringSubmatchIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0],
+				name: pickName(m), kind: 2, cat: catGPU})
+		}
+	}
+	for _, m := range navUseRe.FindAllStringSubmatchIndex(code, -1) {
+		if name := pickName(m); name != "navigator" &&
+			boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0],
+				name: name, kind: 2, cat: catNav})
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		if events[i].pos != events[j].pos {
+			return events[i].pos < events[j].pos
+		}
+		return events[i].kind < events[j].kind
+	})
+	tracked := map[string][2]bool{}
+	for _, ev := range events {
+		switch ev.kind {
+		case 0:
+			cats := tracked[ev.name]
+			cats[ev.cat] = ev.fromCat < 0 ||
+				tracked[ev.from][ev.fromCat]
+			tracked[ev.name] = cats
+		case 1:
+			tracked[ev.name] = [2]bool{}
+		case 3:
+			switch {
+			case ev.op == "&&=" || ev.op == "||=" || ev.op == "??=":
+				// Logical assignment keeps a truthy /
+				// non-nullish tracked object.
+			case ev.op != "=":
+				tracked[ev.name] = [2]bool{}
+			case ev.fromGPUOf != "":
+				var cats [2]bool
+				cats[catGPU] = tracked[ev.fromGPUOf][catNav]
+				tracked[ev.name] = cats
+			case ev.from != "":
+				tracked[ev.name] = tracked[ev.from]
+			default:
+				tracked[ev.name] = [2]bool{}
+			}
+		case 2:
+			if tracked[ev.name][ev.cat] {
+				emit(VerdictRequestAdapter, "gpu.requestAdapter")
+			}
+		}
+	}
+}
+
+// shadowedGlobal reports whether the snippet declares a
+// local binding with the global's name (class/function/
+// var/parameter/import/destructure from a non-global), so
+// bare uses of the name are the local, not the API. A
+// binding taken from the global object itself
+// (const X = window.X, const {X} = window) is not a
+// shadow. Snippet-wide and scope-blind by design: the
+// FP-killer stance prefers quiet over guessing scopes.
+func shadowedGlobal(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	decls := []string{
+		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
+		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\b[^;\n]*\bas\s+` + q + `\b`,
+		`\bcatch\s*\(\s*` + q + `\b`,
+		`\bcatch\s*\(\s*[\{\[][^}\]]*\b` + q + `\s*(?:[,}\]=])`,
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
+		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
+		`\b` + q + `\s*=>`,
+		`\b(?:let|var)\s+` + q + `\s*(?:;|,|\)|\bin\b|\bof\b|$)`,
+		`\b(?:let|var)\s+[^;=]*,\s*` + q + `\s*(?:;|,|\)|$)`,
+		`\bfor\s*\(\s*(?:const|let|var)\b[^)]*\b` + q + `\b[^)]*\b(?:of|in)\b`,
+	}
+	for _, pat := range decls {
+		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	methodRe := regexp.MustCompile(
+		`(?:^|[{\s,;])(?:async\s+)?\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`)
+	for _, m := range methodRe.FindAllStringSubmatch(code, -1) {
+		switch m[1] {
+		case "if", "while", "for", "switch", "with", "catch", "function":
+		default:
+			return true
+		}
+	}
+	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	for _, m := range assignRe.FindAllStringIndex(code, -1) {
+		if !selfRe.MatchString(code[m[1]:]) {
+			return true
+		}
+	}
+	destructureRe := regexp.MustCompile(
+		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+			return true
+		}
+	}
+	return false
+}
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
@@ -173,11 +489,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, _ := lexJS(snippet)
+		navShadowed := shadowedGlobal(code, "navigator")
 		for _, m := range adapterRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
+			if boundaryBefore(code, m[0]) &&
+				!(navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]])) {
 				emit(VerdictRequestAdapter, "gpu.requestAdapter")
 			}
 		}
+		scanAdapterAliases(code, navShadowed, emit)
 		for _, m := range deviceRe.FindAllStringIndex(code, -1) {
 			if deviceReceiverOK(code, m[0]) {
 				emit(VerdictRequestDevice, "adapter.requestDevice")

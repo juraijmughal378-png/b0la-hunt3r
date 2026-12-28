@@ -6,13 +6,14 @@ import (
 	"strings"
 )
 
-// cleanURLRef applies WHATWG URL cleanup to a reference
-// against an http(s) base: leading/trailing C0 controls
-// and spaces strip, tab/LF/CR vanish anywhere, and
-// backslashes in the scheme/authority/path part (before
-// any ? or #) read as slashes for special schemes. NBSP
-// is not stripped.
-func cleanURLRef(raw string) string {
+// cleanURLRefBasic applies the context-free WHATWG URL
+// cleanup: leading/trailing C0 controls and spaces strip,
+// tab/LF/CR vanish anywhere, and backslashes in the
+// scheme/authority/path part (before any ? or #) read as
+// slashes for special schemes. NBSP is not stripped. An
+// opaque (non-http(s)) scheme is returned untouched:
+// backslashes there are data.
+func cleanURLRefBasic(raw string) string {
 	raw = strings.Trim(raw, "\x00\x01\x02\x03\x04\x05\x06\x07\x08"+
 		"\t\n\x0b\x0c\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17"+
 		"\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
@@ -25,11 +26,16 @@ func cleanURLRef(raw string) string {
 	if i := strings.IndexAny(raw, "?#"); i >= 0 {
 		cut = i
 	}
-	raw = strings.ReplaceAll(raw[:cut], `\`, "/") + raw[cut:]
-	// A special scheme always carries a host in a browser:
-	// https:evil.test/x and https:/evil.test/x resolve to
-	// https://evil.test/x, and ///evil.test/x is
-	// protocol-relative with the extra slashes dropped.
+	return strings.ReplaceAll(raw[:cut], `\`, "/") + raw[cut:]
+}
+
+// cleanURLRef applies WHATWG URL cleanup to a reference
+// parsed with no base: a special scheme always carries a
+// host, so https:evil.test/x and https:/evil.test/x
+// resolve to https://evil.test/x, and ///evil.test/x is
+// protocol-relative with the extra slashes dropped.
+func cleanURLRef(raw string) string {
+	raw = cleanURLRefBasic(raw)
 	if scheme := urlSchemeOf(raw); scheme == "http" || scheme == "https" {
 		rest := strings.TrimLeft(raw[len(scheme)+1:], "/")
 		if rest != "" && rest[0] != '?' && rest[0] != '#' && rest[0] != '.' {
@@ -42,6 +48,28 @@ func cleanURLRef(raw string) string {
 		}
 	}
 	return decodePercentHost(raw)
+}
+
+// cleanURLRefAgainst cleans a reference resolved against
+// a base with the given scheme. A same-scheme reference
+// without a double slash is a relative path on the base
+// origin — https:evil.test/x and https:/evil.test/x on
+// an https page name no authority at all — while a
+// cross-scheme http:host or http:/host does name that
+// host. Only a double slash introduces an authority for
+// a same-scheme reference.
+func cleanURLRefAgainst(raw, baseScheme string) string {
+	raw = cleanURLRefBasic(raw)
+	scheme := urlSchemeOf(raw)
+	if scheme != "http" && scheme != "https" {
+		return cleanURLRef(raw)
+	}
+	rest := raw[len(scheme)+1:]
+	if scheme == strings.ToLower(baseScheme) &&
+		!strings.HasPrefix(rest, "//") {
+		return rest // relative reference on the base origin
+	}
+	return cleanURLRef(raw)
 }
 
 // decodePercentHost percent-decodes the authority host of

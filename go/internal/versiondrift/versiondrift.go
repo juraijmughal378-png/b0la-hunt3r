@@ -61,6 +61,8 @@
 package versiondrift
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -879,10 +881,22 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if method != "" {
 			agg.methods[method] = true
 		}
-		counts, ok := agg.byMethod[method]
+		// Asymmetry is judged per (method, identity):
+		// an admin served beside a low-privilege user
+		// refused is a uniform policy, not drift
+		// (2026-12-28). An empty label proves nothing
+		// and never enters the asymmetry counts.
+		countsKey := method + "\x00" + label
+		if label == "" {
+			// Variant-scoped, so an unnamed refusal on
+			// one variant can never pair with an
+			// unnamed success on another.
+			countsKey = method + "\x00\x00" + variant
+		}
+		counts, ok := agg.byMethod[countsKey]
 		if !ok {
 			counts = &methodCounts{}
-			agg.byMethod[method] = counts
+			agg.byMethod[countsKey] = counts
 		}
 		if isSuccess(ex.Status) {
 			agg.variant.Successes++
@@ -1023,14 +1037,18 @@ func normalizeLabel(label string) string {
 		return ""
 	}
 	// An email-shaped label is an identifier, not a
-	// name (wave 6A, zombieapi rule).
-	if strings.Contains(fields[0], "@") {
-		return "{redacted}"
-	}
-	if len(fields[0]) > 64 || containsSecretShape(fields[0]) {
+	// name (wave 6A, zombieapi rule). Redaction keeps
+	// a short hash suffix (sibling rule): a constant
+	// "{redacted}" pooled every email/secret/over-long
+	// label into one identity, so an admin served on
+	// one variant beside a low-privilege user refused
+	// on another fabricated asymmetry (2026-12-28).
+	if strings.Contains(fields[0], "@") ||
+		len(fields[0]) > 64 || containsSecretShape(fields[0]) {
 		// Over-long labels redact like over-long
 		// methods: identities are names, not payloads.
-		return "{redacted}"
+		sum := sha256.Sum256([]byte(strings.ToLower(fields[0])))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
 	}
 	return strings.ToLower(fields[0])
 }

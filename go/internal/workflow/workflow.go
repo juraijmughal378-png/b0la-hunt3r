@@ -773,6 +773,23 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 	}
 	host, hostKey = canonicalHost(parsed)
 	var objectKeys []string
+	// scopeKeys carry ancestor scope named by slug
+	// (tenant=acme, ;org=globex): redacted from the
+	// template like any value, but hashed into the
+	// object key, or two tenants' same-numbered
+	// objects merge into a fabricated cross
+	// (2026-12-28). Session-shaped names never scope:
+	// they differ per identity by design.
+	var scopeKeys []string
+	addScope := func(name, value string) {
+		base, ok := scopeBaseName(name)
+		if value == "" || !ok {
+			return
+		}
+		sum := sha256.Sum256([]byte(value))
+		scopeKeys = append(scopeKeys,
+			base+"="+hex.EncodeToString(sum[:8]))
+	}
 	parts := []string{}
 	// Backslash is a separator spelling ("%5c" included,
 	// already decoded into Path by url.Parse).
@@ -782,6 +799,11 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 		// the value never reaches the template and cannot
 		// hide the ID or transition word in front of it.
 		if i := strings.Index(seg, ";"); i >= 0 {
+			for _, param := range strings.Split(seg[i+1:], ";") {
+				if name, value, ok := strings.Cut(param, "="); ok {
+					addScope(name, value)
+				}
+			}
 			seg = seg[:i]
 		}
 		if seg == "" {
@@ -813,6 +835,8 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 				// object, however ID-shaped its value.
 				if value := seg[i+1:]; isIDName(name) && isIDSegment(value) {
 					objectKeys = append(objectKeys, canonicalObjectKey(value))
+				} else {
+					addScope(name, seg[i+1:])
 				}
 			}
 			continue
@@ -973,7 +997,38 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 		}
 		parts = append(parts, rendered.String())
 	}
+	// Scope prefixes the object key only when an
+	// object exists: scope alone is not an object two
+	// identities can cross on.
+	if len(objectKeys) > 0 && len(scopeKeys) > 0 {
+		sort.Strings(scopeKeys)
+		objectKeys = append(scopeKeys, objectKeys...)
+	}
 	return "/" + strings.Join(parts, "/"), transition, strings.Join(objectKeys, "/"), host, hostKey
+}
+
+// scopeBaseName reports whether a name=value name
+// declares ancestor scope (the tenant/org/workspace an
+// object lives under) rather than a per-identity value
+// such as a session, which must never scope the object
+// key, and returns the canonical scope name. The
+// conventional ID-suffixed spellings (tenant_id,
+// workspaceId, org-id) name the same scope as the bare
+// name (2026-12-28): a slug value under tenant_id= is
+// ancestor scope exactly like tenant=, and the two
+// spellings of one tenant are one scope.
+func scopeBaseName(name string) (string, bool) {
+	normalised := strings.ToLower(
+		strings.NewReplacer("-", "", "_", "").Replace(name))
+	normalised = strings.TrimSuffix(normalised, "id")
+	switch normalised {
+	case "tenant", "org", "organisation", "organization",
+		"workspace", "account", "company", "team", "shop",
+		"store", "merchant", "customer", "client", "realm",
+		"namespace", "project", "site":
+		return normalised, true
+	}
+	return "", false
 }
 
 // isAlphaSuffix reports whether an extension suffix is a

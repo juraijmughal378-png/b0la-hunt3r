@@ -144,17 +144,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // side are lookalikes, not the global constructor.
 var ctorPatterns = []struct {
 	re      *regexp.Regexp
+	name    string
 	verdict string
 	shape   string
 }{
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `VideoEncoder`), VerdictVideoEncoder, "new VideoEncoder"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `VideoEncoder`), VerdictVideoEncoder, "new VideoEncoder"},
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `VideoDecoder`), VerdictVideoDecoder, "new VideoDecoder"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `VideoDecoder`), VerdictVideoDecoder, "new VideoDecoder"},
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AudioEncoder`), VerdictAudioEncoder, "new AudioEncoder"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `AudioEncoder`), VerdictAudioEncoder, "new AudioEncoder"},
-	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AudioDecoder`), VerdictAudioDecoder, "new AudioDecoder"},
-	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `AudioDecoder`), VerdictAudioDecoder, "new AudioDecoder"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `VideoEncoder`), "VideoEncoder", VerdictVideoEncoder, "new VideoEncoder"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `VideoEncoder`), "VideoEncoder", VerdictVideoEncoder, "new VideoEncoder"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `VideoDecoder`), "VideoDecoder", VerdictVideoDecoder, "new VideoDecoder"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `VideoDecoder`), "VideoDecoder", VerdictVideoDecoder, "new VideoDecoder"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AudioEncoder`), "AudioEncoder", VerdictAudioEncoder, "new AudioEncoder"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `AudioEncoder`), "AudioEncoder", VerdictAudioEncoder, "new AudioEncoder"},
+	{regexp.MustCompile(`new\s*(?:\(\s*)*` + globalQualifier + `AudioDecoder`), "AudioDecoder", VerdictAudioDecoder, "new AudioDecoder"},
+	{regexp.MustCompile(globalQualifier + `Reflect\s*\.\s*construct\s*\(\s*` + globalQualifier + `AudioDecoder`), "AudioDecoder", VerdictAudioDecoder, "new AudioDecoder"},
 }
 
 // scan inventories one body: executable snippets only,
@@ -171,14 +172,91 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
+		shadowed := map[string]bool{}
 		for _, p := range ctorPatterns {
+			if _, done := shadowed[p.name]; !done {
+				shadowed[p.name] = shadowedGlobal(code, p.name)
+			}
 			for _, m := range p.re.FindAllStringIndex(code, -1) {
-				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {
-					emit(p.verdict, p.shape)
+				if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
+					continue
 				}
+				// A locally shadowed bare name is not the
+				// WebCodecs global; the qualified spelling
+				// (window.VideoEncoder) still is.
+				if shadowed[p.name] && !ctorQualified(code[m[0]:m[1]], p.name) {
+					continue
+				}
+				emit(p.verdict, p.shape)
 			}
 		}
+		scanCtorAliases(code, shadowed, emit)
 	}
+}
+
+// ctorQualified reports whether a constructor match ends
+// in a global-object-qualified name (window.VideoEncoder),
+// which names the global even under a shadowed bare name.
+func ctorQualified(match, name string) bool {
+	return regexp.MustCompile(
+		`(?:window|globalThis|self)\s*\.\s*` + regexp.QuoteMeta(name) + `$`).
+		MatchString(match)
+}
+
+// shadowedGlobal reports whether the snippet declares a
+// local binding with the global's name (class/function/
+// var/parameter/import/destructure from a non-global), so
+// bare uses of the name are the local, not the API. A
+// binding taken from the global object itself
+// (const X = window.X, const {X} = window) is not a
+// shadow. Snippet-wide and scope-blind by design: the
+// FP-killer stance prefers quiet over guessing scopes.
+func shadowedGlobal(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	decls := []string{
+		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
+		`\bimport\s+(?:\{\s*` + q + `\s*(?:,|\})|` + q + `\b)`,
+		`\bimport\b[^;\n]*\bas\s+` + q + `\b`,
+		`\bcatch\s*\(\s*` + q + `\b`,
+		`\bcatch\s*\(\s*[\{\[][^}\]]*\b` + q + `\s*(?:[,}\]=])`,
+		`\bfunction\s*\*?\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)`,
+		`\([^)]*\b` + q + `\b[^)]*\)\s*=>`,
+		`\b` + q + `\s*=>`,
+		`\b(?:let|var)\s+` + q + `\s*(?:;|,|\)|\bin\b|\bof\b|$)`,
+		`\b(?:let|var)\s+[^;=]*,\s*` + q + `\s*(?:;|,|\)|$)`,
+		`\bfor\s*\(\s*(?:const|let|var)\b[^)]*\b` + q + `\b[^)]*\b(?:of|in)\b`,
+	}
+	for _, pat := range decls {
+		if regexp.MustCompile(pat).MatchString(code) {
+			return true
+		}
+	}
+	// Method parameters: class/object m(X) { ... }; control
+	// heads (if (X) { ... }) use the global.
+	methodRe := regexp.MustCompile(
+		`(?:^|[{\s,;])(?:async\s+)?\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`)
+	for _, m := range methodRe.FindAllStringSubmatch(code, -1) {
+		switch m[1] {
+		case "if", "while", "for", "switch", "with", "catch", "function":
+		default:
+			return true
+		}
+	}
+	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	for _, m := range assignRe.FindAllStringIndex(code, -1) {
+		if !selfRe.MatchString(code[m[1]:]) {
+			return true
+		}
+	}
+	destructureRe := regexp.MustCompile(
+		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+			return true
+		}
+	}
+	return false
 }
 
 // globalQualifier is an optional global-object qualifier

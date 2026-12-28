@@ -78,7 +78,11 @@ const maxBodyScan = 256 * 1024
 // unicode-escaped identifier characters are decoded
 // there, so \u0077indow.open scans as the call a JS
 // engine runs.
-const qualifierChain = `(?:window|self|globalThis|top|parent)(?:\s*\.\s*(?:window|self|globalThis|top|parent))*`
+// qualifierChain also accepts frame qualifiers
+// (review 2026-12-28b): frames/opener and indexed frames
+// (frames[0], window[0]) are Window objects whose open
+// is the same window.open.
+const qualifierChain = `(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])*(?:\s*\.\s*(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])*)*`
 
 var (
 	// Direct calls, including a parenthesised qualifier
@@ -99,7 +103,7 @@ var (
 	aliasRecvRe = regexp.MustCompile(
 		`(?:\b(?:const|let|var)\s+|[,;]\s*|\b)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(` +
 			qualifierChain + `)\s*(?:;|,|\)|\n|$)`)
-	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(` + qualifierChain + `)\b`)
+	destructureRe = regexp.MustCompile(`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*(` + qualifierChain + `)(?:[^A-Za-z0-9_$]|$)`)
 	placeholderRe = regexp.MustCompile("^\x01([0-9]+)\x02$")
 	featureEqRe   = regexp.MustCompile(`\s*=\s*`)
 	schemeRe      = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9+.-]*):`)
@@ -114,14 +118,14 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
+	return !isIdentByte(c) && c != '.' && c != ']' && c < 0x80
 }
 
 // firstQualifier returns the leading global-object name
 // of a qualifier chain match, skipping a leading paren.
 func firstQualifier(match string) string {
 	match = strings.TrimLeft(match, "( \t\n\r")
-	for _, name := range []string{"globalThis", "window", "parent", "self", "top"} {
+	for _, name := range []string{"globalThis", "window", "parent", "frames", "self", "top"} {
 		if strings.HasPrefix(match, name) {
 			return name
 		}
@@ -139,7 +143,7 @@ func firstQualifier(match string) string {
 var shadowDeclRes, shadowFromGlobalRes = func() (map[string]*regexp.Regexp, map[string]*regexp.Regexp) {
 	decl := map[string]*regexp.Regexp{}
 	fromGlobal := map[string]*regexp.Regexp{}
-	for _, name := range []string{"window", "self", "globalThis", "top", "parent"} {
+	for _, name := range []string{"window", "self", "globalThis", "top", "parent", "frames"} {
 		decl[name] = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b` +
 			`|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\b` + name + `\b` +
 			`|\([^)]*\b` + name + `\b[^)]*\)\s*=>|\b` + name + `\s*=>` +
@@ -225,6 +229,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28bCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -262,9 +267,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := normalizeMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+	add := func(ex models.Exchange, origin, template, verdict string, loud bool, shape string) {
+		method := review28bMethod(ex.Method)
+		// Aggregation scopes to one origin: the same
+		// template on two origins is two entries, never
+		// one pooled hit/identity/status set.
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -276,7 +284,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := review28bLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -296,8 +306,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		template := templateOf(ex.URL)
+		origin := strings.ToLower(page.Scheme) + "://" +
+			canonicalHost(page) + ":" + effectivePort(page)
 		scan(ex, body, page, func(verdict string, loud bool, shape string) {
-			add(ex, template, verdict, loud, shape)
+			add(ex, origin, template, verdict, loud, shape)
 		})
 	}
 
@@ -318,7 +330,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		// Origin-scoped entries can tie on every field
+		// above; break the tie on content so the order
+		// does not follow map iteration.
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		if a, b := strings.Join(out[i].Shapes, "\x00"),
+			strings.Join(out[j].Shapes, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
@@ -380,6 +406,7 @@ func scanCode(code string, literals []string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
 	shadowed := shadowedQualifiers(code)
 	closes := matchingCloses(code)
+	var constEvents []constEvent
 	record := func(open int, callKind string) {
 		close, ok := closes[open]
 		if !ok || close-open > maxArgScan {
@@ -390,7 +417,14 @@ func scanCode(code string, literals []string, page *url.URL,
 			return
 		}
 		args = shiftCallArgs(args, callKind)
-		verdict, loud, shape := classifyCall(page, args, literals)
+		var consts map[string]string
+		if len(args) > 2 && identRe.MatchString(strings.TrimSpace(args[2])) {
+			if constEvents == nil {
+				constEvents = constStringEvents(code)
+			}
+			consts = constStringBindings(constEvents, literals, open)
+		}
+		verdict, loud, shape := classifyCall(page, args, literals, consts)
 		add(verdict, loud, shape)
 	}
 	for _, m := range directCallRe.FindAllStringSubmatchIndex(code, -1) {
@@ -461,7 +495,7 @@ func scanAliases(code string, shadowed map[string]bool,
 			return
 		}
 		switch name {
-		case "window", "self", "globalThis", "top", "parent":
+		case "window", "self", "globalThis", "top", "parent", "frames":
 			return
 		}
 		seen[name] = true
@@ -818,7 +852,8 @@ func argLiteral(arg string, literals []string) (string, bool) {
 }
 
 // classifyCall judges one window.open call's arguments.
-func classifyCall(page *url.URL, args []string, literals []string) (string, bool, string) {
+func classifyCall(page *url.URL, args []string, literals []string,
+	consts map[string]string) (string, bool, string) {
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return VerdictOtherScheme, false, "no-url-argument"
 	}
@@ -829,6 +864,10 @@ func classifyCall(page *url.URL, args []string, literals []string) (string, bool
 	features := ""
 	if len(args) > 2 {
 		if f, ok := argLiteral(args[2], literals); ok {
+			features = strings.ToLower(f)
+		} else if f, ok := consts[strings.TrimSpace(args[2])]; ok {
+			// const f = "noopener" held in a tracked
+			// constant (review 2026-12-28d).
 			features = strings.ToLower(f)
 		}
 	}
@@ -987,8 +1026,8 @@ func decodePercentHost(raw string) string {
 
 // canonicalHost folds host spellings a browser treats as
 // one host: case, fullwidth forms, a trailing dot,
-// percent-encoding, WHATWG IPv4 spellings and loopback
-// names/addresses.
+// percent-encoding, punycode (review 2026-12-28c),
+// WHATWG IPv4 spellings and loopback names/addresses.
 func canonicalHost(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
 	host = strings.Map(func(r rune) rune {
@@ -1005,6 +1044,7 @@ func canonicalHost(u *url.URL) string {
 		host = decoded
 	}
 	host = strings.TrimSuffix(host, ".")
+	host = review28cDecodePunycodeHosts(host)
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i] // IPv6 zone is not part of the origin
 	}

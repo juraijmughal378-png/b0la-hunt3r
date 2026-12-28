@@ -147,13 +147,25 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
+	// A parenthesised receiver/source is the same object:
+	// (navigator).credentials.create(), (navigator.credentials)
+	// .create() and const c = (navigator.credentials) count
+	// like the plain spellings. The opening parens are part
+	// of the match, so foo(navigator).credentials… — a call
+	// result, not navigator — fails boundaryBefore at the
+	// paren glued to foo and stays inert.
 	credDirectRe = regexp.MustCompile(
-		navigatorQualifier + `\s*\.\s*credentials\s*\.\s*(create)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+		`(?:` + parenOpen + navigatorQualifier + `\s*\.\s*credentials` + parenClose +
+			`|` + parenOpen + navigatorQualifier + parenClose + `\s*\.\s*credentials(?:` + parenClose + `)?` +
+			`|` + navigatorQualifier + `\s*\.\s*credentials)` +
+			`\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	// credAliasRe tracks `const x = navigator.credentials` (or a
 	// destructured spelling) so a later x.method() still
 	// inventories, while an untracked receiver stays inert.
 	credAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*credentials\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:` + parenOpen + navigatorQualifier + `\s*\.\s*credentials` + parenClose +
+			`|` + parenOpen + navigatorQualifier + parenClose + `\s*\.\s*credentials(?:` + parenClose + `)?` +
+			`|` + navigatorQualifier + `\s*\.\s*credentials\b)`)
 	credDestructureRe = regexp.MustCompile(
 		`\{\s*credentials(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*` + navigatorQualifier + `\b`)
 	// assignRe matches a plain or compound assignment to a
@@ -165,7 +177,24 @@ var (
 	assignRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?=|=)`)
 	aliasUseRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(create)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
+			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+	// The create method as a value (review 2026-12-28d):
+	// const cr = navigator.credentials.create, destructured
+	// from credentials, or taken from a tracked credentials
+	// alias. Only a receiver-supplying use (cr.call/apply/
+	// bind) counts — a bare cr() throws Illegal invocation.
+	createMethodAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:\(?\s*` + navigatorQualifier +
+			`\s*\)?\s*\.\s*credentials\s*\)?\s*\.\s*create\b)`)
+	createMethodDestructureRe = regexp.MustCompile(
+		`\{\s*create(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*\(?\s*` +
+			navigatorQualifier + `\s*\)?\s*\.\s*credentials\b`)
+	createMethodFromCredRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*\.\s*create\b`)
+	createMethodUseRe = regexp.MustCompile(
+		`(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply|bind)\s*\(` +
+			`|Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,)`)
 	// Navigator / PublicKeyCredential aliases (wave 42):
 	// const nav = navigator; nav.credentials.create() and
 	// const P = PublicKeyCredential; P.getClientCapabilities()
@@ -174,19 +203,25 @@ var (
 	// unbound throws Illegal invocation, like the bare
 	// reference the direct shape already leaves inert.)
 	navAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:` + parenOpen + navigatorQualifier + parenClose +
+			`|` + navigatorQualifier + `\b)`)
 	navDestructureRe = regexp.MustCompile(
 		`\{\s*navigator(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	navUseRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*credentials\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
+			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*credentials\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	credFromNavRe = regexp.MustCompile(
 		`\{\s*credentials(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
 	pkcAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + globalQualifier + `PublicKeyCredential\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:` + parenOpen + globalQualifier + `PublicKeyCredential` + parenClose +
+			`|` + globalQualifier + `PublicKeyCredential\b)`)
 	pkcDestructureRe = regexp.MustCompile(
 		`\{\s*PublicKeyCredential(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	pkcUseRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
+			`\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)` +
+			`|([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities))` +
+			`\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	// Rebinding spellings that invalidate a tracked alias
 	// without a plain assignment to the bare name.
 	forRebindRe       = regexp.MustCompile(`\bfor\s*\(\s*(?:await\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:of|in)\b`)
@@ -198,7 +233,10 @@ var (
 
 var (
 	pkcStaticRe = regexp.MustCompile(
-		globalQualifier + `PublicKeyCredential\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+		`(?:` + parenOpen + globalQualifier + `PublicKeyCredential` + parenClose +
+			`\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)` +
+			`|` + globalQualifier + `PublicKeyCredential\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities))` +
+			`\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 	pkcFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
 	pkcTypeofRe = regexp.MustCompile(
@@ -212,9 +250,10 @@ var (
 
 // Tracked-alias categories: which object a binding holds.
 const (
-	catCred = iota // navigator.credentials
-	catNav         // navigator
-	catPKC         // PublicKeyCredential
+	catCred   = iota // navigator.credentials
+	catNav           // navigator
+	catPKC           // PublicKeyCredential
+	catCreate        // credentials.create method value
 )
 
 // scan inventories one body: executable snippets only,
@@ -248,6 +287,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		navShadowed := shadowedGlobal(code, "navigator")
 		pkcShadowed := shadowedGlobal(code, "PublicKeyCredential")
 		qualified := func(match string) bool {
+			match = strings.TrimLeft(match, "( \t\n\r")
 			for _, q := range []string{"window", "globalThis", "self"} {
 				if strings.HasPrefix(match, q) {
 					return true
@@ -258,7 +298,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		for _, m := range credDirectRe.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) &&
 				!(navShadowed && !qualified(code[m[0]:m[1]])) {
-				emitMethod(code[m[2]:m[3]])
+				emitMethod("create")
 			}
 		}
 		// Tracked-alias events in source order: a use
@@ -390,6 +430,51 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				kind: 0, cat: catCred, from: source, fromCat: catNav})
 			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
 		}
+		for _, m := range createMethodAliasRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue // .call/.bind result, not the method
+			}
+			if navShadowed && !strings.Contains(code[m[0]:m[1]], "window") &&
+				!strings.Contains(code[m[0]:m[1]], "globalThis") &&
+				!strings.Contains(code[m[0]:m[1]], "self") {
+				continue
+			}
+			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 0, cat: catCreate, fromCat: -1})
+			defPositions[m[0]] = true
+		}
+		for _, m := range createMethodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			if navShadowed && !strings.Contains(code[m[0]:m[1]], "window") &&
+				!strings.Contains(code[m[0]:m[1]], "globalThis") &&
+				!strings.Contains(code[m[0]:m[1]], "self") {
+				continue
+			}
+			alias := "create"
+			if m[2] >= 0 {
+				alias = code[m[2]:m[3]]
+			}
+			events = append(events, aliasEvent{pos: m[0], name: alias, kind: 0, cat: catCreate, fromCat: -1})
+			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+		}
+		for _, m := range createMethodFromCredRe.FindAllStringSubmatchIndex(code, -1) {
+			source := code[m[4]:m[5]]
+			if source == "navigator" || !boundaryBefore(code, m[0]) ||
+				defPositions[m[0]] {
+				continue
+			}
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+				continue
+			}
+			events = append(events, aliasEvent{pos: m[0],
+				name: code[m[2]:m[3]], kind: 0, cat: catCreate,
+				from: source, fromCat: catCred})
+			defPositions[m[0]] = true
+		}
 		for _, m := range assignRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) || defPositions[m[0]] {
 				continue
@@ -500,22 +585,28 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				events = append(events, aliasEvent{pos: m[0],
-					name: code[m[2]:m[3]], kind: 2, cat: catCred})
+					name: firstCapture(code, m, 1, 2), kind: 2, cat: catCred})
 			}
 		}
 		for _, m := range navUseRe.FindAllStringSubmatchIndex(code, -1) {
-			if name := code[m[2]:m[3]]; name != "navigator" &&
+			if name := firstCapture(code, m, 1, 2); name != "navigator" &&
 				boundaryBefore(code, m[0]) {
 				events = append(events, aliasEvent{pos: m[0],
 					name: name, kind: 2, cat: catNav})
 			}
 		}
 		for _, m := range pkcUseRe.FindAllStringSubmatchIndex(code, -1) {
-			if name := code[m[2]:m[3]]; name != "PublicKeyCredential" &&
+			if name := firstCapture(code, m, 1, 3); name != "PublicKeyCredential" &&
 				boundaryBefore(code, m[0]) {
 				events = append(events, aliasEvent{pos: m[0],
 					name: name, kind: 2, cat: catPKC,
-					method: code[m[4]:m[5]]})
+					method: firstCapture(code, m, 2, 4)})
+			}
+		}
+		for _, m := range createMethodUseRe.FindAllStringSubmatchIndex(code, -1) {
+			if boundaryBefore(code, m[0]) {
+				events = append(events, aliasEvent{pos: m[0],
+					name: firstCapture(code, m, 1, 2), kind: 2, cat: catCreate})
 			}
 		}
 		sort.SliceStable(events, func(i, j int) bool {
@@ -524,16 +615,19 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			return events[i].kind < events[j].kind
 		})
-		tracked := map[string][3]bool{}
+		tracked := map[string][4]bool{}
 		for _, ev := range events {
 			switch ev.kind {
 			case 0:
-				cats := tracked[ev.name]
+				// A define assignment replaces the
+				// binding's value: c = c.create leaves
+				// c holding the method, not credentials.
+				var cats [4]bool
 				cats[ev.cat] = ev.fromCat < 0 ||
 					tracked[ev.from][ev.fromCat]
 				tracked[ev.name] = cats
 			case 1:
-				tracked[ev.name] = [3]bool{}
+				tracked[ev.name] = [4]bool{}
 			case 3:
 				switch {
 				case ev.op == "&&=" || ev.op == "||=" || ev.op == "??=":
@@ -544,9 +638,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					// Arithmetic compound assignment
 					// (c += c included) destroys the
 					// object binding.
-					tracked[ev.name] = [3]bool{}
+					tracked[ev.name] = [4]bool{}
 				case ev.fromCredOf != "":
-					var cats [3]bool
+					var cats [4]bool
 					cats[catCred] = tracked[ev.fromCredOf][catNav]
 					tracked[ev.name] = cats
 				case ev.from != "":
@@ -554,7 +648,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					// the source held (none if untracked).
 					tracked[ev.name] = tracked[ev.from]
 				default:
-					tracked[ev.name] = [3]bool{}
+					tracked[ev.name] = [4]bool{}
 				}
 			case 2:
 				if tracked[ev.name][ev.cat] {
@@ -576,7 +670,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				(pkcShadowed && !qualified(code[m[0]:m[1]])) {
 				continue
 			}
-			if code[m[2]:m[3]] == "getClientCapabilities" {
+			if firstCapture(code, m, 1, 2) == "getClientCapabilities" {
 				emit(VerdictGetClientCapabilities, "PublicKeyCredential.getClientCapabilities")
 			} else {
 				emit(VerdictPublicKeyCredential, "PublicKeyCredential")
@@ -608,7 +702,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				strings.HasSuffix(before, "instanceof") {
 				continue
 			}
-			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+			rest := strings.TrimSpace(code[m[1]:])
+			rest = strings.TrimSpace(strings.TrimLeft(rest, ")"))
+			if strings.HasPrefix(rest, ".") {
 				continue
 			}
 			if boundaryBefore(code, m[0]) &&
@@ -633,6 +729,13 @@ func literalName(literals []string, expr string) string {
 // by the global object (window., globalThis. or self.);
 // bracket access is normalised to dot form by lexJS.
 const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
+
+// parenOpen/parenClose spell a parenthesised receiver or
+// source (one or more parens each side).
+const (
+	parenOpen  = `(?:\(\s*)+`
+	parenClose = `(?:\s*\))+`
+)
 
 // globalQualifier is an optional global-object qualifier
 // (window., globalThis. or self.); bracket access is
@@ -660,6 +763,18 @@ func boundaryAfter(code string, i int) bool {
 	}
 	c := code[i]
 	return !isIdentByte(c) && c != '.' && c < 0x80
+}
+
+// firstCapture returns the first of the named capture
+// groups that participated in the match (parenthesised
+// and plain alternatives capture in different slots).
+func firstCapture(code string, m []int, groups ...int) string {
+	for _, g := range groups {
+		if m[2*g] >= 0 {
+			return code[m[2*g]:m[2*g+1]]
+		}
+	}
+	return ""
 }
 
 func isIdentByte(c byte) bool {

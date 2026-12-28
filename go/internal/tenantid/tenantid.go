@@ -895,6 +895,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		entry    Entry
 		origin   string
 		values   map[string]map[string]bool
+		accepted map[string]map[string]bool
 		identity map[string]bool
 	}
 	entries := map[string]*entryAgg{}
@@ -920,6 +921,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				entry:    Entry{Template: template, Field: field, Location: location, DistinctByID: map[string]int{}},
 				origin:   origin,
 				values:   map[string]map[string]bool{},
+				accepted: map[string]map[string]bool{},
 				identity: map[string]bool{},
 			}
 			entries[key] = agg
@@ -941,6 +943,17 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					agg.values[identity] = map[string]bool{}
 				}
 				agg.values[identity][value] = true
+				// Acceptance is per (identity, value)
+				// (review 2026-12-28): a refused second
+				// tenant is the check working, and
+				// another identity's success must not
+				// pool into this identity's verdict.
+				if status >= 200 && status < 300 {
+					if agg.accepted[identity] == nil {
+						agg.accepted[identity] = map[string]bool{}
+					}
+					agg.accepted[identity][value] = true
+				}
 			}
 		}
 		if status >= 200 && status < 300 {
@@ -1017,9 +1030,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				entry.MaxDistinct = len(values)
 			}
 		}
-		// Outcome gate (review 2026-12-27): all-refused
-		// variation is a defended check, not acceptance.
-		if entry.MaxDistinct >= 2 && entry.Successes > 0 {
+		// Outcome gate (review 2026-12-27, per-value
+		// 2026-12-28): variation counts only when one
+		// identity had two distinct values accepted.
+		acceptedVaries := false
+		for _, vals := range agg.accepted {
+			if len(vals) >= 2 {
+				acceptedVaries = true
+			}
+		}
+		if acceptedVaries {
 			entry.Verdict = VerdictVaries
 		} else {
 			entry.Verdict = VerdictClientSupplied
@@ -1114,19 +1134,25 @@ func hostOfParsed(parsed *url.URL) string {
 	} else if host == "localhost" || isLoopbackAton(host) {
 		host = "localhost"
 	}
+	// Scheme scopes the grouping too (review
+	// 2026-12-28 wave AB): http://lab and https://lab
+	// are two origins and pooled into a fabricated
+	// varies verdict. An unusable port keeps its own
+	// spelling instead of pooling with no-host rows.
+	origin := strings.ToLower(parsed.Scheme) + "://" + host
 	rawPort := parsed.Port()
 	if rawPort == "" {
-		return host
+		return origin
 	}
 	portNum, err := strconv.Atoi(rawPort)
 	if err != nil || portNum > 65535 {
-		return ""
+		return origin + ":" + strings.TrimLeft(rawPort, "0")
 	}
 	if strings.EqualFold(parsed.Scheme, "https") && portNum == 443 ||
 		strings.EqualFold(parsed.Scheme, "http") && portNum == 80 {
-		return host
+		return origin
 	}
-	return host + ":" + strconv.Itoa(portNum)
+	return origin + ":" + strconv.Itoa(portNum)
 }
 
 func isLoopbackAton(host string) bool {

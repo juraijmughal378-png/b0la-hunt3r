@@ -88,8 +88,10 @@ const (
 // Marker kinds. These are all that is ever kept about a
 // body: which kind of marker it carried, never the body.
 const (
-	MarkerXMLExternalEntity = "xml_external_entity"
-	MarkerXMLExternalDTD    = "xml_external_dtd"
+	MarkerXMLExternalEntity  = "xml_external_entity"
+	MarkerXMLExternalDTD     = "xml_external_dtd"
+	MarkerXMLExternalInclude = "xml_external_include"
+	MarkerXMLStylesheetPI    = "xml_stylesheet_pi"
 )
 
 var (
@@ -149,7 +151,8 @@ func (e Entry) Detail() string {
 	// Hand-built entries are scrubbed the same way
 	// Analyze scrubs recorded ones (2026-12-23).
 	marker := e.Marker
-	if marker != MarkerXMLExternalEntity && marker != MarkerXMLExternalDTD {
+	if marker != MarkerXMLExternalEntity && marker != MarkerXMLExternalDTD &&
+		marker != MarkerXMLExternalInclude && marker != MarkerXMLStylesheetPI {
 		marker = "{redacted}"
 	}
 	identities := []string{}
@@ -313,7 +316,7 @@ func detectMarkers(body string) []string {
 	seen := map[[32]byte]bool{}
 	var scan func(string, int)
 	scan = func(text string, depth int) {
-		if text == "" || depth > 3 || len(found) == 2 {
+		if text == "" || depth > 3 || len(found) == 4 {
 			return
 		}
 		key := sha256.Sum256([]byte(text))
@@ -351,6 +354,8 @@ func detectMarkers(body string) []string {
 	for _, marker := range []string{
 		MarkerXMLExternalEntity,
 		MarkerXMLExternalDTD,
+		MarkerXMLExternalInclude,
+		MarkerXMLStylesheetPI,
 	} {
 		if found[marker] {
 			out = append(out, marker)
@@ -392,6 +397,9 @@ func scanBody(body string, found map[string]bool) {
 			if end < 0 {
 				return
 			}
+			if isExternalStylesheetPI(body[i : i+2+end]) {
+				found[MarkerXMLStylesheetPI] = true
+			}
 			i += 2 + end + 2
 		case strings.HasPrefix(lower[i:], "<!doctype") &&
 			i+9 < len(body) && isXMLSpace(body[i+9]):
@@ -407,7 +415,11 @@ func scanBody(body string, found map[string]bool) {
 			// An element tag: skip it quote-aware so markup
 			// quoted inside an attribute value is inert.
 			if i+1 < len(body) && (isNameStart(body[i+1]) || body[i+1] == '/') {
-				i = skipTag(body, i)
+				next := skipTag(body, i)
+				if body[i+1] != '/' && isExternalInclude(body, body[i:next]) {
+					found[MarkerXMLExternalInclude] = true
+				}
+				i = next
 			} else {
 				i++
 			}

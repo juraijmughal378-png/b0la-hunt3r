@@ -24,6 +24,8 @@
 package webnnguard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -69,17 +71,34 @@ func cleanLabel(s string) string {
 	}), " ")
 }
 
-// Detail renders the human sentence for the entry.
+// Detail renders the human sentence for the entry. A
+// hand-built entry gets the same scrub Analyze gives a
+// recorded one: secret-shaped method/template/identity
+// text redacts and only the category shapes render
+// (review 2026-12-28).
 func (e Entry) Detail() string {
-	e.Template = cleanLabel(e.Template)
-	e.Method = cleanLabel(e.Method)
-	ids := make([]string, len(e.Identities))
-	for i, id := range e.Identities {
-		ids[i] = cleanLabel(id)
+	e.Template = scrubTemplate(e.Template)
+	e.Method = normalizeMethod(e.Method)
+	var ids []string
+	seenIDs := map[string]bool{}
+	for _, id := range e.Identities {
+		if id = normalizeLabel(id); id != "" && !seenIDs[id] {
+			seenIDs[id] = true
+			ids = append(ids, id)
+		}
 	}
-	shapeLabels := make([]string, len(e.Shapes))
-	for i, shape := range e.Shapes {
-		shapeLabels[i] = cleanLabel(shape)
+	var shapeLabels []string
+	seenShapes := map[string]bool{}
+	for _, shape := range e.Shapes {
+		switch shape {
+		case "ml.createContext", "MLGraphBuilder", "ml.createTensor":
+		default:
+			shape = "{redacted}"
+		}
+		if !seenShapes[shape] {
+			seenShapes[shape] = true
+			shapeLabels = append(shapeLabels, shape)
+		}
 	}
 	idsJoined := strings.Join(ids, ", ")
 	shapes := strings.Join(shapeLabels, ", ")
@@ -196,6 +215,18 @@ var (
 		`^\s*(?:await\s*)?\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*ml\s*\.\s*createContext\s*\(`)
 	webnnAliasCtxRHSRe = regexp.MustCompile(
 		`^\s*(?:await\s*)?\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*createContext\s*\(`)
+	// The createContext method as a value (review
+	// 2026-12-28d): only a receiver-supplying use
+	// (cc.call/apply/bind) counts — a bare cc() throws
+	// Illegal invocation.
+	webnnMethodRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*ml\s*\.\s*createContext\b`)
+	webnnAliasMethodRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*createContext\s*(?:;|,|\)|\]|}|$)`)
+	webnnMLTailRe    = regexp.MustCompile(`^\s*\.\s*ml\b`)
+	webnnMethodUseRe = regexp.MustCompile(
+		`(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply|bind)\s*\(` +
+			`|Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,)`)
 	webnnBuilderRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?MLGraphBuilder\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
@@ -293,6 +324,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					live[m[1]] == "ml" {
 					return "ctx"
 				}
+				if m := webnnMethodRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
+						return ""
+					}
+					return "method"
+				}
+				if m := webnnAliasMethodRHSRe.FindStringSubmatch(rhs); m != nil &&
+					live[m[1]] == "ml" {
+					return "method"
+				}
 				if m := webnnMLRHSRe.FindStringSubmatchIndex(rhs); m != nil {
 					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
 						return ""
@@ -307,11 +348,17 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 				return chainKind(rhs, live)
 			},
-			func(rhsName string, entries map[string]string) map[string]string {
+			func(rhsName, rhsTail string, entries map[string]string) map[string]string {
 				out := map[string]string{}
 				if rhsName == "navigator" && !navShadowed {
 					if alias, ok := entries["ml"]; ok {
 						out[alias] = "ml"
+					}
+					// {createContext: cc} = navigator.ml
+					// (review 2026-12-28d).
+					if alias, ok := entries["createContext"]; ok &&
+						webnnMLTailRe.MatchString(rhsTail) {
+						out[alias] = "method"
 					}
 				}
 				if rhsName == "window" || rhsName == "globalThis" || rhsName == "self" {
@@ -325,6 +372,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			name := code[m[2]:m[3]]
 			if name != "navigator" && boundaryBefore(code, m[0]) &&
 				trackedKindAt(bindings, name, m[0]) == "ml" {
+				emit(VerdictCreateContext, "ml.createContext")
+			}
+		}
+		for _, m := range webnnMethodUseRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if m[2] < 0 {
+				name = code[m[4]:m[5]]
+			}
+			if boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "method" {
 				emit(VerdictCreateContext, "ml.createContext")
 			}
 		}
@@ -453,7 +510,7 @@ type rawBinding struct {
 // binding state for alias chains).
 func collectBindings(code string,
 	classify func(rhs string, live map[string]string) string,
-	destructure func(rhsName string, entries map[string]string) map[string]string,
+	destructure func(rhsName, rhsTail string, entries map[string]string) map[string]string,
 ) map[string][]bindingEvent {
 	// Destructuring spans first: an `alias = default`
 	// inside the braces is not an assignment event.
@@ -503,7 +560,7 @@ func collectBindings(code string,
 				entries[key] = alias
 			}
 		}
-		for alias, kind := range destructure(code[m[4]:m[5]], entries) {
+		for alias, kind := range destructure(code[m[4]:m[5]], code[m[5]:], entries) {
 			raw = append(raw, rawBinding{pos: m[0], name: alias, kind: kind, hasKind: true})
 		}
 	}
@@ -654,10 +711,50 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
+// containsSecretShape reports credential-shaped material
+// anywhere in s: a known provider prefix, a credential
+// pair (password=…), or a token/email-shaped field.
+func containsSecretShape(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "whsec_", "ghp_", "gho_",
+		"github_pat_", "glpat-", "xoxb-", "xoxp-", "akia", "aiza",
+		"password=", "passwd=", "token=", "secret=", "api_key=",
+		"apikey=", "access_token=", "authorization:", "bearer ",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;=?&`, r)
+	}) {
+		if strings.Contains(field, "@") || models.IsTokenPathSegment(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubTemplate redacts secret-shaped or unbounded
+// segments of a (possibly hand-built) template.
+func scrubTemplate(template string) string {
+	parts := strings.Split(cleanLabel(template), "/")
+	for i, seg := range parts {
+		if seg != "" && (containsSecretShape(seg) || len([]rune(seg)) > 128) {
+			parts[i] = "{redacted}"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
 // normalizeLabel trims an identity label and drops
 // control characters, so padded spellings of one
 // identity aggregate together and a label cannot
-// inject lines into a rendered detail.
+// inject lines into a rendered detail. A secret/email/
+// credential-pair or over-long label is never recorded;
+// the hash suffix keeps distinct labels distinct
+// records instead of merging them (review 2026-12-28).
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
 		if isDetailBreaker(r) {
@@ -665,19 +762,39 @@ func normalizeLabel(label string) string {
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return ""
+	}
+	if containsSecretShape(label) || strings.ContainsAny(label, ",;") ||
+		len([]rune(label)) > 64 {
+		sum := sha256.Sum256([]byte(label))
+		return "{redacted}~" + hex.EncodeToString(sum[:4])
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops
-// whitespace and control characters inside it.
+// whitespace and control characters inside it. A
+// credential recorded as the method, or an unbounded/
+// non-token method, is never printed.
 func normalizeMethod(method string) string {
+	if containsSecretShape(method) {
+		return "{redacted}"
+	}
 	method = strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || isDetailBreaker(r) {
 			return -1
 		}
 		return r
 	}, method)
-	return strings.ToUpper(method)
+	method = strings.ToUpper(method)
+	if len(method) > 32 || strings.IndexFunc(method, func(r rune) bool {
+		return !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-')
+	}) >= 0 {
+		return "{redacted}"
+	}
+	return method
 }
 
 // isLoopbackHost reports whether the host is one
@@ -764,6 +881,8 @@ func templateOf(raw string) string {
 		}
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
+		} else if containsSecretShape(seg) {
+			parts = append(parts, "{redacted}")
 		} else {
 			parts = append(parts, models.FoldPathSegment(seg))
 		}

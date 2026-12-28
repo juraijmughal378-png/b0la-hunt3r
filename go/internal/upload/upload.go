@@ -140,6 +140,24 @@ var executableExtensions = map[string]bool{
 	"vbhtml": true, "jspf": true, "jsw": true,
 	"erb": true, "hta": true, "cmd": true, "ps1": true,
 	"vbs": true,
+	// Runnable installers/scripts, macro-enabled Office
+	// formats, shortcuts and further handler spellings
+	// (review 2026-12-28).
+	"msi": true, "com": true, "scr": true, "pif": true,
+	"cpl": true, "msc": true, "msp": true, "jse": true,
+	"vbe": true, "wsf": true, "wsh": true, "lnk": true,
+	"url": true, "scf": true, "docm": true, "xlsm": true,
+	"pptm": true, "dotm": true, "xltm": true, "bash": true,
+	"zsh": true, "ksh": true, "wsgi": true, "rhtml": true,
+	"mht": true, "mhtml": true, "xht": true, "stm": true,
+	"htx": true, "apk": true, "dmg": true, "pkg": true,
+	"deb": true, "rpm": true,
+	// Plugin payloads, macro add-ins and script modules
+	// (review 2026-12-28b).
+	"swf": true, "xap": true, "psm1": true, "reg": true,
+	"inf": true, "gadget": true, "application": true,
+	"xbap": true, "xlam": true, "ppam": true,
+	"sldm": true, "potm": true,
 }
 
 // knownBenignExtensions are final extensions a server
@@ -751,7 +769,10 @@ func extensionOf(name string) string {
 		return ""
 	}
 	ext := strings.ToLower(name[dot+1:])
-	if len(ext) > 10 {
+	if len(ext) > 10 && !executableExtensions[ext] {
+		// .application (ClickOnce) is a known runnable
+		// extension past the length cap (review
+		// 2026-12-28b); unknown long suffixes stay "".
 		return ""
 	}
 	hasLetter := false
@@ -1115,7 +1136,7 @@ func displayMethod(raw string) string {
 // shape extensionOf produces (short alphanumeric) only.
 func displayExtension(ext string) string {
 	ext = strings.ToLower(strings.TrimSpace(stripControl(ext)))
-	if ext == "" || len(ext) > 10 || containsSecretShape(ext) {
+	if ext == "" || (len(ext) > 10 && !executableExtensions[ext]) || containsSecretShape(ext) {
 		return "{redacted}"
 	}
 	for _, r := range ext {

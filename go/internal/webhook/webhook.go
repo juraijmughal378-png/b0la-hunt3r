@@ -119,6 +119,8 @@ var callbackParams = map[string]bool{
 	"deliveryendpoint": true, "eventendpoint": true,
 	"hookaddress": true, "postback": true,
 	"responseurl": true, "replyurl": true, "inboundurl": true,
+	"statuscallback": true, "progresscallback": true,
+	"fallbackurl": true, "ipnurl": true,
 }
 
 // signatureParams are normalised field names that look
@@ -1096,10 +1098,12 @@ func classifyIP(ip net.IP) hostCategory {
 		return categoryInternal
 	}
 	if v4 := ip.To4(); v4 != nil {
-		// Benchmarking 198.18/15, reserved 240/4 and the
-		// IETF special-purpose 192.0.0/24 are not public
+		// CGNAT shared space 100.64/10, benchmarking
+		// 198.18/15, reserved 240/4 and the IETF
+		// special-purpose 192.0.0/24 are not public
 		// destinations a callback should reach.
-		if v4[0] == 198 && v4[1]&0xfe == 18 || v4[0] >= 240 ||
+		if v4[0] == 100 && v4[1]&0xc0 == 0x40 ||
+			v4[0] == 198 && v4[1]&0xfe == 18 || v4[0] >= 240 ||
 			v4[0] == 192 && v4[1] == 0 && v4[2] == 0 ||
 			v4[0] == 192 && v4[1] == 0 && v4[2] == 2 || // TEST-NET-1
 			v4[0] == 198 && v4[1] == 51 && v4[2] == 100 || // TEST-NET-2

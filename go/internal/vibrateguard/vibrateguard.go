@@ -160,9 +160,9 @@ var (
 	navigatorFromGlobalRe = regexp.MustCompile(
 		`\b(?:const|let|var)\s+navigator\s*=\s*(?:window|globalThis|self)\s*\.\s*navigator\b|\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)?\s*,\s*)*navigator\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	aliasBindRe = regexp.MustCompile(
-		`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*(?:\.\s*vibrate)?\s*(?:;|,|$)`)
+		`\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(window|globalThis|self)\s*\.\s*)?navigator\s*(?:\.\s*vibrate)?\s*(?:;|,|$)`)
 	destructureRe = regexp.MustCompile(
-		`\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)?\s*,\s*)*vibrate(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?(?:\s*=[^,{}]*)?(?:\s*,[^{}]*)?\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+		`\b(?:const|let|var)\s*\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*)?\s*,\s*)*vibrate(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?(?:\s*=[^,{}]*)?(?:\s*,[^{}]*)?\}\s*=\s*(?:(window|globalThis|self)\s*\.\s*)?navigator\b`)
 )
 
 // scan inventories one body: executable snippets only,
@@ -187,26 +187,40 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, _ := lexJS(snippet)
+		code = review28bFrameQualifiers(code)
 		shadowed := navigatorDeclRe.MatchString(code) &&
 			!navigatorFromGlobalRe.MatchString(code)
+		qualShadowed := shadowedQualifiers(code)
+		// receiverOK: a bare navigator must not be
+		// shadowed, and a qualifier must be the global.
+		receiverOK := func(qualifier string) bool {
+			if qualifier == "" {
+				return !shadowed
+			}
+			return !qualShadowed[qualifier]
+		}
 		for _, m := range vibrateRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
 			}
-			if shadowed && m[2] < 0 {
-				continue
+			qualifier := ""
+			if m[2] >= 0 {
+				qualifier = code[m[2]:m[3]]
 			}
-			emit()
-		}
-		if shadowed {
-			continue
+			if receiverOK(qualifier) {
+				emit()
+			}
 		}
 		// Aliases: const n = navigator; n.vibrate() and
 		// const v = navigator.vibrate; v(), order- and
 		// reassignment-checked.
 		for _, m := range aliasBindRe.FindAllStringSubmatchIndex(code, -1) {
 			name := code[m[2]:m[3]]
-			if name == "navigator" {
+			qualifier := ""
+			if m[4] >= 0 {
+				qualifier = code[m[4]:m[5]]
+			}
+			if name == "navigator" || !receiverOK(qualifier) {
 				continue
 			}
 			fnAlias := strings.Contains(code[m[0]:m[1]], "vibrate")
@@ -227,6 +241,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		// Destructured: const {vibrate} = navigator.
 		for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
+			qualifier := ""
+			if m[4] >= 0 {
+				qualifier = code[m[4]:m[5]]
+			}
+			if !receiverOK(qualifier) {
+				continue
+			}
 			name := "vibrate"
 			if m[2] >= 0 {
 				name = code[m[2]:m[3]]

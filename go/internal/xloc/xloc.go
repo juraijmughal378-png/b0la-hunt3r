@@ -529,7 +529,8 @@ var nonIDWords = map[string]bool{
 // it matches the parameter form.
 func canonicalKey(name string) string {
 	s := gluedName(name)
-	if s == "id" || s == "ids" {
+	if s == "id" || s == "ids" || s == "uuid" || s == "guid" ||
+		s == "uuids" || s == "guids" {
 		return "id"
 	}
 	if nonIDWords[s] || nonIDWords[singularise(s)] {
@@ -537,10 +538,15 @@ func canonicalKey(name string) string {
 		// "pyram" + ids; it must match "pyramid_id".
 		return singularise(s)
 	}
-	if strings.HasSuffix(s, "ids") {
-		s = s[:len(s)-3]
-	} else if strings.HasSuffix(s, "id") {
-		s = s[:len(s)-2]
+	// A trailing uuid/guid is the same identifier marker
+	// as id (isIDName already treats it so): user_uuid
+	// and user_guid are the user parameter, not "useruu" /
+	// "usergu" (2026-12-28 review).
+	for _, suffix := range []string{"uuids", "guids", "uuid", "guid", "ids", "id"} {
+		if strings.HasSuffix(s, suffix) && len(s) > len(suffix) {
+			s = s[:len(s)-len(suffix)]
+			break
+		}
 	}
 	if s == "" {
 		return "id"
@@ -1313,7 +1319,18 @@ func (sc *jsonScanner) object(path, parentKey, listScope string) {
 		if path != "" {
 			childPath = path + "." + key
 		}
-		item := sc.value(childPath, key, listScope)
+		// A wrapper envelope inside a sensitive object
+		// does not rename whose id it carries:
+		// {"session":{"data":{"id":…}}} is still the
+		// session id, so the sensitive parent sticks
+		// through wrapper keys (2026-12-28c review). A
+		// named resource key does rename it
+		// ({"session":{"user":{"id":…}}} is the user's).
+		childParent := key
+		if wrapperParents[canonicalKey(key)] && isSensitiveName(parentKey) {
+			childParent = parentKey
+		}
+		item := sc.value(childPath, childParent, listScope)
 		observeJSONField(key, item, path, parentKey, listScope, sc.out)
 		sc.skipWS()
 		if sc.i < len(sc.s) && sc.s[sc.i] == ',' {

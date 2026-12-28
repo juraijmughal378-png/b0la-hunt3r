@@ -108,6 +108,7 @@ func TestWave28RunDeterministicNoLeaks(t *testing.T) {
 	cases[0].Note = "FAKESECRET28"
 	cases[0].Shape = "FAKESECRET28"
 	cases[0].Cross.Body += " FAKESECRET28"
+	cases[0].Oracle.Replay.Exchange.ResponseBody = cases[0].Cross.Body
 	before := append([]Case(nil), cases...)
 	tick := func() func() time.Time {
 		times := []time.Time{time.Unix(100, 0), time.Unix(100, 0).Add(4 * time.Millisecond),

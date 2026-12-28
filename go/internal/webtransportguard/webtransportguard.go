@@ -195,6 +195,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		for range bidiRe.FindAllStringIndex(code, -1) {
 			emit(VerdictBidiStream, "createBidirectionalStream")
 		}
+		scanBidiAliases(code, emit)
 	}
 }
 
@@ -205,13 +206,14 @@ const globalQualifier = `(?:(?:window|self|globalThis|top|parent)\s*\.\s*)*`
 
 // snippetMayMatch is the keyword prefilter: every shape
 // carries a webtransport/createbidirectionalstream
-// fragment, a \u escape spelling one, or a literal
-// concatenation that could assemble one, so large benign
-// bodies skip the lexer entirely.
+// fragment, a \u or \x escape spelling one (the lexer
+// decodes both inside bracket-access strings), or a
+// literal concatenation that could assemble one, so
+// large benign bodies skip the lexer entirely.
 func snippetMayMatch(snippet string) bool {
 	lower := strings.ToLower(snippet)
 	for _, needle := range []string{
-		"webtransport", "createbidirectionalstream", `\u`,
+		"webtransport", "createbidirectionalstream", `\u`, `\x`,
 	} {
 		if strings.Contains(lower, needle) {
 			return true

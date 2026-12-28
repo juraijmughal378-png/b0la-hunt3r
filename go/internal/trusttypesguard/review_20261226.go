@@ -3,7 +3,6 @@ package trusttypesguard
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"net/url"
 	"strings"
 	"unicode"
 
@@ -411,12 +410,25 @@ func reviewDecodePunycode(input string) (string, bool) {
 }
 
 // reviewOriginKey scopes aggregation to one origin;
-// never rendered.
+// never rendered. It canonicalises the same URL
+// parsePage accepted for judging (review 2026-12-28b):
+// re-parsing the raw string collapsed percent-spelled
+// and browser-spelled hosts to "" and pooled distinct
+// origins, and an explicit default port split one.
 func reviewOriginKey(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePage(raw)
 	if err != nil || u.Host == "" {
-		return ""
+		return "\x00raw\x00" + raw
 	}
-	return strings.ToLower(u.Scheme) + "|" + reviewHost(u.Hostname()) +
-		"|" + u.Port()
+	scheme := strings.ToLower(u.Scheme)
+	host := reviewHost(u.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	port := strings.TrimLeft(u.Port(), "0")
+	if (scheme == "https" && port == "443") ||
+		(scheme == "http" && port == "80") {
+		port = ""
+	}
+	return scheme + "|" + host + "|" + port
 }

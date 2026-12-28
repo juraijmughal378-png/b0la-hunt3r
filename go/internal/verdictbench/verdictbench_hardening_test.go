@@ -5,13 +5,30 @@ import (
 	"testing"
 	"time"
 
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/similarity"
 )
 
 // Hardening wave 17 (2026-12-16).
 
 func hardeningCase(id string, vulnerable bool, owner, cross similarity.Response) Case {
-	return Case{ID: id, Shape: "shape", Vulnerable: vulnerable, Owner: owner, Cross: cross}
+	// Oracle replay mirrors the cross response, as Run
+	// now requires (review 2026-12-28).
+	return Case{ID: id, Shape: "shape", Vulnerable: vulnerable,
+		Owner: owner, Cross: cross,
+		Oracle: oracle.Input{
+			OwnerLabel: "alice", AccessedAs: "bob",
+			OwnerStatus: owner.Status,
+			Replay: replay.Result{
+				OwnerLabel: "alice", AccessedAs: "bob",
+				Exchange: models.Exchange{
+					IdentityLabel: "bob", Method: "GET",
+					Status: cross.Status, ResponseBody: cross.Body,
+				},
+			},
+		}}
 }
 
 func TestHardeningSensitivityRowInvalidForConfigSkipped(t *testing.T) {

@@ -129,7 +129,9 @@ func (e Entry) Detail() string {
 	shapesJoined := strings.Join(reviewShapes(e.Shapes,
 		"link:http", "link:same-origin", "link:cross-origin",
 		"start_url:http", "start_url:same-origin", "start_url:cross-origin",
-		"scope:http", "scope:same-origin", "scope:cross-origin"), ", ")
+		"scope:http", "scope:same-origin", "scope:cross-origin",
+		"scope_extensions:http", "scope_extensions:same-origin",
+		"scope_extensions:cross-origin"), ", ")
 	switch e.Verdict {
 	case VerdictHTTPLink:
 		return fmt.Sprintf("%s %s is https but links its web app manifest (%s) over http — the launch/scope trust decision travels a network-writable channel; %d hit(s), identities %s, statuses %v — signal only: confirm the manifest URL is intended; fix if confirmed: link the manifest over https same-origin",
@@ -313,6 +315,63 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					}
 					if !loud {
 						add(ex, template, VerdictSameOrigin, false, shape)
+					}
+				}
+				// scope_extensions claims another origin's
+				// URLs as app scope (review 2026-12-28d):
+				// judge each origin entry like scope.
+				if raw, present := fields["scope_extensions"]; present {
+					var exts []struct {
+						Type   string `json:"type"`
+						Origin string `json:"origin"`
+					}
+					if json.Unmarshal(raw, &exts) == nil {
+						for _, ext := range exts {
+							origin := strings.TrimSpace(ext.Origin)
+							if ext.Type != "origin" || origin == "" {
+								continue
+							}
+							// A wildcard host (*.example) is
+							// still that registrable origin
+							// family; judge a concrete
+							// spelling of it.
+							judged := strings.Replace(origin,
+								"://*.", "://wildcard.", 1)
+							parsed, perr := url.Parse(judged)
+							if perr != nil || parsed.Host == "" ||
+								(parsed.Scheme != "http" &&
+									parsed.Scheme != "https") {
+								continue
+							}
+							_, cross, downgrade, ok :=
+								classify(page, judged)
+							if !ok {
+								continue
+							}
+							kind := "same-origin"
+							if cross {
+								kind = "cross-origin"
+							}
+							if downgrade {
+								kind = "http"
+							}
+							shape := "scope_extensions:" + kind
+							loud := false
+							if cross {
+								add(ex, template,
+									VerdictCrossOriginScope, true, shape)
+								loud = true
+							}
+							if downgrade {
+								add(ex, template,
+									VerdictHTTPScope, true, shape)
+								loud = true
+							}
+							if !loud {
+								add(ex, template, VerdictSameOrigin,
+									false, shape)
+							}
+						}
 					}
 				}
 			}

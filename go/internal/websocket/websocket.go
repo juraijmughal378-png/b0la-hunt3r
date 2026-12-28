@@ -147,6 +147,7 @@ var sensitiveParams = map[string]bool{
 	"accesskey": true, "authcode": true, "key": true,
 	"jsessionid": true, "phpsessid": true, "connectsid": true,
 	"otp": true, "totp": true,
+	"tokenid": true, "csrf": true, "xsrf": true,
 }
 
 // isSensitiveParam reports whether a normalised parameter
@@ -836,8 +837,20 @@ func isAtonLoopback(host string) bool {
 	if len(parts) > 4 {
 		return false
 	}
-	for _, part := range parts {
-		if _, ok := parsePart(part); !ok {
+	for i, part := range parts {
+		n, ok := parsePart(part)
+		if !ok {
+			return false
+		}
+		// Browser part bounds: non-final parts are
+		// single bytes and the final part fills the
+		// remaining bytes, so 127.999.999.999 is not
+		// a 127/8 address (2026-12-28).
+		limit := uint64(256)
+		if i == len(parts)-1 {
+			limit = 1 << (8 * (5 - len(parts)))
+		}
+		if n >= limit {
 			return false
 		}
 	}

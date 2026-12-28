@@ -218,6 +218,12 @@ var (
 	aliasRe = regexp.MustCompile(
 		`(?:^|[^A-Za-z0-9_$.])(?:var\s+|let\s+|const\s+)?` +
 			`(` + identStartPat + identPartPat + `*)\s*=\s*\(?\s*(` + chainPat + `)\s*\)?\s*(?:[;,)\]}]|$)`)
+	// Object.assign(x, {withCredentials: true}) sets the
+	// same flag (review 2026-12-28d); the key may be a
+	// quoted literal placeholder.
+	objectAssignCredentialsRe = regexp.MustCompile(
+		`(?:(?:window|globalThis|self)\s*\.\s*)?Object\s*\.\s*assign\s*\(\s*(` +
+			chainPat + `)\s*,\s*\{[^{}]*?(?:withCredentials|(\x01[0-9]+\x02))\s*:\s*`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 )
 
@@ -453,6 +459,13 @@ func normalizeChain(chain string) string {
 // value stands.
 func credentialedReceivers(code string, literals []string, aliases map[string]string) map[string]bool {
 	credentialed := map[string]bool{}
+	type credEvent struct {
+		pos      int
+		receiver string
+		op       string
+		valuePos int
+	}
+	var events []credEvent
 	for _, m := range withCredentialsRe.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
 			continue
@@ -473,8 +486,35 @@ func credentialedReceivers(code string, literals []string, aliases map[string]st
 		} else {
 			chain = code[m[4]:m[5]]
 		}
-		receiver := resolveReceiver(chain, aliases)
-		truthy, known := simpleValue(code, literals, m[1])
+		events = append(events, credEvent{
+			pos: m[0], receiver: resolveReceiver(chain, aliases),
+			op: op, valuePos: m[1],
+		})
+	}
+	for _, m := range objectAssignCredentialsRe.FindAllStringSubmatchIndex(code, -1) {
+		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
+			continue
+		}
+		if m[4] >= 0 {
+			// Quoted key: only 'withCredentials' counts.
+			key := code[m[4]:m[5]]
+			idx := placeholderRe.FindStringSubmatch(key)
+			if idx == nil || literalValue(literals, idx[1]) != "withCredentials" {
+				continue
+			}
+		}
+		events = append(events, credEvent{
+			pos:      m[0],
+			receiver: resolveReceiver(code[m[2]:m[3]], aliases),
+			op:       "=", valuePos: m[1],
+		})
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].pos < events[j].pos
+	})
+	for _, ev := range events {
+		receiver, op := ev.receiver, ev.op
+		truthy, known := simpleValue(code, literals, ev.valuePos)
 		switch op {
 		case "=":
 			credentialed[receiver] = truthy
@@ -669,7 +709,7 @@ func isIdentByte(c byte) bool {
 // (a scheme-only difference is the downgrade shape);
 // default ports are normalised away.
 func targetKind(page *url.URL, literal string) string {
-	cleaned := cleanURLRef(literal)
+	cleaned := cleanURLRefAgainst(literal, page.Scheme)
 	lower := strings.ToLower(cleaned)
 	for _, scheme := range []string{"javascript:", "vbscript:"} {
 		if strings.HasPrefix(lower, scheme) {

@@ -292,7 +292,7 @@ func parsePolicyText(source, policy string) policyResult {
 	res := policyResult{source: source}
 	seen := map[string]bool{}
 	for _, part := range strings.Split(policy, ";") {
-		fields := strings.Fields(strings.TrimSpace(part))
+		fields := reviewPolicyFields(part)
 		if len(fields) == 0 {
 			continue
 		}
@@ -465,6 +465,7 @@ func isHTML(ex models.Exchange, body string) bool {
 // Without this a percent-spelled host was skipped
 // entirely, meta policy and all (wave 42).
 func parsePage(raw string) (*url.URL, error) {
+	raw = review28bCleanPageURL(raw)
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
