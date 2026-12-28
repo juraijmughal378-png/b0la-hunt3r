@@ -57,8 +57,24 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Hand-built entries get the same hygiene Analyze
+	// applies (review 2026-12-28): secret-shaped fields
+	// redact, duplicates and implausible statuses drop,
+	// negative hits clamp, an unknown verdict claims
+	// nothing.
+	e.Method = review28Method(e.Method)
+	e.Template = review28ScrubTemplate(e.Template)
+	if e.Hits < 0 {
+		e.Hits = 0
+	}
+	e.Statuses = review28CleanStatuses(e.Statuses)
+	ids := strings.Join(review28Dedupe(e.Identities, review28Label), ", ")
+	shapes := strings.Join(review28Dedupe(e.Shapes, review28ScrubShape), ", ")
+	if e.Verdict != VerdictInsecureContext &&
+		e.Verdict != VerdictRecognition && e.Verdict != VerdictSynthesis {
+		return fmt.Sprintf("%s %s inventoried shape (%s) — unrecognised verdict, no claim made; signal only; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	}
 	if e.Verdict == VerdictInsecureContext {
 		return fmt.Sprintf("%s %s uses Web Speech (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
@@ -91,7 +107,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
+			method := review28Method(ex.Method)
 			key := strings.Join([]string{method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
@@ -104,7 +120,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			if label := review28Label(ex.IdentityLabel); label != "" {
 				g.identities[label] = true
 			}
 			g.statuses[ex.Status] = true
@@ -877,6 +893,7 @@ func parsePage(raw string) (*url.URL, error) {
 		return r
 	}, raw)
 	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= 0x20 })
+	raw = review28bSpecialScheme(raw)
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil
@@ -1035,7 +1052,7 @@ func templateOf(raw string) string {
 		if isIDShaped(seg) {
 			parts = append(parts, "{id}")
 		} else {
-			parts = append(parts, models.FoldPathSegment(seg))
+			parts = append(parts, review28Segment(seg))
 		}
 	}
 	if len(parts) == 0 {

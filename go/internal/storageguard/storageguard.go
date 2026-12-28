@@ -153,7 +153,7 @@ func isKnownShape(shape string) bool {
 		return false
 	}
 	switch parts[1] {
-	case "setItem", "getItem", "removeItem", "clear",
+	case "setItem", "getItem", "removeItem", "clear", "delete",
 		"property-write", "bracket-write",
 		"token-key", "password-key", "secret-key":
 	default:
@@ -323,7 +323,7 @@ func (s *scanner) hasAliases() bool {
 	return len(s.tracked)+len(s.methodAlias)+len(s.boundAlias) > 0
 }
 
-const pathPat = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*`
+const pathPat = `[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\[\s*[0-9]+\s*\])*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\[\s*[0-9]+\s*\])*)*`
 
 var (
 	opRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*` +
@@ -337,7 +337,7 @@ var (
 	bracketDynamicRe = regexp.MustCompile(`(` + pathPat + `)\s*\[[^\]]*\]\s*` +
 		`(\?\?=|\|\|=|&&=|\+=|-=|\*\*=|\*=|/=|%=|<<=|>>>=|>>=|&=|\|=|\^=|=)`)
 	methodCallRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(call|apply)\s*\(`)
-	reflectSetRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(set|defineProperty|defineProperties|assign)\s*\(`)
+	reflectSetRe = regexp.MustCompile(`(` + pathPat + `)\s*\.\s*(set|defineProperty|defineProperties|assign|deleteProperty)\s*\(`)
 	incRe        = regexp.MustCompile(`(` + pathPat + `)\s*(\+\+|--)`)
 	prefixIncRe  = regexp.MustCompile(`(\+\+|--)\s*(` + pathPat + `)`)
 	bracketIncRe = regexp.MustCompile(`(` + pathPat + `)\s*\[\s*` +
@@ -354,8 +354,8 @@ var (
 	arrayDestrRe  = regexp.MustCompile(`\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*=\s*\[\s*(` + pathPat + `)\s*\]`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 	declShadowRe  = regexp.MustCompile(`\b(?:const|let|var|class|function)\s+` +
-		`(localStorage|sessionStorage|window|globalThis|self|Reflect|Object|Storage|String)\b`)
-	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self|Reflect|Object|Storage|String)\s*=`)
+		`(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|Reflect|Object|Storage|String)\b`)
+	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|Reflect|Object|Storage|String)\s*=`)
 	funcParamsRe  = regexp.MustCompile(`\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)|` +
 		`\bfunction\s*\(([^)]*)\)`)
 	arrowParamsRe = regexp.MustCompile(`\(([^()]*)\)\s*=>`)
@@ -404,6 +404,7 @@ const (
 	evReflectWrite
 	evIncWrite
 	evBoundImmediate
+	evDeleteWrite
 )
 
 func (s *scanner) scanCode(code string, literals []string) {
@@ -507,6 +508,32 @@ func (s *scanner) scanCode(code string, literals []string) {
 			path: normalizePath(code[m[2]:m[3]]),
 			key:  key, hasKey: ok, bracket: true})
 	}
+	// delete store.key / delete store["key"] /
+	// delete store[dynamic] removes the key like
+	// removeItem (review 2026-12-28). A literal bracket
+	// key also matches the dynamic form; keep one event.
+	deleteBracketAt := map[int]bool{}
+	for _, m := range deleteBracketRe.FindAllStringSubmatchIndex(code, -1) {
+		key, ok := concatLiterals(code[m[4]:m[5]], literals)
+		deleteBracketAt[m[0]] = true
+		addEvent(scanEvent{at: m[0], kind: evDeleteWrite,
+			path: normalizePath(code[m[2]:m[3]]),
+			key:  key, hasKey: ok, bracket: true})
+	}
+	for _, m := range deleteDynamicRe.FindAllStringSubmatchIndex(code, -1) {
+		if deleteBracketAt[m[0]] {
+			continue
+		}
+		addEvent(scanEvent{at: m[0], kind: evDeleteWrite,
+			path: normalizePath(code[m[2]:m[3]]), bracket: true})
+	}
+	for _, m := range deletePropRe.FindAllStringSubmatchIndex(code, -1) {
+		if deleteBracketAt[m[0]] {
+			continue
+		}
+		addEvent(scanEvent{at: m[0], kind: evDeleteWrite,
+			path: normalizePath(code[m[2]:m[3]])})
+	}
 	sort.Slice(events, func(i, j int) bool {
 		if events[i].at != events[j].at {
 			return events[i].at < events[j].at
@@ -537,6 +564,11 @@ func (s *scanner) scanCode(code string, literals []string) {
 					// (wave 23).
 					s.emitObjectWrite(code, literals, e.argAt,
 						e.name == "assign")
+				} else if e.name == "deleteProperty" {
+					// Reflect.deleteProperty(store, key)
+					// removes the key like removeItem
+					// (review 2026-12-28).
+					s.emitCall(code, literals, "localStorage", "delete", "call", e.argAt)
 				} else {
 					// Same argument shape as setItem.call:
 					// (receiver, key, ...) — emitCall resolves
@@ -557,6 +589,19 @@ func (s *scanner) scanCode(code string, literals []string) {
 		case evBracketWrite:
 			if store := s.resolveReceiver(e.path); store != "" {
 				s.emitPropWrite(store, e.key, e.hasKey, true)
+			}
+		case evDeleteWrite:
+			if e.bracket {
+				if store := s.resolveReceiver(e.path); store != "" &&
+					!(e.hasKey && isStorageMember(e.key)) {
+					s.emitOp(store, "delete", e.key, e.hasKey)
+				}
+			} else if i := strings.LastIndex(e.path, "."); i > 0 {
+				receiver, prop := e.path[:i], e.path[i+1:]
+				if store := s.resolveReceiver(receiver); store != "" &&
+					!isStorageMember(prop) {
+					s.emitOp(store, "delete", prop, true)
+				}
 			}
 		case evMethodCall:
 			if ref, ok := s.boundAlias[e.path]; ok && ref.store != "" {
@@ -652,7 +697,7 @@ func isShadowName(name string) bool {
 // Reflect.defineProperty / Object.defineProperty writes.
 func (s *scanner) isReflectPath(path, name string) bool {
 	switch name {
-	case "set", "apply":
+	case "set", "apply", "deleteProperty":
 		if !strings.HasSuffix(path, "Reflect") {
 			return false
 		}
@@ -686,7 +731,12 @@ func (s *scanner) isStoragePrototypePath(path string) bool {
 }
 
 func isQualifier(name string) bool {
-	return name == "window" || name == "globalThis" || name == "self"
+	switch name {
+	case "window", "globalThis", "self", "top", "parent",
+		"frames", "opener":
+		return true
+	}
+	return false
 }
 
 func isStoreName(name string) bool {
@@ -723,11 +773,15 @@ func (s *scanner) isGlobalPath(path string) bool {
 		if s.globalAlias[path] {
 			return true
 		}
+		path = review28bStripFrameIndex(path)
+		if s.globalAlias[path] {
+			return true
+		}
 		if isQualifier(path) {
 			return !s.shadowed[path] && !s.knownOther[path]
 		}
 		i := strings.LastIndex(path, ".")
-		if i <= 0 || !isQualifier(path[i+1:]) {
+		if i <= 0 || !isQualifier(review28bStripFrameIndex(path[i+1:])) {
 			return false
 		}
 		path = path[:i]

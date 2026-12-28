@@ -531,7 +531,7 @@ func bodyParams(body string) []paramValue {
 				}
 			}
 		}
-		walk(parsed, "", 6)
+		walk(parsed, "", 64)
 		return out
 	}
 	if !strings.Contains(trimmed, "=") {
@@ -775,7 +775,9 @@ func classifyHost(host string) hostCategory {
 	if i := strings.Index(host, "%"); i >= 0 {
 		host = host[:i]
 	}
-	if host == "metadata.google.internal" {
+	if host == "metadata.google.internal" || host == "metadata.google" {
+		// metadata.google is the GCP metadata alias
+		// (review 2026-12-28b).
 		return categoryMetadata
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -784,7 +786,17 @@ func classifyHost(host string) hostCategory {
 	if ip, ok := parseLooseIP(host); ok {
 		return classifyIP(ip)
 	}
-	if host == "localhost" || host == "home.arpa" {
+	if ip, ok := embeddedWildcardIP(host); ok {
+		// Wildcard-DNS names (127.0.0.1.nip.io,
+		// 169-254-169-254.sslip.io) encode the address
+		// they resolve to (review 2026-12-28).
+		return classifyIP(ip)
+	}
+	if host == "localhost" || host == "home.arpa" ||
+		host == "lvh.me" || strings.HasSuffix(host, ".lvh.me") ||
+		host == "localtest.me" || strings.HasSuffix(host, ".localtest.me") {
+		// lvh.me/localtest.me resolve to loopback by
+		// design (review 2026-12-28b).
 		return categoryInternal
 	}
 	// Suffixes that are not public DNS: mDNS/home and
@@ -833,6 +845,13 @@ func classifyIP(ip net.IP) hostCategory {
 		case ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19):
 			// 198.18.0.0/15 benchmarking.
 			return categoryInternal
+		case (ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 2) ||
+			(ip4[0] == 198 && ip4[1] == 51 && ip4[2] == 100) ||
+			(ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113):
+			// TEST-NET-1/2/3 documentation ranges are
+			// non-routable, never an external destination
+			// (review 2026-12-28).
+			return categoryInternal
 		case ip4[0] >= 240:
 			// 240.0.0.0/4 reserved (broadcast above).
 			return categoryInternal
@@ -847,6 +866,10 @@ func classifyIP(ip net.IP) hostCategory {
 		if embedded, ok := embeddedIPv4(ip16); ok {
 			return classifyIP(embedded)
 		}
+		if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x0d && ip16[3] == 0xb8 {
+			// 2001:db8::/32 documentation range.
+			return categoryInternal
+		}
 	}
 	return categoryExternal
 }
@@ -855,6 +878,19 @@ func classifyIP(ip net.IP) hostCategory {
 // IPv4-compatible, NAT64 or 6to4 IPv6 address.
 func embeddedIPv4(ip16 net.IP) (net.IP, bool) {
 	switch {
+	case ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0 && ip16[3] == 0:
+		// Teredo 2001:0000::/32: the last 32 bits are
+		// the client IPv4 XORed with 0xffffffff
+		// (review 2026-12-28).
+		return net.IPv4(ip16[12]^0xff, ip16[13]^0xff, ip16[14]^0xff, ip16[15]^0xff), true
+	case ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0x5e && ip16[11] == 0xfe:
+		// ISATAP interface identifier ::5efe:a.b.c.d.
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15]), true
+	case ip16[0] == 0 && ip16[1] == 0 && ip16[2] == 0 && ip16[3] == 0 &&
+		ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+		ip16[8] == 0xff && ip16[9] == 0xff && ip16[10] == 0 && ip16[11] == 0:
+		// IPv4-translated (SIIT) ::ffff:0:a.b.c.d.
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15]), true
 	case ip16[0] == 0x20 && ip16[1] == 0x02:
 		// 6to4: 2002:<ipv4>::/48.
 		return net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5]), true

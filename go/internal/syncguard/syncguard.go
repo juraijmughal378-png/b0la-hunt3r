@@ -171,7 +171,7 @@ var (
 	// syncFeatureRe is a 'SyncManager' in window style
 	// feature test, literal possibly concatenated.
 	syncFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self|top|parent)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self|top|parent|frames|opener)(?:\\s*\\.\\s*(?:window|globalThis|self|top|parent|frames|opener)|\\s*\\[\\s*[0-9]+\\s*\\])*")
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	// syncAssignRe tracks variables assigned the
 	// service-worker registration, so r.sync.register
@@ -367,7 +367,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			// const {SyncManager} = window is the platform
 			// interface itself, not a shadow.
 			switch m[2] {
-			case "window", "globalThis", "self", "top", "parent":
+			case "window", "globalThis", "self", "top", "parent",
+				"frames", "opener":
 			default:
 				shadowed[m[1]] = true
 			}
@@ -451,18 +452,20 @@ func (tr *regTracker) trackedAt(name string, use int) bool {
 }
 
 // reassignedBetween reports whether name is rebound
-// (assignment, compound assignment, ++/--, or an arrow
-// parameter of the same name) between from and to.
+// (assignment, compound assignment, ++/--, or a parameter/
+// catch/for binding of the same name) between from and to.
 // Comparisons (==, ===, >=) are not rebinding.
 func (tr *regTracker) reassignedBetween(name string, from, to int) bool {
 	re, ok := tr.reassign[name]
 	if !ok {
-		re = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
-			`\s*(?:\+\+|--|=>|[+\-*/%&|^]?=)`)
+		re = reviewRebindRe(name)
 		tr.reassign[name] = re
 	}
 	for _, loc := range re.FindAllStringIndex(tr.code[from:to], -1) {
-		if strings.HasSuffix(tr.code[from+loc[0]:from+loc[1]], "=>") {
+		match := tr.code[from+loc[0] : from+loc[1]]
+		// A binding match (function/catch/for) rebinds even
+		// when a default value follows the name with '='.
+		if strings.HasSuffix(match, "=>") || reviewIsBindingMatch(match) {
 			return true
 		}
 		after := from + loc[1]
@@ -509,9 +512,15 @@ func registrationReceiver(chain string, use int, tr *regTracker) bool {
 }
 
 // globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
-// normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self|top|parent)\s*\.\s*)?`
+// chain: window./globalThis./self./top./parent. and,
+// since review 2026-12-28b, frame qualifiers
+// (frames[0]., opener., window.top., top[0][1].), which
+// reach the same navigator/manager on a frame. Bracket
+// string access is normalised to dot form by lexJS
+// before matching; a numeric frame index stays bracketed.
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)` +
+	`(?:\s*\.\s*(?:window|globalThis|self|top|parent|frames|opener)` +
+	`|\s*\[\s*[0-9]+\s*\])*\s*\.\s*)?`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
@@ -635,7 +644,8 @@ func foldHost(host string) string {
 func receiverEndsHere(code string, i int) bool {
 	rest := strings.TrimSpace(code[i:])
 	return !strings.HasPrefix(rest, ".") &&
-		!strings.HasPrefix(rest, "[")
+		!strings.HasPrefix(rest, "[") &&
+		(rest == "" || !isIdentByte(rest[0]))
 }
 
 // findCallEnd returns the index just past the ) matching

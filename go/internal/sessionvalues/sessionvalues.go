@@ -124,6 +124,12 @@ var nameLookalikes = map[rune]rune{
 // normaliseName lowercases a field name and strips
 // non-alphanumerics.
 func normaliseName(name string) string {
+	// Laravel's CSRF field is _token: the underscore is
+	// what distinguishes it from the bare token that never
+	// matches, so it keeps its own key (review 2026-12-28).
+	if strings.EqualFold(strings.TrimSpace(name), "_token") {
+		return "_token"
+	}
 	name = strings.Map(func(r rune) rune {
 		r = foldExtraLetter(r)
 		if folded, ok := nameLookalikes[r]; ok {
@@ -147,6 +153,9 @@ func normaliseName(name string) string {
 // matching rules.
 func IsSessionField(name string) bool {
 	normalised := normaliseName(name)
+	if normalised == "_token" {
+		return true
+	}
 	if normalised == "" {
 		return false
 	}
@@ -606,6 +615,11 @@ func (s *SessionValueStore) substituteBody(body string) string {
 			return jsonx.Dumps(refreshed)
 		}
 		return body
+	}
+	// A multipart body carries its session fields as
+	// parts, not pairs (review 2026-12-28 second pass).
+	if refreshed, isMultipart := s.substituteMultipart(trimmed); isMultipart {
+		return refreshed
 	}
 	if refreshed, changed := s.substitutePairs(trimmed); changed {
 		return refreshed

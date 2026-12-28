@@ -168,6 +168,7 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 	firstBlockedIDs := map[string]bool{}
 	firstReturnedIDs := map[string]bool{}
 	laterReturnedIDs := map[string]bool{}
+	laterBlockedWithOwnIDs := map[string]bool{}
 
 	for _, p := range probes {
 		if p.Status >= 500 || len(p.Elements) == 0 {
@@ -226,6 +227,9 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 					r.ForeignLaterBlocked++
 					if ownReturnedHere {
 						laterBlockedWithOwn = true
+						if el.ID != "" {
+							laterBlockedWithOwnIDs[el.ID] = true
+						}
 					}
 				}
 			default: // unknown / unrecognised: not evidence
@@ -244,21 +248,35 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 		return inconclusive(RuleBatchInsufficient,
 			"no usable batch probes (none supplied, empty, or all 5xx)")
 	}
-	// Same position, opposite fates: caching, flakiness, or
+	// Same element, opposite fates: caching, flakiness, or
 	// a check this model does not capture. Never average.
-	if r.ForeignFirstReturned > 0 && r.ForeignFirstBlocked > 0 {
-		return inconclusive(RuleBatchContradictory,
-			"a foreign element both returned and was blocked in first position across probes")
+	// The contradiction must be about one foreign object
+	// (review 2026-12-28c): opposite fates of different
+	// elements fit per-element enforcement over
+	// differently-shared objects — the same-ID discipline
+	// the pattern attribution below already applies — so
+	// aggregate counts must not veto a decisive pattern.
+	sameID := func(a, b map[string]bool) bool {
+		for id := range a {
+			if b[id] {
+				return true
+			}
+		}
+		return false
 	}
-	if r.ForeignLaterReturned > 0 && laterBlockedWithOwn {
+	if sameID(firstReturnedIDs, firstBlockedIDs) {
 		return inconclusive(RuleBatchContradictory,
-			"a foreign element both returned and was blocked behind an own element across probes")
+			"the same foreign element both returned and was blocked in first position across probes")
+	}
+	if sameID(laterReturnedIDs, laterBlockedWithOwnIDs) {
+		return inconclusive(RuleBatchContradictory,
+			"the same foreign element both returned and was blocked behind an own element across probes")
 	}
 	// Reverse pattern (checked later, unchecked first) is
 	// not any known model; report it, do not force a label.
-	if r.ForeignFirstReturned > 0 && laterBlockedWithOwn {
+	if sameID(firstReturnedIDs, laterBlockedWithOwnIDs) {
 		return inconclusive(RuleBatchContradictory,
-			"foreign element returned in first position but was blocked behind an own element; no known pattern fits")
+			"the same foreign element returned in first position but was blocked behind an own element; no known pattern fits")
 	}
 	if r.OwnReturned == 0 {
 		return inconclusive(RuleBatchNoBaseline,

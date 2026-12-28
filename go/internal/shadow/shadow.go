@@ -352,6 +352,51 @@ func foldLookalike(r rune) rune {
 	if r >= '！' && r <= '～' {
 		return r - 0xFEE0
 	}
+	// Mathematical alphanumeric and circled/parenthesised
+	// disguises (review 2026-12-28): a method or identity
+	// spelled 𝐆𝐄𝐓 / ⒼⒺⓉ / 𝐚𝐥𝐢𝐜𝐞 is the plain
+	// spelling, exactly as the fullwidth form already was.
+	switch {
+	case r >= 0x1d400 && r < 0x1d6a4: // math A-Z/a-z blocks of 52
+		if off := (r - 0x1d400) % 52; off < 26 {
+			return 'A' + off
+		} else {
+			return 'a' + off - 26
+		}
+	case r >= 0x1d7ce && r < 0x1d800: // math digit blocks of 10
+		return '0' + (r-0x1d7ce)%10
+	case r >= 0x24b6 && r <= 0x24cf: // circled capitals
+		return 'A' + r - 0x24b6
+	case r >= 0x24d0 && r <= 0x24e9: // circled smalls
+		return 'a' + r - 0x24d0
+	case r >= 0x249c && r <= 0x24b5: // parenthesised smalls
+		return 'a' + r - 0x249c
+	case r >= 0x2460 && r <= 0x2468: // circled digits 1-9
+		return '1' + r - 0x2460
+	case r >= 0x2474 && r <= 0x247c: // parenthesised digits 1-9
+		return '1' + r - 0x2474
+	case r == 0x24ea: // circled zero
+		return '0'
+	// Squared / negative-circled / negative-squared /
+	// regional-indicator capitals and dingbat digits
+	// (review 2026-12-28c): the emoji-style disguises
+	// of the same letters, folded like the circled
+	// forms above.
+	case r >= 0x1f130 && r <= 0x1f149: // squared capitals
+		return 'A' + r - 0x1f130
+	case r >= 0x1f150 && r <= 0x1f169: // negative circled capitals
+		return 'A' + r - 0x1f150
+	case r >= 0x1f170 && r <= 0x1f189: // negative squared capitals
+		return 'A' + r - 0x1f170
+	case r >= 0x1f1e6 && r <= 0x1f1ff: // regional indicators
+		return 'A' + r - 0x1f1e6
+	case r >= 0x2780 && r <= 0x2788: // dingbat circled digits 1-9
+		return '1' + r - 0x2780
+	case r >= 0x278a && r <= 0x2792: // dingbat negative circled 1-9
+		return '1' + r - 0x278a
+	case r == 0x24ff: // negative circled zero
+		return '0'
+	}
 	if folded, ok := lookalikes[r]; ok {
 		return folded
 	}

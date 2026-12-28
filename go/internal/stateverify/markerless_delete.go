@@ -156,7 +156,8 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	}
 	if pre2.Exchange.Status != pre.Exchange.Status ||
 		oracle.CanonicalHash(pre2.Exchange.ResponseBody) !=
-			oracle.CanonicalHash(pre.Exchange.ResponseBody) {
+			oracle.CanonicalHash(pre.Exchange.ResponseBody) ||
+		!sameSoftDeleteView(pre.Exchange.ResponseBody, pre2.Exchange.ResponseBody, in) {
 		return MarkerlessResult{}, fmt.Errorf("owner view unstable between pre-reads; refusing to judge a moving list")
 	}
 	write := models.Exchange{
@@ -195,7 +196,8 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if post2, err := in.Engine.Replay(ctx, read, in.Owner); err != nil ||
 		post2.Exchange.Status != post.Exchange.Status ||
 		oracle.CanonicalHash(post2.Exchange.ResponseBody) !=
-			oracle.CanonicalHash(post.Exchange.ResponseBody) {
+			oracle.CanonicalHash(post.Exchange.ResponseBody) ||
+		!sameSoftDeleteView(post.Exchange.ResponseBody, post2.Exchange.ResponseBody, in) {
 		decision = oracle.Decision{
 			Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
 			OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
@@ -222,14 +224,17 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 		if err1 == nil && err2 == nil {
 			verified := func(ex models.Exchange) bool {
 				return ex.Status >= 200 && ex.Status < 300 &&
-					!oracle.TokenPresent(ex.ResponseBody, in.ObjectToken) &&
-					oracle.TokenPresent(ex.ResponseBody, in.ControlToken)
+					(!oracle.TokenPresent(ex.ResponseBody, in.ObjectToken) ||
+						oracle.TokenSoftDeleted(ex.ResponseBody, in.ObjectToken)) &&
+					oracle.TokenPresent(ex.ResponseBody, in.ControlToken) &&
+					!oracle.TokenSoftDeleted(ex.ResponseBody, in.ControlToken)
 			}
 			out.CleanupVerified = verified(final.Exchange) &&
 				verified(final2.Exchange) &&
 				final.Exchange.Status == final2.Exchange.Status &&
 				oracle.CanonicalHash(final.Exchange.ResponseBody) ==
-					oracle.CanonicalHash(final2.Exchange.ResponseBody)
+					oracle.CanonicalHash(final2.Exchange.ResponseBody) &&
+				sameSoftDeleteView(final.Exchange.ResponseBody, final2.Exchange.ResponseBody, in)
 		}
 	}
 	return out, nil
@@ -277,4 +282,17 @@ func writeURLBindsToken(writeURL, token string) bool {
 		}
 	}
 	return true
+}
+
+// sameSoftDeleteView compares the soft-delete state of
+// the object/control rows between two owner views. The
+// canonical hash strips deleted_at as volatile, so a
+// soft-delete (or resurrection) between stability reads
+// hashes identical and must be compared explicitly
+// (review 2026-12-28).
+func sameSoftDeleteView(a, b string, in MarkerlessInput) bool {
+	return oracle.TokenSoftDeleted(a, in.ObjectToken) ==
+		oracle.TokenSoftDeleted(b, in.ObjectToken) &&
+		oracle.TokenSoftDeleted(a, in.ControlToken) ==
+			oracle.TokenSoftDeleted(b, in.ControlToken)
 }

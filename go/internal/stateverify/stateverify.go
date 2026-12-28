@@ -168,6 +168,10 @@ func Run(ctx context.Context, in Input) (Result, error) {
 				return Result{}, fmt.Errorf("stateverify: recorded leg URL carries userinfo credentials; identities supply auth")
 			}
 			for name, values := range u.Query() {
+				// Judge the double-decoded spelling
+				// too (%2574oken), review 2026-12-28
+				// second pass.
+				name = queryUnescapeRepeated(name)
 				if !authShaped(name) {
 					continue
 				}
@@ -555,6 +559,7 @@ func sameSnapshot(a, b oracle.Snapshot) bool {
 		a.PublicAccess == b.PublicAccess &&
 		a.PublicWriteAccess == b.PublicWriteAccess &&
 		a.AuthChallenge == b.AuthChallenge &&
+		a.SystematicRefusal == b.SystematicRefusal &&
 		slices.Equal(a.SharedWithHashes, b.SharedWithHashes) &&
 		slices.Equal(a.SharedWriteWithHashes, b.SharedWriteWithHashes) &&
 		slices.Equal(a.DeniedWithHashes, b.DeniedWithHashes) &&
@@ -1043,13 +1048,48 @@ func bodyNamesForeignID(body, want string) bool {
 
 // bodyCarriesCredential spots credential-shaped JSON/form
 // fields with non-empty values in a recorded body.
+// Review 2026-12-28 second pass: double-encoded
+// carriers (%2574oken=…, a double-escaped JSON key)
+// decoded only halfway, so the scan also runs over
+// bounded decoded variants (unicode escapes and
+// percent, composed).
 func bodyCarriesCredential(body string) bool {
+	seen := map[string]bool{body: true}
+	frontier := []string{body}
+	for round := 0; round < 4 && len(seen) < 16; round++ {
+		var next []string
+		for _, v := range frontier {
+			if bodyCarriesCredentialPlain(v) {
+				return true
+			}
+			for _, dec := range []string{
+				decodeJSONUnicodeEscapes(v), pctDecodeScan(v),
+			} {
+				if dec != v && !seen[dec] && len(seen) < 16 {
+					seen[dec] = true
+					next = append(next, dec)
+				}
+			}
+		}
+		frontier = next
+	}
+	for _, v := range frontier {
+		if bodyCarriesCredentialPlain(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func bodyCarriesCredentialPlain(body string) bool {
 	lower := strings.ToLower(body)
 	for _, key := range []string{
 		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
 		`"access_token"`, `"token"`, `"password"`, `"secret"`,
 		`"authorization"`, `"cookie"`, `"sessionid"`,
 		"api_key=", "apikey=", "access_token=", "password=",
+		"token=", "secret=", "authorization=", "cookie=",
+		"sessionid=", "session=",
 	} {
 		idx := strings.Index(lower, key)
 		if idx < 0 {

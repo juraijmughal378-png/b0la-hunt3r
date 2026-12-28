@@ -97,6 +97,8 @@ var signatureParams = map[string]bool{
 	// Tencent COS and Akamai token-auth shapes
 	// (2026-12-19).
 	"qsignature": true, "hdnea": true, "hdnts": true,
+	// Alibaba OSS V4 (review 2026-12-28b).
+	"xosssignature": true,
 }
 
 // weakSignatureParams mark a presigned URL only beside an
@@ -108,12 +110,18 @@ var weakSignatureParams = map[string]bool{
 	"hmac": true,
 	// imgix s=, JWT/access-token spellings (wave 32).
 	"s": true, "jwt": true, "accesstoken": true,
+	// nginx secure_link md5= and hash=/auth= CDN
+	// spellings beside an expiry (review 2026-12-28).
+	"md5": true, "hash": true, "auth": true,
 }
 
 // durationParams carry lifetime in seconds directly.
 var durationParams = map[string]bool{
 	"xamzexpires": true, "xgoogexpires": true,
 	"expiresin": true, "ttl": true,
+	"validfor": true, "expiresafter": true,
+	"lifetime": true, "maxage": true,
+	"xossexpires": true,
 }
 
 // epochParams carry an absolute expiry instant.
@@ -121,6 +129,7 @@ var epochParams = map[string]bool{
 	"expires": true, "exp": true, "expiry": true, "se": true,
 	"expiresat": true, "expiration": true, "validuntil": true,
 	"expire": true, "expireat": true, "validto": true,
+	"deadline": true, "notafter": true, "until": true,
 }
 
 var urlRe = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
@@ -225,6 +234,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	for _, ex := range exchanges {
 		method := cleanMethod(ex.Method)
 		candidates := []string{ex.URL}
+		// A presigned URL carried in a request body is
+		// the same bearer capability (review
+		// 2026-12-28); absolute URLs only, a relative
+		// path in a request body names no host.
+		candidates = append(candidates,
+			urlRe.FindAllString(perfReplacer1.Replace(ex.RequestBody), -1)...)
 		body := perfReplacer1.Replace(ex.ResponseBody)
 		candidates = append(candidates, urlRe.FindAllString(body, -1)...)
 		// Relative presigned links minted in a body
@@ -543,7 +558,8 @@ func observe(raw string) (observation, bool) {
 	// same window whichever names the minter chose.
 	epochExpiries := valuesOf("exp", "expires", "expiry", "se",
 		"expiresat", "expiration", "validuntil",
-		"expire", "expireat", "validto")
+		"expire", "expireat", "validto", "deadline",
+		"notafter", "until")
 	if param, life, ok := epochWindow(
 		valuesOf("iat", "issuedat", "validfrom", "nbf", "st"),
 		epochExpiries); ok {

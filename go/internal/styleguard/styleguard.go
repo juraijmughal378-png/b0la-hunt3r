@@ -139,7 +139,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := normalizeMethod(ex.Method)
-		pageURL, _ := parsePage(ex.URL)
+		pageURL, _ := review28bParsePage(ex.URL)
 		origin := ""
 		if pageURL != nil {
 			origin = reviewOrigin(pageURL)
@@ -173,7 +173,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := parsePage(ex.URL)
+		page, err := review28bParsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -205,6 +205,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !strings.Contains(lower, "import") &&
 				!strings.Contains(lower, "url") &&
 				!strings.Contains(lower, "expression") &&
+				!strings.Contains(lower, "image-set") &&
 				!strings.Contains(c.css, "\\") {
 				continue
 			}
@@ -298,6 +299,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// canonical spelling.
 				if groupAt(css, loc, 1) == "" &&
 					isBadUnquotedURL(groupAt(css, loc, 2)) {
+					continue
+				}
+				if !strings.EqualFold(page.Scheme, "https") {
+					continue
+				}
+				resolved, _, ok := classify(page, ref)
+				if ok && strings.EqualFold(resolved.Scheme, "http") &&
+					!isLoopback(resolved.Hostname()) {
+					add(ex, template, VerdictHTTPURLInHTTPS, false,
+						c.context+":url:http-in-https")
+				}
+			}
+			// String-form image-set() options are fetched
+			// references with no url() token (review
+			// 2026-12-28); judged like url() references.
+			for _, ref := range imageSetStringRefs(css, literals) {
+				ref = trimC0Space(perfReplacer1.Replace(ref))
+				if strings.HasPrefix(asciiLower(ref), "javascript:") {
+					add(ex, template, VerdictDangerousCSS, true,
+						c.context+":javascript-url")
 					continue
 				}
 				if !strings.EqualFold(page.Scheme, "https") {
@@ -443,7 +464,7 @@ func normalizedPortOf(u *url.URL) string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := parsePage(raw)
+	u, err := review28bParsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}

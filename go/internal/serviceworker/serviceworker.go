@@ -58,7 +58,15 @@ const maxBodyScan = 256 * 1024
 // notation. Matches preceded by a member dot or $
 // (foo.serviceWorker, myserviceWorker) are other objects
 // and are filtered in scan.
-const globalObject = `(?:window|self|globalThis|top|parent)`
+const globalObject = `(?:window|self|globalThis|top|parent|frames|opener)`
+
+// globalChain is a chain of global-object spellings
+// (review 2026-12-28b): repeated and frame qualifiers
+// (frames/opener, indexed frames) reach the same
+// navigator on a same-origin frame.
+const globalChain = globalObject + `(?:\s*\[\s*[0-9]+\s*\])*` +
+	`(?:\s*(?:\?\.)?\s*\.\s*` + globalObject +
+	`(?:\s*\[\s*[0-9]+\s*\])*)*`
 
 func memberOf(name string) string {
 	return `(?:\s*(?:\?\.|\.)\s*` + name +
@@ -66,7 +74,7 @@ func memberOf(name string) string {
 }
 
 var registerRe = regexp.MustCompile(
-	`(?:\b` + globalObject + memberOf("navigator") + `|\bnavigator)` +
+	`(?:\b` + globalChain + memberOf("navigator") + `|\bnavigator)` +
 		memberOf("serviceWorker") + memberOf("register") +
 		`\s*(?:\?\.)?\s*\(`)
 
@@ -122,12 +130,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
+	add := func(ex models.Exchange, origin, template, verdict string, loud bool, shape string) {
 		method := reviewMethod(ex.Method)
-		origin := ""
-		if page, err := url.Parse(decodePercentHost(ex.URL)); err == nil {
-			origin = reviewOrigin(page)
-		}
 		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
@@ -157,13 +161,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(decodePercentHost(ex.URL))
+		page, err := review28bParsePage(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := reviewOrigin(page)
 		scan(body, page, func(verdict string, loud bool, shape string) {
-			add(ex, template, verdict, loud, shape)
+			add(ex, origin, template, verdict, loud, shape)
 		})
 	}
 
@@ -184,7 +189,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
@@ -201,6 +213,7 @@ func scan(rawBody string, page *url.URL,
 		return
 	}
 	shadowed := navigatorShadowed(body)
+	qualShadowed := review28bShadowedQualifiers(body)
 	// Alias uses (const sw = navigator.serviceWorker;
 	// sw.register(...)) are rewritten to the canonical
 	// receiver so one path judges every spelling.
@@ -218,6 +231,9 @@ func scan(rawBody string, page *url.URL,
 		}
 		if shadowed && strings.HasPrefix(body[m[0]:], "navigator") {
 			continue // locally declared navigator is not the platform API
+		}
+		if review28bMatchShadowed(body[m[0]:m[1]], qualShadowed) {
+			continue // locally bound qualifier is not the global/frame
 		}
 		script, end, ok := parseLiteralConcat(body, m[1])
 		if end > m[1] {
@@ -511,7 +527,7 @@ func classify(page *url.URL, ref string) (resolved *url.URL, cross, downgrade, o
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := review28bParsePage(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}

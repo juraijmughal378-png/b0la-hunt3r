@@ -137,9 +137,13 @@ func TestBodyParamsEdges(t *testing.T) {
 	if got := bodyParams("nonsense"); got != nil {
 		t.Fatalf("no-= form = %+v", got)
 	}
-	// A string nested deeper than the 6-level walk
-	// bound is never recorded.
-	deep := `{"a":{"b":{"c":{"d":{"e":{"f":{"g":"http://169.254.169.254/"}}}}}}}`
+	// A string nested deeper than the 64-level walk
+	// bound (raised from 6, review 2026-12-28) is never
+	// recorded.
+	deep := `{"g":"http://169.254.169.254/"}`
+	for i := 0; i < 70; i++ {
+		deep = `{"a":` + deep + `}`
+	}
 	for _, p := range bodyParams(deep) {
 		if p.value == "http://169.254.169.254/" {
 			t.Fatalf("deep value must be cut off: %+v", p)

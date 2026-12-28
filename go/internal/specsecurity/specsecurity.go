@@ -829,8 +829,37 @@ func validSchemeDefinition(spec map[string]any, def any) bool {
 	case "http":
 		return str("scheme") != ""
 	case "oauth2":
-		flows, ok := resolved["flows"].(map[string]any)
-		return ok && len(flows) > 0
+		if flows, ok := resolved["flows"].(map[string]any); ok {
+			// OpenAPI 3: at least one real flow object.
+			// A flows map naming only bogus/extension
+			// keys, or a non-object flow value, cannot
+			// be applied (review 2026-12-28).
+			for name, flow := range flows {
+				if _, isMap := flow.(map[string]any); !isMap {
+					continue
+				}
+				switch name {
+				case "implicit", "authorizationCode",
+					"password", "clientCredentials":
+					return true
+				}
+			}
+			return false
+		}
+		// Swagger 2.0 shape (securityDefinitions): a
+		// flow name plus the URL(s) that flow requires,
+		// never a flows map — requiring one flagged
+		// every valid Swagger oauth2 scheme dangling.
+		switch str("flow") {
+		case "implicit":
+			return str("authorizationUrl") != ""
+		case "accessCode":
+			return str("authorizationUrl") != "" &&
+				str("tokenUrl") != ""
+		case "password", "application":
+			return str("tokenUrl") != ""
+		}
+		return false
 	case "openIdConnect":
 		return str("openIdConnectUrl") != ""
 	case "mutualTLS", "basic": // Swagger 2.0 basic

@@ -2109,7 +2109,10 @@ func contextTokenWord(prev, word string) bool {
 	if !ok || len(key) > 32 {
 		return false
 	}
-	key = strings.ToLower(strings.Trim(key, "\"'([{<?&;,"))
+	// Keep the original case: signalSensitiveLabel
+	// folds for judging but needs camel boundaries
+	// (authToken=…) intact (2026-12-28).
+	key = strings.Trim(key, "\"'([{<?&;,")
 	// Lane W: a sensitive key names its value, so a
 	// short value (session=abc12345xyz) folds too;
 	// signalLabelledValue keeps stoplist prose.

@@ -459,6 +459,14 @@ func parseAttrs(s string) map[string]string {
 		if i >= len(s) {
 			break
 		}
+		if s[i] == '>' {
+			// Stray '>' in attribute text (quote desync
+			// between the tag-end scan and this parser):
+			// skip it — an empty name here would loop
+			// forever (wave-O review 2026-12-28).
+			i++
+			continue
+		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++

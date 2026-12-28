@@ -308,7 +308,7 @@ func reviewClampNonNeg(n int) int {
 // default port dropped, loopback spellings folded.
 // Homoglyph hosts stay distinct.
 func reviewOrigin(page *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(page.Hostname()), ".")
+	host := review28DecodeHost(strings.TrimSuffix(strings.ToLower(page.Hostname()), "."))
 	if isLoopback(host) {
 		host = "localhost"
 	}

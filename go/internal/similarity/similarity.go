@@ -129,6 +129,14 @@ func (cfg Config) Validate() error {
 		if strings.TrimSpace(p) == "" {
 			return errors.New("deny pattern must not be empty")
 		}
+		// Invalid UTF-8 would be silently rewritten to
+		// U+FFFD by denyMatch's ToLower, retuning the
+		// frozen detector to a replacement-character
+		// pattern the operator never wrote (2026-12-28
+		// review).
+		if !utf8.ValidString(p) {
+			return errors.New("deny pattern must be valid UTF-8")
+		}
 		// A pattern of invisible format characters only
 		// folds to the empty string in denyMatch, and an
 		// empty pattern matches every body — the same
@@ -316,8 +324,10 @@ func formatSimThreshold(sim, threshold float64) (string, string) {
 // (wave 25 BN): every Unicode format character (Cf —
 // zero-width space/joiners, bidi controls, soft hyphen,
 // BOM, tag characters), variation selectors, the
-// combining grapheme joiner and Khmer/Mongolian
-// inherent marks. These render as nothing, so without
+// combining grapheme joiner, Khmer/Mongolian
+// inherent marks and the Hangul fillers (category Lo,
+// so the Cf rule misses them; review 2026-12-28c).
+// These render as nothing, so without
 // folding an enforcement page reading "log<ZWSP>in"
 // visually says "login" yet evades the detector's
 // substring match and can score "Bypassed!" on
@@ -339,6 +349,9 @@ func foldInvisible(s string) string {
 			return -1
 		case r >= '\u180b' && r <= '\u180d' || r == '\u180f':
 			return -1
+		case r == '\u115f' || r == '\u1160' ||
+			r == '\u3164' || r == '\uffa0':
+			return -1
 		case r >= '\ufe00' && r <= '\ufe0f':
 			return -1
 		case r >= '\U000e0000' && r <= '\U000e01ef':
@@ -348,10 +361,56 @@ func foldInvisible(s string) string {
 	}, s)
 }
 
+// foldCase lowercases s for case-insensitive comparison.
+// strings.ToLower alone is not case folding for Greek
+// final sigma: Σ lowercases to σ, but the same letter
+// word-finally in lowercase text is ς, so "ΟΔΟΣ" and
+// "οδος" compared unequal despite differing only in case
+// (2026-12-28 review). Folding ς to σ makes the two
+// spellings one, as strings.EqualFold already treats
+// them; the full foldings below (ß, ligatures, ſ) do the
+// same for their spellings, and every other character
+// keeps its ToLower form, so accented/Cyrillic lookalikes
+// still do not match.
+func foldCase(s string) string {
+	// Full case foldings ToLower leaves split
+	// (2026-12-28c review): ß is "ss" (its uppercase
+	// spelling SS lowercases to "strasse" while "straße"
+	// stayed itself), the Latin ligatures are their
+	// letter sequences, and long s ſ is s.
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		switch r {
+		case 'ς':
+			b.WriteRune('σ')
+		case 'ß':
+			b.WriteString("ss")
+		case 'ﬀ':
+			b.WriteString("ff")
+		case 'ﬁ':
+			b.WriteString("fi")
+		case 'ﬂ':
+			b.WriteString("fl")
+		case 'ﬃ':
+			b.WriteString("ffi")
+		case 'ﬄ':
+			b.WriteString("ffl")
+		case 'ﬅ', 'ﬆ':
+			b.WriteString("st")
+		case 'ſ':
+			b.WriteRune('s')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func (f Flagger) denyMatch(body string) bool {
-	lower := foldInvisible(strings.ToLower(body))
+	lower := foldInvisible(foldCase(body))
 	for _, p := range f.cfg.DenyPatterns {
-		if strings.Contains(lower, foldInvisible(strings.ToLower(p))) {
+		if strings.Contains(lower, foldInvisible(foldCase(p))) {
 			return true
 		}
 	}
@@ -387,7 +446,7 @@ func Tokens(normalisedBody string) map[string]bool {
 			cur.Reset()
 		}
 	}
-	for _, c := range strings.ToLower(normalisedBody) {
+	for _, c := range foldCase(normalisedBody) {
 		// Unicode letters/digits are tokens too: an ASCII-only
 		// rule tokenises two different non-ASCII bodies to two
 		// empty sets and scores them identical (similarity 1).

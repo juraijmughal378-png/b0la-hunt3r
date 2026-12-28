@@ -117,7 +117,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		template := templateOf(ex.URL)
 		add := func(verdict string, loud bool, shape string) {
 			method := displayMethod(normalizeMethod(ex.Method))
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			// Origin-scoped grouping (review 2026-12-28):
+			// hits/identities never pool across origins.
+			key := strings.Join([]string{review28OriginKey(page), method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -129,7 +131,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[displayLabel(normalizeLabel(ex.IdentityLabel))] = true
+			if label := displayLabel(normalizeLabel(ex.IdentityLabel)); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -159,7 +163,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
-const navigatorQualifier = `(?:(?:window|globalThis|self|top|parent)\s*\.\s*)*navigator`
+const navigatorQualifier = `(?:` + review28bFrameQualifier + `\s*\.\s*)*navigator`
 const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
 
 var placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
@@ -583,7 +587,7 @@ var (
 	shareParenCallRe = regexp.MustCompile(`\(\s*` + navigatorQualifier + `\s*\.\s*(share|canShare)\s*\)\s*\(`)
 )
 
-var qualifierNameRe = regexp.MustCompile(`\b(window|globalThis|self|top|parent|navigator)\b`)
+var qualifierNameRe = regexp.MustCompile(`\b(window|globalThis|self|top|parent|frames|opener|navigator)\b`)
 
 var scanNeedles = []string{"share", "navigator", "nav", "sha", `\u`, `\x`, "&#", "%"}
 
@@ -655,7 +659,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 // a false inventory entry is worse than a missed one.
 var shadowRes = func() map[string][]*regexp.Regexp {
 	out := map[string][]*regexp.Regexp{}
-	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "Reflect"} {
+	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "Reflect"} {
 		for _, pat := range []string{
 			`\b(?:const|let|var|class|function|import)\s*\*?\s*` + name + `\b`,
 			`\b(?:const|let|var)\s*[\[{][^}\]]*\b` + name + `\b`,
@@ -677,7 +681,7 @@ var shadowRes = func() map[string][]*regexp.Regexp {
 // keywords (if (navigator) { ... }) are not methods.
 var methodParamRes = func() map[string]*regexp.Regexp {
 	out := map[string]*regexp.Regexp{}
-	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "Reflect"} {
+	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "Reflect"} {
 		out[name] = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + name + `\b[^)]*\)\s*\{`)
 	}
 	return out
@@ -685,7 +689,7 @@ var methodParamRes = func() map[string]*regexp.Regexp {
 
 var forBindingRes = func() map[string]*regexp.Regexp {
 	out := map[string]*regexp.Regexp{}
-	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "Reflect"} {
+	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "Reflect"} {
 		out[name] = regexp.MustCompile(`\bfor\s+(?:await\s+)?\(\s*(?:` + name + `\s+(?:of|in)\b|[\[{][^}\]]*\b` + name + `\b)`)
 	}
 	return out

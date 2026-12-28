@@ -181,7 +181,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalC(snippet)
 		scanCode(code, literals, emit)
 	}
 }
@@ -380,7 +380,8 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*getWriter\s*\(`)
 )
 
-var scanNeedles = []string{"serial", "navigator", `\u`, "&#", "javascript", "srcdoc"}
+var scanNeedles = []string{"serial", "navigator", `\u`, "&#", "javascript", "srcdoc",
+	"eval", "function", "settimeout", "setinterval"}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
 	emitMethod := func(name string) {
@@ -440,7 +441,7 @@ func scanAliases(code string, emit func(verdict, shape string), emitMethod func(
 		})
 	}
 	for _, m := range destructureSerialRe.FindAllStringSubmatchIndex(code, -1) {
-		if !boundaryBefore(code, m[0]) {
+		if !destructureBoundary(code, m[0]) {
 			continue
 		}
 		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
@@ -458,7 +459,7 @@ func scanAliases(code string, emit func(verdict, shape string), emitMethod func(
 		}
 	}
 	for _, m := range portDestructureRe.FindAllStringSubmatchIndex(code, -1) {
-		if boundaryBefore(code, m[0]) {
+		if destructureBoundary(code, m[0]) {
 			events = append(events, event{
 				at: m[0], assign: true, name: code[m[2]:m[3]], kind: kindPort,
 			})

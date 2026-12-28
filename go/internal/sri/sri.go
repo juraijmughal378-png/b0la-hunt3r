@@ -29,7 +29,7 @@
 //     subresources carrying integrity hashes — the good
 //     shape, inventoried so coverage is visible.
 //
-// Preload/modulepreload fetches and leading stylesheet
+// Preload/modulepreload/prefetch fetches and leading stylesheet
 // @import rules load subresources too and are judged the
 // same way; an enforcing upgrade-insecure-requests policy
 // (header shape or a meta policy before the load) upgrades
@@ -404,6 +404,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						"track", "video":
 						if hasHref {
 							judge(href, "passive", false)
+						}
+					}
+				case containsToken(rel, "prefetch"):
+					// A prefetch is a real subresource fetch
+					// (review 2026-12-28): an http prefetch on
+					// an https page is mixed content, blockable
+					// for a document/script destination and
+					// passive for media. It executes nothing,
+					// so it never earns an SRI verdict.
+					if hasHref {
+						switch strings.ToLower(strings.Trim(tag.attrs["as"], " \t\n\f\r")) {
+						case "image", "audio", "video", "track":
+							judge(href, "passive", false)
+						default:
+							judge(href, "embed", false)
 						}
 					}
 				case containsToken(rel, "icon") ||
@@ -1660,18 +1675,22 @@ func rawTextClose(body, lower string, i int, name string) (int, int) {
 // script-data escaped states: after <!-- a nested
 // <script> double-escapes, the next </script> only ends
 // the double escape (the markup after it is still script
-// text), and --> ends the escape. A plain first-</script>
-// scan invents elements out of that text (wave 11).
+// text), and --> ends the escape from either escaped
+// state (review 2026-12-28c: ignoring it while
+// double-escaped swallowed the real elements after the
+// close). <!--> and <!---> never enter the escape. A
+// plain first-</script> scan invents elements out of
+// that text (wave 11).
 func scriptClose(body, lower string, i int) (int, int) {
 	escaped, doubleEscaped := false, false
 	for i < len(body) {
 		lt := strings.IndexByte(body[i:], '<')
 		dash := -1
-		if escaped && !doubleEscaped {
+		if escaped {
 			dash = strings.Index(body[i:], "-->")
 		}
 		if dash >= 0 && (lt < 0 || dash < lt) {
-			escaped = false
+			escaped, doubleEscaped = false, false
 			i += dash + len("-->")
 			continue
 		}
@@ -1680,9 +1699,17 @@ func scriptClose(body, lower string, i int) (int, int) {
 		}
 		pos := i + lt
 		switch {
-		case strings.HasPrefix(body[pos:], "<!--"):
-			escaped = true
-			i = pos + len("<!--")
+		case strings.HasPrefix(body[pos:], "<!--") && !escaped:
+			rest := body[pos+len("<!--"):]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i = pos + len("<!-->")
+			case strings.HasPrefix(rest, "->"):
+				i = pos + len("<!--->")
+			default:
+				escaped = true
+				i = pos + len("<!--")
+			}
 		case strings.HasPrefix(lower[pos:], "</script") &&
 			tagNameEnds(body, pos+len("</script")):
 			if doubleEscaped {

@@ -325,8 +325,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				sessionHosts[host] = true
 				// A logout's session cookie is the clearing
 				// shape, not a plantable pre-auth session
-				// supply for the next login (2026-12-23).
-				if !isLoginSuccess(ex, template) && !isLogout(ex, template) {
+				// supply for the next login (2026-12-23) —
+				// and it expires the client session, so an
+				// earlier pre-auth supply is consumed too:
+				// a later cookie-less login with no fresh
+				// pre-auth cookie between must not be
+				// convicted on stale evidence
+				// (review 2026-12-28b). A logout that sets
+				// no session cookie clears nothing and
+				// leaves the supply in place.
+				if isLogout(ex, template) {
+					delete(preAuthHosts, host)
+				} else if !isLoginSuccess(ex, template) {
 					preAuthHosts[host] = true
 				}
 			}
@@ -383,6 +393,27 @@ func isLoginShaped(ex models.Exchange, template string) bool {
 	if method == "POST" &&
 		hasSegment(template, "login", "signin", "logon", "signon", "authenticate") {
 		return true
+	}
+	// An OAuth/OIDC/SAML callback is where the privilege
+	// change lands — code exchange, session issued — on a
+	// GET as often as a POST (review 2026-12-28). A
+	// payment/webhook callback is not a login: the segment
+	// before callback must name the auth flow.
+	if method == "GET" || method == "POST" {
+		parts := strings.Split(strings.Trim(template, "/"), "/")
+		if len(parts) >= 2 {
+			last := strings.ToLower(parts[len(parts)-1])
+			for _, ext := range []string{".json", ".php", ".html"} {
+				last = strings.TrimSuffix(last, ext)
+			}
+			if last == "callback" {
+				switch strings.ToLower(parts[len(parts)-2]) {
+				case "auth", "oauth", "oauth2", "oidc", "saml",
+					"sso", "login", "signin":
+					return true
+				}
+			}
+		}
 	}
 	// Session-creation resources: POST /session(s),
 	// POST /auth and the token pairs auth/token,

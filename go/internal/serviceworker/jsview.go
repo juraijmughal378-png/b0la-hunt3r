@@ -292,7 +292,7 @@ func precededByMember(body string, start int) bool {
 		return false
 	}
 	c := body[start-1]
-	return c == '.' || c == '$' || c == '_' ||
+	return c == '.' || c == ']' || c == '$' || c == '_' ||
 		('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
 		('0' <= c && c <= '9') || c >= 0x80
 }
@@ -455,7 +455,9 @@ func canonicalHost(host string) string {
 	if v4, ok := whatwgIPv4(host); ok {
 		return v4
 	}
-	return host
+	// IDNA: xn-- labels decode to their unicode
+	// spelling (review 2026-12-28).
+	return review28DecodeHost(host)
 }
 
 // whatwgIPv4 parses the WHATWG IPv4 forms: 1-4 dot parts in
@@ -703,7 +705,7 @@ func navigatorShadowed(body string) bool {
 	return navigatorShadowRe.MatchString(body)
 }
 
-const aliasGlobal = `(?:(?:window|self|globalThis|top|parent)\s*\.\s*)?`
+const aliasGlobal = `(?:` + globalChain + `\s*\.\s*)?`
 const aliasSWMember = `(?:\s*(?:\?\.|\.)\s*serviceWorker|\s*(?:\?\.)?\s*\[\s*["']serviceWorker["']\s*\])`
 
 var aliasDeclRe = regexp.MustCompile(
@@ -743,12 +745,16 @@ func rewriteAliases(body string) string {
 		nav  bool
 	}
 	shadowed := navigatorShadowed(body)
+	qualShadowed := review28bShadowedQualifiers(body)
 	var aliases []alias
 	collect := func(re *regexp.Regexp, nav bool) {
 		names := re.SubexpNames()
 		for _, d := range re.FindAllStringSubmatchIndex(body, -1) {
 			decl := body[d[0]:d[1]]
 			if shadowed && !strings.Contains(decl, ".navigator") {
+				continue
+			}
+			if review28bAliasShadowed(decl, qualShadowed) {
 				continue
 			}
 			if nav {

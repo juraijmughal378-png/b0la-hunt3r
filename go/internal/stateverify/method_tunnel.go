@@ -72,33 +72,113 @@ var jsonMethodTunnelRe = regexp.MustCompile(
 
 var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
 
+// queryUnescapeRepeated percent-decodes until the
+// spelling stabilises, bounded (review 2026-12-28
+// second pass): %255fmethod folds to _method, the name
+// a second decoding reveals.
+func queryUnescapeRepeated(s string) string {
+	for round := 0; round < 4; round++ {
+		un, err := url.QueryUnescape(s)
+		if err != nil || un == s {
+			return s
+		}
+		s = un
+	}
+	return s
+}
+
+// pctDecodeScan percent-decodes valid %XX escapes for
+// scanning only, leaving invalid ones untouched.
+func pctDecodeScan(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	hexVal := func(c byte) (int, bool) {
+		switch {
+		case '0' <= c && c <= '9':
+			return int(c - '0'), true
+		case 'a' <= c && c <= 'f':
+			return int(c-'a') + 10, true
+		case 'A' <= c && c <= 'F':
+			return int(c-'A') + 10, true
+		}
+		return 0, false
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexVal(s[i+1]); ok1 {
+				if lo, ok2 := hexVal(s[i+2]); ok2 {
+					b.WriteByte(byte(hi<<4 | lo))
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // decodeJSONUnicodeEscapes folds \uXXXX escapes to the
 // runes a JSON parser would produce, for tunnel scanning
 // only: "\u005fmethod" is "_method" to the server, and
 // the raw-text pattern alone let it through (2026-12-26;
 // mirrors replay lane J). The body sent is never rewritten.
+// Decoding is layered and repeated, bounded (review
+// 2026-12-28 second pass): a double-escaped key first
+// becomes the single-escaped spelling, then _method.
 func decodeJSONUnicodeEscapes(s string) string {
-	if !strings.Contains(s, `\u`) {
+	for round := 0; round < 4; round++ {
+		decoded := decodeJSONUnicodeEscapesOnce(s)
+		if decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
+func decodeJSONUnicodeEscapesOnce(s string) string {
+	if !strings.Contains(s, `\`) {
 		return s
 	}
-	return jsonUnicodeEscapeRe.ReplaceAllStringFunc(s, func(m string) string {
-		var n int
-		for _, c := range m[2:] {
-			n *= 16
-			switch {
-			case c >= '0' && c <= '9':
-				n += int(c - '0')
-			case c >= 'a' && c <= 'f':
-				n += int(c-'a') + 10
-			default:
-				n += int(c-'A') + 10
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		// An escaped backslash is one literal backslash
+		// for the next layer, not half of the escape
+		// after it.
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == '\\' {
+			b.WriteByte('\\')
+			i += 2
+			continue
+		}
+		if s[i] == '\\' && i+6 <= len(s) && s[i+1] == 'u' &&
+			jsonUnicodeEscapeRe.MatchString(s[i:i+6]) {
+			n := 0
+			for _, c := range s[i+2 : i+6] {
+				n *= 16
+				switch {
+				case c >= '0' && c <= '9':
+					n += int(c - '0')
+				case c >= 'a' && c <= 'f':
+					n += int(c-'a') + 10
+				default:
+					n += int(c-'A') + 10
+				}
 			}
+			if n == 0 {
+				b.WriteByte(0)
+			} else {
+				b.WriteRune(rune(n))
+			}
+			i += 6
+			continue
 		}
-		if n == 0 {
-			return "\x00"
-		}
-		return string(rune(n))
-	})
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 func tunnelName(name string) bool {
@@ -163,9 +243,7 @@ func tunnelVerbsIn(pairs string) []string {
 		return r == '&' || r == ';'
 	}) {
 		name, value, _ := strings.Cut(pair, "=")
-		if un, err := url.QueryUnescape(name); err == nil {
-			name = un
-		}
+		name = queryUnescapeRepeated(name)
 		name = strings.TrimSpace(name)
 		if i := strings.IndexByte(name, '['); i >= 0 {
 			name = name[:i]
@@ -173,9 +251,7 @@ func tunnelVerbsIn(pairs string) []string {
 		if !tunnelName(name) {
 			continue
 		}
-		if un, err := url.QueryUnescape(value); err == nil {
-			value = un
-		}
+		value = queryUnescapeRepeated(value)
 		if v := strings.ToUpper(strings.TrimSpace(value)); v != "" {
 			out = append(out, v)
 		}

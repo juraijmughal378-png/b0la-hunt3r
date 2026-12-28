@@ -64,6 +64,19 @@ func scanTags(body string, fn func(htmlTag)) {
 			return
 		}
 		i += j
+		if inForeign() && strings.HasPrefix(body[i:], "<![CDATA[") {
+			// CDATA in foreign content is character data
+			// (review 2026-12-28): markup spelled inside it
+			// must not pop the foreign stack or break out
+			// to HTML. In HTML content it stays the bogus
+			// comment handled below.
+			end := strings.Index(body[i+9:], "]]>")
+			if end < 0 {
+				return // unterminated CDATA: rest is inert
+			}
+			i += 9 + end + 3
+			continue
+		}
 		if strings.HasPrefix(body[i:], "<!--") {
 			rest := body[i+4:]
 			// Abruptly closed comments <!--> and <!--->
@@ -262,6 +275,9 @@ func asciiEqualFold(a, b string) bool {
 // rawTextClose finds a real </name close tag (name
 // followed by whitespace, / or >) at or after from.
 func rawTextClose(lower, name string, from int) int {
+	if name == "script" {
+		return scriptDataClose(lower, from)
+	}
 	needle := "</" + name
 	for {
 		i := strings.Index(lower[from:], needle)
@@ -276,6 +292,95 @@ func rawTextClose(lower, name string, from int) int {
 		}
 		from = after
 	}
+}
+
+// scriptDataClose finds a script element's close under
+// the script-data escaped states (review 2026-12-28c):
+// after <!-- a nested <script> double-escapes, so the
+// next </script> only ends the double escape and the
+// text after it is still script content; --> ends the
+// escape from either escaped state, and <!--> / <!--->
+// never enter it. A plain first-</script> scan
+// truncated a rules JSON carrying that sequence inside
+// a string to malformed.
+func scriptDataClose(lower string, from int) int {
+	escaped, doubleEscaped := false, false
+	ends := func(pos int) bool {
+		return pos >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[pos]))
+	}
+	for i := from; i < len(lower); {
+		lt := strings.IndexByte(lower[i:], '<')
+		dash := -1
+		if escaped {
+			dash = strings.Index(lower[i:], "-->")
+		}
+		if dash >= 0 && (lt < 0 || dash < lt) {
+			escaped, doubleEscaped = false, false
+			i += dash + len("-->")
+			continue
+		}
+		if lt < 0 {
+			return -1
+		}
+		pos := i + lt
+		switch {
+		case strings.HasPrefix(lower[pos:], "<!--") && !escaped:
+			// <!--> and <!---> close the escape as
+			// soon as it opens; anything else enters
+			// the escaped state.
+			rest := lower[pos+len("<!--"):]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i = pos + len("<!-->")
+			case strings.HasPrefix(rest, "->"):
+				i = pos + len("<!--->")
+			default:
+				escaped = true
+				i = pos + len("<!--")
+			}
+		case strings.HasPrefix(lower[pos:], "</script") &&
+			ends(pos+len("</script")):
+			if doubleEscaped {
+				doubleEscaped = false
+				i = skipTagRest(lower, pos+len("</script"))
+				continue
+			}
+			return pos
+		case escaped && !doubleEscaped &&
+			strings.HasPrefix(lower[pos:], "<script") &&
+			ends(pos+len("<script")):
+			doubleEscaped = true
+			i = pos + len("<script")
+		default:
+			i = pos + 1
+		}
+	}
+	return -1
+}
+
+// skipTagRest returns the index just past the ">" that
+// ends a tag, stepping over quoted attribute values; an
+// unterminated tag runs to the end of input.
+func skipTagRest(s string, i int) int {
+	for i < len(s) {
+		switch s[i] {
+		case '"', '\'':
+			q := s[i]
+			i++
+			for i < len(s) && s[i] != q {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		case '>':
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return len(s)
 }
 
 // parseTagAttrs parses attributes from just after a tag

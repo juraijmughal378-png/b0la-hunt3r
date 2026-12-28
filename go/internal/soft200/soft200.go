@@ -19,8 +19,10 @@
 //
 // The discipline is the project's usual one. A bypass is
 // declared only on deterministic proof: the owner's canary
-// marker in the cross-identity body (whatever the status;
-// the marker must be at least MinCanaryLength characters
+// marker in the cross-identity body (whatever the status,
+// unless the served object itself declares itself
+// public/shared, when legitimate access cannot be
+// excluded; the marker must be at least MinCanaryLength characters
 // and not low-entropy — a shorter marker, a plain word, an
 // all-digit or near-repeated marker matches generic bodies
 // and is reported inconclusive, never as proof), or a
@@ -121,6 +123,11 @@ const (
 	// nevertheless contains a substantive owner string
 	// value (review 2026-12-22 R2/R3).
 	RuleOwnerDataInRefusal = "owner_data_in_refusal_body"
+	// RuleCanaryDeclaredPublic: a strong canary match in
+	// an object that declares itself public/shared, so
+	// legitimate access cannot be excluded (review
+	// 2026-12-28b).
+	RuleCanaryDeclaredPublic = "canary_in_declared_public_object"
 )
 
 // MinCanaryLength is the minimum canary length, in
@@ -203,6 +210,24 @@ func JudgeEnforcement(in Input) Result {
 		case proofMatch &&
 			utf8.RuneCountInString(canary) >= MinCanaryLength &&
 			!weakCanaryEntropy(canary):
+			// Review 2026-12-28b: the canary proves the
+			// cross identity RECEIVED the marker, not
+			// that receipt was unauthorised. When the
+			// served object itself declares itself
+			// public/shared (either body), legitimate
+			// access cannot be excluded — the same
+			// downgrade identical-body proof already
+			// honours — so the verdict is inconclusive,
+			// never a manufactured bypass. The check is
+			// scoped to the served object: a public
+			// sub-object beside a private canary, or a
+			// public flag in an error envelope echoing
+			// the canary, does not downgrade.
+			if declaredPublicServedObject(in.Owner.Body) ||
+				declaredPublicServedObject(in.Cross.Body) {
+				return Result{Inconclusive, RuleCanaryDeclaredPublic,
+					"cross-identity body contains the owner's canary marker, but the served object declares itself public, shared or org-visible; legitimate access cannot be excluded", false}
+			}
 			return Result{Bypassed, RuleCanaryMarker,
 				"cross-identity body contains the owner's canary marker", false}
 		case anyMatch &&
@@ -3044,32 +3069,182 @@ func unescapeJSONEscapes(s string) string {
 }
 
 // declaredSharedOrPublic spots visibility/sharing
-// declarations in a JSON body (conservative text scan of
-// the declaration shapes oracle recognises).
+// declarations in a body (the declaration shapes oracle
+// recognises). Review 2026-12-28: this was a raw
+// substring scan for exact minified spellings, so the
+// same declared-public object pretty-printed
+// ("is_public": true) or with an escaped key spelling
+// ("visibilit\u0079") was not recognised and an identical
+// body every identity legitimately receives was reported
+// bypassed — the verdict flipped on JSON whitespace. A
+// parseable body is therefore judged on its parsed
+// fields (folded keys, any depth, as the scan reached);
+// only an oversized or non-JSON body falls back to a
+// whitespace-tolerant text scan of the same shapes.
 func declaredSharedOrPublic(body string) bool {
+	if len(body) <= MaxParseBytes {
+		if v, ok := parseJSON(strings.TrimSpace(
+			strings.TrimPrefix(body, "\ufeff"))); ok {
+			return declaredSharedValue(v, 0)
+		}
+	}
 	lower := strings.ToLower(body)
-	for _, shape := range []string{
-		`"visibility":"public"`, `"visibility": "public"`,
-		`"visibility":"organization"`, `"visibility": "organization"`,
-		`"visibility":"organisation"`, `"visibility":"team"`,
-		`"visibility":"internal"`, `"visibility":"members"`,
-		`"visibility":"authenticated"`, `"is_public":true`,
-		`"ispublic":true`, `"public":true`,
-	} {
-		if strings.Contains(lower, shape) {
+	return declaredVisibilityRe.MatchString(lower) ||
+		declaredPublicRe.MatchString(lower) ||
+		declaredSharedRe.MatchString(lower)
+}
+
+var (
+	declaredVisibilityRe = regexp.MustCompile(
+		`"visibility"\s*:\s*"(?:public|organization|organisation|team|internal|members|authenticated)"`)
+	declaredPublicRe = regexp.MustCompile(
+		`"(?:is_public|ispublic|public)"\s*:\s*true\b`)
+	declaredSharedRe = regexp.MustCompile(
+		`"(?:shared_with|sharedwith|sharees)"\s*:\s*\[\s*[^\]\s]`)
+)
+
+// declaredFieldValue reports whether one folded field
+// declares a public/shared audience.
+func declaredFieldValue(foldedKey string, val any) bool {
+	switch foldedKey {
+	case "visibility":
+		return visibilityWordDeclared(val)
+	case "ispublic", "public":
+		if b, isBool := val.(bool); isBool && b {
+			return true
+		}
+		if s, isStr := val.(string); isStr && foldKey(s) == "true" {
+			return true
+		}
+	case "sharedwith", "sharees":
+		if arr, isArr := val.([]any); isArr && len(arr) > 0 {
 			return true
 		}
 	}
-	for _, key := range []string{`"shared_with"`, `"sharedwith"`, `"sharees"`} {
-		idx := strings.Index(lower, key)
-		if idx < 0 {
-			continue
+	return false
+}
+
+// declaredSharedValue walks a parsed body for a
+// visibility/sharing declaration field.
+func declaredSharedValue(v any, depth int) bool {
+	if depth > maxDepth {
+		return true // undecidable: cannot exclude sharing
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			if declaredFieldValue(foldKey(k), val) {
+				return true
+			}
+			if declaredSharedValue(val, depth+1) {
+				return true
+			}
 		}
-		rest := strings.TrimSpace(lower[idx+len(key):])
-		rest = strings.TrimPrefix(rest, ":")
-		rest = strings.TrimSpace(rest)
-		if strings.HasPrefix(rest, "[") && !strings.HasPrefix(rest, "[]") {
+	case []any:
+		for _, el := range t {
+			if declaredSharedValue(el, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// declaredPublicServedObject is declaredSharedOrPublic
+// scoped to the served object itself (review
+// 2026-12-28b, the canary decision): the root object, an
+// envelope payload under a wrapper key, or a root array
+// element. A declaration on an arbitrary nested
+// sub-object does not make the canary's object public,
+// and a declaration riding in an error envelope (an
+// error value, or success/ok false) is not a served
+// object at all. An oversized or non-JSON body falls
+// back to the same text scan as declaredSharedOrPublic:
+// scoping is impossible there, and a manufactured bypass
+// is the worse error.
+func declaredPublicServedObject(body string) bool {
+	if len(body) <= MaxParseBytes {
+		if v, ok := parseJSON(strings.TrimSpace(
+			strings.TrimPrefix(body, "\ufeff"))); ok {
+			return declaredPublicServedValue(v, 0)
+		}
+	}
+	lower := strings.ToLower(body)
+	return declaredVisibilityRe.MatchString(lower) ||
+		declaredPublicRe.MatchString(lower) ||
+		declaredSharedRe.MatchString(lower)
+}
+
+func declaredPublicServedValue(v any, depth int) bool {
+	if depth > maxDepth {
+		return true // undecidable: cannot exclude sharing
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		folded := make(map[string]any, len(t))
+		for k, val := range t {
+			folded[foldKey(k)] = val
+		}
+		if !errorEnvelopeObject(folded) {
+			for k, val := range folded {
+				if declaredFieldValue(k, val) {
+					return true
+				}
+			}
+		}
+		for _, wk := range wrapperKeys {
+			if payload, present := folded[wk]; present &&
+				declaredPublicServedValue(payload, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, el := range t {
+			if declaredPublicServedValue(el, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// errorEnvelopeObject reports an object carrying an error
+// signal (a non-empty error/errors/err value, or
+// success/ok explicitly false): its fields describe a
+// refusal, not a served object.
+func errorEnvelopeObject(folded map[string]any) bool {
+	for _, k := range []string{"error", "errors", "err"} {
+		if v, present := folded[k]; present && nonEmptyValue(v) {
+			if b, isBool := v.(bool); isBool && !b {
+				continue
+			}
 			return true
+		}
+	}
+	for _, k := range []string{"success", "ok"} {
+		if b, isBool := folded[k].(bool); isBool && !b {
+			return true
+		}
+	}
+	return false
+}
+
+// visibilityWordDeclared reports a visibility value (a
+// word, or a list of words) naming a public/shared
+// audience.
+func visibilityWordDeclared(v any) bool {
+	switch t := v.(type) {
+	case string:
+		switch foldKey(t) {
+		case "public", "organization", "organisation",
+			"team", "internal", "members", "authenticated":
+			return true
+		}
+	case []any:
+		for _, el := range t {
+			if visibilityWordDeclared(el) {
+				return true
+			}
 		}
 	}
 	return false

@@ -506,8 +506,16 @@ func credentialQueryParam(key string) bool {
 	if strings.HasPrefix(name, "otp") || strings.HasSuffix(name, "otp") {
 		return true
 	}
-	return name == "auth" || name == "code" || name == "key" ||
-		name == "sig" || name == "jwt"
+	// Review 2026-12-28 second pass: bare sid/pass/
+	// pin/mfa/hmac names carried the credential itself;
+	// exact folded names only, passage/side stay clean.
+	switch name {
+	case "auth", "code", "key", "sig", "jwt",
+		"sid", "pass", "pw", "pin", "pincode", "mfa",
+		"hmac", "phpsessid", "connectsid":
+		return true
+	}
+	return false
 }
 
 // isToken reports whether s is an RFC 9110 token (valid
@@ -1255,6 +1263,53 @@ func (m *SessionManager) labels() []string {
 	return out
 }
 
+// decodeConfigYAML decodes a config file, refusing YAML
+// merge keys and aliases (review 2026-12-28, wave X):
+// `<<: *alice` silently aliased one identity's fields
+// into another (bob inheriting alice's email+password),
+// and alias expansion is unbounded work from a small
+// file. The identities loader refuses merge keys for the
+// same reason; spell the fields out. The walk follows
+// node content only, never an alias target, so a cyclic
+// alias cannot loop it.
+func decodeConfigYAML(raw []byte) (any, error) {
+	var node yaml.Node
+	if err := yaml.Unmarshal(raw, &node); err != nil {
+		return nil, err
+	}
+	var walk func(n *yaml.Node) bool
+	walk = func(n *yaml.Node) bool {
+		if n == nil {
+			return true
+		}
+		if n.Kind == yaml.AliasNode {
+			return false
+		}
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				if key := n.Content[i]; key.Tag == "!!merge" ||
+					key.Value == "<<" && key.Tag != "!!str" {
+					return false
+				}
+			}
+		}
+		for _, child := range n.Content {
+			if !walk(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if !walk(&node) {
+		return nil, fmt.Errorf("merge key or alias")
+	}
+	var data any
+	if err := node.Decode(&data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 // LoadLoginFlows loads and validates login flows from a YAML file:
 //
 //	flows:
@@ -1276,9 +1331,9 @@ func LoadLoginFlows(path string) ([]LoginFlow, error) {
 	if err != nil {
 		return nil, &LoginError{Reason: fmt.Sprintf("cannot read login flows file %s", displayConfigPath(path))}
 	}
-	var data any
-	if err := yaml.Unmarshal(raw, &data); err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("login flows file %s is not valid YAML", displayConfigPath(path))}
+	data, err := decodeConfigYAML(raw)
+	if err != nil {
+		return nil, &LoginError{Reason: fmt.Sprintf("login flows file %s is not valid YAML, or contains a YAML merge key/alias (spell fields out)", displayConfigPath(path))}
 	}
 	return ParseLoginFlows(data)
 }
@@ -1399,9 +1454,9 @@ func LoadCredentials(path string) (map[string]Credentials, error) {
 	if err != nil {
 		return nil, &LoginError{Reason: fmt.Sprintf("cannot read credentials file %s", displayConfigPath(path))}
 	}
-	var data any
-	if err := yaml.Unmarshal(raw, &data); err != nil {
-		return nil, &LoginError{Reason: fmt.Sprintf("credentials file %s is not valid YAML", displayConfigPath(path))}
+	data, err := decodeConfigYAML(raw)
+	if err != nil {
+		return nil, &LoginError{Reason: fmt.Sprintf("credentials file %s is not valid YAML, or contains a YAML merge key/alias (spell fields out)", displayConfigPath(path))}
 	}
 	return ParseCredentials(data)
 }
@@ -1479,12 +1534,25 @@ func copyIdentity(id models.Identity) models.Identity {
 // readConfigFile reads a login/credentials config with a
 // size bound: these files are small by construction.
 func readConfigFile(path string) ([]byte, error) {
+	// Stat before opening (review 2026-12-28): opening
+	// a FIFO blocks until a writer appears, so the
+	// regular-file check after Open never ran and the
+	// loader hung forever. SameFile pins the opened
+	// file to the one that was checked.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("config file is not a regular file")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+	if opened, err := f.Stat(); err != nil ||
+		!opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, fmt.Errorf("config file is not a regular file")
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxLoginBody+1))

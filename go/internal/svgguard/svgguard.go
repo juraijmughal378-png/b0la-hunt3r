@@ -506,6 +506,13 @@ func scanSVG(body, context string, xml bool,
 	// svg/math elements. Effective integration depth is
 	// len(integration)-integrationBase.
 	var integration []string
+	// elemStack is the open-element stack (local names),
+	// so an animate/set element's parent — its SMIL
+	// target — is known (review 2026-12-28b). Raw-text
+	// and HTML template/void elements never open here:
+	// their close is consumed with their content or they
+	// have no children.
+	var elemStack []string
 	integrationBase := 0
 	var savedBases, savedMathBases []int
 	// foreign is the stack of open svg/math elements with
@@ -625,6 +632,7 @@ func scanSVG(body, context string, xml bool,
 			if templateDepth > 0 {
 				continue
 			}
+			elemStack = review28bPopTo(elemStack, local)
 			if local == "svg" && depth > 0 {
 				dropForeignFrame("svg")
 				depth--
@@ -716,6 +724,13 @@ func scanSVG(body, context string, xml bool,
 				}
 				blockFound = false
 			}
+			// The breakout pops the foreign elements;
+			// the stack restarts from this HTML element.
+			elemStack = nil
+		}
+		parent := ""
+		if n := len(elemStack); n > 0 {
+			parent = elemStack[n-1]
 		}
 		inside := depth > 0 || isSVG
 		if inside && !brokeOut {
@@ -728,7 +743,12 @@ func scanSVG(body, context string, xml bool,
 					emit(VerdictEventHandler, true,
 						"event-handler:"+attrName)
 				}
-				if isHrefAttr(attrName, xml) &&
+				// Only a link navigates: href on use/image/
+				// mpath/animate/feImage/script is a resource
+				// or target reference, never run as script
+				// (review 2026-12-28).
+				if (local == "a" || local == "area") &&
+					isHrefAttr(attrName, xml) &&
 					isJavaScriptTargetMode(attr.value, xml) {
 					emit(VerdictJavaScriptHref, true, "javascript-href")
 				}
@@ -737,8 +757,13 @@ func scanSVG(body, context string, xml bool,
 				scriptTypeExecutable(attrs, xml) {
 				emit(VerdictScriptInSVG, true, "script")
 			}
+			// The animate/set target is its parent (or a
+			// fragment-named element): only a link target
+			// navigates to the javascript: value (review
+			// 2026-12-28b).
 			if depth > 0 && (local == "animate" || local == "set") &&
-				animateJavaScriptHref(attrs, xml) {
+				animateJavaScriptHref(attrs, xml) &&
+				review28bAnimateTargetsLink(parent, attrs, xml) {
 				emit(VerdictJavaScriptHref, true,
 					"animate-javascript-href")
 			}
@@ -768,6 +793,7 @@ func scanSVG(body, context string, xml bool,
 				savedBases = append(savedBases, integrationBase)
 				integrationBase = len(integration)
 				depth++
+				elemStack = append(elemStack, local)
 			}
 			continue
 		}
@@ -782,6 +808,7 @@ func scanSVG(body, context string, xml bool,
 			})
 			savedMathBases = append(savedMathBases, len(integration))
 			mathDepth++
+			elemStack = append(elemStack, local)
 			continue
 		}
 		// An integration point opened in pure foreign
@@ -813,6 +840,10 @@ func scanSVG(body, context string, xml bool,
 			if wasHTML && !foreignSelfClosing {
 				templateDepth = 1
 			}
+			if !wasHTML && !foreignSelfClosing {
+				// A foreign template is a live element.
+				elemStack = append(elemStack, local)
+			}
 			continue
 		}
 		if !xml && isRawTextElement(local) && !foreignSelfClosing &&
@@ -824,6 +855,18 @@ func scanSVG(body, context string, xml bool,
 			// inside <svg><textarea>, say) are elements
 			// a browser builds, so they are scanned.
 			i += skipRawText(body[i:], local)
+		}
+		// Open the element on the stack unless it cannot
+		// have element children here: an acknowledged
+		// self-closing foreign element, an HTML void
+		// element, or a raw-text element whose content
+		// (and close tag) was just consumed.
+		if !foreignSelfClosing &&
+			!(selfClosing && local == "math") &&
+			!(wasHTML && review28bVoidHTML(local)) &&
+			!(!xml && isRawTextElement(local) &&
+				(wasHTML || local == "script")) {
+			elemStack = append(elemStack, local)
 		}
 	}
 	if depth > 0 && !blockFound {

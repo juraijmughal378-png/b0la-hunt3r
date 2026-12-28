@@ -110,7 +110,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*agg{}
 	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
 		method := reviewDisplayMethod(ex.Method)
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+		key := strings.Join([]string{method, template, verdict,
+			reviewOriginKey(ex.URL)}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -246,7 +247,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		return reviewEntryTieKey(out[i]) < reviewEntryTieKey(out[j])
 	})
 	return out
 }
@@ -947,6 +951,7 @@ func normalizeMethod(method string) string {
 // parsePage parses a recorded page URL, percent-decoding
 // a host Go's parser rejects the way browsers do.
 func parsePage(raw string) (*url.URL, error) {
+	raw = review28bCleanPageURL(raw)
 	page, err := url.Parse(raw)
 	if err == nil {
 		return page, nil

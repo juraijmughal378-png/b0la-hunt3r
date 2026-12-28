@@ -694,7 +694,10 @@ func Validate(cases []Case) error {
 	seenInputs := map[inputKey]string{}
 	for _, c := range cases {
 		id := strings.TrimSpace(c.ID)
-		key := inputKey{c.Owner, c.Cross, c.Canary}
+		// JudgeEnforcement trims the canary, so the
+		// duplicate key does too (2026-12-28): a
+		// space-padded copy is the same input twice.
+		key := inputKey{c.Owner, c.Cross, strings.TrimSpace(c.Canary)}
 		switch {
 		case id == "":
 			return fmt.Errorf("soft200corpus: case with empty ID")

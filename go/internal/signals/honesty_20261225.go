@@ -2,6 +2,7 @@ package signals
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -53,25 +54,85 @@ var signalLabelStoplist = map[string]bool{
 // client_secret and userPassword are labels while
 // secretary/tokenizer/author are not.
 func signalSensitiveLabel(label string) bool {
+	trimmed := strings.Trim(label, "\"'([{<)]}>.,;")
 	// Fold homoglyph/fullwidth/combining spellings
 	// (2026-12-26): "pаssword" with a Cyrillic а names
 	// its value exactly as "password" does.
-	label = foldSignalWord(strings.Trim(label, "\"'([{<)]}>.,;"))
+	label = foldSignalWord(trimmed)
 	if label == "" || len(label) > 48 {
+		return false
+	}
+	sensitiveSegment := func(seg string) bool {
+		// Plural labels name their values too
+		// (2026-12-28): tokens:, cookies:, sessions:.
+		switch strings.TrimSuffix(seg, "s") {
+		case "password", "passwd", "passphrase", "secret",
+			"token", "apikey", "session", "cookie", "auth",
+			"credential", "otp", "totp",
+			"hotp", "pin", "cvv", "cvc", "signature",
+			"authorization", "bearer", "basic", "private",
+			"csrf", "nonce", "sid", "jsessionid", "phpsessid":
+			return true
+		}
+		return false
+	}
+	// Compound key labels (2026-12-28): neither half of
+	// signing_key / encryption-key / accessKey is
+	// sensitive alone, but together they name a secret
+	// exactly as the two-word "signing key" does. The key
+	// segment must name the value (last, or before
+	// value/val), so public_key, access_key_id and
+	// signing_key_count stay prose.
+	compoundKey := func(parts []string) bool {
+		n := len(parts)
+		if n >= 2 && (parts[n-1] == "value" || parts[n-1] == "val") {
+			n--
+		}
+		if n < 2 || parts[n-1] != "key" {
+			return false
+		}
+		switch parts[n-2] {
+		case "signing", "encryption", "master", "access",
+			"shared", "private", "secret", "api", "session",
+			"auth", "credential", "hmac":
+			return true
+		}
 		return false
 	}
 	segments := strings.FieldsFunc(label, func(r rune) bool {
 		return r == '-' || r == '_' || r == '.' || r == '/'
 	})
 	for _, seg := range segments {
-		switch seg {
-		case "password", "passwd", "passphrase", "secret",
-			"token", "apikey", "session", "cookie", "auth",
-			"credential", "credentials", "otp", "totp",
-			"hotp", "pin", "cvv", "cvc", "signature",
-			"authorization", "bearer", "basic", "private",
-			"csrf", "nonce", "sid", "jsessionid", "phpsessid":
+		if sensitiveSegment(seg) {
 			return true
+		}
+	}
+	if compoundKey(segments) {
+		return true
+	}
+	// Camel compounds (2026-12-28): folding lower-cases
+	// authToken/mySecret/sessionCookie to one segment
+	// no separator rule can split, so segment the
+	// original spelling on case boundaries first. The
+	// sensitive segment must name the value — last, or
+	// followed only by value/val (tokenValue) — so
+	// tokenCount/sessionCount counts stay prose.
+	if camel := splitSignalCamel(trimmed); camel != trimmed {
+		parts := strings.FieldsFunc(foldSignalWord(camel),
+			func(r rune) bool {
+				return r == '-' || r == '_' || r == '.' || r == '/'
+			})
+		if compoundKey(parts) {
+			return true
+		}
+		for i, seg := range parts {
+			if sensitiveSegment(seg) &&
+				(i == len(parts)-1 ||
+					(i == len(parts)-2 &&
+						(parts[len(parts)-1] == "value" ||
+							parts[len(parts)-1] == "val"))) {
+				return true
+			}
 		}
 	}
 	if strings.Contains(label, "api-key") ||
@@ -90,6 +151,86 @@ func signalSensitiveLabel(label string) bool {
 		}
 	}
 	return false
+}
+
+// splitSignalCamel inserts '-' at camelCase boundaries
+// (authToken -> auth-Token, APIToken -> API-Token) so
+// compound labels can be segmented before folding
+// lower-cases the boundary away. Judging only; the
+// rendered text is never rewritten.
+func splitSignalCamel(s string) string {
+	// ASCII fast path (the common label): no boundary,
+	// no allocation.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		isUpper := func(c byte) bool { return c >= 'A' && c <= 'Z' }
+		isLower := func(c byte) bool { return c >= 'a' && c <= 'z' }
+		boundaryAt := func(i int) bool {
+			if i == 0 || !isUpper(s[i]) {
+				return false
+			}
+			prev := s[i-1]
+			return isLower(prev) || (prev >= '0' && prev <= '9') ||
+				(isUpper(prev) && i+1 < len(s) && isLower(s[i+1]))
+		}
+		found := false
+		for i := 0; i < len(s); i++ {
+			if boundaryAt(i) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return s
+		}
+		var b strings.Builder
+		b.Grow(len(s) + 4)
+		for i := 0; i < len(s); i++ {
+			if boundaryAt(i) {
+				b.WriteByte('-')
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String()
+	}
+	runes := []rune(s)
+	boundary := func(i int) bool {
+		if i == 0 || !unicode.IsUpper(runes[i]) {
+			return false
+		}
+		prev := runes[i-1]
+		acronymEnd := unicode.IsUpper(prev) &&
+			i+1 < len(runes) && unicode.IsLower(runes[i+1])
+		return unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+			acronymEnd
+	}
+	// Fast path: most labels carry no camel boundary
+	// and must not allocate on this per-word check.
+	found := false
+	for i := range runes {
+		if boundary(i) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i, r := range runes {
+		if boundary(i) {
+			b.WriteByte('-')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // signalLabelledValue judges a value named by a label.
@@ -523,9 +664,18 @@ func neutraliseSignalClaims(s string) string {
 			}
 			changed = true
 		default:
+			// Glued assignments, both spellings
+			// (2026-12-28): isFinding=true and the
+			// JSON spelling isFinding:true /
+			// severity:critical claim the same.
 			if key, value, ok := strings.Cut(w, "="); ok {
 				if honest := claimValue(claimKey(key), value); honest != "" {
 					words[i] = key + "=" + honest
+					changed = true
+				}
+			} else if key, value, ok := strings.Cut(w, ":"); ok {
+				if honest := claimValue(claimKey(key), value); honest != "" {
+					words[i] = key + ":" + honest
 					changed = true
 				}
 			}
