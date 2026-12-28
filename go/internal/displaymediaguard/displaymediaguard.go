@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
@@ -53,14 +54,20 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28bCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
-	if e.Verdict == VerdictInsecureContext {
+	switch e.Verdict {
+	case VerdictInsecureContext:
 		return fmt.Sprintf("%s %s uses Screen Capture (%s) on a page served over plain http — the page can be rewritten in transit, so any context that lets this run there inherits that risk; signal only: browsers normally gate this API behind secure contexts; fix if confirmed: serve the page over https; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	case VerdictCapture:
+		return fmt.Sprintf("%s %s uses Screen Capture (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+	default:
+		return fmt.Sprintf("%s %s uses Screen Capture (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 	}
-	return fmt.Sprintf("%s %s uses Screen Capture (%s) — inventoried for review; signal only: this is usually the product working as designed, a human confirms the flow; %d hit(s), identities %s, statuses %v",
-		e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
 }
 
 // Analyze inventories Screen Capture shapes in served responses,
@@ -86,9 +93,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28bOriginKey(page)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := review28bMethod(ex.Method)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -100,7 +108,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := review28bLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -125,12 +135,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
 
-const navigatorQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?navigator`
+// globalQualifier is a chain of global-object spellings
+// (review 2026-12-28b): repeated and frame qualifiers
+// (top/parent/frames/opener, indexed frames) reach the
+// same navigator on a same-origin frame.
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*`
+const navigatorQualifier = globalQualifier + `navigator`
 const literalExpr = "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)"
 
 var placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
@@ -183,7 +205,7 @@ func boundaryBefore(code string, i int) bool {
 		return true
 	}
 	c := code[i-1]
-	return !isIdentByte(c) && c != '.' && c < 0x80
+	return !isIdentByte(c) && c != '.' && c != ']' && c < 0x80
 }
 
 func isIdentByte(c byte) bool {
@@ -229,22 +251,26 @@ func parsePage(raw string) (*url.URL, error) {
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
 }
 
-// normalizeLabel trims an identity label and drops
-// control characters, so padded spellings aggregate
-// together and a label cannot inject detail lines.
+// normalizeLabel folds an identity label so padded or
+// unicode-spaced spellings aggregate together and a
+// label cannot inject detail lines.
 func normalizeLabel(label string) string {
 	label = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
 			return -1
+		}
+		if unicode.IsSpace(r) {
+			return ' '
 		}
 		return r
 	}, label)
-	return strings.TrimSpace(label)
+	return strings.Join(strings.Fields(label), " ")
 }
 
 func normalizeMethod(method string) string {
 	method = strings.Map(func(r rune) rune {
-		if r <= 0x20 || r == 0x7f {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) ||
+			unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -307,8 +333,13 @@ func isAtonLoopback(host string) bool {
 	return values[0] == 127
 }
 
+// callSuffix is a direct call, a .call/.apply
+// indirection, or an immediately-invoked .bind
+// (review 2026-12-28: those spellings evaded).
+const callSuffix = `(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`
+
 var (
-	displayDirectRe  = regexp.MustCompile(navigatorQualifier + `\s*\.\s*mediaDevices\s*\.\s*getDisplayMedia\s*\(`)
+	displayDirectRe  = regexp.MustCompile(navigatorQualifier + `\s*\.\s*mediaDevices\s*\.\s*getDisplayMedia` + callSuffix)
 	displayFeatureRe = regexp.MustCompile(literalExpr + `\s+in\s+` + navigatorQualifier + `\s*\.\s*mediaDevices\b`)
 	displayAliasRe   = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + navigatorQualifier + `\s*\.\s*mediaDevices\b`)
@@ -336,7 +367,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 		}
 		alias := code[m[2]:m[3]]
 		re := regexp.MustCompile(regexp.QuoteMeta(alias) +
-			`\s*\.\s*getDisplayMedia\s*\(`)
+			`\s*\.\s*getDisplayMedia` + callSuffix)
 		for _, mm := range re.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, mm[0]) {
 				emit(VerdictCapture, "getDisplayMedia")

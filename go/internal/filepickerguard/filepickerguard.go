@@ -64,6 +64,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28cCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	if e.Verdict == VerdictInsecureContext {
@@ -97,9 +98,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28cOriginKey(page)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := review28cMethod(ex.Method)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -111,7 +113,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := review28cLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -136,24 +140,34 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
 
 var (
+	// The optional .call/.apply tail: these are ordinary
+	// function objects, so name.call(window) invokes the
+	// picker exactly as name() does (2026-12-28 review).
 	pickerRe = regexp.MustCompile(
-		`((?:window|globalThis|self)\s*\.\s*)?(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*\(`)
-	createWritableRe = regexp.MustCompile(`\.\s*createWritable\s*\(`)
-	fsHandleRe       = regexp.MustCompile(`\.\s*getAsFileSystemHandle\s*\(`)
+		`((?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	createWritableRe = regexp.MustCompile(`\.\s*createWritable\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	fsHandleRe       = regexp.MustCompile(`\.\s*getAsFileSystemHandle\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	pickerFeatureRe  = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s*\\(?\\s*(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s*\\(?\\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\\s*\\[\\s*[0-9]+\\s*\\])*)")
 	// pickerAliasRe tracks `const save = window.showSaveFilePicker`
 	// so a later `save()` still inventories.
 	pickerAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:window|globalThis|self)\s*\.\s*)?(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\b`)
 	pickerDestructureRe = regexp.MustCompile(
-		`\{\s*(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
+		`\{\s*(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -197,7 +211,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		for _, m := range pickerRe.FindAllStringSubmatchIndex(code, -1) {
 			name := code[m[4]:m[5]]
-			if shadowed[name] && m[2] < 0 {
+			if shadowed[name] && m[2] == m[3] {
 				continue
 			}
 			if boundaryBefore(code, m[0]) {
@@ -214,7 +228,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		aliasDefs := map[string][]aliasDef{}
 		for _, m := range pickerAliasRe.FindAllStringSubmatchIndex(code, -1) {
 			alias, picker := code[m[2]:m[3]], code[m[6]:m[7]]
-			if alias == picker || !boundaryBefore(code, m[2]) || shadowed[picker] && m[4] < 0 {
+			if alias == picker || !boundaryBefore(code, m[2]) || shadowed[picker] && m[4] == m[5] {
 				continue
 			}
 			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
@@ -234,7 +248,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				aliasDef{code[m[2]:m[3]], m[1]})
 		}
 		for alias, defs := range aliasDefs {
-			useRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*\(`)
+			useRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+				`\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 			for _, m := range useRe.FindAllStringIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) {
 					continue

@@ -1015,6 +1015,16 @@ var valueLookalikes = map[rune]rune{
 // disguisedValueView decodes character escapes in s and
 // folds each resulting rune, returning the folded view
 // with the byte span each view rune came from.
+//
+// Review 2026-12-28 second pass: one decoding pass left
+// double-encoded disguises folded only halfway
+// (password%253D… viewed as password%3d…, &#38;#61; as
+// &#61;), so the assignment/value a second decoding
+// reveals shipped verbatim. The view therefore re-scans
+// its own runes for escapes the first pass produced —
+// percent-of-entity, entity-of-percent, escape-of-
+// percent and plain double/triple spellings alike —
+// bounded, with spans merged back to the original bytes.
 func disguisedValueView(s string) (view []rune, starts, ends []int) {
 	push := func(r rune, start, end int) {
 		if folded, keep := foldValueRune(r); keep {
@@ -1032,6 +1042,45 @@ func disguisedValueView(s string) (view []rune, starts, ends []int) {
 		r, size := decodeRune(s[i:])
 		push(r, i, i+size)
 		i += size
+	}
+	for pass := 0; pass < 4; pass++ {
+		changed := false
+		var nextView []rune
+		var nextStarts, nextEnds []int
+		pushNext := func(r rune, start, end int) {
+			if folded, keep := foldValueRune(r); keep {
+				nextView = append(nextView, folded)
+				nextStarts = append(nextStarts, start)
+				nextEnds = append(nextEnds, end)
+			}
+		}
+		for i := 0; i < len(view); {
+			// An escape is at most a dozen ASCII runes;
+			// render a bounded window for the decoder.
+			end := i + 12
+			if end > len(view) {
+				end = len(view)
+			}
+			if r, n, ok := decodeValueEscape(string(view[i:end])); ok && n > 0 {
+				// n counts bytes of the rendered window;
+				// escape spellings are ASCII, so bytes
+				// and runes coincide for the consumed
+				// prefix. Refuse a count that would run
+				// past the view.
+				if i+n <= len(view) {
+					pushNext(r, starts[i], ends[i+n-1])
+					i += n
+					changed = true
+					continue
+				}
+			}
+			pushNext(view[i], starts[i], ends[i])
+			i++
+		}
+		view, starts, ends = nextView, nextStarts, nextEnds
+		if !changed {
+			break
+		}
 	}
 	return view, starts, ends
 }
@@ -1071,6 +1120,10 @@ func decodeValueEscape(s string) (rune, int, bool) {
 		return '"', 6, true
 	case strings.HasPrefix(s, "&apos;"):
 		return '\'', 6, true
+	case strings.HasPrefix(s, "&equals;"):
+		return '=', 8, true
+	case strings.HasPrefix(s, "&colon;"):
+		return ':', 7, true
 	case strings.HasPrefix(s, `\u`) && len(s) >= 6:
 		var n int
 		if _, err := fmt.Sscanf(s[2:6], "%04x", &n); err != nil {
@@ -1083,6 +1136,18 @@ func decodeValueEscape(s string) (rune, int, bool) {
 			return 0, 0, false
 		}
 		return rune(n), 4, true
+	case strings.HasPrefix(s, `\\u`) && len(s) >= 7:
+		var n int
+		if _, err := fmt.Sscanf(s[3:7], "%04x", &n); err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 7, true
+	case strings.HasPrefix(s, `\\x`) && len(s) >= 5:
+		var n int
+		if _, err := fmt.Sscanf(s[3:5], "%02x", &n); err != nil {
+			return 0, 0, false
+		}
+		return rune(n), 5, true
 	case strings.HasPrefix(s, "%") && len(s) >= 3:
 		var n int
 		if _, err := fmt.Sscanf(s[1:3], "%02x", &n); err != nil {
@@ -1119,7 +1184,115 @@ var (
 		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=(?:"[^"]*"|'[^']*'|[^&\s"']+)`)
 	credentialShortRe = regexp.MustCompile(
 		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode)[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
+	// Review 2026-12-28: known credential token shapes
+	// (the packverify echo sanitiser already knew them)
+	// in free text shipped verbatim in every artefact —
+	// a trace quoting a leaked GitHub/AWS/JWT/Slack
+	// token, a webhook URL or a PEM block. A bare
+	// SHA-256 hash is evidence, not a credential, and
+	// deliberately matches none of these.
+	credentialKnownTokenRe = regexp.MustCompile(
+		`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|` +
+			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
+			`(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
+			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
+			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
+			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|` +
+			`hf_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}|` +
+			`xai-[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|dop_v1_[a-f0-9]{32,}|` +
+			`shpat_[a-f0-9]{32}|sq0(?:atp|csp)-[A-Za-z0-9_-]{16,})\b`)
+	credentialJWTRe = regexp.MustCompile(
+		`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}`)
+	credentialWebhookRe = regexp.MustCompile(
+		`(?i)(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|discord(?:app)?\.com/api/webhooks/[0-9]+/)[A-Za-z0-9_-]+`)
+	credentialPEMRe = regexp.MustCompile(
+		`-----BEGIN [A-Z ]*PRIVATE KEY-----` +
+			`(?:(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][A-Za-z-]*:\s*[^\s]+))+` +
+			`(?:\s+[A-Za-z0-9+/=]{4,})?` +
+			`(?:\s+-----END [A-Z ]*PRIVATE KEY-----)?` +
+			`|\s+-----END [A-Z ]*PRIVATE KEY-----)?`)
+	// credentialDisguisedRe matches a credential
+	// assignment in the folded view scrubDisguisedCredential
+	// builds (review 2026-12-28): percent-encoded,
+	// JSON-escaped, HTML-entity, fullwidth, lookalike
+	// and zero-width-split spellings of the name or the
+	// separator fold back to the plain assignment the
+	// regexes above know, and the value span is mapped
+	// back to the original bytes. The view is already
+	// lowercased, so no (?i) is needed.
+	credentialDisguisedRe = regexp.MustCompile(
+		`\b(?:[a-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[a-z0-9_.\[\]-]*|pin|pass|jwt|sig|otp|authcode|passcode)` +
+			`[ \t]*["']?[ \t]*[:=][ \t]*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]<&]+))` +
+			`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
 )
+
+// scrubDisguisedCredential redacts credential assignments
+// whose name or separator is spelled in a disguise the
+// plain regexes cannot see (review 2026-12-28:
+// password%3D…, pass%77ord=…, password\u003d…,
+// {"pass\u0077ord":"…"}, token&#61;…, fullwidth and
+// Cyrillic-lookalike names, zero-width splits,
+// Bearer%20…). It reuses the proof-value disguise view:
+// escapes decode, fullwidth/lookalike letters fold,
+// invisibles drop — then the assignment is found in the
+// view and its value span rewritten in the original.
+// Only runs when a disguise byte is present, so plain
+// fields pay a scan, never the view build.
+func scrubDisguisedCredential(s string) string {
+	// Any '&' can start an entity layer (&amp;#61;
+	// carries no "&#" substring), review 2026-12-28
+	// second pass.
+	trigger := strings.ContainsAny(s, "%\\&")
+	if !trigger {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= 0x80 {
+				trigger = true
+				break
+			}
+		}
+	}
+	if !trigger {
+		return s
+	}
+	view, starts, ends := disguisedValueView(s)
+	viewStr := string(view)
+	// Byte offset of each view rune in viewStr, to map
+	// regex match offsets back to rune indices.
+	offsets := make([]int, len(view)+1)
+	for i, r := range view {
+		offsets[i+1] = offsets[i] + len(string(r))
+	}
+	runeAt := func(byteOff int) int {
+		lo, hi := 0, len(view)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if offsets[mid] < byteOff {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for _, m := range credentialDisguisedRe.FindAllStringSubmatchIndex(viewStr, -1) {
+		for g := 1; g <= 4; g++ {
+			vs, ve := m[2*g], m[2*g+1]
+			if vs < 0 || vs == ve {
+				continue
+			}
+			rs, re := runeAt(vs), runeAt(ve)
+			if rs < re && re <= len(view) {
+				spans = append(spans, span{starts[rs], ends[re-1]})
+			}
+		}
+	}
+	for i := len(spans) - 1; i >= 0; i-- {
+		s = s[:spans[i].start] + "REDACTED" + s[spans[i].end:]
+	}
+	return s
+}
 
 // scrubCredentialText redacts credential-shaped values in
 // free text (traces, request bodies, reasons): auth and
@@ -1134,6 +1307,7 @@ var (
 // cannot match any of the patterns. The gates never
 // skip a possible match — see credentialGates.
 func scrubCredentialText(s string) string {
+	s = scrubDisguisedCredential(s)
 	gates := credentialGates(s)
 	if gates&gateCredentialHeader != 0 {
 		s = credentialHeaderRe.ReplaceAllString(s, "$1 REDACTED")
@@ -1158,6 +1332,12 @@ func scrubCredentialText(s string) string {
 	if gates&gateCredentialShort != 0 {
 		s = credentialShortRe.ReplaceAllString(s, "${1}${2}REDACTED")
 	}
+	if gates&gateCredentialKnown != 0 {
+		s = credentialPEMRe.ReplaceAllString(s, "REDACTED")
+		s = credentialWebhookRe.ReplaceAllString(s, "REDACTED")
+		s = credentialKnownTokenRe.ReplaceAllString(s, "REDACTED")
+		s = credentialJWTRe.ReplaceAllString(s, "REDACTED")
+	}
 	return s
 }
 
@@ -1171,9 +1351,11 @@ const (
 	gateCredentialXML
 	gateCredentialColon
 	gateCredentialShort
+	gateCredentialKnown
 	gateCredentialAll = gateCredentialHeader | gateCredentialBearer |
 		gateCredentialJSON | gateCredentialForm |
-		gateCredentialXML | gateCredentialColon | gateCredentialShort
+		gateCredentialXML | gateCredentialColon | gateCredentialShort |
+		gateCredentialKnown
 )
 
 // credentialGates reports which credential regexes could
@@ -1189,7 +1371,14 @@ const (
 //     private[-_]?key alternatives spelled out; XML/short
 //     additionally pin, pass, jwt, sig, otp, authcode,
 //     passcode — passcode contains pass, so the short
-//     keyword set is spelled out below).
+//     keyword set is spelled out below; known-token
+//     shapes each require one of their literal prefixes
+//     — ghp_/github_pat_/glpat-/xox/xai-/AKIA/ASIA/ABIA/
+//     ACCA/AIza/sk-/rk_live/rk_test/whsec_/npm_/SG./hf_/
+//     GOCSPX-/ya29./pypi-/dop_v1_/shpat_/sq0, eyJ for a
+//     JWT, hooks.slack/discord for a webhook, ----- for
+//     a PEM block — spelled out in the dispatch below,
+//     folded, which only over-opens).
 //   - Header additionally requires ':', JSON a quote and
 //     ':', form '=', XML '<', colon ':', short ':' or
 //     '='. The earlier replacements in the chain add
@@ -1212,7 +1401,7 @@ const (
 // The scan is allocation-free and fails fast: keyword
 // checks dispatch on the folded first letter only.
 func credentialGates(s string) credentialGate {
-	var headerKw, bearerKw, sensitive, colon, equals, quote, angle bool
+	var headerKw, bearerKw, sensitive, knownKw, colon, equals, quote, angle bool
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
@@ -1235,6 +1424,11 @@ func credentialGates(s string) credentialGate {
 		rest := s[i:]
 		switch foldASCIIByte(c) {
 		case 'a':
+			if foldHasPrefix(rest, "akia") || foldHasPrefix(rest, "asia") ||
+				foldHasPrefix(rest, "abia") || foldHasPrefix(rest, "acca") ||
+				foldHasPrefix(rest, "aiza") {
+				knownKw = true
+			}
 			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") {
 				headerKw, sensitive = true, true
 			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") ||
@@ -1251,22 +1445,56 @@ func credentialGates(s string) credentialGate {
 			} else if foldHasPrefix(rest, "credential") {
 				sensitive = true
 			}
+		case 'd':
+			if foldHasPrefix(rest, "dop_v1_") || foldHasPrefix(rest, "discord") {
+				knownKw = true
+			}
+		case 'e':
+			if foldHasPrefix(rest, "eyj") {
+				knownKw = true
+			}
+		case 'g':
+			if foldHasPrefix(rest, "ghp_") || foldHasPrefix(rest, "gho_") ||
+				foldHasPrefix(rest, "ghu_") || foldHasPrefix(rest, "ghs_") ||
+				foldHasPrefix(rest, "ghr_") || foldHasPrefix(rest, "github_pat_") ||
+				foldHasPrefix(rest, "glpat-") || foldHasPrefix(rest, "gocspx-") {
+				knownKw = true
+			}
+		case 'h':
+			if foldHasPrefix(rest, "hf_") || foldHasPrefix(rest, "hooks.slack") {
+				knownKw = true
+			}
 		case 'j':
 			if foldHasPrefix(rest, "jwt") {
 				sensitive = true
+			}
+		case 'n':
+			if foldHasPrefix(rest, "npm_") {
+				knownKw = true
 			}
 		case 'o':
 			if foldHasPrefix(rest, "otp") {
 				sensitive = true
 			}
 		case 'p':
+			if foldHasPrefix(rest, "pypi-") {
+				knownKw = true
+			}
 			if foldHasPrefix(rest, "password") || foldHasPrefix(rest, "passwd") ||
 				foldHasPrefix(rest, "privatekey") || foldHasPrefix(rest, "private-key") ||
 				foldHasPrefix(rest, "private_key") ||
 				foldHasPrefix(rest, "pass") || foldHasPrefix(rest, "pin") {
 				sensitive = true
 			}
+		case 'r':
+			if foldHasPrefix(rest, "rk_live") || foldHasPrefix(rest, "rk_test") {
+				knownKw = true
+			}
 		case 's':
+			if foldHasPrefix(rest, "sk-") || foldHasPrefix(rest, "sg.") ||
+				foldHasPrefix(rest, "shpat_") || foldHasPrefix(rest, "sq0") {
+				knownKw = true
+			}
 			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") ||
 				foldHasPrefix(rest, "sig") {
 				sensitive = true
@@ -1274,6 +1502,22 @@ func credentialGates(s string) credentialGate {
 		case 't':
 			if foldHasPrefix(rest, "token") {
 				sensitive = true
+			}
+		case 'w':
+			if foldHasPrefix(rest, "whsec_") {
+				knownKw = true
+			}
+		case 'x':
+			if foldHasPrefix(rest, "xox") || foldHasPrefix(rest, "xai-") {
+				knownKw = true
+			}
+		case 'y':
+			if foldHasPrefix(rest, "ya29.") {
+				knownKw = true
+			}
+		case '-':
+			if foldHasPrefix(rest, "-----") {
+				knownKw = true
 			}
 		}
 	}
@@ -1298,6 +1542,9 @@ func credentialGates(s string) credentialGate {
 	}
 	if sensitive && (colon || equals) {
 		gates |= gateCredentialShort
+	}
+	if knownKw {
+		gates |= gateCredentialKnown
 	}
 	return gates
 }
@@ -1513,7 +1760,13 @@ func sensitiveParam(name string) bool {
 	for _, w := range paramWords(name) {
 		switch w {
 		case "token", "auth", "authorization", "password", "passwd", "pwd",
-			"pass", "pin", "authcode", "passcode",
+			"pass", "pin", "authcode", "passcode", "passphrase",
+			// Review 2026-12-28: OAuth authorization code,
+			// bare refresh, SAML/client assertion and
+			// verification code parameters on a control-leg
+			// URL (outside the proof contract) rode into
+			// the reports and replay.sh unredacted.
+			"code", "refresh", "assertion", "verification",
 			"secret", "session", "cookie", "credential", "credentials",
 			"signature", "sig", "jwt", "bearer", "otp", "csrf", "xsrf",
 			"apikey", "key", "private", "canary", "marker",
@@ -1525,7 +1778,7 @@ func sensitiveParam(name string) bool {
 			"sessionid", "phpsessid", "jsessionid", "sid",
 			"accesskey", "secretkey", "privatekey",
 			"refreshtoken", "idtoken", "authtoken",
-			"bearertoken", "accesstoken":
+			"bearertoken", "accesstoken", "clientsecret":
 			return true
 		}
 	}
@@ -1579,24 +1832,31 @@ func scrubEvidenceURL(raw string) string {
 		if i := strings.IndexAny(raw, "?#"); i >= 0 {
 			raw = raw[:i]
 		}
-		return stripURLUserinfo(raw)
+		return scrubCredentialText(stripURLUserinfo(raw))
 	}
 	u.User = nil
 	u.Fragment = ""
 	u.RawFragment = ""
-	u.Host = replay.MaskCanaries(u.Host)
+	u.Host = scrubCredentialText(replay.MaskCanaries(u.Host))
 	if u.Opaque != "" {
-		u.Opaque = stripURLUserinfo(replay.MaskCanaries(u.Opaque))
+		u.Opaque = scrubCredentialText(stripURLUserinfo(replay.MaskCanaries(u.Opaque)))
 	}
 	if q := u.Query(); len(q) > 0 {
 		clean := url.Values{}
 		for name, vals := range q {
-			name = replay.MaskCanaries(name)
+			// The name itself can carry the credential
+			// (?password%3D<value> parses as one name, no
+			// value) and a benign name's value can nest a
+			// credential assignment or known token
+			// (?next=password%3D<value>): both scrub like
+			// free text (review 2026-12-28), not just
+			// canary masking.
+			name = scrubCredentialText(replay.MaskCanaries(name))
 			for _, v := range vals {
 				if sensitiveParam(name) {
 					clean.Add(name, "REDACTED")
 				} else {
-					clean.Add(name, replay.MaskCanaries(v))
+					clean.Add(name, scrubCredentialText(replay.MaskCanaries(v)))
 				}
 			}
 		}
@@ -1621,6 +1881,11 @@ func scrubEvidenceURL(raw string) string {
 		}
 		u.Path = strings.Join(segs, "/")
 	}
+	// A credential assignment or known token riding in
+	// a path segment (/reset/password=<value>/) scrubs
+	// like free text; ordinary segments carry no value
+	// shape and stay readable.
+	u.Path = scrubCredentialText(u.Path)
 	return u.String()
 }
 

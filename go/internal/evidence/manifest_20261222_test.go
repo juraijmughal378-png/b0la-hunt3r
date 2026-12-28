@@ -57,8 +57,11 @@ func manifestTestPackDir(t *testing.T) string {
 		"evidence-pack.json": append(raw, '\n'),
 		"report.md":          []byte("# report\n"),
 		"report.html":        []byte("<html></html>\n"),
-		"report.sarif":       []byte("{}\n"),
-		"replay.sh":          []byte("#!/bin/sh\n"),
+		// Minimal SARIF shape: "{}" stopped being a
+		// sealable artefact in the 2026-12-28 second
+		// pass garbage bar (no version, not a log).
+		"report.sarif": []byte("{\"version\":\"2.1.0\"}\n"),
+		"replay.sh":    []byte("#!/bin/sh\n"),
 	}
 	for name, data := range files {
 		mode := os.FileMode(0o644)

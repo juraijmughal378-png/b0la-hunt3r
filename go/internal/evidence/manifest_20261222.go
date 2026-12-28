@@ -1,9 +1,11 @@
 package evidence
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/safefile"
@@ -153,6 +155,36 @@ func writeManifestIn(d *safefile.Dir, perm os.FileMode, exclusive bool) (packver
 		if !covered[req] {
 			return packverify.Manifest{}, fmt.Errorf(
 				"evidence: manifest: refusing to seal incomplete pack: %s is missing", req)
+		}
+	}
+	// An artefact present but empty/whitespace is a
+	// placeholder, not evidence (review 2026-12-28):
+	// WritePack refused an empty report/replay and
+	// VerifyDir rejects one, yet sealing bound empty
+	// artefacts — optional HTML/SARIF included — into a
+	// manifest for a pack its own verifier then fails.
+	// Names here are allowlisted above, safe to name;
+	// sorted so the refusal is deterministic.
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if len(bytes.TrimSpace(files[name])) == 0 {
+			return packverify.Manifest{}, fmt.Errorf(
+				"evidence: manifest: refusing to seal pack with empty %s", name)
+		}
+		// Non-empty garbage is the same placeholder
+		// one step up (review 2026-12-28 second pass):
+		// "hello" as report.html or "{}" as
+		// report.sarif sealed into a pack presenting
+		// them as real reports. Same bar the verifier
+		// applies, so sealing never produces a pack
+		// verification rejects.
+		if problem := packverify.ArtefactContentProblem(name, files[name]); problem != "" {
+			return packverify.Manifest{}, fmt.Errorf(
+				"evidence: manifest: refusing to seal pack: %s", problem)
 		}
 	}
 	raw, err := manifest.Marshal()

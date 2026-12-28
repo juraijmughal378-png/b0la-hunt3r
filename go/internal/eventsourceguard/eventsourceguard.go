@@ -319,7 +319,13 @@ func scanCode(code string, literals []jsLiteral, page *url.URL,
 	emitCall := func(argPos int) {
 		literal, ok := literalArg(code, argPos, literals)
 		if !ok {
-			return
+			// Review 2026-12-28: new EventSource(
+			// new URL(url), options).
+			literal, _, ok = unwrapConstructorArg(
+				code, argPos, literals, "URL")
+			if !ok {
+				return
+			}
 		}
 		emit(literal, parseOptions(callWindow(code, argPos-1), literals))
 	}

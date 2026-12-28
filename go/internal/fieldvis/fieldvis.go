@@ -103,6 +103,10 @@ var sensitiveTokens = map[string]bool{
 	"iban": true, "authorization": true, "jwt": true,
 	"totp": true, "mnemonic": true, "seedphrase": true,
 	"accesskey": true,
+	// Authorisation fields beyond role/admin and the
+	// cookie credential carrier (review 2026-12-28).
+	"superuser": true, "permission": true, "staff": true,
+	"cookie": true,
 }
 
 func isIDShaped(segment string) bool {
@@ -822,7 +826,13 @@ const maxFieldNodes = 100000
 // body: nested objects by dot path, arrays traversed into
 // object elements under the same prefix. Depth-capped and
 // node-budgeted so a pathological body cannot blow up
-// the inventory. An empty key keeps its level: {"":…}
+// the inventory. The cap counts object (field-path)
+// levels only: an array wrapper adds no field level, so
+// it must not consume depth — a grouped array
+// ([[{...}]]) hid fields the same shape in a single
+// array recorded (review 2026-12-28). Nested arrays stay
+// bounded by the node budget and the parser's own depth
+// cap. An empty key keeps its level: {"":…}
 // records "" and ".child", never a bare "child".
 func fieldPaths(body string) map[string]bool {
 	out, _ := fieldPathsSensitive(body)
@@ -876,7 +886,9 @@ func fieldPathsSensitive(body string) (map[string]bool, map[string]bool) {
 					return
 				}
 				budget--
-				walk(item, prefix, hasPrefix, depth-1)
+				// Same prefix, same depth: an array is
+				// transparent in the field path.
+				walk(item, prefix, hasPrefix, depth)
 			}
 		}
 	}

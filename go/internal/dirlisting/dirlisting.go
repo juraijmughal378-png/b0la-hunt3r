@@ -130,17 +130,32 @@ func shapeOf(body string) pageShape {
 				shape.titleMarkers = append(shape.titleMarkers, "title-index-of")
 			}
 		case "h1":
-			if listingTitle(innerText(tag.content)) {
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
 				shape.titleMarkers = append(shape.titleMarkers, "h1-index-of")
 			}
 		case "h2":
 			// Themed listings demote the autoindex
 			// heading to h2 (wave 36).
-			if listingTitle(innerText(tag.content)) {
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
 				shape.titleMarkers = append(shape.titleMarkers, "h2-index-of")
 			}
+		case "h3":
+			// …or to h3 (2026-12-28 wave-J).
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "h3-index-of")
+			}
+		case "h4":
+			// …or to h4 (2026-12-28 wave-AK).
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "h4-index-of")
+			}
 		case "a":
-			if href, ok := tag.attrs["href"]; ok {
+			if href, ok := tag.attrs["href"]; ok &&
+				!elementHidden(tag.attrs) {
 				shape.anchors = append(shape.anchors,
 					anchor{href: strings.TrimSpace(href), text: innerText(tag.content)})
 			}
@@ -158,15 +173,17 @@ func visibleText(body string) string {
 	var out strings.Builder
 	templateDepth := 0
 	foreignDepth := 0 // inside svg/math: title text is a tooltip
+	var hiddenStack []string
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
-			if templateDepth == 0 {
+			if templateDepth == 0 && len(hiddenStack) == 0 {
 				out.WriteString(body[i:])
 			}
 			break
 		}
-		if templateDepth == 0 && foreignDepth == 0 {
+		if templateDepth == 0 && foreignDepth == 0 &&
+			len(hiddenStack) == 0 {
 			out.WriteString(body[i : i+j])
 			out.WriteByte(' ')
 		}
@@ -198,7 +215,7 @@ func visibleText(body string) string {
 			continue
 		}
 		name := lower[start:k]
-		_, end := parseTagAttrs(body, k)
+		attrs, end := parseTagAttrs(body, k)
 		if end < 0 {
 			break
 		}
@@ -211,7 +228,20 @@ func visibleText(body string) string {
 			if (name == "svg" || name == "math") && foreignDepth > 0 {
 				foreignDepth--
 			}
+			for n := len(hiddenStack) - 1; n >= 0; n-- {
+				if hiddenStack[n] == name {
+					hiddenStack = hiddenStack[:n]
+					break
+				}
+			}
 			continue
+		}
+		// Hidden elements contribute no visible text
+		// (2026-12-28 wave-AK).
+		if !selfClosing && !rawTextElements[name] &&
+			!voidElements[name] &&
+			(len(hiddenStack) > 0 || elementHidden(attrs)) {
+			hiddenStack = append(hiddenStack, name)
 		}
 		if (name == "svg" || name == "math") && !selfClosing {
 			foreignDepth++
@@ -274,7 +304,9 @@ func (e Entry) Detail() string {
 	}
 	knownMarkers := map[string]bool{
 		"title-index-of": true, "h1-index-of": true,
-		"h2-index-of": true, "apache-footer": true,
+		"h2-index-of": true, "h3-index-of": true,
+		"h4-index-of":         true,
+		"apache-footer":       true,
 		"last-modified-table": true, "nginx-autoindex": true,
 		"parent-directory-link": true, "file-listing-links": true,
 		"index-of-in-403-body": true,
@@ -380,6 +412,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		shape := shapeOf(body)
+		selfPath := template
+		if parsed, err := parseBrowserURL(ex.URL); err == nil {
+			selfPath = "/" + strings.Join(canonicalSegments(parsed), "/")
+		}
 
 		strong := append([]string{}, shape.titleMarkers...)
 		if indexOfRe.MatchString(shape.visible) && apacheFooterRe.MatchString(shape.visible) {
@@ -409,7 +445,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// repeats of the parent href are navigation,
 			// not a listing shape (lane AF).
 			if isPathHref(href) {
-				fileLinks[href] = true
+				if key := fileLinkKey(href); key != "" &&
+					!isSelfHref(key, selfPath) {
+					fileLinks[key] = true
+				}
 			}
 		}
 		if nginxParent && lastModifiedRe.MatchString(shape.visible) {
@@ -460,14 +499,7 @@ func templateOf(raw string) string {
 	}
 	parts := []string{}
 	for _, seg := range canonicalSegments(u) {
-		switch {
-		case secretShapedLabel(seg):
-			parts = append(parts, "{redacted}")
-		case isIDShaped(seg) || shortIDSegment(seg):
-			parts = append(parts, "{id}")
-		default:
-			parts = append(parts, models.FoldPathSegment(seg))
-		}
+		parts = append(parts, displayTemplateSegment(seg))
 	}
 	if len(parts) == 0 {
 		return "/"
@@ -529,6 +561,13 @@ func isParentLabel(text string) bool {
 func isPathHref(href string) bool {
 	if href == "" || strings.HasPrefix(href, "#") {
 		return false
+	}
+	// Themed listings link parent/files by absolute
+	// http(s) URL (2026-12-28 wave-AK); other schemes
+	// (javascript:, mailto:) stay navigation.
+	if lower := strings.ToLower(href); strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") {
+		return true
 	}
 	if colon := strings.Index(href, ":"); colon >= 0 {
 		if cut := strings.IndexAny(href, "/?#"); cut < 0 || colon < cut {
@@ -651,7 +690,8 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	label = fields[0]
+	// Case twins of one identity aggregate (wave-J).
+	label = strings.ToLower(fields[0])
 	// A secret- or email-shaped label is not an identity
 	// worth printing (redirect lane pattern); the hash
 	// suffix keeps distinct labels distinct.
@@ -667,18 +707,23 @@ func normalizeLabel(label string) string {
 }
 
 func secretShapedLabel(label string) bool {
-	lower := strings.ToLower(label)
+	lower := strings.ToLower(stripFormatRunes(label))
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "whsec_", "ghp_", "gho_",
 		"ghu_", "ghs_", "ghr_", "github_pat_",
-		"glpat-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
-		"npm_", "hf_", "bearer", "basic",
+		"glpat-", "glrt-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
+		"xapp-", "npm_", "pypi-", "dop_v1_", "shpat_", "shpca_",
+		"shppa_", "shpss_", "gsk_", "sg.", "gocspx-",
+		"hf_", "bearer", "basic",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
 		}
 	}
 	if at := strings.LastIndex(label, "@"); at > 0 && at < len(label)-1 {
+		return true
+	}
+	if piiSegment(label) {
 		return true
 	}
 	return models.IsTokenPathSegment(label)

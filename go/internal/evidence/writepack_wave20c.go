@@ -72,11 +72,21 @@ func WritePack(dir string, pack Pack) error {
 		return fmt.Errorf("evidence: refusing to write a pack that fails the proof contract (problems withheld)")
 	}
 	if len(bytes.TrimSpace([]byte(pack.Markdown))) == 0 ||
-		len(bytes.TrimSpace([]byte(pack.ReplayScript))) == 0 {
+		len(bytes.TrimSpace([]byte(pack.ReplayScript))) == 0 ||
+		(pack.HTML != "" && len(bytes.TrimSpace([]byte(pack.HTML))) == 0) {
 		// Review 2026-12-27: an empty report/replay was
 		// sealed successfully into a pack its own
-		// verifier then rejects.
+		// verifier then rejects. Review 2026-12-28: a
+		// whitespace-only HTML report is the same
+		// placeholder (absent HTML stays optional).
 		return fmt.Errorf("evidence: refusing to write a pack with an empty report or replay script")
+	}
+	if pack.HTML != "" &&
+		packverify.ArtefactContentProblem("report.html", []byte(pack.HTML)) != "" {
+		// Review 2026-12-28 second pass: garbage HTML
+		// is not a report either (same bar as sealing
+		// and verification).
+		return fmt.Errorf("evidence: refusing to write a pack whose HTML is not an HTML document")
 	}
 	parsed, err := proofcontract.Parse(pack.ContractJSON)
 	canonical, marshalErr := json.Marshal(pack.Contract)

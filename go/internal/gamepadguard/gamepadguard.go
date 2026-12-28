@@ -60,6 +60,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28cCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	if e.Verdict == VerdictInsecureContext {
@@ -93,9 +94,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28cOriginKey(page)
 		add := func(verdict string, loud bool, shape string) {
-			method := normalizeMethod(ex.Method)
-			key := strings.Join([]string{method, template, verdict}, "\x00")
+			method := review28cMethod(ex.Method)
+			key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 			g, ok := groups[key]
 			if !ok {
 				g = &agg{
@@ -107,7 +109,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				groups[key] = g
 			}
 			g.entry.Hits++
-			g.identities[normalizeLabel(ex.IdentityLabel)] = true
+			if label := review28cLabel(ex.IdentityLabel); label != "" {
+				g.identities[label] = true
+			}
 			g.statuses[ex.Status] = true
 			if shape != "" {
 				g.shapes[shape] = true
@@ -132,7 +136,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }
@@ -143,14 +154,14 @@ var (
 	// qualified); foo.navigator stays inert via the
 	// boundary check, a bare reference is not a use.
 	getGamepadsRe = regexp.MustCompile(
-		`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*getGamepads\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+		`(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*navigator\s*\.\s*getGamepads\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	// gamepadEventRe is a window-level addEventListener
 	// whose first argument is a string literal (possibly
 	// concatenated from literals). Element/document
 	// listeners stay inert via the boundary check: the
 	// gamepad events fire at the window.
 	gamepadEventRe = regexp.MustCompile(
-		`(?:(?:window|globalThis|self)\s*\.\s*)?addEventListener\s*\(\s*` +
+		`(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*addEventListener\s*\(\s*` +
 			"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 	// gamepadHandlerRe is an ongamepadconnected /
@@ -227,10 +238,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 }
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
+// globalQualifier is an optional global/frame-object
+// qualifier chain (2026-12-28c); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike

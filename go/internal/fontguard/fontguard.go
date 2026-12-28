@@ -93,6 +93,7 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
+	e = review28cCleanEntry(e)
 	ids := strings.Join(e.Identities, ", ")
 	shapes := strings.Join(e.Shapes, ", ")
 	switch e.Verdict {
@@ -126,7 +127,8 @@ func (e Entry) Detail() string {
 func displayCategory(block string) string {
 	// A font-display named inside a string or comment is
 	// not a descriptor.
-	m := displayRe.FindStringSubmatch(blankCSSStrings(blankCSSComments(block)))
+	m := displayRe.FindStringSubmatch(decodeCSSIdents(
+		blankCSSStrings(blankCSSComments(block))))
 	if m == nil {
 		return "no-display"
 	}
@@ -199,8 +201,8 @@ func srcDecls(block string) []string {
 		if colon < 0 {
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(decl[:colon]), "src") {
-			out = append(out, strings.TrimSpace(decl[colon+1:]))
+		if strings.EqualFold(cssUnescape(strings.TrimSpace(decl[:colon])), "src") {
+			out = append(out, decodeCSSIdents(strings.TrimSpace(decl[colon+1:])))
 		}
 	}
 	for i := 0; i < len(block); i++ {
@@ -293,7 +295,6 @@ func skipCSSString(css string, i int) int {
 // between the at-keyword and its block, and an unclosed
 // block is closed by EOF, as CSS parses it.
 func fontFaceBlocks(css string) []string {
-	lower := strings.ToLower(css)
 	var blocks []string
 	for i := 0; i < len(css); {
 		switch {
@@ -305,9 +306,8 @@ func fontFaceBlocks(css string) []string {
 				return blocks
 			}
 			i += 2 + end + 2
-		case strings.HasPrefix(lower[i:], "@font-face") &&
-			(i+10 >= len(css) || !isCSSIdent(css[i+10])):
-			j := i + len("@font-face")
+		case css[i] == '@' && isFontFaceAtKeyword(css, i):
+			_, j := parseCSSIdent(css, i+1)
 			// Skip whitespace and comments before {.
 			for j < len(css) {
 				if isHTMLSpace(css[j]) {
@@ -324,7 +324,7 @@ func fontFaceBlocks(css string) []string {
 				}
 			}
 			if j >= len(css) || css[j] != '{' {
-				i += len("@font-face")
+				i = j
 				continue
 			}
 			depth := 0
@@ -510,9 +510,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		shapes     map[string]bool
 	}
 	groups := map[string]*agg{}
-	add := func(ex models.Exchange, template, verdict string, loud bool, shape string) {
-		method := strings.ToUpper(strings.TrimSpace(ex.Method))
-		key := strings.Join([]string{method, template, verdict}, "\x00")
+	add := func(ex models.Exchange, origin, template, verdict string, loud bool, shape string) {
+		method := review28cMethod(ex.Method)
+		key := strings.Join([]string{origin, method, template, verdict}, "\x00")
 		g, ok := groups[key]
 		if !ok {
 			g = &agg{
@@ -524,7 +524,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[ex.IdentityLabel] = true
+		if label := review28cLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -544,6 +546,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			continue
 		}
 		template := templateOf(ex.URL)
+		origin := review28cOriginKey(page)
 		hints := corsHintHosts(page, body)
 		pageHTTPS := strings.EqualFold(page.Scheme, "https")
 
@@ -559,7 +562,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// looks like url(...) is not a fetch.
 				for range localSrcRe.FindAllString(decl, -1) {
 					sources++
-					add(ex, template, VerdictSameOriginFont, false,
+					add(ex, origin, template, VerdictSameOriginFont, false,
 						"src:local:"+display)
 				}
 				decl = localSrcRe.ReplaceAllString(decl, " ")
@@ -577,29 +580,29 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						":" + formatCategory(m[4]) + ":" + display
 					switch {
 					case t.Form == "data":
-						add(ex, template, VerdictDataFont, false,
+						add(ex, origin, template, VerdictDataFont, false,
 							"src:data:"+formatCategory(m[4])+":"+display)
 					case t.Relation == "opaque" || t.Relation == "malformed":
-						add(ex, template, VerdictMalformed, false, shape)
+						add(ex, origin, template, VerdictMalformed, false, shape)
 					case t.Scheme == "http" && pageHTTPS:
-						add(ex, template, VerdictHTTPFont, true, shape)
+						add(ex, origin, template, VerdictHTTPFont, true, shape)
 					case t.Relation == "cross-origin" &&
 						hints[t.Host]:
-						add(ex, template, VerdictCrossOriginFont, false, shape)
+						add(ex, origin, template, VerdictCrossOriginFont, false, shape)
 					case t.Relation == "cross-origin":
-						add(ex, template, VerdictCrossOriginNoCORSHint, false, shape)
+						add(ex, origin, template, VerdictCrossOriginNoCORSHint, false, shape)
 					default:
-						add(ex, template, VerdictSameOriginFont, false, shape)
+						add(ex, origin, template, VerdictSameOriginFont, false, shape)
 					}
 				}
 			}
 			if sources == 0 {
-				add(ex, template, VerdictMalformed, false,
+				add(ex, origin, template, VerdictMalformed, false,
 					"font-face:no-src:"+display)
 				continue
 			}
 			if display == "no-display" {
-				add(ex, template, VerdictNoFontDisplay, false,
+				add(ex, origin, template, VerdictNoFontDisplay, false,
 					"font-face:no-display")
 			}
 		}
@@ -622,7 +625,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Template != out[j].Template {
 			return out[i].Template < out[j].Template
 		}
-		return out[i].Verdict < out[j].Verdict
+		if out[i].Verdict != out[j].Verdict {
+			return out[i].Verdict < out[j].Verdict
+		}
+		if a, b := strings.Join(out[i].Identities, "\x00"),
+			strings.Join(out[j].Identities, "\x00"); a != b {
+			return a < b
+		}
+		return out[i].Hits < out[j].Hits
 	})
 	return out
 }

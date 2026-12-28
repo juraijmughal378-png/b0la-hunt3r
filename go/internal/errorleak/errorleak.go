@@ -262,6 +262,13 @@ func displaySegment(seg string) string {
 		!strings.ContainsAny(seg, " /") {
 		return "{redacted}"
 	}
+	// An auth-scheme segment ("Bearer <token>",
+	// "Basic <base64>") carries the credential itself
+	// (2026-12-28 wave-AK).
+	if lower := strings.ToLower(seg); strings.HasPrefix(lower, "bearer ") ||
+		strings.HasPrefix(lower, "basic ") {
+		return "{redacted}"
+	}
 	if name, ok := credentialPairName(seg); ok {
 		return name + "={redacted}"
 	}
@@ -274,6 +281,9 @@ func displaySegment(seg string) string {
 			name = name[:i]
 		}
 		return strings.TrimSpace(name) + "={redacted}"
+	}
+	if piiSegment(seg) {
+		return "{redacted}"
 	}
 	if len([]rune(seg)) > 128 {
 		return "{redacted}"
@@ -358,26 +368,36 @@ func categoriesIn(body string) []string {
 	// JSON string escapes a client decodes: \/ is a
 	// plain slash in the rendered error text.
 	body = strings.ReplaceAll(body, `\/`, "/")
+	// JS string escapes, form '+' spaces and base64/hex
+	// blobs decode just as trivially (2026-12-28 wave-J).
+	if decoded := decodedEncodedForms(body); decoded != "" {
+		body = body + "\n" + decoded
+	}
 	// A percent-encoded signature is trivially decodable
 	// by whoever received the error; scan the decoded
 	// form alongside the raw form. A stray invalid %
 	// elsewhere in the body must not poison the decode:
 	// fall back to decoding each valid %XX on its own.
-	// Two passes: double-encoded signatures
-	// (%2520, &amp;#84;) decode just as trivially
-	// (2026-12-26 wave-7).
+	// Chained passes: double- and triple-encoded
+	// signatures (%2520, %252520, &amp;#84;) decode just
+	// as trivially (2026-12-26 wave-7; depth raised
+	// 2026-12-28 wave-AK). Chaining one form instead of
+	// branching keeps the form count bounded.
 	forms := []string{body}
-	for pass := 0; pass < 2; pass++ {
-		for _, form := range append([]string{}, forms...) {
-			if decoded, err := url.PathUnescape(form); err == nil && decoded != form {
-				forms = append(forms, decoded)
-			} else if decoded := percentDecodeLoose(form); decoded != form {
-				forms = append(forms, decoded)
-			}
-			if decoded := html.UnescapeString(form); decoded != form {
-				forms = append(forms, decoded)
-			}
+	current := body
+	for pass := 0; pass < 4; pass++ {
+		next := current
+		if decoded, err := url.PathUnescape(next); err == nil {
+			next = decoded
+		} else {
+			next = percentDecodeLoose(next)
 		}
+		next = html.UnescapeString(next)
+		if next == current {
+			break
+		}
+		forms = append(forms, next)
+		current = next
 	}
 	body = strings.Join(forms, "\n")
 	// JSON string escaping doubles backslashes: the
@@ -453,29 +473,35 @@ func (e Entry) Detail() string {
 	if leakHits > errorHits {
 		leakHits = errorHits
 	}
-	if e.Verdict == VerdictLeak {
-		known := map[string]bool{
-			CategoryStackTrace: true, CategorySQLError: true,
-			CategoryFilePath: true, CategoryInternalHost: true,
-			CategoryFrameworkDebug: true, CategoryVersionBanner: true,
-		}
-		names := []string{}
-		for name := range e.Categories {
-			if known[name] {
-				names = append(names, name)
-			}
-		}
-		sort.Strings(names)
-		shown := strings.Join(names, ", ")
-		if shown == "" {
-			shown = "unrecognised categories"
-		}
-		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", template, shown, leakHits, errorHits)
+	// Only positive counts support a category claim, and
+	// an unknown verdict fabricates neither shape
+	// (2026-12-28 wave-J).
+	known := map[string]bool{
+		CategoryStackTrace: true, CategorySQLError: true,
+		CategoryFilePath: true, CategoryInternalHost: true,
+		CategoryFrameworkDebug: true, CategoryVersionBanner: true,
 	}
-	if len(e.Categories) > 0 || leakHits > 0 {
-		return fmt.Sprintf("%s returned %d error response(s) with leak categories recorded — see the category counts", template, errorHits)
+	names := []string{}
+	for name, count := range e.Categories {
+		if known[name] && count > 0 {
+			names = append(names, name)
+		}
 	}
-	return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", template, errorHits)
+	sort.Strings(names)
+	switch e.Verdict {
+	case VerdictLeak:
+		if leakHits == 0 || len(names) == 0 {
+			return fmt.Sprintf("%s carries an error-leak verdict without supporting leak counts — not judged here; %d error response(s) recorded", template, errorHits)
+		}
+		return fmt.Sprintf("%s error responses matched leak categories %s in %d of %d error(s) — category names only are recorded here; a human reads the original recording before reporting", template, strings.Join(names, ", "), leakHits, errorHits)
+	case VerdictGeneric:
+		if len(names) > 0 || leakHits > 0 {
+			return fmt.Sprintf("%s returned %d error response(s) with leak categories recorded — see the category counts", template, errorHits)
+		}
+		return fmt.Sprintf("%s returned %d error response(s) with no leak category matched — the generic shape", template, errorHits)
+	default:
+		return fmt.Sprintf("%s carries an unrecognised error verdict — not judged here; %d error response(s) recorded", template, errorHits)
+	}
 }
 
 // Analyze inventories verbose-error disclosure per template

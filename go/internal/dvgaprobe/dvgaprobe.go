@@ -653,13 +653,17 @@ func (p *probe) plant(ctx context.Context) (plantedPaste, error) {
 	}
 	planted := plantedPaste{id: obj.ID, marker: marker}
 	p.planted = append(p.planted, planted)
-	_, readBody, err := p.gql(ctx, p.cfg.Owner,
+	readStatus, readBody, err := p.gql(ctx, p.cfg.Owner,
 		fmt.Sprintf(`{ paste(id: %d) { id content public } }`, planted.id))
 	if err != nil {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant read-back transport: %w", err)
 	}
 	back, _, ok := parsePaste(readBody, "paste")
-	if !ok || back == nil || back.ID != planted.id ||
+	// A non-2xx read-back body proves nothing, however
+	// well-shaped (2026-12-28): an error page echoing
+	// the marker shape is not verified private content.
+	if readStatus < 200 || readStatus >= 300 ||
+		!ok || back == nil || back.ID != planted.id ||
 		back.Public || back.Content != marker {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: planted paste %d is not verified private owner content (public=%v); refusing to judge reads against it", planted.id, back != nil && back.Public)
 	}
@@ -819,10 +823,12 @@ func (p *probe) judgeDeleteLeg(ctx context.Context, actor Identity) (oracle.Verd
 		readStatus, readBody, err := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content public } }`, planted.id))
 		back, _, ok := parsePaste(readBody, "paste")
-		_, controlBody, cerr := p.gql(ctx, p.cfg.Owner,
+		controlStatus, controlBody, cerr := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content public } }`, control.id))
 		controlBack, _, cok := parsePaste(controlBody, "paste")
-		controlIntact := cerr == nil && cok && controlBack != nil &&
+		controlIntact := cerr == nil && cok &&
+			controlStatus >= 200 && controlStatus < 300 &&
+			controlBack != nil &&
 			controlBack.Content == control.marker
 		switch {
 		case err != nil || readStatus < 200 || readStatus >= 300 || !ok:

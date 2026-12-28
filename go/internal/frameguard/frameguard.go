@@ -96,25 +96,45 @@ func (e Entry) Detail() string {
 	e.Method = normalizeMethod(e.Method)
 	e.Template = scrubTemplate(e.Template)
 	ids := make([]string, 0, len(e.Identities))
+	seen := map[string]bool{}
 	for _, id := range e.Identities {
-		ids = append(ids, displayLabel(normalizeLabel(id)))
+		if id = displayLabel(normalizeLabel(id)); id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+			if len(ids) == 64 {
+				break
+			}
+		}
 	}
 	hosts := make([]string, 0, len(e.Hosts))
+	seen = map[string]bool{}
 	for _, host := range e.Hosts {
-		hosts = append(hosts, displayHost(host))
-	}
-	if len(ids) > 64 {
-		ids = ids[:64]
-	}
-	if len(hosts) > 64 {
-		hosts = hosts[:64]
+		if host = displayHost(host); host != "" && !seen[host] {
+			seen[host] = true
+			hosts = append(hosts, host)
+			if len(hosts) == 64 {
+				break
+			}
+		}
 	}
 	if e.Hits < 0 {
 		e.Hits = 0
 	}
-	if len(e.Statuses) > 64 {
-		e.Statuses = e.Statuses[:64]
+	// Dedupe and drop impossible statuses so a hand-built
+	// Detail cannot inflate its line (2026-12-28b).
+	statuses := make([]int, 0, len(e.Statuses))
+	seenStatus := map[int]bool{}
+	for _, status := range e.Statuses {
+		if status < 100 || status > 599 || seenStatus[status] {
+			continue
+		}
+		seenStatus[status] = true
+		statuses = append(statuses, status)
+		if len(statuses) == 64 {
+			break
+		}
 	}
+	e.Statuses = statuses
 	idsJoined := strings.Join(ids, ", ")
 	hostsJoined := strings.Join(hosts, ", ")
 	switch e.Verdict {
@@ -133,8 +153,13 @@ func (e Entry) Detail() string {
 	case VerdictSandboxed:
 		return signalOnlyDetail(fmt.Sprintf("%s %s frames cross-origin content with a restrictive sandbox (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
-	default:
+	case VerdictSameOrigin:
 		return signalOnlyDetail(fmt.Sprintf("%s %s frames same-origin content (%s); %d hit(s), identities %s, statuses %v",
+			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
+	default:
+		// An unknown verdict is unjudged, never the
+		// same-origin claim (2026-12-28b).
+		return signalOnlyDetail(fmt.Sprintf("%s %s has an unjudged verdict, no claim made (%s); %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, hostsJoined, e.Hits, idsJoined, e.Statuses))
 	}
 }
@@ -171,7 +196,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[displayLabel(normalizeLabel(ex.IdentityLabel))] = true
+		if id := displayLabel(normalizeLabel(ex.IdentityLabel)); id != "" {
+			g.identities[id] = true
+		}
 		g.statuses[ex.Status] = true
 		if host != "" {
 			g.hosts[host] = true
@@ -207,14 +234,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			attrs := parseAttrs(tag)
 			if isBaseTag(tag) {
 				if !baseSet {
-					if href, ok := attrs["href"]; ok &&
-						strings.TrimSpace(href) != "" {
-						if resolved := resolve(page,
-							normalizeRef(href, page.Scheme)); resolved != nil &&
-							resolved.Host != "" &&
-							(strings.EqualFold(resolved.Scheme, "http") ||
-								strings.EqualFold(resolved.Scheme, "https")) {
-							base, baseSet = resolved, true
+					if href, ok := attrs["href"]; ok {
+						// The first base WITH an href sets the
+						// document base URL, even when empty
+						// (resolves to the page) or unusable:
+						// a later base never retargets
+						// (2026-12-28b).
+						baseSet = true
+						if strings.TrimSpace(href) != "" {
+							if resolved := resolve(page,
+								normalizeRef(href, page.Scheme)); resolved != nil &&
+								resolved.Host != "" &&
+								(strings.EqualFold(resolved.Scheme, "http") ||
+									strings.EqualFold(resolved.Scheme, "https")) {
+								base = resolved
+							}
 						}
 					}
 				}
@@ -444,30 +478,73 @@ func sortedStatuses(m map[int]bool) []int {
 	return out
 }
 
-// attrRe matches one attribute: exact name, then a
-// double-quoted, single-quoted or unquoted value, or no
-// value. Anchoring to start/whitespace/solidus and
-// consuming quoted values whole keeps lookalikes inside a
-// quoted title (and data-src / data-sandbox) inert.
-var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
-
 // parseAttrs returns a tag's attributes, first occurrence
 // winning as in HTML parsing, values entity-decoded.
+// It is a scanner, not a regex anchored on whitespace:
+// browsers recover from a missing-whitespace-between-
+// attributes parse error, so an attribute glued to the
+// previous quoted value (title="t"src=…, src="…"sandbox=…)
+// is a real attribute (2026-12-28). Quoted values are
+// consumed whole, so lookalikes inside a quoted title
+// (and data-src / data-sandbox) stay inert.
 func parseAttrs(tag string) map[string]string {
 	attrs := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := attrs[name]; dup {
-			continue
+	i := 0
+	// Skip "<name" (or "</name").
+	for i < len(tag) && tag[i] != ' ' && tag[i] != '\t' &&
+		tag[i] != '\n' && tag[i] != '\f' && tag[i] != '\r' &&
+		tag[i] != '/' && tag[i] != '>' {
+		i++
+	}
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+	}
+	for i < len(tag) {
+		for i < len(tag) && (isSpace(tag[i]) || tag[i] == '/') {
+			i++
 		}
-		value := m[2]
-		if value == "" {
-			value = m[3]
+		if i >= len(tag) || tag[i] == '>' {
+			break
 		}
-		if value == "" {
-			value = m[4]
+		start := i
+		for i < len(tag) && !isSpace(tag[i]) && tag[i] != '=' &&
+			tag[i] != '/' && tag[i] != '>' {
+			i++
 		}
-		attrs[name] = html.UnescapeString(value)
+		name := strings.ToLower(tag[start:i])
+		for i < len(tag) && isSpace(tag[i]) {
+			i++
+		}
+		value := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && isSpace(tag[i]) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				quote := tag[i]
+				i++
+				vstart := i
+				for i < len(tag) && tag[i] != quote {
+					i++
+				}
+				value = tag[vstart:i]
+				if i < len(tag) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(tag) && !isSpace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = tag[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = html.UnescapeString(value)
+			}
+		}
 	}
 	return attrs
 }
@@ -505,6 +582,11 @@ func maskRange(buf []byte, orig, lower string, from, to, depth int) {
 		i += j
 		if strings.HasPrefix(lower[i:to], "<!--") {
 			end := commentEnd(lower, i, to)
+			blankRange(buf, i, end)
+			i = end
+			continue
+		}
+		if end, bogus := bogusCommentEnd(lower, i, to); bogus {
 			blankRange(buf, i, end)
 			i = end
 			continue
@@ -622,6 +704,26 @@ func commentEnd(lower string, i, to int) int {
 	return best
 }
 
+// bogusCommentEnd reports a bogus comment at i — <?…>,
+// <![CDATA[…]]> or <!…> in HTML content, and </ followed
+// by a non-letter — which a browser consumes up to the
+// first '>' without creating elements (2026-12-28b).
+// Real comments (<!--) are handled by commentEnd.
+func bogusCommentEnd(lower string, i, to int) (int, bool) {
+	rest := lower[i:to]
+	bogus := strings.HasPrefix(rest, "<?") ||
+		(strings.HasPrefix(rest, "<!") && !strings.HasPrefix(rest, "<!--")) ||
+		(strings.HasPrefix(rest, "</") &&
+			(len(rest) == 2 || !(rest[2] >= 'a' && rest[2] <= 'z')))
+	if !bogus {
+		return i, false
+	}
+	if gt := strings.IndexByte(rest, '>'); gt >= 0 {
+		return i + gt + 1, true
+	}
+	return to, true
+}
+
 func tagBoundary(lower string, i, to int) bool {
 	return i >= to || strings.ContainsRune(" \t\n\f\r/>", rune(lower[i]))
 }
@@ -659,6 +761,10 @@ func skipTemplate(lower string, from, to int) int {
 		i += j
 		if strings.HasPrefix(lower[i:to], "<!--") {
 			i = commentEnd(lower, i, to)
+			continue
+		}
+		if end, bogus := bogusCommentEnd(lower, i, to); bogus {
+			i = end
 			continue
 		}
 		name, closing, tagEnd, ok := scanTag(lower, i, to)
@@ -700,6 +806,10 @@ func skipElement(lower string, from, to int, name string) int {
 			i = commentEnd(lower, i, to)
 			continue
 		}
+		if end, bogus := bogusCommentEnd(lower, i, to); bogus {
+			i = end
+			continue
+		}
 		tag, closing, tagEnd, ok := scanTag(lower, i, to)
 		if !ok {
 			i++
@@ -739,6 +849,10 @@ func integrationSpans(lower string, from, to int) [][2]int {
 		i += j
 		if strings.HasPrefix(lower[i:to], "<!--") {
 			i = commentEnd(lower, i, to)
+			continue
+		}
+		if end, bogus := bogusCommentEnd(lower, i, to); bogus {
+			i = end
 			continue
 		}
 		name, closing, tagEnd, ok := scanTag(lower, i, to)
@@ -1029,7 +1143,13 @@ func displayLabel(label string) string {
 	if label == "" {
 		return label
 	}
-	if containsSecretShape(label) || isEmailShaped(label) ||
+	credentialPrefixed := false
+	for _, field := range strings.Fields(label) {
+		if credentialPrefixedValue(field) {
+			credentialPrefixed = true
+		}
+	}
+	if containsSecretShape(label) || isEmailShaped(label) || credentialPrefixed ||
 		utf8.RuneCountInString(label) > 64 {
 		sum := sha256.Sum256([]byte(label))
 		return "{redacted}~" + hex.EncodeToString(sum[:4])

@@ -61,7 +61,7 @@ func TestLaneAHSummaryClampsImpossibleFigures(t *testing.T) {
 		},
 	}.Summary()
 	for _, want := range []string{
-		"differ corpus: 2/2 passed (accuracy 1.000), 0 false-equal, 2 false-different",
+		"differ corpus: 2/2 passed (accuracy 1.000), 0 false-equal, 0 false-different", // directions bounded by failures (2026-12-28)
 		"json 1/1 passed (accuracy 1.000)",
 	} {
 		if !strings.Contains(summary, want) {

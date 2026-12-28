@@ -168,18 +168,10 @@ func containsInt(list []int, want int) bool {
 func scrubTemplate(template string) string {
 	parts := []string{}
 	for _, seg := range strings.Split(template, "/") {
-		seg = foldDisguiseRunes(seg)
-		switch {
-		case seg == "":
-		case seg == "{id}" || seg == "{redacted}":
-			parts = append(parts, seg)
-		case secretShapedLabel(seg):
-			parts = append(parts, "{redacted}")
-		case isIDShaped(seg) || shortIDSegment(seg):
-			parts = append(parts, "{id}")
-		default:
-			parts = append(parts, models.FoldPathSegment(seg))
+		if seg == "" {
+			continue
 		}
+		parts = append(parts, displayTemplateSegment(seg))
 	}
 	return "/" + strings.Join(parts, "/")
 }
@@ -191,9 +183,12 @@ func scrubTemplate(template string) string {
 func contentTypeValue(headers []models.HeaderRecord) (string, bool) {
 	for _, h := range headers {
 		name := strings.ToLower(strings.TrimSpace(
-			foldDisguiseRunes(h.Name)))
+			stripFormatRunes(h.Name)))
 		if h.Present && name == "content-type" && h.Value != "" {
-			return h.Value, true
+			// The value's spelling folds too: a
+			// fullwidth/zero-width text/plain is
+			// still not HTML (2026-12-28 wave-J).
+			return stripFormatRunes(h.Value), true
 		}
 	}
 	return "", false

@@ -604,15 +604,127 @@ var idNameRe = regexp.MustCompile(`(^id$|^Id$|^ID$|_id$|[a-z0-9]Id$|_ID$|[a-z]ID
 func IsIDName(name string) bool { return idNameRe.MatchString(name) }
 
 var (
-	// field(argument-list) with one level of list nesting
-	// inside the arguments (nodes(ids: ["a", "b"])).
-	fieldArgsRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*\(((?:[^()\[\]]|\[[^\]]*\])*)\)`)
 	argRe       = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*"|\$[A-Za-z_][A-Za-z0-9_]*|-?[0-9]+)`)
 	stringLitRe = regexp.MustCompile(`"((?:\\.|[^"\\])*)"`)
 	varRefRe    = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)$`)
 	// $name: Type = "value" / = ["a", "b"] variable defaults.
 	varDefaultRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[\[\]A-Za-z_][A-Za-z0-9_\[\]!]*\s*=\s*(\[[^\]]*\]|"(?:\\.|[^"\\])*"|-?[0-9]+)`)
 )
+
+// fieldCall is one field(argument-list) shape in query text.
+type fieldCall struct{ field, args string }
+
+// scanFields finds field(argument-list) shapes in
+// comment-stripped query text, string-aware: a parenthesis
+// or bracket inside a string argument is data, not query
+// structure, and must not hide the field beside it
+// (review 2026-12-28). Argument values never carry a bare
+// parenthesis outside a string in GraphQL, so the first
+// string-external ')' closes the list; field regions are
+// disjoint and the scan is linear in the capped input.
+func scanFields(clean string) []fieldCall {
+	var out []fieldCall
+	isName := func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '_'
+	}
+	skipString := func(i int) int {
+		for i++; i < len(clean); i++ {
+			if clean[i] == '\\' {
+				i++
+				continue
+			}
+			if clean[i] == '"' {
+				return i + 1
+			}
+		}
+		return len(clean)
+	}
+	for i := 0; i < len(clean); {
+		switch {
+		case clean[i] == '"':
+			i = skipString(i)
+		case clean[i] >= 'a' && clean[i] <= 'z' ||
+			clean[i] >= 'A' && clean[i] <= 'Z' || clean[i] == '_':
+			j := i + 1
+			for j < len(clean) && isName(clean[j]) {
+				j++
+			}
+			k := j
+			for k < len(clean) && (clean[k] == ' ' || clean[k] == '\t' ||
+				clean[k] == '\n' || clean[k] == '\r') {
+				k++
+			}
+			if k >= len(clean) || clean[k] != '(' {
+				i = j
+				continue
+			}
+			end := -1
+			for m := k + 1; m < len(clean); {
+				if clean[m] == '"' {
+					m = skipString(m)
+					continue
+				}
+				if clean[m] == ')' {
+					end = m
+					break
+				}
+				m++
+			}
+			if end < 0 {
+				return out // unbalanced: the rest is not a document
+			}
+			out = append(out, fieldCall{clean[i:j], clean[k+1 : end]})
+			i = end + 1
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// extendList returns the end (exclusive) of the list
+// literal starting at s[start] == '[', string- and
+// nesting-aware: a ']' inside a string element does not
+// close the list.
+func extendList(s string, start int) int {
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			for i++; i < len(s); i++ {
+				if s[i] == '\\' {
+					i++
+					continue
+				}
+				if s[i] == '"' {
+					break
+				}
+			}
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(s)
+}
+
+// numericTailOK reports whether a numeric literal match
+// ending at end in s is a whole integer token: id: 1.5,
+// 1e3 and 123abc are not the integer IDs 1 and 123
+// (review 2026-12-28; listLiterals already guards this).
+func numericTailOK(s string, end int) bool {
+	if end >= len(s) {
+		return true
+	}
+	c := s[end]
+	return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z' || c == '.' || c == '_')
+}
 
 // ScanQuery extracts ID references from GraphQL query
 // text: node(id:)/nodes(ids:) arguments (literal or
@@ -629,13 +741,15 @@ func ScanQuery(query string) []Reference {
 	// node(id:) shape inside a search string must not
 	// inventory (wave 38).
 	spans := stringSpans(clean)
+	// Binary search, not a linear span scan per match:
+	// a capped-size query of small string-argument fields
+	// made the scan quadratic (12.8s at 540KB, review
+	// 2026-12-28).
 	insideString := func(pos int) bool {
-		for _, span := range spans {
-			if pos > span[0] && pos < span[1] {
-				return true
-			}
-		}
-		return false
+		i := sort.Search(len(spans), func(i int) bool {
+			return spans[i][0] >= pos
+		}) - 1
+		return i >= 0 && pos > spans[i][0] && pos < spans[i][1]
 	}
 	var out []Reference
 	seen := map[string]bool{}
@@ -650,14 +764,25 @@ func ScanQuery(query string) []Reference {
 		}
 		out = append(out, r)
 	}
-	for _, loc := range fieldArgsRe.FindAllStringSubmatchIndex(clean, -1) {
-		if insideString(loc[0]) {
-			continue
-		}
-		field, args := clean[loc[2]:loc[3]], clean[loc[4]:loc[5]]
+	for _, call := range scanFields(clean) {
+		field, args := call.field, call.args
 		isNode := field == "node" || field == "nodes"
-		for _, a := range argRe.FindAllStringSubmatch(args, -1) {
-			name, raw := a[1], a[2]
+		for offset := 0; offset < len(args); {
+			loc := argRe.FindStringSubmatchIndex(args[offset:])
+			if loc == nil {
+				break
+			}
+			name := args[offset+loc[2] : offset+loc[3]]
+			rawStart, rawEnd := offset+loc[4], offset+loc[5]
+			if rawStart < len(args) && args[rawStart] == '[' {
+				rawEnd = extendList(args, rawStart)
+			}
+			raw := args[rawStart:rawEnd]
+			offset = rawEnd
+			if raw != "" && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
+				!numericTailOK(args, rawEnd) {
+				continue
+			}
 			nodeArg := isNode && (name == "id" || name == "ids")
 			switch {
 			case strings.HasPrefix(raw, "["):
@@ -691,11 +816,26 @@ func ScanQuery(query string) []Reference {
 	}
 	// Variable default values: query($id: ID = "...") carries
 	// the ID in the document even when variables omit it.
-	for _, loc := range varDefaultRe.FindAllStringSubmatchIndex(clean, -1) {
-		if insideString(loc[0]) {
+	for offset := 0; offset < len(clean); {
+		loc := varDefaultRe.FindStringSubmatchIndex(clean[offset:])
+		if loc == nil {
+			break
+		}
+		name := clean[offset+loc[2] : offset+loc[3]]
+		rawStart, rawEnd := offset+loc[4], offset+loc[5]
+		if rawStart < len(clean) && clean[rawStart] == '[' {
+			rawEnd = extendList(clean, rawStart)
+		}
+		raw := clean[rawStart:rawEnd]
+		start := offset + loc[0]
+		offset = rawEnd
+		if insideString(start) {
 			continue
 		}
-		name, raw := clean[loc[2]:loc[3]], clean[loc[4]:loc[5]]
+		if raw != "" && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
+			!numericTailOK(clean, rawEnd) {
+			continue
+		}
 		if strings.HasPrefix(raw, "[") {
 			for _, value := range listLiterals(raw) {
 				if idNameRe.MatchString(name) {
@@ -793,10 +933,18 @@ func stripComments(query string) string {
 			continue
 		}
 		if c == '"' && i+2 < len(query) && query[i+1] == '"' && query[i+2] == '"' {
-			// Block string: description text, never executable
-			// query. Replace with an empty string literal so a
-			// node(id:) shape inside it cannot inventory, and a
-			// # inside it cannot start a comment.
+			// Block string: a string value wherever a
+			// string is expected (node(id: """...""")
+			// executes), and description text elsewhere.
+			// Rewrite it as the equivalent plain string
+			// literal with dedent semantics applied, so
+			// an argument value inventories like its
+			// quoted spelling while a description stays
+			// one string literal the field scan skips —
+			// a node(id:) shape inside it is data, and a
+			// # inside it cannot start a comment
+			// (review 2026-12-28 second pass; blanking
+			// every block string hid argument values).
 			j := i + 3
 			for j+2 < len(query) {
 				if query[j] == '\\' && j+3 < len(query) &&
@@ -810,11 +958,16 @@ func stripComments(query string) string {
 				j++
 			}
 			if j+2 < len(query) {
+				quoted, err := json.Marshal(blockStringValue(query[i+3 : j]))
+				if err != nil {
+					quoted = []byte(`""`)
+				}
+				b.Write(quoted)
 				i = j + 2
 			} else {
 				i = len(query)
+				b.WriteString(`""`)
 			}
-			b.WriteString(`""`)
 			continue
 		}
 		if c == '"' {
@@ -836,9 +989,44 @@ func stripComments(query string) string {
 	return b.String()
 }
 
+// blockStringValue applies GraphQL block-string
+// semantics: common indentation removed, leading and
+// trailing blank lines dropped, \""" unescaped.
+func blockStringValue(inner string) string {
+	inner = strings.ReplaceAll(inner, `\"""`, `"""`)
+	inner = strings.ReplaceAll(inner, "\r\n", "\n")
+	lines := strings.Split(strings.ReplaceAll(inner, "\r", "\n"), "\n")
+	common := -1
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if common < 0 || indent < common {
+			common = indent
+		}
+	}
+	if common > 0 {
+		for i := 1; i < len(lines); i++ {
+			if len(lines[i]) >= common {
+				lines[i] = lines[i][common:]
+			} else {
+				lines[i] = strings.TrimLeft(lines[i], " \t")
+			}
+		}
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
 // stringSpans returns [start,end) spans of string literals
 // in comment-stripped query text (block strings have already
-// been replaced with empty literals by stripComments).
+// been rewritten as plain literals by stripComments).
 func stringSpans(query string) [][2]int {
 	var spans [][2]int
 	for i := 0; i < len(query); i++ {
@@ -1168,48 +1356,53 @@ var (
 // unchanged for ScanQuery to judge.
 func effectiveQuery(query, opName string) string {
 	masked := maskForScan(query)
-	spanEnd := func(open int) int {
-		depth := 0
-		for i := open; i < len(masked); i++ {
-			switch masked[i] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-				if depth == 0 {
-					return i + 1
-				}
+	// Depth prefixes, brace positions and matching closes
+	// in one pass: rescanning the prefix (or the header)
+	// per definition match made a document of repeated
+	// operation keywords quadratic (review 2026-12-28).
+	braceDepthAt := make([]int32, len(masked)+1)
+	parenDepthAt := make([]int32, len(masked)+1)
+	var bracePositions []int
+	matchClose := map[int]int{}
+	var stack []int
+	for i := 0; i < len(masked); i++ {
+		braceDepthAt[i+1], parenDepthAt[i+1] = braceDepthAt[i], parenDepthAt[i]
+		switch masked[i] {
+		case '{':
+			braceDepthAt[i+1]++
+			bracePositions = append(bracePositions, i)
+			stack = append(stack, i)
+		case '}':
+			braceDepthAt[i+1]--
+			if len(stack) > 0 {
+				matchClose[stack[len(stack)-1]] = i
+				stack = stack[:len(stack)-1]
 			}
+		case '(':
+			parenDepthAt[i+1]++
+		case ')':
+			parenDepthAt[i+1]--
+		}
+	}
+	spanEnd := func(open int) int {
+		if close, ok := matchClose[open]; ok {
+			return close + 1
 		}
 		return len(masked)
 	}
-	selectionBrace := func(rest string) int {
-		paren := 0
-		for i := 0; i < len(rest); i++ {
-			switch rest[i] {
-			case '(':
-				paren++
-			case ')':
-				paren--
-			case '{':
-				if paren == 0 {
-					return i
-				}
+	// selectionBrace returns the first '{' at or after from
+	// at the same parenthesis depth (a default-object brace
+	// inside the variable definitions is deeper).
+	selectionBrace := func(from int) int {
+		i := sort.Search(len(bracePositions), func(i int) bool {
+			return bracePositions[i] >= from
+		})
+		for ; i < len(bracePositions); i++ {
+			if parenDepthAt[bracePositions[i]] == parenDepthAt[from] {
+				return bracePositions[i]
 			}
 		}
 		return -1
-	}
-	braceDepth := func(prefix string) int {
-		depth := 0
-		for i := 0; i < len(prefix); i++ {
-			switch prefix[i] {
-			case '{':
-				depth++
-			case '}':
-				depth--
-			}
-		}
-		return depth
 	}
 	type def struct {
 		name       string
@@ -1217,10 +1410,10 @@ func effectiveQuery(query, opName string) string {
 	}
 	var defs []def
 	for _, m := range opDefScanRe.FindAllStringSubmatchIndex(masked, -1) {
-		if braceDepth(masked[:m[0]]) != 0 {
+		if braceDepthAt[m[0]] != 0 {
 			continue
 		}
-		open := selectionBrace(masked[m[1]:])
+		open := selectionBrace(m[1])
 		if open < 0 {
 			continue
 		}
@@ -1228,7 +1421,7 @@ func effectiveQuery(query, opName string) string {
 		if m[4] >= 0 {
 			name = masked[m[4]:m[5]]
 		}
-		defs = append(defs, def{name, m[0], spanEnd(m[1] + open)})
+		defs = append(defs, def{name, m[0], spanEnd(open)})
 	}
 	if len(defs) == 0 {
 		if opName != "" {
@@ -1251,14 +1444,14 @@ func effectiveQuery(query, opName string) string {
 	}
 	frags := map[string]def{}
 	for _, m := range fragDefScanRe.FindAllStringSubmatchIndex(masked, -1) {
-		if braceDepth(masked[:m[0]]) != 0 {
+		if braceDepthAt[m[0]] != 0 {
 			continue
 		}
-		open := selectionBrace(masked[m[1]:])
+		open := selectionBrace(m[1])
 		if open < 0 {
 			continue
 		}
-		start := m[1] + open
+		start := open
 		frags[masked[m[2]:m[3]]] = def{masked[m[2]:m[3]], start, spanEnd(start)}
 	}
 	parts := []string{query[chosen.start:chosen.end]}

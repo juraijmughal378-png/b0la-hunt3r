@@ -141,13 +141,20 @@ var (
 	// its argument as HTML (wave45).
 	srcdocRe   = regexp.MustCompile(`\.srcdoc\s*(?:\+=|\?\?=|\|\|=|&&=|=([^=>]|$))`)
 	fragmentRe = regexp.MustCompile(`\.createContextualFragment\s*\(`)
+	// Review 2026-12-28b: jQuery .html(value) parses its
+	// argument as HTML; the no-argument getter is safe,
+	// so an argument must be present.
+	jqueryHTMLRe = regexp.MustCompile(`\.html\s*\(\s*[^)\s]`)
 	// Tagged-template calls (eval`...`) lex to the name
 	// directly followed by a literal placeholder.
 	evalRe     = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\(|\x01)`)
 	functionRe = regexp.MustCompile(`\bFunction\s*(?:\(|\x01)`)
 	// A parenthesised string is still a string timer:
 	// setTimeout(("tick()")) (wave45).
-	timerRe       = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*(?:\\(\\s*(?:\\(\\s*)*)?\x01")
+	timerRe = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*(?:\\(\\s*(?:\\(\\s*)*)?\x01")
+	// Review 2026-12-28: a timer whose first argument
+	// is a source expression executes that string.
+	timerSourceRe = regexp.MustCompile(`\b(setTimeout|setInterval)\s*\(\s*(?:location\s*\.|document\s*\.|window\s*\.\s*name\b|localStorage\b|sessionStorage\b|(?:event|e|msg|evt)\s*\.\s*data\b)`)
 	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*\(`)
 	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href|pathname)\b`)
 	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI|cookie)\b`)
@@ -201,6 +208,9 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 	if fragmentRe.MatchString(code) {
 		sinks = append(sinks, "createContextualFragment")
 	}
+	if jqueryHTMLRe.MatchString(code) {
+		sinks = append(sinks, "jQuery.html")
+	}
 	if findGlobal(code, evalRe) {
 		sinks = append(sinks, "eval")
 		evalSinks = append(evalSinks, "eval")
@@ -212,6 +222,16 @@ func detect(code string) (sinks, evalSinks, sources []string) {
 	}
 	seenTimer := map[string]bool{}
 	for _, loc := range timerRe.FindAllStringSubmatchIndex(code, -1) {
+		if receiverOK(code, loc[0]) {
+			name := code[loc[2]:loc[3]] + "(string)"
+			if !seenTimer[name] {
+				seenTimer[name] = true
+				sinks = append(sinks, name)
+				evalSinks = append(evalSinks, name)
+			}
+		}
+	}
+	for _, loc := range timerSourceRe.FindAllStringSubmatchIndex(code, -1) {
 		if receiverOK(code, loc[0]) {
 			name := code[loc[2]:loc[3]] + "(string)"
 			if !seenTimer[name] {

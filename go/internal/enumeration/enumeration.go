@@ -91,37 +91,99 @@ const (
 // collapsed) and that ID's value. ok is false when the path
 // carries no numeric ID.
 func familyOf(rawURL string) (family string, id int64, ok bool) {
+	family, _, id, ok = familyOfParent(rawURL)
+	return family, id, ok
+}
+
+// familyOfParent additionally returns the tuple of parent
+// (earlier) numeric IDs: /users/1/posts/N and
+// /users/2/posts/N are different subtrees, and pooling
+// their last IDs fabricated one walk from two halves
+// (review 2026-12-28; the actionlevel tuple rule). The
+// parent tuple keys aggregation only; it never prints.
+func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 	parsed, err := parsePage(rawURL)
 	if err != nil {
-		return "", 0, false
+		return "", "", 0, false
 	}
-	// Browsers treat backslash as a path separator on
-	// http(s) URLs, including the percent-encoded form
-	// (already decoded into Path by url.Parse).
+	// Segments are split on the escaped path and decoded
+	// one by one: an encoded slash (%2F) is segment data,
+	// not route structure, so /api%2Fusers/N does not pool
+	// with /api/users/N (review 2026-12-28; actionlevel
+	// wave-3 rule). A backslash — literal or percent-
+	// encoded — remains a separator, as browsers and
+	// Windows-backed servers treat it. Encoded digits
+	// still decode to the same object.
 	segments := []string{}
-	for _, seg := range strings.Split(strings.ReplaceAll(parsed.Path, "\\", "/"), "/") {
-		seg = cleanSegment(seg)
-		if i := strings.Index(seg, ";"); i >= 0 {
-			seg = seg[:i]
+	for _, rawSeg := range strings.Split(parsed.EscapedPath(), "/") {
+		if i := strings.Index(rawSeg, ";"); i >= 0 {
+			rawSeg = rawSeg[:i]
 		}
-		if seg == "" || seg == "." {
-			continue
-		}
-		if seg == ".." {
-			if len(segments) > 0 {
-				segments = segments[:len(segments)-1]
+		seg := rawSeg
+		if strings.Contains(seg, "%") {
+			if decoded, derr := url.PathUnescape(seg); derr == nil {
+				seg = decoded
 			}
-			continue
 		}
-		segments = append(segments, seg)
+		for _, part := range strings.Split(seg, "\\") {
+			part = cleanSegment(part)
+			// A decoded ? or # is segment data; rendered
+			// raw it would forge query/fragment structure
+			// in the family string.
+			part = strings.NewReplacer("?", "%3F", "#", "%23").Replace(part)
+			switch part {
+			case "", ".":
+			case "..":
+				if len(segments) > 0 {
+					segments = segments[:len(segments)-1]
+				}
+			default:
+				segments = append(segments, part)
+			}
+		}
 	}
+	type segID struct {
+		value    int64
+		template string
+		ok       bool
+	}
+	ids := make([]segID, len(segments))
 	lastNumeric := -1
 	var value int64
 	lastTemplate := "{id}"
 	for i, seg := range segments {
 		if v, template, ok := segmentID(seg); ok {
+			ids[i] = segID{v, template, true}
 			lastNumeric, value, lastTemplate = i, v, template
 		}
+	}
+	parentOf := func(upto int) string {
+		parts := []string{}
+		for i := 0; i < upto && i < len(ids); i++ {
+			if ids[i].ok {
+				parts = append(parts,
+					ids[i].template+"="+strconv.FormatInt(ids[i].value, 10))
+				continue
+			}
+			// A non-numeric ID parent (UUID, ObjectID,
+			// short opaque ID) folds to {id} in the
+			// family, and a named-value parent
+			// (tenant=acme) folds its value away:
+			// without the value in the tuple, distinct
+			// subtrees pooled into one fabricated walk
+			// (review 2026-12-28 second pass). Hashed:
+			// the tuple keys aggregation, never prints.
+			// A credential pair is not subtree identity
+			// and stays out, so rotating it cannot
+			// split one walk.
+			if foldSegment(segments[i]) == "{id}" ||
+				namedValueSegment(segments[i]) {
+				sum := sha256.Sum256([]byte(segments[i]))
+				parts = append(parts,
+					"seg="+hex.EncodeToString(sum[:8]))
+			}
+		}
+		return strings.Join(parts, "\x00")
 	}
 	// Query-carried ID walk (?id=1..6). A query ID wins
 	// when the path carries no numeric ID, or only a
@@ -139,16 +201,18 @@ func familyOf(rawURL string) (family string, id int64, ok bool) {
 		// families and must never pool into one walk
 		// (review 2026-12-26).
 		return "/" + strings.Join(parts, "/") + "?" +
-			renderQueryParam(qname) + "={id}", qv, true
+				renderQueryParam(qname) + "={id}",
+			parentOf(len(segments)), qv, true
 	}
 	if lastNumeric < 0 {
-		return "", 0, false
+		return "", "", 0, false
 	}
 	parts := []string{}
 	for _, seg := range segments[:lastNumeric] {
 		parts = append(parts, foldSegment(seg))
 	}
-	return "/" + strings.Join(parts, "/") + "/" + lastTemplate, value, true
+	return "/" + strings.Join(parts, "/") + "/" + lastTemplate,
+		parentOf(lastNumeric), value, true
 }
 
 // segmentID extracts a numeric object ID from one path
@@ -167,6 +231,14 @@ func segmentID(seg string) (int64, string, bool) {
 	}
 	if v, ok := parse(seg); ok {
 		return v, "{id}", true
+	}
+	// Hex-spelled sequential IDs (0x1, 0x2, …) walk the
+	// same objects decimal spellings do (actionlevel
+	// canonicalises 0x9 to 9); leading zeros fold.
+	if strings.HasPrefix(seg, "0x") && len(seg) > 2 {
+		if v, err := strconv.ParseInt(seg[2:], 16, 64); err == nil {
+			return v, "{id}", true
+		}
 	}
 	if m := extensionIDRe.FindStringSubmatch(seg); m != nil {
 		if v, ok := parse(m[1]); ok {
@@ -222,16 +294,30 @@ func renderQueryParam(name string) string {
 	return "{redacted}-" + hex.EncodeToString(sum[:4])
 }
 
-// foldDigits folds Arabic-Indic and Extended Arabic-Indic
-// digits to ASCII (idanalysis parity); fullwidth digits fold
-// through foldLookalike.
+// foldDigits folds non-ASCII decimal digits (Arabic-
+// Indic, Devanagari and kin, mathematical digit blocks)
+// to ASCII; fullwidth digits fold through foldLookalike.
+// A digit spelling of one ID must not split a walk
+// (review 2026-12-28; actionlevel parity).
 func foldDigits(s string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case '٠' <= r && r <= '٩':
-			return '0' + (r - '٠')
-		case '۰' <= r && r <= '۹':
-			return '0' + (r - '۰')
+		for _, zero := range []rune{
+			0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66,
+			0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+			0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090,
+			0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+			0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0,
+			0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0x104a0,
+			0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0,
+			0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
+			0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50,
+			0x11da0, 0x11f50, 0x16a60, 0x16ac0, 0x16b50,
+			0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6,
+			0x1e140, 0x1e2f0,
+		} {
+			if r >= zero && r <= zero+9 {
+				return '0' + r - zero
+			}
 		}
 		return r
 	}, s)
@@ -303,6 +389,12 @@ func queryID(parsed *url.URL) (string, int64, bool) {
 				return name.folded, v, true
 			}
 		}
+		if len(raw) > 2 && (strings.HasPrefix(raw, "0x") ||
+			strings.HasPrefix(raw, "0X")) {
+			if v, err := strconv.ParseInt(raw[2:], 16, 64); err == nil {
+				return name.folded, v, true
+			}
+		}
 	}
 	return "", 0, false
 }
@@ -311,8 +403,28 @@ func foldSegment(seg string) string {
 	if len([]rune(seg)) > 128 {
 		return "{redacted}"
 	}
+	// A slash inside one segment arrived encoded (%2F):
+	// fold each part and re-encode the separator so the
+	// segment renders as one segment and never pools with
+	// the real multi-segment route.
+	if strings.Contains(seg, "/") {
+		parts := strings.Split(seg, "/")
+		for i, part := range parts {
+			parts[i] = foldSegment(part)
+		}
+		return strings.Join(parts, "%2F")
+	}
 	if containsSecretShape(seg) || credentialPair(seg) {
 		return "{redacted}"
+	}
+	// A named-value segment (tenant=acme, user:alice)
+	// carries a value, not route structure: printing it
+	// leaked the value into the family (actionlevel
+	// folds it to tenant={redacted}); the parent tuple
+	// keeps distinct values distinct subtrees.
+	if namedValueSegment(seg) {
+		i := strings.IndexAny(seg, "=:")
+		return seg[:i] + string(seg[i]) + "{redacted}"
 	}
 	// A param-wrapped secret ({sk-live-...}) is still a
 	// secret; a plain declared param ({userId}) stays.
@@ -332,6 +444,26 @@ func foldSegment(seg string) string {
 		return template
 	}
 	return models.FoldPathSegment(seg)
+}
+
+// namedValueSegment reports a name=value / name:value
+// segment whose name is an ordinary identifier (not a
+// credential name, which credentialPair owns): the
+// value is data — a tenant, a user — not route words.
+func namedValueSegment(seg string) bool {
+	i := strings.IndexAny(seg, "=:")
+	if i <= 0 || i == len(seg)-1 || credentialPair(seg) {
+		return false
+	}
+	for j, r := range seg[:i] {
+		switch {
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_':
+		case j > 0 && (r >= '0' && r <= '9' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // credentialPair reports a name=value / name:value
@@ -598,6 +730,10 @@ type Entry struct {
 	// without either secret printing.
 	host string
 	key  string
+	// parent is the parent-ID tuple the family was seen
+	// under, likewise unexported: distinct subtrees are
+	// distinct entries and order deterministically.
+	parent string
 }
 
 // Detail explains the entry in one sentence. Identity
@@ -660,7 +796,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	entries := map[string]*entryAgg{}
 	for _, ex := range exchanges {
-		family, id, ok := familyOf(ex.URL)
+		family, parent, id, ok := familyOfParent(ex.URL)
 		if !ok {
 			continue
 		}
@@ -672,11 +808,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if parsed, err := parsePage(ex.URL); err == nil {
 			host = originOf(parsed)
 		}
-		key := label + "\x00" + host + "\x00" + family
+		key := label + "\x00" + host + "\x00" + family + "\x00" + parent
 		agg, exists := entries[key]
 		if !exists {
 			agg = &entryAgg{
-				entry: Entry{Identity: displayLabel(label), Family: family, host: host, key: label},
+				entry: Entry{Identity: displayLabel(label), Family: family, host: host, key: label, parent: parent},
 				seen:  map[int64]bool{},
 			}
 			entries[key] = agg
@@ -743,7 +879,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].host != out[j].host {
 			return out[i].host < out[j].host
 		}
-		return out[i].key < out[j].key
+		if out[i].key != out[j].key {
+			return out[i].key < out[j].key
+		}
+		return out[i].parent < out[j].parent
 	})
 	return out
 }
@@ -753,10 +892,25 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // while the default port spelled out merges.
 func originOf(parsed *url.URL) string {
 	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.TrimRight(strings.ToLower(parsed.Hostname()), ".")
+	// Host spellings fold fullwidth only (IDNA maps it to
+	// ASCII): a Cyrillic-homograph host is a different
+	// origin from the Latin host it imitates, while
+	// punycode and unicode spellings of one host are one
+	// origin (review 2026-12-28; actionlevel 2026-12-26).
+	host := strings.Map(func(r rune) rune {
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if r == 0x3000 {
+			return ' '
+		}
+		return r
+	}, parsed.Hostname())
+	host = strings.TrimRight(strings.ToLower(host), ".")
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = strings.TrimRight(strings.ToLower(decoded), ".")
 	}
+	host = decodePunycodeHosts(host)
 	// Loopback spellings are one origin, and IP hosts
 	// canonicalise (expanded/compressed IPv6 unify, and
 	// inet_aton spellings — 2130706433, 0x7f.1, 0177.0.0.1 —
@@ -882,4 +1036,103 @@ func parsePage(raw string) (*url.URL, error) {
 		}
 	}
 	return url.Parse(raw[:i+3] + userinfo + decoded + suffix)
+}
+func decodePunycodeHosts(host string) string {
+	if !strings.Contains(host, "xn--") {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if strings.HasPrefix(label, "xn--") {
+			if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+				labels[i] = decoded
+			}
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// decodePunycodeLabel decodes one xn-- label body
+// (RFC 3492). Bounded and total: malformed input
+// reports false and the label compares as spelled.
+func decodePunycodeLabel(input string) (string, bool) {
+	if input == "" || len(input) > 59 {
+		return "", false
+	}
+	var output []rune
+	idx := 0
+	if delim := strings.LastIndex(input, "-"); delim >= 0 {
+		for _, r := range input[:delim] {
+			if r > 0x7f {
+				return "", false
+			}
+			output = append(output, r)
+		}
+		idx = delim + 1
+	}
+	const base, tmin, tmax = 36, 1, 26
+	n, i, bias := 128, 0, 72
+	for idx < len(input) {
+		oldi, w := i, 1
+		for k := base; ; k += base {
+			if idx >= len(input) {
+				return "", false
+			}
+			c := input[idx]
+			idx++
+			var digit int
+			switch {
+			case c >= 'a' && c <= 'z':
+				digit = int(c - 'a')
+			case c >= 'A' && c <= 'Z':
+				digit = int(c - 'A')
+			case c >= '0' && c <= '9':
+				digit = int(c-'0') + 26
+			default:
+				return "", false
+			}
+			i += digit * w
+			if i > 1<<20 {
+				return "", false
+			}
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if digit < t {
+				break
+			}
+			w *= base - t
+			if w > 1<<20 {
+				return "", false
+			}
+		}
+		outLen := len(output) + 1
+		delta := i - oldi
+		if oldi == 0 {
+			delta /= 700
+		} else {
+			delta /= 2
+		}
+		delta += delta / outLen
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		bias = k + (base-tmin+1)*delta/(delta+38)
+		n += i / outLen
+		i %= outLen
+		if n > 0x10ffff || n >= 0xd800 && n <= 0xdfff || len(output) >= 64 {
+			return "", false
+		}
+		output = append(output, 0)
+		copy(output[i+1:], output[i:])
+		output[i] = rune(n)
+		i++
+	}
+	return strings.ToLower(string(output)), true
 }

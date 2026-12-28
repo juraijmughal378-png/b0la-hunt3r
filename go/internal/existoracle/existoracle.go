@@ -77,6 +77,9 @@ var (
 	numericRe  = regexp.MustCompile(`^-?\d+$`)
 	hexIDRe    = regexp.MustCompile(`^0[xX][0-9a-fA-F]+$`)
 	dottedIDRe = regexp.MustCompile(`^-?\d+\.([A-Za-z][A-Za-z0-9]{0,9})$`)
+	// Prefixed integers (usr_101, ord-2026-001) are IDs too
+	// (2026-12-28 wave AN); a bare version (v2) is not.
+	prefixedIDRe = regexp.MustCompile(`^[A-Za-z]{2,}[-_]\d+(?:[-_]\d+)*$`)
 )
 
 // Verdicts.
@@ -103,6 +106,7 @@ const maxEvidenceBodies = 20
 // by shape — the same rule ownership uses (numeric, UUID, 24-hex).
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
+		prefixedIDRe.MatchString(segment) ||
 		hexIDRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
 		objectIDRe.MatchString(segment)
@@ -729,6 +733,9 @@ func foldLookalikes(s string) string {
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}
+		if folded, ok := foldExtraLetter(r); ok {
+			return folded
+		}
 		return r
 	}, s)
 }
@@ -748,7 +755,9 @@ var secretPrefixes = []string{
 	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 	"sk-", "sk_live", "sk_test", "rk_live", "pk_live",
 	"akia", "asia", "aiza", "xoxb-", "xoxp-", "xoxa-",
-	"xoxr-", "xoxs-", "glpat-", "bearer ", "basic ",
+	"xoxr-", "xoxs-", "xoxe-", "glpat-", "bearer ", "basic ",
+	"whsec_", "hf_", "dop_v1_", "npm_", "pypi-", "shpat_",
+	"sk-proj-", "-----begin",
 	"b0la-canary", "b0la_canary",
 }
 

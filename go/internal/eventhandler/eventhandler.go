@@ -389,7 +389,14 @@ var (
 	locationCallRe = regexp.MustCompile(
 		`(?:(?:window|globalThis|self|top|parent|document)\s*\.\s*)?` +
 			`location\s*\.\s*(?:assign|replace)\s*\(`)
-	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
+	placeholderRe  = regexp.MustCompile(`^\x01([0-9]+)\x02`)
+	functionCtorRe = regexp.MustCompile(sinkQualifier +
+		`Function\s*(?:\(|\x01)`)
+	// Review 2026-12-28b: a string literal first
+	// argument to a timer is compiled like eval; a
+	// function reference (no placeholder) is not.
+	timerStringRe = regexp.MustCompile(sinkQualifier +
+		`(?:setTimeout|setInterval)\s*\(\s*\x01`)
 )
 
 // dangerousSink classifies a handler body by the first
@@ -397,6 +404,18 @@ var (
 // handler. The body itself is never recorded.
 func dangerousSink(body string) string {
 	code, literals := lexJS(body)
+	// Review 2026-12-28: the Function constructor
+	// compiles code like eval, with or without new.
+	for _, m := range functionCtorRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			return "function"
+		}
+	}
+	for _, m := range timerStringRe.FindAllStringIndex(code, -1) {
+		if boundaryBefore(code, m[0]) {
+			return "timer-string"
+		}
+	}
 	for _, m := range evalRe.FindAllStringIndex(code, -1) {
 		if boundaryBefore(code, m[0]) {
 			return "eval"

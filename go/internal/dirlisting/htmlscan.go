@@ -25,7 +25,7 @@ type htmlTag struct {
 var rawTextElements = map[string]bool{
 	"script": true, "style": true, "textarea": true,
 	"title": true, "xmp": true, "iframe": true,
-	"noembed": true, "noframes": true,
+	"noembed": true, "noframes": true, "noscript": true,
 }
 
 // scanTags calls fn for every start tag outside comments
@@ -34,6 +34,7 @@ func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
 	foreignDepth := 0 // inside svg/math: titles are tooltips
+	var hiddenStack []string
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -81,7 +82,19 @@ func scanTags(body string, fn func(htmlTag)) {
 			if (name == "svg" || name == "math") && foreignDepth > 0 {
 				foreignDepth--
 			}
+			for n := len(hiddenStack) - 1; n >= 0; n-- {
+				if hiddenStack[n] == name {
+					hiddenStack = hiddenStack[:n]
+					break
+				}
+			}
 			continue
+		}
+		// Hidden subtrees are inert (2026-12-28 wave-AK).
+		if !selfClosing && !rawTextElements[name] &&
+			!voidElements[name] &&
+			(len(hiddenStack) > 0 || elementHidden(attrs)) {
+			hiddenStack = append(hiddenStack, name)
 		}
 		if (name == "svg" || name == "math") && !selfClosing {
 			foreignDepth++
@@ -106,7 +119,8 @@ func scanTags(body string, fn func(htmlTag)) {
 			}
 		}
 		if templateDepth == 0 && foreignDepth == 0 &&
-			(name == "a" || name == "h1" || name == "h2") {
+			len(hiddenStack) == 0 &&
+			(name == "a" || name == "h1" || name == "h2" || name == "h3" || name == "h4") {
 			// Capture inner markup so callers can read the
 			// link/heading text (nested spans included).
 			// An unclosed element runs to the next anchor
@@ -144,6 +158,9 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		if foreignDepth > 0 {
+			continue
+		}
+		if len(hiddenStack) > 0 {
 			continue
 		}
 		if name == "template" {

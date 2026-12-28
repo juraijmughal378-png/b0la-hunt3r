@@ -215,7 +215,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !strings.Contains(strings.ToLower(body), "download") {
 			continue
 		}
-		for _, tag := range scanTags(body) {
+		tags := scanTags(body)
+		// Review 2026-12-28b: the first <base href>
+		// re-targets relative links; origin is still
+		// judged against the page, resolution against
+		// the base. Inert bases (template/comment
+		// content) never reach scanTags output.
+		base := page
+		for _, tag := range tags {
+			if tag.name != "base" {
+				continue
+			}
+			href, ok := tag.attrs["href"]
+			if !ok {
+				continue
+			}
+			if resolved, err := resolveRef(page, href); err == nil &&
+				resolved.Host != "" &&
+				(strings.EqualFold(resolved.Scheme, "http") ||
+					strings.EqualFold(resolved.Scheme, "https")) {
+				base = resolved
+			}
+			break // first base with an href wins
+		}
+		for _, tag := range tags {
 			if tag.name != "a" && tag.name != "area" {
 				continue
 			}
@@ -227,7 +250,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if !ok || strings.TrimSpace(href) == "" {
 				continue
 			}
-			verdict, loud, shape := classifyLink(page, href)
+			verdict, loud, shape := classifyLinkBase(page, base, href)
 			if verdict != "" {
 				add(ex, template, verdict, loud, shape)
 			}
@@ -257,9 +280,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 func classifyLink(page *url.URL, href string) (verdict string, loud bool, shape string) {
+	return classifyLinkBase(page, page, href)
+}
+
+// classifyLinkBase resolves href against base (the
+// document base URL) but judges origin/downgrade
+// against page.
+func classifyLinkBase(page, base *url.URL, href string) (verdict string, loud bool, shape string) {
 	ref, err := parsePage(normalizeRef(href))
 	if err != nil {
 		return "", false, ""
+	}
+	// Review 2026-12-28: a blob: href carries its
+	// origin inside the URL (blob:https://host/id);
+	// judge that origin. An opaque blob:null stays
+	// unjudgeable.
+	if strings.EqualFold(ref.Scheme, "blob") {
+		inner, err := parsePage(normalizeRef(ref.Opaque))
+		if err != nil || inner.Host == "" ||
+			(!strings.EqualFold(inner.Scheme, "http") &&
+				!strings.EqualFold(inner.Scheme, "https")) {
+			return "", false, ""
+		}
+		if sameOriginURL(page, inner) {
+			return VerdictSameOriginDownload, false, "href:same-origin"
+		}
+		return VerdictCrossOriginDownload, false, "href:cross-origin"
 	}
 	switch strings.ToLower(ref.Scheme) {
 	case "javascript", "data", "vbscript", "file":
@@ -271,7 +317,7 @@ func classifyLink(page *url.URL, href string) (verdict string, loud bool, shape 
 		// attribute are inert noise, not a download.
 		return "", false, ""
 	}
-	resolved, err := resolveRef(page, href)
+	resolved, err := resolveRef(base, href)
 	if err != nil {
 		return "", false, ""
 	}

@@ -23,10 +23,16 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	optionalIndexRe = regexp.MustCompile(`\?\.\s*\[`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	// Concatenated literal bracket access (['get'+'Gamepads'])
+	// names the same property as the single-literal form
+	// (2026-12-28 review).
+	bracketConcatRe = regexp.MustCompile(
+		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	optionalIndexRe   = regexp.MustCompile(`\?\.\s*\[`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
@@ -298,6 +304,16 @@ func lexJS(src string) (string, []string) {
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalIndexRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		name := ""
+		for _, p := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
+			name += literalValue(literals, p[1])
+		}
+		if !identRe.MatchString(name) {
+			return m
+		}
+		return "." + name
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])

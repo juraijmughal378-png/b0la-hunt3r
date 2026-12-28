@@ -800,9 +800,22 @@ func normalizeRef(ref string) string {
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
 	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	if special {
+		// Review 2026-12-28: extra slashes after a
+		// special scheme still name the authority
+		// (https:////evil.example.test/x posts there).
+		if i := strings.Index(ref, "://"); i >= 0 {
+			rest := strings.TrimLeft(ref[i+3:], "/\\")
+			ref = ref[:i+3] + rest
+		}
+	}
 	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
 		special = true
-		ref = "//" + ref[2:]
+		// Review 2026-12-28b: any run of extra slashes
+		// or backslashes still names the authority
+		// (///evil.example.test/x, like ////…).
+		rest := strings.TrimLeft(ref[2:], "/\\")
+		ref = "//" + rest
 	}
 	if special {
 		head, tail := ref, ""

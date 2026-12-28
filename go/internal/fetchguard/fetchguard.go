@@ -465,6 +465,34 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		literal, ok := literalArg(code, m.end, literals)
 		if !ok {
+			// Review 2026-12-28: fetch(new Request(
+			// url, init)) — outer init overrides the
+			// Request's own options.
+			var inner map[string]optValue
+			literal, inner, ok = unwrapConstructorArg(
+				code, m.end, literals, "Request")
+			if !ok {
+				return
+			}
+			options := inner
+			if options == nil {
+				options = map[string]optValue{}
+			}
+			for k, v := range parseOptions(
+				callWindow(code, m.end-1), literals) {
+				options[k] = v
+			}
+			// A plain same-origin Request with no
+			// credentials option stays unreported
+			// (pinned literal-only shape).
+			if _, has := options["credentials"]; !has {
+				target := targetKind(page, literal)
+				if target != "cross-origin" &&
+					target != "http-downgrade" {
+					return
+				}
+			}
+			record(literal, options)
 			return
 		}
 		record(literal, parseOptions(callWindow(code, m.end-1), literals))
@@ -597,6 +625,12 @@ func targetKindWithOrigin(page *url.URL, pageOrigin, literal string) string {
 	if strings.ContainsAny(cleaned, "\t\r\n\\") {
 		cleaned = perfReplacer1.Replace(cleaned)
 		cleaned = strings.ReplaceAll(cleaned, "\\", "/")
+	}
+	// Review 2026-12-28b: extra slashes in a
+	// protocol-relative target still name the authority
+	// (///host and ////host fetch from host).
+	if strings.HasPrefix(cleaned, "//") {
+		cleaned = "//" + strings.TrimLeft(cleaned, "/")
 	}
 	for _, scheme := range []string{"javascript:", "vbscript:"} {
 		if hasPrefixFoldASCII(cleaned, scheme) {

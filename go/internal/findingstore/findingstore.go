@@ -418,18 +418,48 @@ func templateSegment(seg string) string {
 		return seg
 	}
 	if isEmailLike(seg) || isJWTLike(seg) || isBracedUUID(seg) ||
-		isPlaceholder(seg) || isDateLike(seg) ||
-		strings.Contains(seg, "@") {
+		isDateLike(seg) || strings.Contains(seg, "@") {
 		return "{id}"
 	}
+	// Strip the whole extension chain (".tar.gz", not
+	// just ".gz") and template the stem: stripping one
+	// extension left "123.tar" untemplated while the
+	// placeholder spelling lost ".tar", so template and
+	// instance split (review 2026-12-28 second pass).
+	// A stem that does not template returns the segment
+	// verbatim, so "report.final.json" stays vocabulary.
 	stem, ext := seg, ""
-	if i := strings.LastIndex(seg, "."); i > 0 {
-		if suffix := seg[i+1:]; isAlpha(suffix) && len(suffix) <= 8 {
-			stem, ext = seg[:i], seg[i:]
+	for {
+		i := strings.LastIndex(stem, ".")
+		if i <= 0 {
+			break
 		}
+		if suffix := stem[i+1:]; !isAlpha(suffix) || len(suffix) > 8 {
+			break
+		}
+		ext = stem[i:] + ext
+		stem = stem[:i]
+	}
+	if templated, ok := templateStem(stem); ok {
+		return templated + ext
+	}
+	return seg
+}
+
+// templateStem templates one extension-free segment stem,
+// reporting whether it carried an instance id or a
+// placeholder at all.
+func templateStem(stem string) (string, bool) {
+	// A placeholder templates like the instance it stands
+	// for, extension included ("{id}.json", ":id.json" ->
+	// "{id}.json", as "123.json" does); checking the whole
+	// segment only left bracketed forms verbatim and
+	// dropped the colon form's extension (2026-12-28).
+	if isPlaceholder(stem) {
+		return "{id}", true
 	}
 	if isIDLike(stem) {
-		return "{id}" + ext
+		return "{id}", true
 	}
 	// Wave3 lane P 2026-12-25: composite numeric ids
 	// ("1-2", "123_456" — tenant-object pairs) templated
@@ -438,15 +468,93 @@ func templateSegment(seg string) string {
 	// ("order:123") never templated at all. Both are
 	// instance ids, not route vocabulary.
 	if isCompositeNumericID(stem) {
-		return "{id}" + ext
+		return "{id}", true
 	}
 	if i := strings.LastIndex(stem, ":"); i > 0 && isIDLike(stem[i+1:]) {
-		return stem[:i+1] + "{id}" + ext
+		return stem[:i+1] + "{id}", true
 	}
 	if i := strings.LastIndexAny(stem, "-_"); i > 0 && isIDLike(stem[i+1:]) {
-		return stem[:i+1] + "{id}" + ext
+		return stem[:i+1] + "{id}", true
 	}
-	return seg
+	// An embedded placeholder ("file-{id}", "{id}-thumb")
+	// is the same route as its concrete instance
+	// ("file-123", "123-thumb"); whole-segment checking
+	// left it verbatim with its placeholder name, so
+	// template and instance split (review 2026-12-28
+	// second pass).
+	if replaced := replaceEmbeddedPlaceholders(stem); replaced != stem {
+		return replaced, true
+	}
+	// A numeric component anywhere in a hyphen/underscore
+	// compound ("123-thumb", "file-123-thumb") is the
+	// instance id the placeholder spelling names; only
+	// the tail templated before, so the concrete form
+	// split per id. Word compounds stay vocabulary.
+	if replaced, ok := templateNumericComponent(stem); ok {
+		return replaced, true
+	}
+	return "", false
+}
+
+// replaceEmbeddedPlaceholders rewrites bracketed
+// placeholder substrings ({userId}, [id], <int:id>) in a
+// compound segment to {id}.
+func replaceEmbeddedPlaceholders(stem string) string {
+	var b strings.Builder
+	for i := 0; i < len(stem); {
+		c := stem[i]
+		if c == '{' || c == '[' || c == '<' {
+			close := map[byte]byte{'{': '}', '[': ']', '<': '>'}[c]
+			if j := strings.IndexByte(stem[i:], close); j > 0 &&
+				isPlaceholder(stem[i:i+j+1]) &&
+				// A redaction marker is not a route
+				// placeholder: "[redacted]" must stay
+				// redacted, never become {id}.
+				!strings.HasPrefix(strings.ToLower(stem[i+1:i+j]), "redacted") {
+				b.WriteString("{id}")
+				i += j + 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+// templateNumericComponent replaces all-numeric
+// hyphen/underscore components of a compound stem with
+// {id}, when a word component keeps it a route compound
+// rather than a bare composite id.
+func templateNumericComponent(stem string) (string, bool) {
+	var b strings.Builder
+	changed, hasWord := false, false
+	for i := 0; i < len(stem); {
+		j := i
+		for j < len(stem) && stem[j] != '-' && stem[j] != '_' {
+			j++
+		}
+		comp := stem[i:j]
+		switch {
+		case isAllDigits(comp):
+			b.WriteString("{id}")
+			changed = true
+		default:
+			if comp != "" {
+				hasWord = true
+			}
+			b.WriteString(comp)
+		}
+		if j < len(stem) {
+			b.WriteByte(stem[j])
+			j++
+		}
+		i = j
+	}
+	if !changed || !hasWord {
+		return "", false
+	}
+	return b.String(), true
 }
 
 // isIDLike reports whether a segment (or segment
@@ -958,15 +1066,34 @@ func sanitiseText(s string, pii bool) string {
 	return normaliseControls(s)
 }
 
+// isInvisibleRune reports whether r renders as nothing:
+// soft hyphen, zero-width space, word joiner and the
+// invisible operators, tag characters, blank fillers and
+// the invisible specials. Such a rune inside an identity
+// field split one hole into two fingerprints and
+// persisted invisibly in the stored label (review
+// 2026-12-28 third pass); only U+200B/U+FEFF were dropped
+// before. ZWJ/ZWNJ are deliberately absent: they are
+// meaningful in several scripts' identity labels.
+func isInvisibleRune(r rune) bool {
+	return r == '\u00AD' || r == '\u034F' || r == '\u115F' ||
+		r == '\u1160' || r == '\u180E' || r == '\u200B' ||
+		(r >= '\u2060' && r <= '\u2064') ||
+		(r >= '\u206A' && r <= '\u206F') ||
+		r == '\u2800' || r == '\u3164' || r == '\uFEFF' ||
+		r == '\uFFA0' || (r >= '\uFFF0' && r <= '\uFFF8') ||
+		(r >= '\U000E0000' && r <= '\U000E007F')
+}
+
 // normaliseControls replaces control characters (log
 // forging, terminal escapes) with spaces and drops bidi
-// override/isolate controls and BOM (report spoofing).
-// Zero-width joiners are kept: they are meaningful in
-// several scripts' identity labels.
+// override/isolate controls, BOM and invisible runes
+// (report spoofing). Zero-width joiners are kept: they
+// are meaningful in several scripts' identity labels.
 func normaliseControls(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
-		case r == '\uFEFF' || (r >= '\u202A' && r <= '\u202E') ||
+		case isInvisibleRune(r) || (r >= '\u202A' && r <= '\u202E') ||
 			(r >= '\u2066' && r <= '\u2069'):
 			return -1
 		case unicode.IsControl(r):
@@ -1235,6 +1362,16 @@ func redactSecretsURL(s string) string {
 }
 
 func redactSecretsMode(s string, pii, urlMode bool) string {
+	// Drop invisibles before matching, not after: a
+	// marker or label split by a word joiner must join
+	// and match, never be cleaned into plain sight at
+	// rest (review 2026-12-28 third pass).
+	s = strings.Map(func(r rune) rune {
+		if isInvisibleRune(r) {
+			return -1
+		}
+		return r
+	}, s)
 	s = foldFullwidth(s)
 	s = pemRe.ReplaceAllString(s, "[redacted]")
 	s = markerRe.ReplaceAllStringFunc(s, func(m string) string {

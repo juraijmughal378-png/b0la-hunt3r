@@ -142,7 +142,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 		for _, snippet := range extractJS(body) {
-			code, _ := lexJS(snippet)
+			code, literals := lexJS(snippet)
 			if !strings.Contains(code, "document") {
 				continue
 			}
@@ -153,6 +153,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				verdict, loud, shape := classifySuffix(code[loc[1]:])
 				add(ex, template, verdict, loud, shape)
+			}
+			for _, shape := range reflectDomainShapes(code, literals) {
+				add(ex, template, VerdictAssignment, true, shape)
+			}
+			for _, shape := range objectAssignShapes(code, literals) {
+				add(ex, template, VerdictAssignment, true, shape)
 			}
 		}
 	}

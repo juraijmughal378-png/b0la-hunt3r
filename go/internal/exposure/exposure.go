@@ -84,6 +84,9 @@ var SensitiveNameTokens = map[string]bool{
 	"cookie": true, "sessioncookie": true, "jwt": true,
 	"bearer": true, "secretkey": true, "encryptionkey": true,
 	"signingkey": true,
+	// 2026-12-28: a reset code is the reset credential
+	// itself; bare "code" stays quiet (statusCode).
+	"resetcode": true,
 }
 
 // homoglyphs folds lookalike letters (Cyrillic and Greek
@@ -431,17 +434,41 @@ var metadataTokens = map[string]bool{
 // judged, never stored or printed.
 func sensitiveMaterial(name string, value any) bool {
 	tokens := FieldNameTokens(name)
-	hasReset, hasToken := false, false
-	for _, tok := range tokens {
+	hasReset, hasToken, hasMaterial := false, false, false
+	for i, tok := range tokens {
 		hasReset = hasReset || tok == "reset"
 		hasToken = hasToken || tok == "token"
+		// A value/code/link/url/hash suffix carries the
+		// material itself, however the name is prefixed
+		// (review 2026-12-28): passwordResetCode,
+		// passwordResetLink and hasPasswordValue are not
+		// inventory. A bare "key" counts the same way
+		// (passwordResetKey) unless it completes "apiKey",
+		// whose presence flag hasApiKey is inventory.
+		switch tok {
+		case "value", "code", "link", "url":
+			hasMaterial = true
+		case "hash", "secret":
+			// Only as a second noun (hasPasswordHash);
+			// hasSecret alone is a presence flag.
+			if i > 0 && tokens[i-1] != "has" {
+				hasMaterial = true
+			}
+		case "key":
+			if i == 0 || tokens[i-1] != "api" {
+				hasMaterial = true
+			}
+		}
 	}
 	// A reset token is the credential itself, not
 	// metadata about one: passwordResetToken stays loud.
-	if hasReset && !hasToken {
+	// The has-/reset- inventory exemptions likewise stop
+	// at a material suffix; falling through still lets an
+	// empty/masked/boolean value stay quiet below.
+	if hasReset && !hasToken && !hasMaterial {
 		return false
 	}
-	if len(tokens) > 1 && tokens[0] == "has" {
+	if len(tokens) > 1 && tokens[0] == "has" && !hasMaterial {
 		return false
 	}
 	for i, tok := range tokens {
@@ -984,12 +1011,18 @@ func declaredFieldPairs(schema map[string]any, components map[string]any) (map[F
 		// declares nothing; an uncompilable pattern is a
 		// broken spec and likewise declares nothing.
 		if patternProps, ok := node["patternProperties"].(map[string]any); ok {
-			for index, pattern := range sortedKeys(patternProps) {
+			for _, pattern := range sortedKeys(patternProps) {
 				re, err := regexp.Compile(pattern)
 				if err != nil {
 					continue
 				}
-				child := fmt.Sprintf("\x00pattern%d", index)
+				// Number by the global pattern count, not
+				// the index within this node: two
+				// patternProperties blocks at the same path
+				// (one per allOf branch) would otherwise
+				// share a sentinel child and union their
+				// sub-schemas (review 2026-12-28c).
+				child := fmt.Sprintf("\x00pattern%d", len(patterns))
 				if path != "" {
 					child = path + "." + child
 				}
@@ -1121,30 +1154,86 @@ func splitFirstSegment(relative string) (string, string) {
 	return relative, ""
 }
 
+// wildcardSegment renders one response path segment as
+// the additionalProperties wildcard segment it may match:
+// "meta" -> "*", and "meta[*]" -> "*[*]" (review
+// 2026-12-28b: an additionalProperties value schema that
+// is an array of objects declares under "*[*]", so
+// replacing the whole segment, array suffix included,
+// never matched). A bare "[*]" segment has no arbitrary
+// key to wildcard and stays itself.
+func wildcardSegment(segment string) string {
+	base := segment
+	suffix := ""
+	for strings.HasSuffix(base, "[*]") {
+		base = strings.TrimSuffix(base, "[*]")
+		suffix += "[*]"
+	}
+	if base == "" {
+		return segment
+	}
+	return wildcardField + suffix
+}
+
+// deepBaseMatches reports whether pairPath is at or below
+// a deep-wildcard base, where base segments may themselves
+// be additionalProperties wildcards ("*[*]" from an open
+// array under an arbitrary key).
+func deepBaseMatches(base, pairPath string) bool {
+	if base == "" {
+		return true
+	}
+	baseSegments := splitFieldPath(base)
+	pathSegments := splitFieldPath(pairPath)
+	if len(pathSegments) < len(baseSegments) {
+		return false
+	}
+	for i, baseSegment := range baseSegments {
+		// An array under the base ("meta[*]" below the
+		// open "meta") is still below it.
+		trimmed := pathSegments[i]
+		for strings.HasSuffix(trimmed, "[*]") {
+			trimmed = strings.TrimSuffix(trimmed, "[*]")
+		}
+		if baseSegment != pathSegments[i] &&
+			baseSegment != trimmed &&
+			baseSegment != wildcardSegment(pathSegments[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *declaredChecker) declaredBasic(pair FieldPair) bool {
 	if c.pairs[pair] || c.pairs[FieldPair{pair.Path, wildcardField}] {
 		return true
 	}
 	for _, base := range c.deepBases {
-		if base == "" || pair.Path == base ||
-			strings.HasPrefix(pair.Path, base+".") ||
-			strings.HasPrefix(pair.Path, base+"[") {
+		if deepBaseMatches(base, pair.Path) {
 			return true
 		}
 	}
 	// Fields under an arbitrary additionalProperties key are
 	// declared under a "*" path segment: meta.email matches
-	// the declared (*, email). Try replacing path segments
-	// with "*", all subsets for shallow paths.
+	// the declared (*, email), meta[*].email the declared
+	// (*[*], email). Try replacing path segments with their
+	// wildcard form, all subsets for shallow paths; a
+	// wildcard field name at the variant path (an open
+	// additionalProperties schema under the key) counts too.
 	if pair.Path == "" {
 		return false
 	}
 	segments := splitFieldPath(pair.Path)
+	matches := func(variant []string) bool {
+		path := strings.Join(variant, ".")
+		return c.pairs[FieldPair{path, pair.Name}] ||
+			c.pairs[FieldPair{path, wildcardField}]
+	}
 	if len(segments) > 8 {
 		for i := range segments {
 			variant := append([]string{}, segments...)
-			variant[i] = wildcardField
-			if c.pairs[FieldPair{strings.Join(variant, "."), pair.Name}] {
+			variant[i] = wildcardSegment(segments[i])
+			if matches(variant) {
 				return true
 			}
 		}
@@ -1154,10 +1243,10 @@ func (c *declaredChecker) declaredBasic(pair FieldPair) bool {
 		variant := append([]string{}, segments...)
 		for i := range segments {
 			if mask&(1<<i) != 0 {
-				variant[i] = wildcardField
+				variant[i] = wildcardSegment(segments[i])
 			}
 		}
-		if c.pairs[FieldPair{strings.Join(variant, "."), pair.Name}] {
+		if matches(variant) {
 			return true
 		}
 	}
@@ -1187,10 +1276,77 @@ func redactFieldComponent(name string) string {
 	if containsSecretShape(name) {
 		return "{redacted}"
 	}
-	if isIDSegment(name) || isSSNSegment(name) {
+	if isIDSegment(name) || isPIISegment(name) {
 		return "{id}"
 	}
 	return models.FoldPathSegment(name)
+}
+
+// isPIISegment reports a PII value riding in one segment
+// (review 2026-12-28b): an SSN, a grouped-digit value
+// (card, phone or date-of-birth spelling — digits joined
+// by - . _ space or a leading +, at least eight digits),
+// or a percent-encoded email, optionally behind a label
+// prefix ("ssn-123-45-6789") or before a file extension
+// ("1990-01-15.json"). The SSN shape previously folded
+// only dynamic JSON keys, so a finding URL or operation
+// label printed it verbatim. Route words and short
+// grouped numbers ("2026-12", "order-status") stay.
+func isPIISegment(segment string) bool {
+	decoded := segment
+	for pass := 0; pass < 3; pass++ {
+		next, changed := percentDecodeOnce(decoded)
+		decoded = next
+		if !changed {
+			break
+		}
+	}
+	if at := strings.Index(decoded, "@"); at > 0 && at < len(decoded)-1 {
+		return true
+	}
+	candidate := decoded
+	if i := strings.LastIndex(candidate, "."); i > 0 {
+		if ext := candidate[i+1:]; len(ext) >= 2 && len(ext) <= 5 &&
+			strings.IndexFunc(ext, func(r rune) bool {
+				return r < 'a' || r > 'z'
+			}) < 0 {
+			candidate = candidate[:i]
+		}
+	}
+	if isSSNSegment(candidate) || groupedDigits(candidate) {
+		return true
+	}
+	// Label-prefixed: "ssn-123-45-6789", "dob_1990-01-15".
+	if i := strings.IndexAny(candidate, "-_"); i > 0 && i < len(candidate)-1 {
+		head := candidate[:i]
+		letters := strings.IndexFunc(head, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
+		}) < 0
+		if letters {
+			rest := candidate[i+1:]
+			return isSSNSegment(rest) || groupedDigits(rest)
+		}
+	}
+	return false
+}
+
+// groupedDigits reports a segment made only of digits and
+// grouping separators carrying at least eight digits, with
+// at least one separator (a bare digit run is isIDSegment's).
+func groupedDigits(segment string) bool {
+	digits, separators := 0, 0
+	for i := 0; i < len(segment); i++ {
+		switch c := segment[i]; {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '-' || c == '.' || c == '_' || c == ' ':
+			separators++
+		case c == '+' && i == 0:
+		default:
+			return false
+		}
+	}
+	return digits >= 8 && separators > 0
 }
 
 // isSSNSegment reports the 3-2-4 digit SSN shape.
@@ -1401,6 +1557,8 @@ func redactOperationLabel(label string) string {
 			segment = segment[:j] + "={redacted}"
 		} else if containsSecretShape(segment) {
 			segment = "{redacted}"
+		} else if isPIISegment(segment) {
+			segment = "{id}"
 		}
 		segments[i] = segment
 	}
@@ -1478,7 +1636,7 @@ func redactFindingURL(raw string) string {
 	for i, segment := range segments {
 		if containsSecretShape(segment) {
 			segments[i] = "{redacted}"
-		} else if isIDSegment(segment) {
+		} else if isIDSegment(segment) || isPIISegment(segment) {
 			segments[i] = "{id}"
 		}
 	}

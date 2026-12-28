@@ -1106,12 +1106,16 @@ var (
 	// Confusable classes widened (review 2026-12-26,
 	// mirrors packverify): I/1 for l, ϲ for c, Ь for
 	// b, ո for n, г for r, ү for y.
+	// The separator is any run of non-letter/non-digit
+	// characters (review 2026-12-28): the previous
+	// punctuation list missed * ! , ? & ( ) [ ] { } < >
+	// ' " ` $ ^, so b0la*canary*<hex> indexed raw.
 	markerRe = regexp.MustCompile(
 		`(?i)[b\x{042c}][0o\x{043e}\x{03bf}][lI1|][a\x{0430}\x{03b1}\x{0251}]` +
-			`[-_ .:/\\|+#@%=;~]+` +
+			`[^\p{L}\p{N}]+` +
 			`[c\x{03f2}][a\x{0430}\x{03b1}\x{0251}][n\x{0578}][a\x{0430}\x{03b1}\x{0251}][r\x{0433}][y\x{0443}\x{03b3}\x{04af}]` +
-			`[-_ .:/\\|+#@%=;~]+` +
-			`(?:[0-9a-f][-_ .:/\\|+#@%=;~]?){31}[0-9a-f]`)
+			`[^\p{L}\p{N}]+` +
+			`(?:[0-9a-f][^\p{L}\p{N}]?){31}[0-9a-f]`)
 	encodedMarkerRe = regexp.MustCompile(encodedMarkerPattern())
 
 	cookieRe = regexp.MustCompile(
@@ -1122,7 +1126,7 @@ var (
 	authHeaderRe = regexp.MustCompile(
 		`(?i)\b(authorization)(\s*[:=]\s*)(?:(bearer|basic|token|apikey|api-key|digest|hmac|negotiate|ntlm|aws4-hmac-sha256)\s+)?[^\s,;]+(?:\s*,\s*[a-z][a-z0-9_-]*=(?:"[^"]*"|[^\s,;]+))*`)
 	bearerRe = regexp.MustCompile(
-		`(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=:-]{4,})`)
+		`(?i)\b(bearer|basic)(\s+[\"']?)([A-Za-z0-9._~+/=:-]{4,})`)
 	userinfoRe = regexp.MustCompile(
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	encodedUserinfoRe = regexp.MustCompile(
@@ -1156,11 +1160,18 @@ var (
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
 			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
-			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
+			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session)|` +
+			// No-separator prefixed names (DBPASSWORD=,
+			// mypassword=) are the same secret
+			// (review 2026-12-28).
+			`[a-z][a-z0-9]*(?:password|passwd|token|secret|apikey))` +
 			`(?:[_-]?[0-9]+)?` +
-			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
-			`|(?-i:(\b[a-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac)(?:[_-]?[0-9]+)?))` +
-			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
+			// :=, => and HTML-entity = are assignment
+			// spellings too; redacting only the first
+			// punctuation left the value standing.
+			`(\s*["']?\s*(?::=|=>|:|=|%3d|&#0*61;?|&#x0*3d;?)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
+			`|(?-i:(\b[A-Za-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac|Key)(?:[_-]?[0-9]+)?))` +
+			`(\s*["']?\s*(?::=|=>|:|=|%3d|&#0*61;?|&#x0*3d;?)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	passwordIsRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
 	jwtRe = regexp.MustCompile(
@@ -1170,6 +1181,7 @@ var (
 			`glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
 			`(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|` +
 			`sk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{32,}|` +
+			`sk_(?:live|test)_[A-Za-z0-9]{16,}|xapp-[A-Za-z0-9-]{10,}|` +
 			`rk_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|` +
 			`npm_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|` +
 			`hf_[A-Za-z0-9]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]{16,}|` +
@@ -1180,12 +1192,12 @@ var (
 	// prefix, so a Slack/Discord webhook in a title
 	// indexed raw and valid.
 	webhookRe = regexp.MustCompile(
-		`(?i)(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|discord(?:app)?\.com/api/webhooks/[0-9]+/)[A-Za-z0-9_-]+`)
+		`(?i)(?:hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/|discord(?:app)?\.com/api/webhooks/[0-9]+/|api\.telegram\.org/bot[0-9]+:)[A-Za-z0-9_-]+`)
 	// A PEM private-key block: header, any header lines
 	// and base64 body lines, and the END line. Redacting
 	// only the header would leave the key body readable.
 	pemRe = regexp.MustCompile(
-		`-----BEGIN [A-Z ]*PRIVATE KEY-----` +
+		`(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----` +
 			`(?:(?:\s+(?:[A-Za-z0-9+/=]{16,}|[A-Za-z][A-Za-z-]*:\s*[^\s]+))+` +
 			`(?:\s+[A-Za-z0-9+/=]{4,})?` +
 			`(?:\s+-----END [A-Z ]*PRIVATE KEY-----)?` +
@@ -1220,12 +1232,19 @@ var (
 	// compounds are excluded in redactSecrets.
 	dashSecretRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_+.~])([A-Za-z0-9][^\s,;]{3,})`)
+	// CLI flag form (review 2026-12-28): --password <value>
+	// has no [=:] separator, so the assignment patterns
+	// never saw it. A following -word is a different flag
+	// name (--token-count, --password-policy), not a
+	// value, because the name must end at whitespace or =.
+	flagSecretRe = regexp.MustCompile(
+		`(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key|auth|signature|sig|cookie|session|key)(?:\s+|=))[^\s,;]+`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling
 	// the cut must not survive as a readable fragment.
 	partialMarkerEndRe = regexp.MustCompile(
-		`(?i)b0la(?:[-_ ]canary(?:[-_ ][0-9a-f]{0,31})?)?$`)
+		`(?i)[b\x{042c}]0la(?:[^\p{L}\p{N}]+canary(?:[^\p{L}\p{N}]+[0-9a-f]{0,31})?)?$`)
 	partialUserinfoEndRe = regexp.MustCompile(
 		`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*:[^/\s@]*$`)
 	partialEncodedEndRe = regexp.MustCompile(
@@ -1307,7 +1326,8 @@ var knownTokenPrefixes = []string{
 	"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 	"glpat-", "xox", "AKIA", "ASIA", "ABIA", "ACCA",
 	"AIza", "sk-", "rk_", "whsec_", "npm_", "SG.",
-	"hf_", "GOCSPX-", "ya29.", "xai-", "pypi-",
+	"hf_", "GOCSPX-", "ya29.", "xai-", "pypi-", "sk_live_",
+	"sk_test_", "xapp-",
 	"dop_v1_", "shpat_", "sq0",
 }
 
@@ -1320,8 +1340,96 @@ func containsAnySubstring(s string, subs []string) bool {
 	return false
 }
 
+// redactDisguisedSecrets redacts credential assignments
+// whose name is spelled with homoglyph or styled letters
+// (review 2026-12-28): pаssword=<value> with a Cyrillic а
+// rendered raw and Valid, because every assignment
+// pattern spells the name in Latin. The patterns are run
+// over the folded spelling a reader sees (foldDisguised,
+// rune-for-rune), and any match whose original span
+// differs from its folded form — i.e. it really was
+// disguised — is replaced whole. Plain matches are left
+// to the ordinary passes, which preserve the name.
+// Legitimate non-Latin prose with no credential pattern
+// in its folded form passes through untouched.
+func redactDisguisedSecrets(s string) string {
+	nonASCII := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			nonASCII = true
+			break
+		}
+	}
+	if !nonASCII {
+		return s
+	}
+	folded := foldDisguised(s)
+	if folded == s {
+		return s
+	}
+	// Rune-index to byte-offset maps for both spellings;
+	// foldDisguised maps rune to rune, so rune indices
+	// line up even where byte lengths differ.
+	origOff := make([]int, 0, len(s)+1)
+	for i := range s {
+		origOff = append(origOff, i)
+	}
+	origOff = append(origOff, len(s))
+	foldRune := make(map[int]int, len(folded)+1)
+	runeIdx := 0
+	for i := range folded {
+		foldRune[i] = runeIdx
+		runeIdx++
+	}
+	foldRune[len(folded)] = runeIdx
+	if runeIdx+1 != len(origOff) {
+		return s // cannot align; ordinary passes still run
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for _, re := range []*regexp.Regexp{
+		cookieRe, authHeaderRe, bearerRe, querySecretRe,
+		assignRe, flagSecretRe, dashSecretRe, passwordIsRe,
+	} {
+		for _, loc := range re.FindAllStringIndex(folded, -1) {
+			startRune, okStart := foldRune[loc[0]]
+			endRune, okEnd := foldRune[loc[1]]
+			if !okStart || !okEnd {
+				continue
+			}
+			start, end := origOff[startRune], origOff[endRune]
+			if s[start:end] == folded[loc[0]:loc[1]] {
+				continue
+			}
+			spans = append(spans, span{start, end})
+		}
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end < spans[j].end
+	})
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		if sp.start < pos {
+			continue // overlapped by an earlier span
+		}
+		b.WriteString(s[pos:sp.start])
+		b.WriteString("[redacted]")
+		pos = sp.end
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
 func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	orig := s
+	s = redactDisguisedSecrets(s)
 
 	// Lane X (2026-12-25, test speed): necessary-
 	// character guards. Each pattern below needs the
@@ -1360,7 +1468,7 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	if strings.ContainsAny(s, "?&#;%") {
 		s = querySecretRe.ReplaceAllString(s, "$1[redacted]")
 	}
-	if strings.ContainsAny(s, ":=%") {
+	if strings.ContainsAny(s, ":=%&") {
 		s = assignRe.ReplaceAllStringFunc(s, func(m string) string {
 			parts := assignRe.FindStringSubmatch(m)
 			if parts[1] != "" {
@@ -1368,6 +1476,9 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 			}
 			return parts[3] + parts[4] + "[redacted]"
 		})
+	}
+	if strings.Contains(s, "--") {
+		s = flagSecretRe.ReplaceAllString(s, "$1[redacted]")
 	}
 	if strings.ContainsAny(s, "-_+.~") {
 		s = dashSecretRe.ReplaceAllStringFunc(s, func(m string) string {
@@ -1404,16 +1515,18 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 		s = knownTokenRe.ReplaceAllString(s, "[redacted]")
 	}
 	if strings.Contains(s, "hooks.slack.com") ||
-		strings.Contains(s, "discord") {
+		strings.Contains(s, "discord") ||
+		strings.Contains(s, "api.telegram.org") {
 		s = webhookRe.ReplaceAllString(s, "[redacted]")
 	}
-	if strings.Contains(s, "-----BEGIN") {
+	if strings.Contains(strings.ToLower(s), "-----begin") {
 		s = pemRe.ReplaceAllString(s, "[redacted]")
 	}
 
-	// markerRe needs a separator run; encodedMarkerRe
-	// needs %/& encoding or the literal b0la prefix.
-	if strings.ContainsAny(s, "-_ .:/\\|+#@%=;~") {
+	// markerRe needs its opening letter (b or the
+	// Cyrillic confusable); encodedMarkerRe needs %/&
+	// encoding or the literal b0la prefix.
+	if strings.ContainsAny(s, "bB\u042c\u044c") {
 		s = markerRe.ReplaceAllStringFunc(s, func(m string) string {
 			return markerHashForm(canary.MarkerPrefix + markerHexTail(m))
 		})
@@ -1463,7 +1576,8 @@ func redactSecrets(s string, truncatedInput bool) (string, bool) {
 	s = tokenRe.ReplaceAllStringFunc(s, redactEncodedToken)
 
 	if truncatedInput {
-		if strings.Contains(strings.ToLower(s), "b0la") {
+		if strings.Contains(strings.ToLower(s), "b0la") ||
+			strings.Contains(s, "\u042c0la") || strings.Contains(s, "\u044c0la") {
 			s = partialMarkerEndRe.ReplaceAllString(s, "[redacted]")
 		}
 		if strings.Contains(s, "://") {
@@ -1592,7 +1706,7 @@ func redactEncodedToken(token string) string {
 	// letter field shape — skips three NFA scans over
 	// ~192 KiB with an identical result.
 	markerIn := func(decoded string) string {
-		if !strings.ContainsAny(decoded, "bB") {
+		if !strings.ContainsAny(decoded, "bB\u042c\u044c") {
 			return ""
 		}
 		return markerRe.FindString(decoded)
