@@ -174,6 +174,34 @@ var writeActionWords = map[string]bool{
 	"void": true, "refund": true, "charge": true,
 	"grant": true, "block": true, "unblock": true,
 	"ban": true,
+	// The rest of the gqlpaths write vocabulary: a
+	// read-like head laundered export/kill,
+	// search/toggle and preview/checkout into reads
+	// (review 2026-12-29).
+	"kill": true, "finalize": true, "redeem": true,
+	"checkout": true, "toggle": true, "mark": true,
+	"claim": true, "withdraw": true, "vote": true,
+	"follow": true, "unfollow": true, "close": true,
+	"process": true, "rotate": true, "book": true,
+	"like": true, "unlike": true, "subscribe": true,
+	"unsubscribe": true, "upload": true, "deny": true,
+	"enroll": true, "unenroll": true, "deregister": true,
+	"reopen": true, "resend": true, "retry": true,
+	"promote": true, "demote": true, "reinstate": true,
+	"chargeback": true, "escalate": true, "optout": true,
+	"checkin": true, "merge": true, "rename": true,
+	"clear": true, "execute": true, "trigger": true,
+	"import": true, "move": true, "verify": true,
+	"renew": true, "upgrade": true, "downgrade": true,
+	"deploy": true, "restart": true, "pause": true,
+	"resume": true, "generate": true, "issue": true,
+	"sign": true, "expire": true, "extend": true,
+	"install": true, "uninstall": true, "launch": true,
+	"apply": true, "consume": true, "deposit": true,
+	"star": true, "pin": true, "open": true,
+	"start": true, "stop": true, "upsert": true,
+	"insert": true, "upvote": true, "downvote": true,
+	"mute": true, "unmute": true, "purchase": true,
 }
 
 // actionTokens splits a sub-action spelling on
@@ -251,9 +279,14 @@ func isSensitiveCollection(segment string) bool {
 		if sensitiveCollections[tok] {
 			return true
 		}
-		if tok == "key" && i > 0 {
+		// Plural and signing/encryption spellings are
+		// the same credential collection: /api-keys/<uuid>
+		// fabricated a cross-identity write on a key
+		// (review 2026-12-29).
+		if (tok == "key" || tok == "keys") && i > 0 {
 			switch tokens[i-1] {
-			case "api", "access", "private", "secret":
+			case "api", "access", "private", "secret",
+				"signing", "encryption":
 				return true
 			}
 		}

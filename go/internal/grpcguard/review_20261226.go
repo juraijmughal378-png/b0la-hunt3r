@@ -317,5 +317,15 @@ func scrubName(s string) string {
 		strings.Contains(s, "@") || len([]rune(s)) > 128 {
 		return "{redacted}"
 	}
+	// A token split into short chunks by separators is
+	// judged joined (review 2026-12-29).
+	if strings.ContainsAny(s, `/\`) {
+		joined := strings.NewReplacer("/", "", `\`, "").Replace(s)
+		if models.IsTokenPathSegment(joined) ||
+			reviewSecretShaped(joined) ||
+			reviewCredentialPair(joined) {
+			return "{redacted}"
+		}
+	}
 	return s
 }

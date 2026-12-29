@@ -183,7 +183,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 			case "meta":
 				attrs := tag.attrs
-				if !strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]), "refresh") {
+				// Enumerated attribute: exact keyword,
+				// case-insensitive, never trimmed — a
+				// padded spelling is inert in a browser
+				// (2026-12-29 second pass).
+				if !strings.EqualFold(attrs["http-equiv"], "refresh") {
 					return
 				}
 				delay, target, ok := parseContent(attrs["content"])
@@ -264,7 +268,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // ("" for a self-refresh). ok is false when the value does
 // not start with a delay number.
 func parseContent(content string) (delay, target string, ok bool) {
-	m := contentRe.FindStringSubmatch(strings.TrimSpace(content))
+	// ASCII whitespace only before the delay: a leading
+	// non-breaking/ideographic space makes the value
+	// inert in a browser, so Unicode trimming here would
+	// invent a navigation (2026-12-29 third pass).
+	m := contentRe.FindStringSubmatch(
+		strings.Trim(content, " \t\n\f\r"))
 	if m == nil {
 		return "", "", false
 	}
@@ -440,7 +449,67 @@ func normalizeRef(ref string) string {
 		}
 		ref = strings.ReplaceAll(head, "\\", "/") + tail
 	}
-	return ref
+	return decodePercentHost(ref)
+}
+
+// decodePercentHost percent-decodes the host part of an
+// absolute or protocol-relative reference the way a
+// browser does before host parsing (2026-12-29):
+// https://%65vil.example is evil.example, and Go's
+// parser rejects the escape outright, which dropped
+// the refresh entirely. Only escapes decoding to a
+// hostname character (letter, digit, '-', '.') fold,
+// so an encoded separator or '@' cannot manufacture
+// structure; userinfo and port pass through untouched.
+func decodePercentHost(ref string) string {
+	start := 0
+	switch {
+	case strings.HasPrefix(ref, "//"):
+		start = 2
+	default:
+		i := strings.Index(ref, "://")
+		if i < 0 {
+			return ref
+		}
+		start = i + 3
+	}
+	rest := ref[start:]
+	end := len(rest)
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		end = i
+	}
+	authority := rest[:end]
+	hostport := authority
+	userinfo := ""
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		userinfo, hostport = authority[:at+1], authority[at+1:]
+	}
+	if strings.HasPrefix(hostport, "[") {
+		return ref // IPv6 literal: zone escapes stay
+	}
+	host, port := hostport, ""
+	if i := strings.Index(hostport, ":"); i >= 0 {
+		host, port = hostport[:i], hostport[i:]
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(host); i++ {
+		if host[i] == '%' && i+2 < len(host) {
+			if n, err := strconv.ParseUint(host[i+1:i+3], 16, 8); err == nil &&
+				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
+					n >= '0' && n <= '9' || n == '-' || n == '.') {
+				b.WriteByte(byte(n))
+				i += 2
+				changed = true
+				continue
+			}
+		}
+		b.WriteByte(host[i])
+	}
+	if !changed {
+		return ref
+	}
+	return ref[:start] + userinfo + b.String() + port + rest[end:]
 }
 
 // templateOf collapses ID-like path segments so the same

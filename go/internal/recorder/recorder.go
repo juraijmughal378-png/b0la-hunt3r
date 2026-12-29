@@ -77,6 +77,33 @@ type Recorder struct {
 	mu             sync.Mutex
 	exchanges      []models.Exchange
 	captureHeaders bool
+	redirectGuard  func(target string) bool
+}
+
+// SetRedirectGuard installs a predicate judged on every
+// redirect hop target: a target it refuses is recorded as
+// the 3xx, never followed. Callers whose requests promise
+// a plain read (crawl seeds, massassign re-reads) install
+// the write-shape gate here, because a redirect hop is
+// server-chosen — an in-scope seed answering 302 to a
+// destructive-action path would otherwise execute the
+// write its seed gate refused to visit directly
+// (lane W 2026-12-29). The guard lives behind a hook
+// because the shape predicates sit in replay, which this
+// package cannot import (replay's tests build on the
+// recorder). Safe to call while requests are in flight;
+// hops already judged keep their verdict.
+func (r *Recorder) SetRedirectGuard(guard func(target string) bool) {
+	r.mu.Lock()
+	r.redirectGuard = guard
+	r.mu.Unlock()
+}
+
+func (r *Recorder) guardRedirect(target string) bool {
+	r.mu.Lock()
+	guard := r.redirectGuard
+	r.mu.Unlock()
+	return guard != nil && guard(target)
 }
 
 // SetHeaderCapture opts this recorder into header capture
@@ -152,11 +179,19 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 	if clone.Timeout <= 0 || clone.Timeout > 2*time.Minute {
 		clone.Timeout = 30 * time.Second
 	}
+	rec := &Recorder{scope: s}
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return http.ErrUseLastResponse
 		}
 		if _, err := s.Check(req.URL.String()); err != nil {
+			return http.ErrUseLastResponse
+		}
+		// Server-chosen hop, write-shaped target: the
+		// installed guard's refusal records the 3xx
+		// instead of following it (lane W 2026-12-29,
+		// see SetRedirectGuard).
+		if rec.guardRedirect(req.URL.String()) {
 			return http.ErrUseLastResponse
 		}
 		// Auth material must not ride a redirect to a
@@ -189,7 +224,9 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 	// with) what this recorder sends.
 	identity.AuthHeaders = copyStringMap(identity.AuthHeaders)
 	identity.Cookies = copyStringMap(identity.Cookies)
-	return &Recorder{identity: identity, scope: s, client: &clone}
+	rec.identity = identity
+	rec.client = &clone
+	return rec
 }
 
 // IdentityLabel is the label of the identity this recorder is bound to.
@@ -267,7 +304,12 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 			"x-session-id", "session-id", "x-auth",
 			"x-original-url", "x-rewrite-url", "x-forwarded-host",
 			"x-forwarded-for", "forwarded", "x-http-method-override",
-			"x-method-override", "x-original-method", "host":
+			"x-method-override", "x-original-method", "host",
+			// Every override spelling replay refuses
+			// (2026-12-29), not only the three above.
+			"x-http-method", "x-original-http-method", "x-method",
+			"method-override", "http-method-override",
+			"x-override-method", "override-method", "-method":
 			continue
 		}
 		if identityAuth[normalizeHeaderName(name)] {
@@ -1294,6 +1336,34 @@ func scrubRecordedURL(raw string) string {
 	return scrubCredentialURLParams(scrubCredentialPathSegments(scrubUserinfo(raw)))
 }
 
+// decodePercentLayers folds up to three percent-encoding
+// layers for judging only (lane AR 2026-12-29): a
+// double-encoded name (tok%2565n) is "token" to a stack that
+// decodes twice, the same layering replay's carrier gates
+// assume, so the scrubber must not stop at one decode.
+func decodePercentLayers(s string) string {
+	for i := 0; i < 3; i++ {
+		un, err := url.QueryUnescape(s)
+		if err != nil || un == s {
+			break
+		}
+		s = un
+	}
+	return s
+}
+
+// benignPurposeNext reports whether the segment after a
+// credential-purpose segment is a well-known page, not a
+// secret, in any percent-encoded spelling.
+func benignPurposeNext(value string) bool {
+	switch strings.ToLower(decodePercentLayers(value)) {
+	case "", "login", "logout", "refresh", "callback",
+		"authorize", "token", "revoke", "userinfo":
+		return true
+	}
+	return false
+}
+
 // scrubCredentialPathSegments redacts the segment after a
 // credential-purpose segment (/reset-password/<token>,
 // /magic-link/<token>, /invite/<code>): a path-carried
@@ -1305,16 +1375,38 @@ func scrubCredentialPathSegments(raw string) string {
 		head, rest = raw[:i], raw[i:]
 	}
 	segs := strings.Split(head, "/")
-	for i, seg := range segs {
-		name := strings.ToLower(seg)
-		if j := strings.IndexByte(name, ';'); j >= 0 {
-			name = name[:j]
-		}
+	purpose := func(name string) bool {
+		// Percent-encoded and underscore spellings name the
+		// same purpose segment (/%72eset/…, /reset_password/…):
+		// decode bounded layers before matching (lane AR
+		// 2026-12-29), as the parameter scrubber now does.
+		name = strings.ReplaceAll(strings.ToLower(decodePercentLayers(name)), "_", "-")
 		switch name {
 		case "reset-password", "reset", "magic-link", "magic",
 			"invite", "token", "session", "verify", "confirm",
 			"unsubscribe", "api-key", "auth":
-		default:
+			return true
+		}
+		return false
+	}
+	for i, seg := range segs {
+		name := seg
+		if j := strings.IndexByte(name, ';'); j >= 0 {
+			name = name[:j]
+		}
+		// An encoded slash folds purpose and secret into one
+		// segment (/reset%2f<secret>): judge the decoded
+		// halves, or the secret exports whole.
+		if decoded := decodePercentLayers(name); decoded != name {
+			if parts := strings.FieldsFunc(decoded, func(r rune) bool {
+				return r == '/' || r == '\\'
+			}); len(parts) > 1 && purpose(parts[0]) &&
+				len(parts[1]) >= 6 && !benignPurposeNext(parts[1]) {
+				segs[i] = "REDACTED"
+				continue
+			}
+		}
+		if !purpose(name) {
 			continue
 		}
 		if i+1 >= len(segs) {
@@ -1326,9 +1418,7 @@ func scrubCredentialPathSegments(raw string) string {
 		if j := strings.IndexByte(next, ';'); j >= 0 {
 			value, suffix = next[:j], next[j:]
 		}
-		switch strings.ToLower(value) {
-		case "", "login", "logout", "refresh", "callback",
-			"authorize", "token", "revoke", "userinfo":
+		if benignPurposeNext(value) {
 			continue
 		}
 		if len(value) >= 6 {
@@ -1384,15 +1474,30 @@ func urlCodeParam(name string) bool {
 func scrubCredentialURLParams(raw string) string {
 	scrubPair := func(pair string) string {
 		name, _, hasValue := strings.Cut(pair, "=")
-		if !hasValue {
-			return pair
+		if hasValue {
+			decoded := decodePercentLayers(name)
+			if credentialKey(decoded) || urlCodeParam(decoded) {
+				return name + "=REDACTED"
+			}
 		}
-		decoded, err := url.QueryUnescape(name)
-		if err != nil {
-			decoded = name
-		}
-		if credentialKey(decoded) || urlCodeParam(decoded) {
-			return name + "=REDACTED"
+		// Encoded separators hide a credential pair inside a
+		// benign one (x=1%26token%3d…, or token%3d… with no
+		// literal '='): judge the decode-then-parse expansion
+		// too, and redact the whole pair rather than leave
+		// the secret in an export (lane AR 2026-12-29).
+		if expanded := decodePercentLayers(pair); expanded != pair {
+			for _, sub := range strings.FieldsFunc(expanded, func(r rune) bool {
+				return r == '&' || r == ';'
+			}) {
+				subName, subValue, ok := strings.Cut(sub, "=")
+				if ok && subValue != "" &&
+					(credentialKey(subName) || urlCodeParam(subName)) {
+					if hasValue {
+						return name + "=REDACTED"
+					}
+					return "REDACTED"
+				}
+			}
 		}
 		return pair
 	}

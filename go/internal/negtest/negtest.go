@@ -69,6 +69,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
@@ -603,6 +604,15 @@ func normalize(f Finding, unauthDefault []int) (Case, error) {
 	}
 	if strings.ContainsRune(c.RequestBody, '\x00') {
 		return Case{}, fmt.Errorf("request body contains a NUL byte")
+	}
+	// The three artefacts must describe the same body:
+	// invalid UTF-8 survives Go %q and shell quoting
+	// byte-for-byte, but JSON manifest rendering
+	// silently replaces it, so the manifest would audit
+	// a different request than the suites send (review
+	// 2026-12-29).
+	if !utf8.ValidString(c.RequestBody) {
+		return Case{}, fmt.Errorf("request body is not valid UTF-8: the JSON manifest cannot carry it byte-for-byte, so the artefacts would diverge")
 	}
 	if c.ContentType == "" && c.RequestBody != "" {
 		c.ContentType = "application/json"

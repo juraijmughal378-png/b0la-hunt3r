@@ -27,6 +27,7 @@ package idanalysis
 import (
 	"math"
 	"math/big"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
@@ -178,6 +179,19 @@ func entropyBits(ids []string) float64 {
 // fullwidth or Arabic-Indic digits (Python str.isdigit parity).
 func normalizeID(id string) string {
 	id = strings.TrimSpace(id)
+	// One percent-encoding layer is the URL spelling of
+	// the same ID (%34%31 is "41"), never a distinct
+	// opaque value (2026-12-29 second pass). A spelling
+	// that still carries escapes after one decode is
+	// double-encoded and stays as recorded, as does one
+	// decoding to a separator or whitespace.
+	if strings.Contains(id, "%") {
+		if decoded, err := url.PathUnescape(id); err == nil &&
+			decoded != "" && !strings.ContainsAny(decoded, "%/\\") &&
+			strings.IndexFunc(decoded, unicode.IsSpace) < 0 {
+			id = decoded
+		}
+	}
 	return strings.Map(func(r rune) rune {
 		switch {
 		case unicode.Is(unicode.Cf, r):
@@ -271,6 +285,12 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 	distinct := make([]string, 0, len(ids))
 	for _, id := range ids {
 		id = normalizeID(id)
+		// A plus-signed integer is the same enumerable
+		// integer a server parses (+41 is 41), not an
+		// opaque shape (2026-12-29 third pass).
+		if len(id) > 1 && id[0] == '+' && digitRe.MatchString(id[1:]) {
+			id = id[1:]
+		}
 		if id == "" {
 			// Blank observations keep their historic
 			// counting (degenerate family, kind other).
@@ -368,13 +388,19 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 		// big.Int span: int64-extreme values cannot
 		// overflow into a fake density. Values past
 		// int64 keep the historic degrade (excluded
-		// from min/max, never predictable).
+		// from min/max, never predictable) — and an
+		// excluded value also blocks a sequential
+		// verdict manufactured from the parseable
+		// subset alone (review 2026-12-29).
 		values := []*big.Int{}
+		excluded := 0
 		for _, id := range ids {
 			if digitRe.MatchString(id) {
 				if n, ok := new(big.Int).SetString(id, 10); ok &&
 					n.IsInt64() {
 					values = append(values, n)
+				} else {
+					excluded++
 				}
 			}
 		}
@@ -387,7 +413,7 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 			span := new(big.Int).Sub(values[len(values)-1], values[0])
 			span.Add(span, big.NewInt(1))
 			spanF, _ := new(big.Float).SetInt(span).Float64()
-			if len(values) >= 3 && spanF > 0 &&
+			if excluded == 0 && len(values) >= 3 && spanF > 0 &&
 				float64(len(values))/spanF >= 0.5 {
 				profile.Kind = "sequential"
 				profile.Predictable = true
@@ -400,12 +426,19 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 		// and its trailing integers are dense.
 		groups := make(map[string][]*big.Int)
 		groupSeen := make(map[string]map[string]bool)
+		// A past-int64 value under a prefix blocks a
+		// sequential verdict from that prefix's
+		// parseable subset, as in the bare branch.
+		groupExcluded := make(map[string]bool)
 		for _, id := range ids {
 			m := prefixedRe.FindStringSubmatch(id)
 			if m == nil {
 				continue
 			}
-			if n, ok := new(big.Int).SetString(m[2], 10); ok && n.IsInt64() {
+			if n, ok := new(big.Int).SetString(m[2], 10); !ok ||
+				!n.IsInt64() {
+				groupExcluded[m[1]] = true
+			} else {
 				v := n
 				if m[1] == "-" {
 					v = new(big.Int).Neg(n)
@@ -423,7 +456,7 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 				groups[m[1]] = append(groups[m[1]], v)
 			}
 		}
-		for _, values := range groups {
+		for prefix, values := range groups {
 			if len(values) < 3 || len(ids) == 0 ||
 				float64(len(values))/float64(len(ids)) < 0.6 {
 				continue
@@ -437,7 +470,8 @@ func ProfileFamily(family string, ids []string) models.IdFamilyProfile {
 			span := new(big.Int).Sub(values[len(values)-1], values[0])
 			span.Add(span, big.NewInt(1))
 			spanF, _ := new(big.Float).SetInt(span).Float64()
-			if spanF > 0 && float64(len(values))/spanF >= 0.5 {
+			if !groupExcluded[prefix] && spanF > 0 &&
+				float64(len(values))/spanF >= 0.5 {
 				profile.Kind = "sequential"
 				profile.Predictable = true
 			}

@@ -25,6 +25,8 @@
 //     project itself says do not use it in new code.
 //   - react (any versioned): quiet inventory; no
 //     threshold asserted here.
+//   - underscore < 1.13.1: loud (template RCE /
+//     prototype pollution; 2026-12-29 second pass).
 //
 // Verdicts:
 //   - jslib_outdated_vulnerable (loud): below a
@@ -70,12 +72,22 @@ const maxBodyScan = 256 * 1024
 // executableScriptType reports whether a browser would
 // fetch/execute a script element with this type.
 func executableScriptType(typ string) bool {
+	// "module" counts only as the exact type value
+	// (case-insensitive): a padded or parameterised
+	// spelling is neither a module nor a JavaScript
+	// MIME type, and a whitespace-only type is inert
+	// too — only the empty type is classic by default
+	// (2026-12-29). MIME essences below do trim and
+	// drop parameters, as MIME parsing does.
+	if typ == "" || strings.EqualFold(typ, "module") {
+		return true
+	}
 	typ = strings.ToLower(strings.TrimSpace(typ))
 	if i := strings.Index(typ, ";"); i >= 0 {
 		typ = strings.TrimSpace(typ[:i])
 	}
 	switch typ {
-	case "", "module", "text/javascript", "application/javascript",
+	case "text/javascript", "application/javascript",
 		"text/ecmascript", "application/ecmascript", "text/jscript":
 		return true
 	}
@@ -100,6 +112,10 @@ var libraryRules = []libraryRule{
 	{"moment", regexp.MustCompile(`(?:^|[/._-])moment[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
 	{"vue", regexp.MustCompile(`(?:^|[/._-])vue[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
 	{"react", regexp.MustCompile(`(?:^|[/._-])react[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	{"underscore", regexp.MustCompile(`(?:^|[/._-])underscore[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
+	// Prototype.js, end-of-life since 1.7.3
+	// (2026-12-29 third pass).
+	{"prototype", regexp.MustCompile(`(?:^|[/._-])prototype(?:js)?[-./@]v?(\d+\.\d+\.\d+(?:\.\d+)?)`)},
 }
 
 // cleanScriptSrc reduces a src attribute to the lower-cased
@@ -254,6 +270,8 @@ func classifyPre(name, version string, prerelease bool) (verdict string, loud bo
 		}
 	case "angularjs":
 		return VerdictEOL, true // rule only matches 1.x
+	case "prototype":
+		return VerdictEOL, true // last release 1.7.3
 	case "bootstrap":
 		if majorLE(version, 4) && below("4.3.1") {
 			return VerdictOutdatedVulnerable, true
@@ -264,6 +282,10 @@ func classifyPre(name, version string, prerelease bool) (verdict string, loud bo
 		}
 	case "handlebars":
 		if below("4.7.7") {
+			return VerdictOutdatedVulnerable, true
+		}
+	case "underscore":
+		if below("1.13.1") {
 			return VerdictOutdatedVulnerable, true
 		}
 	case "moment":

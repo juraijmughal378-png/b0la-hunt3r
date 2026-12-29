@@ -571,7 +571,7 @@ var (
 	// Ordinary prose ("password reset required") has
 	// neither and is left alone.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|pwd|passphrase|passcode|jwt|bearer|auth|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|jsessionid|phpsessid|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)

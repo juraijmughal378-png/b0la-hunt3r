@@ -141,6 +141,18 @@ var grantWords = map[string]string{
 	"reminder":      "reminder",
 	"reminders":     "reminder",
 	"savedsearch":   "saved-search",
+	// Saved-object grants (2026-12-29 second pass):
+	// bookmark/favourite stand like saved-search.
+	"bookmark":   "bookmark",
+	"bookmarks":  "bookmark",
+	"favorite":   "favourite",
+	"favorites":  "favourite",
+	"favourite":  "favourite",
+	"favourites": "favourite",
+	// Star/unstar is the same saved-object grant
+	// (2026-12-29 third pass).
+	"star":  "star",
+	"stars": "star",
 }
 
 // revokeWords maps a normalised path segment or body action to the
@@ -150,6 +162,10 @@ var revokeWords = map[string]string{
 	"unsubscribe": "subscribe",
 	"unwatch":     "watch",
 	"unshare":     "share",
+	"unbookmark":  "bookmark",
+	"unfavorite":  "favourite",
+	"unfavourite": "favourite",
+	"unstar":      "star",
 }
 
 // cancelWords name ending a grant without the un- prefix:
@@ -531,6 +547,37 @@ var principalKeys = map[string]bool{
 	"sender": true, "author": true,
 }
 
+// purePrincipalKeys name only the caller/recipient side
+// of a grant, never the granted object: a lone
+// recipient_id is who receives a share, a lone
+// follower_id is who follows. Unlike a lone user_id
+// (the followed user) or owner/author, these IDs are
+// not collected at all, so they cannot attribute a
+// grant, revoke one, or deliver an object by
+// coincidence (review 2026-12-29).
+var purePrincipalKeys = map[string]bool{
+	"recipient": true, "recipient_id": true,
+	"follower": true, "follower_id": true,
+	"subscriber": true, "subscriber_id": true,
+	"actor": true, "actor_id": true,
+	"sender": true, "sender_id": true,
+}
+
+// purePrincipalID reports whether an ID field names a
+// pure principal, by its own key or by the object
+// holding it ({"recipient": {"id": 7}}).
+func purePrincipalID(key, lowered, parent string) bool {
+	if purePrincipalKeys[parent] || purePrincipalKeys[lowered] {
+		return true
+	}
+	base := strings.TrimSuffix(lowered, "_id")
+	if base == lowered && (strings.HasSuffix(key, "Id") ||
+		strings.HasSuffix(key, "ID")) {
+		base = strings.TrimSuffix(base, "id")
+	}
+	return purePrincipalKeys[base]
+}
+
 // explicitObjectID reports whether an ID key names the
 // granted object itself (document_id, documentId,
 // document[id]) rather than the subscription record: a
@@ -586,7 +633,9 @@ func collectBodyIDs(value any, parentKey string, primary, principal, explicit *[
 			if isID, isPrincipal := idKeyKind(key, lowered); isID {
 				if s, ok := idString(item); ok {
 					if isPrincipal || principalKeys[parentKey] {
-						add(principal, s)
+						if !purePrincipalID(key, lowered, parentKey) {
+							add(principal, s)
+						}
 					} else {
 						add(primary, s)
 						if explicit != nil &&
@@ -605,7 +654,9 @@ func collectBodyIDs(value any, parentKey string, primary, principal, explicit *[
 	case string:
 		if uuidRe.MatchString(v) {
 			if principalKeys[parentKey] {
-				add(principal, v)
+				if !purePrincipalKeys[parentKey] {
+					add(principal, v)
+				}
 			} else {
 				add(primary, v)
 			}
@@ -771,7 +822,9 @@ func parseFormBody(body string) (action, override string, primary, principal, ex
 			}
 			if isPrincipal || principalKeys[parent] ||
 				principalKeys[strings.ToLower(key)] {
-				principal = append(principal, decodedValue)
+				if !purePrincipalID(key, strings.ToLower(key), parent) {
+					principal = append(principal, decodedValue)
+				}
 			} else {
 				primary = append(primary, decodedValue)
 				if explicitObjectID(key, strings.ToLower(key), parent) {

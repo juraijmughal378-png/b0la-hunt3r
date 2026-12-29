@@ -99,7 +99,12 @@ var forbiddenPlanHeaders = map[string]bool{
 // recorded carriers are all judged under this spelling,
 // never the raw one (wave 9C).
 func normalizeHeaderName(name string) string {
-	return strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	// Dot spellings fold too (2026-12-29, replay/recorder
+	// precedent): CGI-style environments turn
+	// X.Http.Method.Override into the same variable as
+	// the hyphenated name.
+	return strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
 }
 
 // metadataSafe reports whether a plan metadata string
@@ -180,6 +185,16 @@ var overrideCarrierNames = map[string]bool{
 	"x-method-override":      true,
 	"x-http-method":          true,
 	"x-original-http-method": true,
+	// Every spelling replay refuses as a tunnel
+	// (2026-12-29): an entry carrying one must not be
+	// classed by its outer verb alone.
+	"x-original-method":    true,
+	"x-method":             true,
+	"method-override":      true,
+	"http-method-override": true,
+	"x-override-method":    true,
+	"override-method":      true,
+	"-method":              true,
 }
 
 // unknownOverrideVerb marks an override carrier whose

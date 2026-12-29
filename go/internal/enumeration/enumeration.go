@@ -222,6 +222,10 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 // dates (2026-12-19) and pagination prefixes (page-1)
 // do not.
 func segmentID(seg string) (int64, string, bool) {
+	return segmentIDDepth(seg, 0)
+}
+
+func segmentIDDepth(seg string, depth int) (int64, string, bool) {
 	parse := func(raw string) (int64, bool) {
 		if !numericRe.MatchString(raw) {
 			return 0, false
@@ -243,6 +247,26 @@ func segmentID(seg string) (int64, string, bool) {
 	if m := extensionIDRe.FindStringSubmatch(seg); m != nil {
 		if v, ok := parse(m[1]); ok {
 			return v, "{id}", true
+		}
+	}
+	// Compound/prefixed extension spellings walk the
+	// same objects as their bare form: user-1.json and
+	// 1.tar.gz are user-1 and 1 with a format suffix
+	// (review 2026-12-29). Strip one letter-led
+	// extension and re-judge the head, depth-bounded so
+	// a dotted adversarial segment cannot recurse
+	// without limit; decimals (1.5) never strip, and a
+	// pagination head (page-1.json) stays excluded by
+	// the head's own judgement.
+	if depth < 3 {
+		if i := strings.LastIndex(seg, "."); i > 0 {
+			tail := seg[i+1:]
+			if tail != "" && (tail[0] >= 'a' && tail[0] <= 'z' ||
+				tail[0] >= 'A' && tail[0] <= 'Z') {
+				if v, template, ok := segmentIDDepth(seg[:i], depth+1); ok {
+					return v, template, true
+				}
+			}
 		}
 	}
 	if m := prefixedIDRe.FindStringSubmatch(seg); m != nil {

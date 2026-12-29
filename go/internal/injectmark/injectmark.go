@@ -281,6 +281,17 @@ var operatorKeysSet = map[string]bool{
 	"$nor": true, "$not": true, "$expr": true, "$text": true,
 	"$elemmatch": true, "$all": true, "$size": true, "$mod": true,
 	"$type": true, "$eq": true,
+	// Aggregation stages (2026-12-29 second pass):
+	// $merge/$out write a collection, $lookup joins
+	// one, $function runs server-side JS.
+	"$merge": true, "$out": true, "$lookup": true,
+	"$unionWith": true, "$function": true, "$accumulator": true,
+	// Update operators (2026-12-29 third pass): a client
+	// body accepted as an update document can rewrite
+	// fields the endpoint never offered.
+	"$set": true, "$unset": true, "$inc": true,
+	"$push": true, "$pull": true, "$addToSet": true,
+	"$rename": true, "$setOnInsert": true,
 }
 
 // maxBodyScan bounds the request/response text scanned
@@ -718,8 +729,16 @@ func templateOf(rawURL string) string {
 		}
 		// An encoded backslash (%5C) is a separator once
 		// decoded, like a literal one; an encoded slash
-		// (%2F) stays inside its segment.
-		raw = append(raw, strings.Split(decodePathRepeatedly(seg), "\\")...)
+		// (%2F) stays inside its segment. Either way a
+		// token split into short chunks by encoded
+		// separators stays one segment so displaySegment
+		// can fold it joined (review 2026-12-29).
+		decoded := decodePathRepeatedly(seg)
+		if separatorJoinedToken(decoded) {
+			raw = append(raw, decoded)
+		} else {
+			raw = append(raw, strings.Split(decoded, "\\")...)
+		}
 	}
 	return renderSegments(raw)
 }
@@ -784,9 +803,26 @@ var credentialSegmentNames = map[string]bool{
 	"user": true, "username": true, "root": true,
 }
 
+// separatorJoinedToken reports whether a segment
+// carrying decoded separators (%2F/%5C) is one token
+// value when the separators are removed: short chunks
+// that each look like route words must not print a
+// long token chunk by chunk.
+func separatorJoinedToken(seg string) bool {
+	if !strings.ContainsAny(seg, `/\`) {
+		return false
+	}
+	joined := strings.NewReplacer("/", "", `\`, "").Replace(seg)
+	return models.IsTokenPathSegment(joined) ||
+		containsSecretShape(joined)
+}
+
 // displaySegment renders one cleaned segment safe to
 // print as route structure.
 func displaySegment(seg string) string {
+	if separatorJoinedToken(seg) {
+		return "{id}"
+	}
 	// name=value: a credential name or a secret-shaped
 	// value never prints its value half.
 	if i := strings.Index(seg, "="); i > 0 {

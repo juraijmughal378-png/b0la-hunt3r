@@ -82,11 +82,11 @@ type Probe struct {
 // only: a blanket (?i) would make [A-Z_] match
 // lowercase and re-admit the false friends.
 var deleteLikeRe = regexp.MustCompile(
-	`^_*(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge|undelete|unremove|undestroy|untrash|unpurge|unarchive|unerase|unwipe|undrop|unexpunge)([A-Z_]|$)` +
+	`^_*(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge|undelete|unremove|undestroy|untrash|unpurge|unarchive|unerase|unwipe|undrop|unexpunge)([A-Z_]|$|[0-9][A-Z])` +
 		`|(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge|undelete|unremove|undestroy|untrash|unpurge|unarchive|unerase|unwipe|undrop|unexpunge)$` +
-		`|[a-z](Delete|Remove|Destroy|Trash|Purge|Archive|Erase|Wipe|Drop|Expunge|Undelete|Unremove|Undestroy|Untrash|Unpurge|Unarchive|Unerase|Unwipe|Undrop|Unexpunge)([A-Z_]|$)` +
-		`|_(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge|undelete|unremove|undestroy|untrash|unpurge|unarchive|unerase|unwipe|undrop|unexpunge)(_|$)` +
-		`|[a-z](DELETE|REMOVE|DESTROY|TRASH|PURGE|ARCHIVE|ERASE|WIPE|DROP|EXPUNGE|UNDELETE|UNREMOVE|UNDESTROY|UNTRASH|UNPURGE|UNARCHIVE|UNERASE|UNWIPE|UNDROP|UNEXPUNGE)([A-Z][a-z]|_|$)`)
+		`|[a-z](Delete|Remove|Destroy|Trash|Purge|Archive|Erase|Wipe|Drop|Expunge|Undelete|Unremove|Undestroy|Untrash|Unpurge|Unarchive|Unerase|Unwipe|Undrop|Unexpunge)([A-Z_]|$|[0-9][A-Z])` +
+		`|_(?i:delete|remove|destroy|trash|purge|archive|erase|wipe|drop|expunge|undelete|unremove|undestroy|untrash|unpurge|unarchive|unerase|unwipe|undrop|unexpunge)(_|$|[0-9])` +
+		`|[a-z](DELETE|REMOVE|DESTROY|TRASH|PURGE|ARCHIVE|ERASE|WIPE|DROP|EXPUNGE|UNDELETE|UNREMOVE|UNDESTROY|UNTRASH|UNPURGE|UNARCHIVE|UNERASE|UNWIPE|UNDROP|UNEXPUNGE)([A-Z][a-z]|_|$|[0-9][A-Z])`)
 
 // writeLikeRe is deleteLikeRe's sibling for the other
 // write verbs (lane N): a query/subscription root named
@@ -104,15 +104,37 @@ var deleteLikeRe = regexp.MustCompile(
 // Same for all-caps embedded segments (invoiceUPDATE,
 // softUPDATEInvoice; invoiceUPDATED stays a read).
 var writeLikeRe = regexp.MustCompile(
-	`^_*(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book|checkout|purchase|subscribe|like|upvote|downvote|ban|mute|verify|renew|upgrade|downgrade|deploy|restart|pause|resume|generate|issue|sign|expire|extend|install|uninstall|launch|apply|consume|deposit|star|pin|open|start|stop|unupdate|uncreate|unedit|uncancel|unrevoke|undeactivate|undisable|unterminate|unapprove|unreject|unrefund|unvoid|untransfer|unupsert|uninsert|unmodify|unassign|undetach|unactivate|unenable|unsuspend|unrestore|unpublish|unsubmit|unregister|unadd|unset|unsend|unpay|uncharge|unshare|ungrant|uninvite|unmerge|unrename|unlock|unclear|unconfirm|unaccept|undecline|unexecute|untrigger|unimport|unmove|untoggle|unmark|unreset|unclaim|unwithdraw|unvote|unfollow|unblock|unclose|unprocess|unredeem|unrotate|unkill|unfinalize|unbook|uncheckout|unpurchase|unsubscribe|unlike|unupvote|undownvote|unban|unmute|unverify|unrenew|unupgrade|undowngrade|undeploy|unrestart|unpause|unresume|ungenerate|unissue|unsign|unexpire|unextend|uninstall|unlaunch|unapply|unconsume|undeposit|unstar|unpin|unopen|unstart|unstop)([A-Z_]|$)` +
-		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge|Share|Grant|Invite|Merge|Rename|Lock|Unlock|Clear|Confirm|Accept|Decline|Execute|Trigger|Import|Move|Toggle|Mark|Reset|Claim|Withdraw|Vote|Follow|Block|Close|Process|Redeem|Rotate|Kill|Finalize|Book|Checkout|Purchase|Subscribe|Like|Upvote|Downvote|Ban|Mute|Verify|Renew|Upgrade|Downgrade|Deploy|Restart|Pause|Resume|Generate|Issue|Sign|Expire|Extend|Install|Uninstall|Launch|Apply|Consume|Deposit|Star|Pin|Open|Start|Stop|Unupdate|Uncreate|Unedit|Uncancel|Unrevoke|Undeactivate|Undisable|Unterminate|Unapprove|Unreject|Unrefund|Unvoid|Untransfer|Unupsert|Uninsert|Unmodify|Unassign|Undetach|Unactivate|Unenable|Unsuspend|Unrestore|Unpublish|Unsubmit|Unregister|Unadd|Unset|Unsend|Unpay|Uncharge|Unshare|Ungrant|Uninvite|Unmerge|Unrename|Unlock|Unclear|Unconfirm|Unaccept|Undecline|Unexecute|Untrigger|Unimport|Unmove|Untoggle|Unmark|Unreset|Unclaim|Unwithdraw|Unvote|Unfollow|Unblock|Unclose|Unprocess|Unredeem|Unrotate|Unkill|Unfinalize|Unbook|Uncheckout|Unpurchase|Unsubscribe|Unlike|Unupvote|Undownvote|Unban|Unmute|Unverify|Unrenew|Unupgrade|Undowngrade|Undeploy|Unrestart|Unpause|Unresume|Ungenerate|Unissue|Unsign|Unexpire|Unextend|Uninstall|Unlaunch|Unapply|Unconsume|Undeposit|Unstar|Unpin|Unopen|Unstart|Unstop)([A-Z_]|$)` +
-		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book|checkout|purchase|subscribe|like|upvote|downvote|ban|mute|verify|renew|upgrade|downgrade|deploy|restart|pause|resume|generate|issue|sign|expire|extend|install|uninstall|launch|apply|consume|deposit|star|pin|open|start|stop|unupdate|uncreate|unedit|uncancel|unrevoke|undeactivate|undisable|unterminate|unapprove|unreject|unrefund|unvoid|untransfer|unupsert|uninsert|unmodify|unassign|undetach|unactivate|unenable|unsuspend|unrestore|unpublish|unsubmit|unregister|unadd|unset|unsend|unpay|uncharge|unshare|ungrant|uninvite|unmerge|unrename|unlock|unclear|unconfirm|unaccept|undecline|unexecute|untrigger|unimport|unmove|untoggle|unmark|unreset|unclaim|unwithdraw|unvote|unfollow|unblock|unclose|unprocess|unredeem|unrotate|unkill|unfinalize|unbook|uncheckout|unpurchase|unsubscribe|unlike|unupvote|undownvote|unban|unmute|unverify|unrenew|unupgrade|undowngrade|undeploy|unrestart|unpause|unresume|ungenerate|unissue|unsign|unexpire|unextend|uninstall|unlaunch|unapply|unconsume|undeposit|unstar|unpin|unopen|unstart|unstop)(_|$)` +
-		`|[a-z](UPDATE|CREATE|EDIT|CANCEL|REVOKE|DEACTIVATE|DISABLE|TERMINATE|APPROVE|REJECT|REFUND|VOID|TRANSFER|UPSERT|INSERT|MODIFY|ASSIGN|UNLINK|DETACH|ACTIVATE|ENABLE|SUSPEND|RESTORE|PUBLISH|SUBMIT|REGISTER|ADD|SET|SEND|PAY|CHARGE|SHARE|GRANT|INVITE|MERGE|RENAME|LOCK|UNLOCK|CLEAR|CONFIRM|ACCEPT|DECLINE|EXECUTE|TRIGGER|IMPORT|MOVE|TOGGLE|MARK|RESET|CLAIM|WITHDRAW|VOTE|FOLLOW|BLOCK|CLOSE|PROCESS|REDEEM|ROTATE|KILL|FINALIZE|BOOK|CHECKOUT|PURCHASE|SUBSCRIBE|LIKE|UPVOTE|DOWNVOTE|BAN|MUTE|VERIFY|RENEW|UPGRADE|DOWNGRADE|DEPLOY|RESTART|PAUSE|RESUME|GENERATE|ISSUE|SIGN|EXPIRE|EXTEND|INSTALL|UNINSTALL|LAUNCH|APPLY|CONSUME|DEPOSIT|STAR|PIN|OPEN|START|STOP|UNUPDATE|UNCREATE|UNEDIT|UNCANCEL|UNREVOKE|UNDEACTIVATE|UNDISABLE|UNTERMINATE|UNAPPROVE|UNREJECT|UNREFUND|UNVOID|UNTRANSFER|UNUPSERT|UNINSERT|UNMODIFY|UNASSIGN|UNDETACH|UNACTIVATE|UNENABLE|UNSUSPEND|UNRESTORE|UNPUBLISH|UNSUBMIT|UNREGISTER|UNADD|UNSET|UNSEND|UNPAY|UNCHARGE|UNSHARE|UNGRANT|UNINVITE|UNMERGE|UNRENAME|UNLOCK|UNCLEAR|UNCONFIRM|UNACCEPT|UNDECLINE|UNEXECUTE|UNTRIGGER|UNIMPORT|UNMOVE|UNTOGGLE|UNMARK|UNRESET|UNCLAIM|UNWITHDRAW|UNVOTE|UNFOLLOW|UNBLOCK|UNCLOSE|UNPROCESS|UNREDEEM|UNROTATE|UNKILL|UNFINALIZE|UNBOOK|UNCHECKOUT|UNPURCHASE|UNSUBSCRIBE|UNLIKE|UNUPVOTE|UNDOWNVOTE|UNBAN|UNMUTE|UNVERIFY|UNRENEW|UNUPGRADE|UNDOWNGRADE|UNDEPLOY|UNRESTART|UNPAUSE|UNRESUME|UNGENERATE|UNISSUE|UNSIGN|UNEXPIRE|UNEXTEND|UNINSTALL|UNLAUNCH|UNAPPLY|UNCONSUME|UNDEPOSIT|UNSTAR|UNPIN|UNOPEN|UNSTART|UNSTOP)([A-Z][a-z]|_|$)`)
+	`^_*(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book|checkout|purchase|subscribe|like|upvote|downvote|ban|mute|verify|renew|upgrade|downgrade|deploy|restart|pause|resume|generate|issue|sign|expire|extend|install|uninstall|launch|apply|consume|deposit|star|pin|open|start|stop|unupdate|uncreate|unedit|uncancel|unrevoke|undeactivate|undisable|unterminate|unapprove|unreject|unrefund|unvoid|untransfer|unupsert|uninsert|unmodify|unassign|undetach|unactivate|unenable|unsuspend|unrestore|unpublish|unsubmit|unregister|unadd|unset|unsend|unpay|uncharge|unshare|ungrant|uninvite|unmerge|unrename|unlock|unclear|unconfirm|unaccept|undecline|unexecute|untrigger|unimport|unmove|untoggle|unmark|unreset|unclaim|unwithdraw|unvote|unfollow|unblock|unclose|unprocess|unredeem|unrotate|unkill|unfinalize|unbook|uncheckout|unpurchase|unsubscribe|unlike|unupvote|undownvote|unban|unmute|unverify|unrenew|unupgrade|undowngrade|undeploy|unrestart|unpause|unresume|ungenerate|unissue|unsign|unexpire|unextend|uninstall|unlaunch|unapply|unconsume|undeposit|unstar|unpin|unopen|unstart|unstop)([A-Z_]|$|[0-9][A-Z])` +
+		`|[a-z](Update|Create|Edit|Cancel|Revoke|Deactivate|Disable|Terminate|Approve|Reject|Refund|Void|Transfer|Upsert|Insert|Modify|Assign|Unlink|Detach|Activate|Enable|Suspend|Restore|Publish|Submit|Register|Add|Set|Send|Pay|Charge|Share|Grant|Invite|Merge|Rename|Lock|Unlock|Clear|Confirm|Accept|Decline|Execute|Trigger|Import|Move|Toggle|Mark|Reset|Claim|Withdraw|Vote|Follow|Block|Close|Process|Redeem|Rotate|Kill|Finalize|Book|Checkout|Purchase|Subscribe|Like|Upvote|Downvote|Ban|Mute|Verify|Renew|Upgrade|Downgrade|Deploy|Restart|Pause|Resume|Generate|Issue|Sign|Expire|Extend|Install|Uninstall|Launch|Apply|Consume|Deposit|Star|Pin|Open|Start|Stop|Unupdate|Uncreate|Unedit|Uncancel|Unrevoke|Undeactivate|Undisable|Unterminate|Unapprove|Unreject|Unrefund|Unvoid|Untransfer|Unupsert|Uninsert|Unmodify|Unassign|Undetach|Unactivate|Unenable|Unsuspend|Unrestore|Unpublish|Unsubmit|Unregister|Unadd|Unset|Unsend|Unpay|Uncharge|Unshare|Ungrant|Uninvite|Unmerge|Unrename|Unlock|Unclear|Unconfirm|Unaccept|Undecline|Unexecute|Untrigger|Unimport|Unmove|Untoggle|Unmark|Unreset|Unclaim|Unwithdraw|Unvote|Unfollow|Unblock|Unclose|Unprocess|Unredeem|Unrotate|Unkill|Unfinalize|Unbook|Uncheckout|Unpurchase|Unsubscribe|Unlike|Unupvote|Undownvote|Unban|Unmute|Unverify|Unrenew|Unupgrade|Undowngrade|Undeploy|Unrestart|Unpause|Unresume|Ungenerate|Unissue|Unsign|Unexpire|Unextend|Uninstall|Unlaunch|Unapply|Unconsume|Undeposit|Unstar|Unpin|Unopen|Unstart|Unstop)([A-Z_]|$|[0-9][A-Z])` +
+		`|_(?i:update|create|edit|cancel|revoke|deactivate|disable|terminate|approve|reject|refund|void|transfer|upsert|insert|modify|assign|unlink|detach|activate|enable|suspend|restore|publish|submit|register|add|set|send|pay|charge|share|grant|invite|merge|rename|lock|unlock|clear|confirm|accept|decline|execute|trigger|import|move|toggle|mark|reset|claim|withdraw|vote|follow|block|close|process|redeem|rotate|kill|finalize|book|checkout|purchase|subscribe|like|upvote|downvote|ban|mute|verify|renew|upgrade|downgrade|deploy|restart|pause|resume|generate|issue|sign|expire|extend|install|uninstall|launch|apply|consume|deposit|star|pin|open|start|stop|unupdate|uncreate|unedit|uncancel|unrevoke|undeactivate|undisable|unterminate|unapprove|unreject|unrefund|unvoid|untransfer|unupsert|uninsert|unmodify|unassign|undetach|unactivate|unenable|unsuspend|unrestore|unpublish|unsubmit|unregister|unadd|unset|unsend|unpay|uncharge|unshare|ungrant|uninvite|unmerge|unrename|unlock|unclear|unconfirm|unaccept|undecline|unexecute|untrigger|unimport|unmove|untoggle|unmark|unreset|unclaim|unwithdraw|unvote|unfollow|unblock|unclose|unprocess|unredeem|unrotate|unkill|unfinalize|unbook|uncheckout|unpurchase|unsubscribe|unlike|unupvote|undownvote|unban|unmute|unverify|unrenew|unupgrade|undowngrade|undeploy|unrestart|unpause|unresume|ungenerate|unissue|unsign|unexpire|unextend|uninstall|unlaunch|unapply|unconsume|undeposit|unstar|unpin|unopen|unstart|unstop)(_|$|[0-9])` +
+		`|[a-z](UPDATE|CREATE|EDIT|CANCEL|REVOKE|DEACTIVATE|DISABLE|TERMINATE|APPROVE|REJECT|REFUND|VOID|TRANSFER|UPSERT|INSERT|MODIFY|ASSIGN|UNLINK|DETACH|ACTIVATE|ENABLE|SUSPEND|RESTORE|PUBLISH|SUBMIT|REGISTER|ADD|SET|SEND|PAY|CHARGE|SHARE|GRANT|INVITE|MERGE|RENAME|LOCK|UNLOCK|CLEAR|CONFIRM|ACCEPT|DECLINE|EXECUTE|TRIGGER|IMPORT|MOVE|TOGGLE|MARK|RESET|CLAIM|WITHDRAW|VOTE|FOLLOW|BLOCK|CLOSE|PROCESS|REDEEM|ROTATE|KILL|FINALIZE|BOOK|CHECKOUT|PURCHASE|SUBSCRIBE|LIKE|UPVOTE|DOWNVOTE|BAN|MUTE|VERIFY|RENEW|UPGRADE|DOWNGRADE|DEPLOY|RESTART|PAUSE|RESUME|GENERATE|ISSUE|SIGN|EXPIRE|EXTEND|INSTALL|UNINSTALL|LAUNCH|APPLY|CONSUME|DEPOSIT|STAR|PIN|OPEN|START|STOP|UNUPDATE|UNCREATE|UNEDIT|UNCANCEL|UNREVOKE|UNDEACTIVATE|UNDISABLE|UNTERMINATE|UNAPPROVE|UNREJECT|UNREFUND|UNVOID|UNTRANSFER|UNUPSERT|UNINSERT|UNMODIFY|UNASSIGN|UNDETACH|UNACTIVATE|UNENABLE|UNSUSPEND|UNRESTORE|UNPUBLISH|UNSUBMIT|UNREGISTER|UNADD|UNSET|UNSEND|UNPAY|UNCHARGE|UNSHARE|UNGRANT|UNINVITE|UNMERGE|UNRENAME|UNLOCK|UNCLEAR|UNCONFIRM|UNACCEPT|UNDECLINE|UNEXECUTE|UNTRIGGER|UNIMPORT|UNMOVE|UNTOGGLE|UNMARK|UNRESET|UNCLAIM|UNWITHDRAW|UNVOTE|UNFOLLOW|UNBLOCK|UNCLOSE|UNPROCESS|UNREDEEM|UNROTATE|UNKILL|UNFINALIZE|UNBOOK|UNCHECKOUT|UNPURCHASE|UNSUBSCRIBE|UNLIKE|UNUPVOTE|UNDOWNVOTE|UNBAN|UNMUTE|UNVERIFY|UNRENEW|UNUPGRADE|UNDOWNGRADE|UNDEPLOY|UNRESTART|UNPAUSE|UNRESUME|UNGENERATE|UNISSUE|UNSIGN|UNEXPIRE|UNEXTEND|UNINSTALL|UNLAUNCH|UNAPPLY|UNCONSUME|UNDEPOSIT|UNSTAR|UNPIN|UNOPEN|UNSTART|UNSTOP)([A-Z][a-z]|_|$|[0-9][A-Z])`)
+
+// extraWriteLikeRe covers the write verbs the main
+// list's segment shapes cannot reach: re-/de- prefixed
+// forms whose stem is already a verb (deregister,
+// reopen, resend — the prefix glues the stem into one
+// lowercase word no boundary rule sees) and common
+// verbs absent from the list (upload, deny, enroll,
+// chargeback, promote, demote, reinstate, optOut,
+// checkIn). Curated whole verbs only, never a bare
+// re-/de- prefix rule: designInvoice and recordInvoice
+// stay reads (review 2026-12-29). Digit boundaries
+// (delete2FA, update2FA) are in the main regexes.
+var extraWriteLikeRe = regexp.MustCompile(
+	`^_*(?i:deregister|deauthorize|deprovision|delist|reopen|resend|reissue|reactivate|reassign|reapprove|reimport|retry|upload|deny|enroll|unenroll|chargeback|escalate|promote|demote|reinstate|optout|checkin)([A-Z_]|$|[0-9][A-Z])` +
+		`|[a-z](Deregister|Deauthorize|Deprovision|Delist|Reopen|Resend|Reissue|Reactivate|Reassign|Reapprove|Reimport|Retry|Upload|Deny|Enroll|Unenroll|Chargeback|Escalate|Promote|Demote|Reinstate|OptOut|CheckIn)([A-Z_]|$|[0-9][A-Z])` +
+		`|_(?i:deregister|deauthorize|deprovision|delist|reopen|resend|reissue|reactivate|reassign|reapprove|reimport|retry|upload|deny|enroll|unenroll|chargeback|escalate|promote|demote|reinstate|optout|checkin)(_|$|[0-9])` +
+		`|[a-z](DEREGISTER|DEAUTHORIZE|DEPROVISION|DELIST|REOPEN|RESEND|REISSUE|REACTIVATE|REASSIGN|REAPPROVE|REIMPORT|RETRY|UPLOAD|DENY|ENROLL|UNENROLL|CHARGEBACK|ESCALATE|PROMOTE|DEMOTE|REINSTATE|OPTOUT|CHECKIN)([A-Z][a-z]|_|$|[0-9][A-Z])`)
 
 func isWriteLike(field string) bool {
 	// changeLog is a read listing, not a write verb
 	// segment; "change" is deliberately not a verb here.
-	return writeLikeRe.MatchString(field)
+	return writeLikeRe.MatchString(field) ||
+		extraWriteLikeRe.MatchString(field)
+}
+
+func isDeleteLike(field string) bool {
+	return deleteLikeRe.MatchString(field)
 }
 
 // Plan builds the probe list from inventory entries.
@@ -151,10 +173,10 @@ func Plan(entries []graphql.Entry) []Probe {
 		// over node/introspection labels, which must never
 		// mask a state-changing path as a read.
 		switch {
-		case op == "mutation" && deleteLikeRe.MatchString(field):
+		case op == "mutation" && isDeleteLike(field):
 			p.Kind, p.Priority, p.StateChanging = KindDeleteLike, 10, true
 			p.Proof = "owner post-state shows the canary object gone/soft-deleted after the other identity's mutation, reproduced on a fresh canary (stateverify); a 200/data payload alone proves nothing"
-		case op != "mutation" && deleteLikeRe.MatchString(field):
+		case op != "mutation" && isDeleteLike(field):
 			// Delete-named query/subscription: bad-but-real
 			// APIs mutate on GET/query. Treat as
 			// state-changing, never render into the
@@ -370,7 +392,7 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 		label := stripControls(p.RootField)
 		op := strings.ToLower(strings.TrimSpace(p.Operation))
 		if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
-			op != "query" || deleteLikeRe.MatchString(p.RootField) || isWriteLike(p.RootField) {
+			op != "query" || isDeleteLike(p.RootField) || isWriteLike(p.RootField) {
 			skipped = append(skipped, label+" ("+stripControls(p.Kind)+")")
 			continue
 		}
@@ -410,7 +432,7 @@ func AliasedReadQueryFields(probes []Probe, fields []string) (string, []string, 
 func readArg(p Probe) (string, bool) {
 	op := strings.ToLower(strings.TrimSpace(p.Operation))
 	if p.StateChanging || (p.Kind != KindNode && p.Kind != KindDirect) ||
-		op != "query" || deleteLikeRe.MatchString(p.RootField) || isWriteLike(p.RootField) ||
+		op != "query" || isDeleteLike(p.RootField) || isWriteLike(p.RootField) ||
 		!fieldNameRe.MatchString(p.RootField) {
 		return "", false
 	}

@@ -47,6 +47,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
 // updateMethods are the HTTP methods a recorded update may use.
@@ -526,6 +527,22 @@ type MassAssignProber struct {
 
 // NewMassAssignProber returns a prober bound to the given recorder.
 func NewMassAssignProber(r *recorder.Recorder) *MassAssignProber {
+	if r != nil {
+		// Neither the re-read GET nor the probe update may
+		// be bounced by the server into a write-shaped
+		// target neither was ordered to visit: a 302 from
+		// the re-read to a destructive-action path would
+		// make verification itself the write
+		// (lane W 2026-12-29).
+		r.SetRedirectGuard(func(target string) bool {
+			if replay.DestructiveActionShape(target) ||
+				replay.GraphQLCarrierUnsafe(target, "") {
+				return true
+			}
+			v := replay.MethodTunnelVerb(target, "")
+			return v != "" && !replay.NonDestructive(v)
+		})
+	}
 	return &MassAssignProber{recorder: r}
 }
 
@@ -576,6 +593,28 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 	// disclosing the credential to the other origin.
 	if !sameOrigin(update.URL, rereadURL) {
 		return nil, fmt.Errorf("Re-read URL is a different origin from the update URL; it cannot verify this object.")
+	}
+	// Carrier gate before any traffic (2026-12-29): the
+	// re-read is a plain GET, so a destructive-action,
+	// method-tunnel or GraphQL-mutation carrier in its URL
+	// would make verification itself the write; a tunnel
+	// in the update URL/body would act as a different verb
+	// than the recorded update. (A credential parameter in the
+	// operator-supplied re-read URL is this same
+	// identity's own material, so it is not gated here.)
+	for _, raw := range []string{update.URL, rereadURL} {
+		if v := replay.MethodTunnelVerb(raw, ""); v != "" &&
+			!replay.NonDestructive(v) {
+			return nil, fmt.Errorf("Update or re-read URL carries a method-override tunnel; refusing to probe.")
+		}
+	}
+	if v := replay.MethodTunnelVerb("", update.RequestBody); v != "" &&
+		!replay.NonDestructive(v) {
+		return nil, fmt.Errorf("Recorded update body carries a method-override tunnel; refusing to probe.")
+	}
+	if replay.DestructiveActionShape(rereadURL) ||
+		replay.GraphQLCarrierUnsafe(rereadURL, "") {
+		return nil, fmt.Errorf("Re-read URL names a destructive action or GraphQL mutation; it cannot verify this object.")
 	}
 	baseline, err := p.reread(rereadURL)
 	if err != nil {

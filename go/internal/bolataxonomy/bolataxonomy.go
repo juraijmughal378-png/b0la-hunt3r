@@ -509,11 +509,22 @@ func deriveAction(method string) (string, bool) {
 // 2026-12-26). The second result is false when the path
 // names no operation type ("node", "/api/documents/{id}"),
 // leaving the verb to decide as before.
-func deriveGraphQLAction(path string) (string, bool) {
-	op, _, found := strings.Cut(strings.TrimSpace(path), ".")
-	if !found {
+func deriveGraphQLAction(path string, graphqlLocation bool) (string, bool) {
+	trimmed := strings.TrimSpace(path)
+	// The documented separator is "."; a descriptor
+	// whose location already proves GraphQL may spell
+	// it "Query:document", "Query/document" or
+	// "Query document" (review 2026-12-29). Without a
+	// GraphQL location those spellings stay REST paths.
+	separators := "."
+	if graphqlLocation {
+		separators = ".:/ \t"
+	}
+	i := strings.IndexAny(trimmed, separators)
+	if i < 0 {
 		return "", false
 	}
+	op := trimmed[:i]
 	switch strings.Trim(proofcontract.FoldIdentityLabel(op), "_") {
 	case "query", "subscription":
 		return ActionRead, true
@@ -530,9 +541,29 @@ func deriveGraphQLAction(path string) (string, bool) {
 // string, so a report never claims a verb derivation
 // that did not happen.
 func deriveEffectiveAction(d Descriptor) (action, source string, ok bool) {
-	if action, ok := deriveGraphQLAction(d.Path); ok {
+	location := normalise(d.IdentifierLocation)
+	if alias, isAlias := locationAliases[location]; isAlias {
+		location = alias
+	}
+	graphqlLocation := location == LocationGraphQLArg ||
+		location == LocationGraphQLGlobalID
+	if action, ok := deriveGraphQLAction(d.Path, graphqlLocation); ok {
 		return action, "GraphQL operation type in path " +
 			quote(d.Path), true
+	}
+	// A GraphQL location with no operation type named:
+	// POST (or any write verb) is transport, not an
+	// action — queries and mutations both ride it, so
+	// deriving a write inflated a possible read into
+	// action-level at high severity, and noting a clash
+	// against an explicit read was false (review
+	// 2026-12-29). Only a read transport verb derives.
+	if graphqlLocation {
+		switch strings.ToUpper(strings.TrimSpace(d.Method)) {
+		case "GET", "HEAD", "OPTIONS":
+		default:
+			return "", "", false
+		}
 	}
 	if action, ok := deriveAction(d.Method); ok {
 		return action, "method " +
@@ -631,6 +662,12 @@ func Classify(d Descriptor) Classification {
 		} else if strings.TrimSpace(d.Method) == "" {
 			problems = append(problems,
 				"action kind is empty and no method was given to derive it from")
+		} else if location == LocationGraphQLArg ||
+			location == LocationGraphQLGlobalID {
+			problems = append(problems,
+				"action kind is empty and method "+quote(d.Method)+
+					" is GraphQL transport, not an action: name the "+
+					"operation type in path (Query./Mutation.) or set action_kind")
 		} else {
 			problems = append(problems,
 				"action kind is empty and method "+quote(d.Method)+

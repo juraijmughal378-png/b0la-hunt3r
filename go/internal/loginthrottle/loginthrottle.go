@@ -276,7 +276,17 @@ func scrubEndpoint(endpoint string) string {
 		if j := strings.Index(endpoint[i+3:], "/"); j >= 0 {
 			prefix, rest = endpoint[:i+3+j], endpoint[i+3+j:]
 		} else {
-			return endpoint
+			prefix, rest = endpoint, ""
+		}
+		// Userinfo never prints (2026-12-29): the
+		// authority prefix was kept verbatim, so a
+		// hand-built endpoint carrying user:password@
+		// leaked the password at render.
+		if at := strings.LastIndex(prefix, "@"); at >= i+3 {
+			prefix = prefix[:i+3] + prefix[at+1:]
+		}
+		if rest == "" {
+			return prefix
 		}
 	}
 	parts := strings.Split(rest, "/")
@@ -590,6 +600,20 @@ func isFailure(ex models.Exchange) bool {
 			"wrong password", "bad credentials",
 			"authentication failed", "invalid login",
 			"incorrect username",
+			// Email-or-password phrasings
+			// (2026-12-29 second pass).
+			"incorrect email or password",
+			"invalid email or password",
+			"login failed", "sign in failed",
+			"wrong credentials", "credentials are invalid",
+			"invalid credential",
+			// Framework-default phrasings (2026-12-29
+			// third pass): Laravel, DRF, SimpleJWT,
+			// Django.
+			"credentials do not match",
+			"unable to log in with provided credentials",
+			"no active account found with the given credentials",
+			"enter a correct username and password",
 		} {
 			if strings.Contains(body, phrase) {
 				return true

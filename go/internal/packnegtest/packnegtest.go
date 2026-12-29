@@ -780,9 +780,37 @@ func convertOne(in PackFinding) (negtest.Finding, string) {
 	// shape, status sets, body limits) becomes a per-finding
 	// skip reason instead of failing the whole suite later.
 	if _, err := negtest.Generate([]negtest.Finding{f}, negtest.Options{}); err != nil {
-		return negtest.Finding{}, "negtest validation: " + err.Error()
+		return negtest.Finding{}, "negtest validation: " +
+			withholdQuotedValues(err.Error())
 	}
 	return f, ""
+}
+
+// withholdQuotedValues replaces every double-quoted
+// span in a negtest validation error with [withheld]
+// (2026-12-29): negtest's validators quote the
+// offending descriptor value (%q), so a generic secret
+// riding in a template or identity label reached the
+// log-bound skip reason verbatim. The diagnostic shape
+// (which field, which rule) survives; the value does
+// not. Escaped quotes inside a span do not end it.
+func withholdQuotedValues(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '"' {
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteString(`"[withheld]"`)
+		i++
+		for i < len(s) && s[i] != '"' {
+			if s[i] == '\\' {
+				i++
+			}
+			i++
+		}
+	}
+	return b.String()
 }
 
 // normalizeVerdict folds the oracle and proofcontract
@@ -1024,13 +1052,22 @@ func isCredentialName(name string) bool {
 		"session", "session_id", "sessionid", "sid",
 		"phpsessid", "jsessionid", "auth", "authorization",
 		"cookie", "credential", "credentials", "signature",
-		"apikey", "x_amz_signature", "x_amz_credential":
+		"apikey", "x_amz_signature", "x_amz_credential",
+		// Framework session cookies and bearer labels
+		// (2026-12-29 second pass).
+		"connect_sid", "asp_net_sessionid", "bearer", "jwt",
+		// One-time-code / CSRF carriers
+		// (2026-12-29 third pass).
+		"otp", "totp", "passcode", "passphrase",
+		"csrf", "xsrf", "mfa":
 		return true
 	}
 	return strings.HasSuffix(name, "_token") ||
 		strings.HasSuffix(name, "_key") ||
 		strings.HasSuffix(name, "_secret") ||
-		strings.HasSuffix(name, "_password")
+		strings.HasSuffix(name, "_password") ||
+		strings.HasSuffix(name, "_session") ||
+		strings.HasSuffix(name, "_sessionid")
 }
 
 // pctDecode decodes well-formed %XX escapes and leaves

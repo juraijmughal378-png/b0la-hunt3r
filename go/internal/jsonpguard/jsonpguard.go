@@ -98,6 +98,18 @@ var sensitiveSegments = map[string]bool{
 	"members": true, "session": true, "sessions": true,
 	"wallets": true, "admins": true,
 	"administrator": true, "administrators": true,
+	// Dashboard/inbox/documents carry the same
+	// authenticated data (2026-12-29 second pass).
+	"dashboard": true, "inbox": true, "message": true,
+	"messages": true, "document": true, "documents": true,
+	// Notifications/preferences/subscriptions/security/
+	// export/credentials carry the same authenticated
+	// data (2026-12-29 third pass).
+	"notification": true, "notifications": true,
+	"preference": true, "preferences": true,
+	"subscription": true, "subscriptions": true,
+	"security": true, "export": true, "exports": true,
+	"credential": true, "credentials": true,
 }
 
 // callbackNameRe is the identifier shape a reflected
@@ -754,7 +766,7 @@ func looksJSON(body string) bool {
 }
 
 // pathSensitive matches whole segments, or
-// hyphen/underscore/dot sub-segments, against the sensitive
+// hyphen/underscore/dot/camelCase sub-segments, against the sensitive
 // set; "me" matches only as a whole segment or behind a
 // format suffix (me.json). A format suffix or matrix
 // parameter does not rename the resource: account.json and
@@ -763,26 +775,62 @@ func looksJSON(body string) bool {
 func pathSensitive(path string) bool {
 	for _, seg := range strings.FieldsFunc(path,
 		func(r rune) bool { return r == '/' || r == '\\' }) {
-		seg = strings.ToLower(foldLookalikes(seg))
+		// Case survives until the word split: camelCase
+		// segments (userProfile) carry the same
+		// sensitive words as hyphen/underscore spellings
+		// (2026-12-29).
+		seg = foldLookalikes(seg)
 		seg, _, _ = strings.Cut(seg, ";")
 		parts := strings.Split(seg, ".")
 		for i, part := range parts {
-			if part == "me" && i == 0 {
+			lower := strings.ToLower(part)
+			if lower == "me" && i == 0 {
 				return true
 			}
-			if sensitiveSegments[part] {
+			if sensitiveSegments[lower] {
 				return true
 			}
-			for _, sub := range strings.FieldsFunc(part, func(r rune) bool {
-				return r == '-' || r == '_'
-			}) {
-				if sensitiveSegments[sub] {
+			for _, sub := range splitRouteWords(part) {
+				if sensitiveSegments[strings.ToLower(sub)] {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// splitRouteWords splits a path segment part on
+// hyphen/underscore and camelCase boundaries, acronym
+// runs included (userIDProfile -> user, ID, Profile).
+func splitRouteWords(part string) []string {
+	runes := []rune(part)
+	words := []string{}
+	start := 0
+	flush := func(end int) {
+		if end > start {
+			words = append(words, string(runes[start:end]))
+		}
+	}
+	for i, r := range runes {
+		if r == '-' || r == '_' {
+			flush(i)
+			start = i + 1
+			continue
+		}
+		if i == start || !unicode.IsUpper(r) {
+			continue
+		}
+		prev := runes[i-1]
+		acronymEnd := unicode.IsUpper(prev) &&
+			i+1 < len(runes) && unicode.IsLower(runes[i+1])
+		if unicode.IsLower(prev) || unicode.IsDigit(prev) || acronymEnd {
+			flush(i)
+			start = i
+		}
+	}
+	flush(len(runes))
+	return words
 }
 
 // templateOf collapses ID-like path segments so the same

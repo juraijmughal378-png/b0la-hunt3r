@@ -284,6 +284,11 @@ func writeCanonical(buf *bytes.Buffer, value any, depth int) error {
 		if err := writeJSONNumber(buf, v); err != nil {
 			return err
 		}
+	case Object:
+		// A non-pointer Object is the same ordered
+		// object, not its exported struct fields
+		// (2026-12-29).
+		return writeCanonical(buf, &v, depth)
 	case *Object:
 		if v == nil {
 			buf.WriteString("null")
@@ -371,6 +376,34 @@ func normalizeTyped(value any, depth int) (any, bool) {
 		return nil, false
 	}
 	rv := reflect.ValueOf(value)
+	// A struct (or pointer to one) carrying an Object
+	// field must render the object, not its exported
+	// Keys/Values fields (2026-12-29 second pass).
+	// Object itself is excluded — the renderers handle
+	// it directly. A Marshaler struct (time.Time)
+	// renders by its own MarshalJSON.
+	if rv.Kind() == reflect.Struct ||
+		rv.Kind() == reflect.Pointer && !rv.IsNil() &&
+			rv.Elem().Kind() == reflect.Struct {
+		if _, isObject := value.(Object); isObject {
+			return nil, false
+		}
+		if _, isObject := value.(*Object); isObject {
+			return nil, false
+		}
+		if _, isMarshaler := value.(json.Marshaler); isMarshaler {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				return nil, false
+			}
+			parsed, err := Parse(raw)
+			if err != nil {
+				return nil, false
+			}
+			return parsed, true
+		}
+		return structToObject(rv, depth), true
+	}
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array:
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
@@ -407,6 +440,160 @@ func normalizeTyped(value any, depth int) (any, bool) {
 		return out, true
 	}
 	return nil, false
+}
+
+// structToObject renders a hand-built struct as an
+// ordered Object by its json tags (field order kept,
+// "-" skipped, omitempty honoured, embedded structs
+// flattened), converting field values recursively so a
+// nested Object stays an object instead of its exported
+// Keys/Values fields (2026-12-29 second pass). Depth
+// bounds cyclic hand-built values.
+func structToObject(rv reflect.Value, depth int) *Object {
+	obj := &Object{Values: make(map[string]any)}
+	if depth > maxRenderDepth {
+		return obj
+	}
+	// Duplicate keys follow encoding/json dominance
+	// (2026-12-29 third pass): the shallowest field of a
+	// name wins (an outer field beats an embedded one,
+	// whatever the declaration order), and same-level
+	// duplicates are dropped unless exactly one is
+	// JSON-tagged. Candidates keep first-seen order.
+	type candidate struct {
+		name   string
+		value  any
+		depth  int
+		tagged bool
+	}
+	var cands []candidate
+	var collect func(rv reflect.Value, embedDepth int)
+	collect = func(rv reflect.Value, embedDepth int) {
+		if rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return
+			}
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			return
+		}
+		rt := rv.Type()
+		for i := 0; i < rt.NumField(); i++ {
+			field := rt.Field(i)
+			if field.PkgPath != "" && !field.Anonymous {
+				continue // unexported
+			}
+			tag := field.Tag.Get("json")
+			name, opts := tag, ""
+			for j := 0; j < len(tag); j++ {
+				if tag[j] == ',' {
+					name, opts = tag[:j], tag[j+1:]
+					break
+				}
+			}
+			if name == "-" {
+				continue
+			}
+			fv := rv.Field(i)
+			if !fv.CanInterface() {
+				continue
+			}
+			if field.Anonymous && name == "" {
+				inner := fv
+				if inner.Kind() == reflect.Pointer {
+					if inner.IsNil() {
+						continue
+					}
+					inner = inner.Elem()
+				}
+				if inner.Kind() == reflect.Struct {
+					if _, isObject := fv.Interface().(Object); !isObject {
+						if _, isObject := fv.Interface().(*Object); !isObject {
+							collect(fv, embedDepth+1)
+							continue
+						}
+					}
+				}
+			}
+			tagged := name != ""
+			if name == "" {
+				name = field.Name
+			}
+			omitEmpty := false
+			for _, opt := range splitComma(opts) {
+				if opt == "omitempty" {
+					omitEmpty = true
+				}
+			}
+			if omitEmpty && fv.IsZero() {
+				continue
+			}
+			value := fv.Interface()
+			if norm, ok := normalizeTyped(value, depth+1); ok {
+				value = norm
+			}
+			cands = append(cands, candidate{name, value, embedDepth, tagged})
+		}
+	}
+	collect(rv, 0)
+	// Resolve dominance per name, keeping the position of
+	// the name's first candidate.
+	order := []string{}
+	byName := map[string][]candidate{}
+	for _, c := range cands {
+		if _, seen := byName[c.name]; !seen {
+			order = append(order, c.name)
+		}
+		byName[c.name] = append(byName[c.name], c)
+	}
+	for _, name := range order {
+		group := byName[name]
+		minDepth := group[0].depth
+		for _, c := range group {
+			if c.depth < minDepth {
+				minDepth = c.depth
+			}
+		}
+		var shallow []candidate
+		for _, c := range group {
+			if c.depth == minDepth {
+				shallow = append(shallow, c)
+			}
+		}
+		if len(shallow) > 1 {
+			var tagged []candidate
+			for _, c := range shallow {
+				if c.tagged {
+					tagged = append(tagged, c)
+				}
+			}
+			if len(tagged) > 0 {
+				shallow = tagged
+			}
+		}
+		if len(shallow) != 1 {
+			continue // ambiguous duplicate: dropped
+		}
+		obj.Keys = append(obj.Keys, name)
+		obj.Values[name] = shallow[0].value
+	}
+	return obj
+}
+
+func splitComma(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := []string{}
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ',' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }
 
 // writeJSONString renders s exactly as encoding/json:
@@ -500,6 +687,10 @@ func writePythonJSON(buf *bytes.Buffer, value any, depth int) {
 		if err := writeJSONNumber(buf, v); err != nil {
 			buf.WriteString("null")
 		}
+	case Object:
+		// Non-pointer Object: render the object, not
+		// its exported struct fields (2026-12-29).
+		writePythonJSON(buf, &v, depth)
 	case *Object:
 		if v == nil {
 			buf.WriteString("null")

@@ -22,7 +22,6 @@
 package crawl
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -35,7 +34,6 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/readbody"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/recorder"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/scope"
@@ -75,6 +73,10 @@ func (c *Crawler) SetHeaderCapture(on bool) {
 func (c *Crawler) newRecorder(id models.Identity) *recorder.Recorder {
 	rec := recorder.NewRecorderWithClient(id, c.scope, c.client)
 	rec.SetHeaderCapture(c.captureHeaders.Load())
+	// The seed gate judges the seed, not where it bounces:
+	// a 302 to a write-shaped target must not turn the
+	// plain-GET crawl into that write (lane W 2026-12-29).
+	rec.SetRedirectGuard(writeShapedRedirectTarget)
 	return rec
 }
 
@@ -377,95 +379,35 @@ func seedCarrierUnsafe(seed string) bool {
 	if replay.RecordedCredentialCarrier(seed, "") {
 		return true
 	}
-	if i := strings.IndexByte(seed, '#'); i >= 0 {
-		seed = seed[:i]
-	}
-	var pairLists []string
-	path := seed
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		pairLists = append(pairLists, path[i+1:])
-		path = path[:i]
-	}
-	for _, seg := range strings.Split(path, "/") {
-		if i := strings.IndexByte(seg, ';'); i >= 0 {
-			pairLists = append(pairLists, seg[i+1:])
-		}
-	}
-	var docs, opNames, variables []string
-	for _, list := range pairLists {
-		for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
-			return r == '&' || r == ';'
-		}) {
-			name, value, hasValue := strings.Cut(pair, "=")
-			if !hasValue {
-				continue
-			}
-			if un, err := url.QueryUnescape(name); err == nil {
-				name = un
-			}
-			if un, err := url.QueryUnescape(value); err == nil {
-				value = un
-			}
-			name = strings.TrimSpace(name)
-			if i := strings.IndexByte(name, '['); i >= 0 {
-				name = name[:i]
-			}
-			switch strings.ToLower(name) {
-			case "_method":
-				switch strings.ToUpper(strings.TrimSpace(value)) {
-				case http.MethodGet, http.MethodHead, http.MethodOptions, "QUERY", "":
-				default:
-					return true
-				}
-			case "query":
-				docs = append(docs, value)
-			case "mutation":
-				return true
-			case "operationname":
-				opNames = append(opNames, value)
-			case "variables":
-				variables = append(variables, value)
-			case "documentid", "document_id", "docid", "doc_id":
-				return true
-			case "extensions":
-				flat := strings.NewReplacer("_", "", "-", "").
-					Replace(strings.ToLower(value))
-				if strings.Contains(flat, "persistedquery") {
-					return true
-				}
-			}
-		}
-	}
-	if len(docs) == 0 {
-		return false
-	}
-	if len(docs) > 1 || len(opNames) > 1 || len(variables) > 1 {
+	// Every tunnel spelling replay gates (2026-12-29):
+	// method_override/http_method_override/x-*-override
+	// and a bare method=<write verb> in query or matrix
+	// parameters, not only _method.
+	if v := replay.MethodTunnelVerb(seed, ""); v != "" &&
+		!replay.NonDestructive(v) {
 		return true
 	}
-	envelope := map[string]json.RawMessage{}
-	doc, err := json.Marshal(docs[0])
-	if err != nil {
+	// The GraphQL carrier shape is judged by the shared
+	// replay gate (lane W 2026-12-29): crawl's private copy
+	// decoded percent-encoding once, so a double-encoded
+	// query carrier seed was visited while replay refused
+	// the same spelling — one gate, one judgement.
+	return replay.GraphQLCarrierUnsafe(seed, "")
+}
+
+// writeShapedRedirectTarget reports whether a redirect
+// hop target names a write a plain read must not execute:
+// destructive-action path, method-override tunnel, or
+// GraphQL mutation carrier — the seed gate's write shapes,
+// minus the credential carrier (a server-issued token
+// redirect is ordinary; auth already strips cross-host).
+func writeShapedRedirectTarget(target string) bool {
+	if replay.DestructiveActionShape(target) ||
+		replay.GraphQLCarrierUnsafe(target, "") {
 		return true
 	}
-	envelope["query"] = doc
-	if len(opNames) == 1 {
-		name, err := json.Marshal(opNames[0])
-		if err != nil {
-			return true
-		}
-		envelope["operationName"] = name
-	}
-	if len(variables) == 1 {
-		if !json.Valid([]byte(variables[0])) {
-			return true
-		}
-		envelope["variables"] = json.RawMessage(variables[0])
-	}
-	raw, err := json.Marshal(envelope)
-	if err != nil {
-		return true
-	}
-	return !readbody.IsGraphQLQueryBody(string(raw))
+	v := replay.MethodTunnelVerb(target, "")
+	return v != "" && !replay.NonDestructive(v)
 }
 
 // checkSeeds validates every seed's plain-GET carrier

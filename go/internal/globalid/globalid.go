@@ -894,10 +894,32 @@ func listLiterals(raw string) []string {
 			for j < len(raw) && raw[j] >= '0' && raw[j] <= '9' {
 				j++
 			}
-			// A float/exponent tail means this is not an
-			// integer ID literal.
-			if j < len(raw) && (raw[j] == '.' || raw[j] == 'e' || raw[j] == 'E') {
-				i = j
+			// A float/exponent/junk tail means this is
+			// not an integer ID literal, and the tail
+			// digits are not a second ID either:
+			// [1.5, 1e3, 123abc] harvested the phantom
+			// IDs 5, 3 and 123 (review 2026-12-29).
+			// Skip the whole token, exponent sign
+			// included (1e+3).
+			if j < len(raw) && (raw[j] == '.' || raw[j] == '_' ||
+				raw[j] >= 'a' && raw[j] <= 'z' ||
+				raw[j] >= 'A' && raw[j] <= 'Z') {
+				for j < len(raw) {
+					c := raw[j]
+					if c == 'e' || c == 'E' {
+						j++
+						if j < len(raw) && (raw[j] == '+' || raw[j] == '-') {
+							j++
+						}
+						continue
+					}
+					if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' ||
+						c >= 'A' && c <= 'Z' || c == '.' || c == '_') {
+						break
+					}
+					j++
+				}
+				i = j - 1
 				continue
 			}
 			out = append(out, raw[i:j])

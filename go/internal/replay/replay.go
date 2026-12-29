@@ -260,6 +260,90 @@ func stateChangingVerb(method string) bool {
 	return false
 }
 
+// decodePercentLayers folds up to three percent-encoding
+// layers off a carrier name/value for judging only (the
+// bytes sent are never rewritten): a stack that decodes
+// twice — proxy plus framework — reads %255fmethod as
+// _method and %2564elete as delete, so a single decode let
+// the double-encoded spelling past every carrier gate
+// (lane W 2026-12-29, the same layering the credential
+// scrubber already treats as one name). A malformed layer
+// stops the fold and keeps the last good spelling.
+func decodePercentLayers(s string, query bool) string {
+	for i := 0; i < 3; i++ {
+		var un string
+		var err error
+		if query {
+			un, err = url.QueryUnescape(s)
+		} else {
+			un, err = url.PathUnescape(s)
+		}
+		if err != nil || un == s {
+			break
+		}
+		s = un
+	}
+	return s
+}
+
+// expandedPairLists returns a pair list plus the spelling a
+// decode-then-parse stack sees: percent-decoding the whole
+// list before splitting turns an encoded separator
+// (?x=1%26_method%3dDELETE) into the pair it hides, so every
+// carrier gate judges that expansion beside the literal
+// pairs (lane AR 2026-12-29). Judging only; bytes sent are
+// never rewritten.
+func expandedPairLists(list string) []string {
+	decoded := decodePercentLayers(list, true)
+	if decoded == list {
+		return []string{list}
+	}
+	return []string{list, decoded}
+}
+
+// decodedPathPairLists returns the pair lists a
+// decode-then-parse stack sees when the separator that
+// introduces them is itself percent-encoded in the path:
+// /notes/1%3B_method=PUT and /notes/1%3F_method=PUT carry
+// no literal ';'/'?' to split on, yet decode to the matrix
+// and query spellings every carrier gate judges (lane BJ
+// 2026-12-29). Each tail after a decoded ';', '?' or '&'
+// is one list, so an encoded '&' joining a pair in the
+// path is judged too. Judging only; the literal fragment
+// is not part of the path and stays unjudged.
+func decodedPathPairLists(rawURL string) []string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil
+	}
+	escaped := u.EscapedPath()
+	decoded := decodePercentLayers(escaped, false)
+	if decoded == escaped {
+		return nil
+	}
+	var lists []string
+	for i := 0; i < len(decoded); i++ {
+		switch decoded[i] {
+		case ';', '?', '&':
+			lists = append(lists, decoded[i+1:])
+		}
+	}
+	return lists
+}
+
+// MethodTunnelVerb is the exported form for crawl seed and
+// massassign probe gating, so every lane judges the same
+// tunnel spellings.
+func MethodTunnelVerb(rawURL, body string) string {
+	return methodTunnelVerb(rawURL, body)
+}
+
+// GraphQLCarrierUnsafe is the exported form of
+// graphQLCarrierUnsafe for the same callers.
+func GraphQLCarrierUnsafe(rawURL, body string) bool {
+	return graphQLCarrierUnsafe(rawURL, body)
+}
+
 // methodTunnelVerb returns a state-changing verb named by
 // any _method override parameter in the recorded URL query
 // or form body, or the first safe verb, or "" when there is
@@ -269,6 +353,12 @@ func stateChangingVerb(method string) bool {
 // later write. ';' separates pairs on some servers, and
 // the parameter name is case-insensitive.
 func methodTunnelVerb(rawURL, body string) string {
+	// The fragment is never sent: a tunnel spelling inside
+	// it (#?_method=DELETE) is not a carrier (2026-12-29;
+	// crawl's benign-fragment seed exposed this).
+	if i := strings.IndexByte(rawURL, '#'); i >= 0 {
+		rawURL = rawURL[:i]
+	}
 	var verbs []string
 	// Matrix parameters in the path (/x;_method=DELETE)
 	// are the same tunnel as the query spelling on
@@ -289,6 +379,9 @@ func methodTunnelVerb(rawURL, body string) string {
 		}
 		verbs = append(verbs, tunnelVerbsIn(q)...)
 	}
+	for _, list := range decodedPathPairLists(rawURL) {
+		verbs = append(verbs, tunnelVerbsIn(list)...)
+	}
 	verbs = append(verbs, tunnelVerbsIn(body)...)
 	// JSON bodies carry the override as a field on
 	// frameworks that read it from parsed input. Judge
@@ -298,7 +391,14 @@ func methodTunnelVerb(rawURL, body string) string {
 	// alone let the tunnel through (lane J 2026-12-25).
 	for _, m := range jsonMethodOverrideRe.FindAllStringSubmatch(
 		decodeJSONUnicodeEscapes(body), -1) {
-		if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
+		v := strings.ToUpper(strings.TrimSpace(m[2]))
+		// A bare "method" member is a tunnel only when it
+		// names a known write verb: JSON-RPC style
+		// method names are not HTTP verbs (2026-12-29).
+		if strings.EqualFold(m[1], "method") && !stateChangingVerb(v) {
+			continue
+		}
+		if v != "" {
 			verbs = append(verbs, v)
 		}
 	}
@@ -329,15 +429,23 @@ func methodTunnelVerb(rawURL, body string) string {
 	return ""
 }
 
-var jsonMethodOverrideRe = regexp.MustCompile(`(?i)["']_method["']\s*:\s*["']([^"']+)["']`)
+// Override parameter spellings beyond _method
+// (2026-12-29): mutation/actionlevel already judge
+// method_override, http_method_override and the
+// x-*-method-override forms as tunnels, so replay must
+// gate the same names in every carrier shape.
+const tunnelParamAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method)`
+
+var jsonMethodOverrideRe = regexp.MustCompile(
+	`(?i)["'](` + tunnelParamAlt + `|method)["']\s*:\s*["']([^"']+)["']`)
 
 var (
 	multipartMethodOverrideRe = regexp.MustCompile(
-		`(?is)name\s*=\s*["']?_method["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z-]*)`)
+		`(?is)name\s*=\s*["']?` + tunnelParamAlt + `["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z-]*)`)
 	xmlMethodOverrideRe = regexp.MustCompile(
-		`(?is)<(?:[A-Za-z0-9_-]+:)?_method(?:\s[^>]*)?>\s*([A-Za-z][A-Za-z-]*)\s*</(?:[A-Za-z0-9_-]+:)?_method\s*>`)
+		`(?is)<(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `(?:\s[^>]*)?>\s*([A-Za-z][A-Za-z-]*)\s*</(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `\s*>`)
 	xmlMethodOverrideAttrRe = regexp.MustCompile(
-		`(?is)<(?:[A-Za-z0-9_-]+:)?_method\b[^>]*\bvalue\s*=\s*["']\s*([A-Za-z][A-Za-z-]*)\s*["']`)
+		`(?is)<(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `\b[^>]*\bvalue\s*=\s*["']\s*([A-Za-z][A-Za-z-]*)\s*["']`)
 )
 
 var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
@@ -382,6 +490,9 @@ func decodeJSONUnicodeEscapes(s string) string {
 // strict envelope gate as a POST snapshot body,
 // variables included.
 func graphQLCarrierUnsafe(rawURL, body string) bool {
+	if i := strings.IndexByte(rawURL, '#'); i >= 0 {
+		rawURL = rawURL[:i]
+	}
 	var pairs []string
 	path := rawURL
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
@@ -399,43 +510,57 @@ func graphQLCarrierUnsafe(rawURL, body string) bool {
 		}
 		pairs = append(pairs, q)
 	}
+	pairs = append(pairs, decodedPathPairLists(rawURL)...)
 	if trimmed := strings.TrimSpace(body); trimmed != "" &&
 		trimmed[0] != '{' && trimmed[0] != '[' {
 		pairs = append(pairs, body)
 	}
 	var docs, opNames, variables []string
+	addUnique := func(dst []string, v string) []string {
+		for _, have := range dst {
+			if have == v {
+				return dst
+			}
+		}
+		return append(dst, v)
+	}
 	for _, list := range pairs {
-		for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
-			return r == '&' || r == ';'
-		}) {
-			name, value, hasValue := strings.Cut(pair, "=")
-			if !hasValue {
-				continue
-			}
-			if un, err := url.QueryUnescape(name); err == nil {
-				name = un
-			}
-			if un, err := url.QueryUnescape(value); err == nil {
-				value = un
-			}
-			switch strings.ToLower(strings.TrimSpace(name)) {
-			case "query":
-				docs = append(docs, value)
-			case "mutation":
-				return true
-			case "operationname":
-				opNames = append(opNames, value)
-			case "variables":
-				variables = append(variables, value)
-			case "documentid", "document_id", "docid", "doc_id":
-				// A persisted-operation reference: what
-				// it executes is unknowable from here.
-				return true
-			case "extensions":
-				flat := strings.NewReplacer("_", "", "-", "").
-					Replace(strings.ToLower(value))
-				if strings.Contains(flat, "persistedquery") {
+		for _, expanded := range expandedPairLists(list) {
+			for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+				return r == '&' || r == ';'
+			}) {
+				name, value, hasValue := strings.Cut(pair, "=")
+				if !hasValue {
+					continue
+				}
+				name = decodePercentLayers(name, true)
+				value = decodePercentLayers(value, true)
+				// Bracketed spellings (query[]=…) name the
+				// same carrier (crawl's seed gate judged
+				// them; the shared gate must not judge less).
+				trimmedName := strings.TrimSpace(name)
+				if i := strings.IndexByte(trimmedName, '['); i >= 0 {
+					trimmedName = trimmedName[:i]
+				}
+				switch strings.ToLower(trimmedName) {
+				case "query":
+					docs = addUnique(docs, value)
+				case "mutation":
 					return true
+				case "operationname":
+					opNames = addUnique(opNames, value)
+				case "variables":
+					variables = addUnique(variables, value)
+				case "documentid", "document_id", "docid", "doc_id":
+					// A persisted-operation reference: what
+					// it executes is unknowable from here.
+					return true
+				case "extensions":
+					flat := strings.NewReplacer("_", "", "-", "").
+						Replace(strings.ToLower(value))
+					if strings.Contains(flat, "persistedquery") {
+						return true
+					}
 				}
 			}
 		}
@@ -474,27 +599,38 @@ func graphQLCarrierUnsafe(rawURL, body string) bool {
 
 func tunnelVerbsIn(pairs string) []string {
 	var out []string
-	for _, pair := range strings.FieldsFunc(pairs, func(r rune) bool {
-		return r == '&' || r == ';'
-	}) {
-		name, value, _ := strings.Cut(pair, "=")
-		if un, err := url.QueryUnescape(name); err == nil {
-			name = un
-		}
-		name = strings.TrimSpace(name)
-		// Bracketed spellings (_method[], _method[verb])
-		// name the same override parameter (wave 9A).
-		if i := strings.IndexByte(name, '['); i >= 0 {
-			name = name[:i]
-		}
-		if !strings.EqualFold(name, "_method") {
-			continue
-		}
-		if un, err := url.QueryUnescape(value); err == nil {
-			value = un
-		}
-		if v := strings.ToUpper(strings.TrimSpace(value)); v != "" {
-			out = append(out, v)
+	for _, expanded := range expandedPairLists(pairs) {
+		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, _ := strings.Cut(pair, "=")
+			name = strings.TrimSpace(decodePercentLayers(name, true))
+			// Bracketed spellings (_method[], _method[verb])
+			// name the same override parameter (wave 9A).
+			if i := strings.IndexByte(name, '['); i >= 0 {
+				name = name[:i]
+			}
+			// Every override spelling mutation judges as a
+			// tunnel (2026-12-29), separators folded; a bare
+			// method= counts only naming a known write verb,
+			// so ?method=listNotes stays an ordinary read.
+			folded := strings.NewReplacer("_", "-", ".", "-").
+				Replace(strings.ToLower(name))
+			bare := folded == "method"
+			switch folded {
+			case "-method", "method-override", "http-method-override",
+				"x-http-method-override", "x-method-override",
+				"x-http-method", "x-original-http-method",
+				"x-original-method", "x-method",
+				"x-override-method", "override-method", "method":
+			default:
+				continue
+			}
+			value = decodePercentLayers(value, true)
+			if v := strings.ToUpper(strings.TrimSpace(value)); v != "" &&
+				(!bare || stateChangingVerb(v)) {
+				out = append(out, v)
+			}
 		}
 	}
 	return out
@@ -1786,6 +1922,8 @@ func methodOverrideHeader(name string) bool {
 		// 2026-12-26).
 		"method-override", "http-method-override",
 		"x-override-method", "override-method",
+		// mutation's carrier list (2026-12-29).
+		"x-original-http-method",
 		"-method":
 		return true
 	}
@@ -2194,6 +2332,7 @@ func replayUnsafeHeader(name string) bool {
 		"x-original-method", "x-http-method", "x-method",
 		"method-override", "http-method-override",
 		"x-override-method", "override-method",
+		"x-original-http-method",
 		"range", "if-range",
 		// Routing/identity spoofing headers from the
 		// owner's recording must not steer B's replay
@@ -2872,7 +3011,10 @@ func destructiveActionShape(rawURL string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
-		for _, w := range actionWords(seg) {
+		// u.Path is decoded once; fold further layers so
+		// %2564elete judges as the delete it spells to a
+		// double-decoding stack (lane W 2026-12-29).
+		for _, w := range actionWords(decodePercentLayers(seg, false)) {
 			if destructiveActionWords[w] {
 				return true
 			}
@@ -2884,34 +3026,32 @@ func destructiveActionShape(rawURL string) bool {
 	// name, and cmd/do/_action name the same dispatch
 	// parameter as action/op/operation on common
 	// frameworks.
-	for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
-		return r == '&' || r == ';'
-	}) {
-		name, value, _ := strings.Cut(pair, "=")
-		if un, err := url.QueryUnescape(name); err == nil {
-			name = un
-		}
-		if un, err := url.QueryUnescape(value); err == nil {
-			value = un
-		}
-		lname := strings.TrimLeft(strings.ToLower(strings.TrimSpace(name)), "_")
-		if i := strings.IndexByte(lname, '['); i >= 0 {
-			lname = lname[:i]
-		}
-		if destructiveActionWords[lname] {
-			return true
-		}
-		for _, w := range actionWords(name) {
-			if destructiveActionWords[w] {
+	for _, expanded := range expandedPairLists(u.RawQuery) {
+		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, _ := strings.Cut(pair, "=")
+			name = decodePercentLayers(name, true)
+			value = decodePercentLayers(value, true)
+			lname := strings.TrimLeft(strings.ToLower(strings.TrimSpace(name)), "_")
+			if i := strings.IndexByte(lname, '['); i >= 0 {
+				lname = lname[:i]
+			}
+			if destructiveActionWords[lname] {
 				return true
 			}
-		}
-		switch lname {
-		case "action", "op", "operation", "cmd", "do", "verb",
-			"task", "event", "command", "intent":
-			for _, w := range actionWords(value) {
+			for _, w := range actionWords(name) {
 				if destructiveActionWords[w] {
 					return true
+				}
+			}
+			switch lname {
+			case "action", "op", "operation", "cmd", "do", "verb",
+				"task", "event", "command", "intent":
+				for _, w := range actionWords(value) {
+					if destructiveActionWords[w] {
+						return true
+					}
 				}
 			}
 		}
@@ -2967,30 +3107,48 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 		// Raw pairs, not u.Query(): Query drops
 		// ';'-separated pairs some servers parse, so
 		// ?x=1;api_key=... rode through (2026-12-28).
-		for _, pair := range strings.FieldsFunc(u.RawQuery, func(r rune) bool {
-			return r == '&' || r == ';'
-		}) {
-			name, value, ok := strings.Cut(pair, "=")
-			if !ok || value == "" {
-				continue
-			}
-			if un, err := url.QueryUnescape(name); err == nil {
-				name = un
-			}
-			if credentialParamName(name) {
-				return true
+		for _, expanded := range expandedPairLists(u.RawQuery) {
+			for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+				return r == '&' || r == ';'
+			}) {
+				name, value, ok := strings.Cut(pair, "=")
+				if !ok || value == "" {
+					continue
+				}
+				if credentialParamName(decodePercentLayers(name, true)) {
+					return true
+				}
 			}
 		}
 		for _, seg := range strings.Split(u.EscapedPath(), "/") {
 			for _, param := range strings.Split(seg, ";")[1:] {
-				name, value, ok := strings.Cut(param, "=")
+				for _, expanded := range expandedPairLists(param) {
+					for _, sub := range strings.FieldsFunc(expanded, func(r rune) bool {
+						return r == '&' || r == ';'
+					}) {
+						name, value, ok := strings.Cut(sub, "=")
+						if !ok || value == "" {
+							continue
+						}
+						if credentialParamName(decodePercentLayers(name, false)) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		// An encoded introducer (%3Bapi_key=…) hides the
+		// same matrix carrier from the literal split
+		// above (lane BJ 2026-12-29).
+		for _, list := range decodedPathPairLists(rawURL) {
+			for _, pair := range strings.FieldsFunc(list, func(r rune) bool {
+				return r == '&' || r == ';' || r == '?'
+			}) {
+				name, value, ok := strings.Cut(pair, "=")
 				if !ok || value == "" {
 					continue
 				}
-				if un, err := url.PathUnescape(name); err == nil {
-					name = un
-				}
-				if credentialParamName(name) {
+				if credentialParamName(decodePercentLayers(name, false)) {
 					return true
 				}
 			}
@@ -3005,10 +3163,7 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 	if u, err := url.Parse(rawURL); err == nil {
 		segs := strings.Split(u.EscapedPath(), "/")
 		for i, seg := range segs {
-			decoded, derr := url.PathUnescape(seg)
-			if derr != nil {
-				decoded = seg
-			}
+			decoded := decodePercentLayers(seg, false)
 			words := actionWords(decoded)
 			purpose := false
 			for _, w := range words {
@@ -3021,10 +3176,7 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			if !purpose || i+1 >= len(segs) {
 				continue
 			}
-			next, derr := url.PathUnescape(segs[i+1])
-			if derr != nil {
-				next = segs[i+1]
-			}
+			next := decodePercentLayers(segs[i+1], false)
 			if j := strings.IndexByte(next, ';'); j >= 0 {
 				next = next[:j]
 			}

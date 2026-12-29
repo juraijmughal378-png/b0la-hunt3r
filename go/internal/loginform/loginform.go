@@ -534,7 +534,25 @@ func textCredentialField(attrs map[string]string) bool {
 	}
 	for _, tok := range strings.Fields(
 		strings.ToLower(attrs["autocomplete"])) {
-		if tok == "current-password" || tok == "new-password" {
+		if tok == "current-password" || tok == "new-password" ||
+			tok == "one-time-code" {
+			// A one-time code is a credential too
+			// (2026-12-29 third pass).
+			return true
+		}
+	}
+	// A text field named for the password carries the
+	// credential too, autocomplete marker or not
+	// (2026-12-29 second pass). Exact normalised names
+	// only: password_hint is not a credential field.
+	for _, attr := range []string{"name", "id"} {
+		name := strings.NewReplacer("-", "", "_", "", ".", "").
+			Replace(strings.ToLower(attrs[attr]))
+		switch name {
+		case "password", "passwd", "pwd", "passphrase",
+			"passcode", "pincode",
+			"currentpassword", "newpassword",
+			"userpassword", "confirmpassword":
 			return true
 		}
 	}
@@ -1095,9 +1113,21 @@ func displayHost(host string) string {
 func judgeableContentType(ex models.Exchange) bool {
 	for _, h := range ex.ResponseHeaders {
 		if strings.EqualFold(h.Name, "content-type") && h.Present {
-			ct := strings.ToLower(strings.TrimSpace(h.Value))
-			return ct == "" || strings.Contains(ct, "html") ||
-				strings.Contains(ct, "xml")
+			// Only the media-type essence decides: a
+			// parameter mentioning html/xml, or a
+			// text/htmlx lookalike, is not a document
+			// (2026-12-29).
+			ct := strings.TrimSpace(h.Value)
+			if ct == "" {
+				return true
+			}
+			essence, _, _ := strings.Cut(ct, ";")
+			essence = strings.ToLower(strings.TrimSpace(essence))
+			return essence == "text/html" ||
+				essence == "application/xhtml+xml" ||
+				essence == "text/xml" ||
+				essence == "application/xml" ||
+				strings.HasSuffix(essence, "+xml")
 		}
 	}
 	return true

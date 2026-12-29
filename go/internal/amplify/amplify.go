@@ -593,27 +593,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // of objects, each carrying errors and no data): the
 // operation was rejected before execution. Partial
 // execution (data beside errors) and unrecorded or
-// unparseable bodies are not errors-only.
+// unparseable bodies are not errors-only. Duplicate
+// keys are judged worst-first, as in the request
+// envelope: a trailing "data":null beside real data
+// executed, however a last-wins map reads it, so each
+// "errors" occurrence must be a non-empty array and no
+// "data" occurrence may carry a non-null value
+// (2026-12-29c).
 func graphqlErrorsOnly(body string) bool {
-	parsed, ok := parseGraphQLResponse(body)
-	if !ok {
+	items, ok := parseGraphQLResponse(body)
+	if !ok || len(items) == 0 {
 		return false
 	}
-	switch t := parsed.(type) {
-	case map[string]any:
-		return errorsOnlyItem(t)
-	case []any:
-		if len(t) == 0 {
+	for _, errorsOnly := range items {
+		if !errorsOnly {
 			return false
 		}
-		for _, item := range t {
-			if !errorsOnlyItem(item) {
-				return false
-			}
-		}
-		return true
 	}
-	return false
+	return true
 }
 
 // graphqlErrorsOnlyMask returns, for a batch response
@@ -621,44 +618,122 @@ func graphqlErrorsOnly(body string) bool {
 // execution), in batch order. Nil when the body is not
 // a recorded batch response array.
 func graphqlErrorsOnlyMask(body string) []bool {
-	parsed, ok := parseGraphQLResponse(body)
-	if !ok {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
+	if !strings.HasPrefix(trimmed, "[") {
 		return nil
 	}
-	arr, isArr := parsed.([]any)
-	if !isArr || len(arr) == 0 {
+	items, ok := parseGraphQLResponse(body)
+	if !ok || len(items) == 0 {
 		return nil
 	}
-	mask := make([]bool, len(arr))
-	for i, item := range arr {
-		mask[i] = errorsOnlyItem(item)
-	}
-	return mask
+	return items
 }
 
-func parseGraphQLResponse(body string) (any, bool) {
+// parseGraphQLResponse reads a response body keeping
+// duplicate keys, returning the errors-only verdict
+// per result object (one for a single result, one per
+// slot for a batch array).
+func parseGraphQLResponse(body string) ([]bool, bool) {
 	body = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(body), "\ufeff"))
 	if body == "" || len(body) > maxBodyScan {
 		return nil, false
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+	dec := json.NewDecoder(strings.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, false
 	}
-	return parsed, true
-}
-
-func errorsOnlyItem(v any) bool {
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return false
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim || (delim != '{' && delim != '[') {
+		return nil, false
 	}
-	errs, ok := obj["errors"].([]any)
-	if !ok || len(errs) == 0 {
-		return false
+	// parseObject reads one result object (its opening
+	// brace already consumed) under every duplicate-key
+	// reading. ok is false only on malformed JSON.
+	parseObject := func() (errorsOnly, ok bool) {
+		errorsSeen, executed := false, false
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyTok.(string)
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return false, false
+			}
+			switch key {
+			case "errors":
+				var errs []any
+				if json.Unmarshal(raw, &errs) != nil || len(errs) == 0 {
+					executed = true
+				} else {
+					errorsSeen = true
+				}
+			case "data":
+				if string(raw) != "null" {
+					executed = true
+				}
+			}
+		}
+		if _, err := dec.Token(); err != nil { // closing brace
+			return false, false
+		}
+		return errorsSeen && !executed, true
 	}
-	data, present := obj["data"]
-	return !present || data == nil
+	var items []bool
+	if delim == '{' {
+		errorsOnly, ok := parseObject()
+		if !ok {
+			return nil, false
+		}
+		items = []bool{errorsOnly}
+	} else {
+		for dec.More() {
+			elTok, err := dec.Token()
+			if err != nil {
+				return nil, false
+			}
+			if d, isD := elTok.(json.Delim); isD && d == '{' {
+				errorsOnly, ok := parseObject()
+				if !ok {
+					return nil, false
+				}
+				items = append(items, errorsOnly)
+				continue
+			}
+			// Non-object slot: not errors-only. Skip
+			// the rest of its value; a nested array's
+			// opening bracket is already consumed.
+			if d, isD := elTok.(json.Delim); isD && d == '[' {
+				depth := 1
+				for depth > 0 {
+					tok, err := dec.Token()
+					if err != nil {
+						return nil, false
+					}
+					if dd, isDD := tok.(json.Delim); isDD {
+						if dd == '[' || dd == '{' {
+							depth++
+						} else {
+							depth--
+						}
+					}
+				}
+			}
+			items = append(items, false)
+		}
+		if _, err := dec.Token(); err != nil { // closing bracket
+			return nil, false
+		}
+	}
+	if dec.More() {
+		return nil, false
+	}
+	if _, err := dec.Token(); err == nil {
+		return nil, false // trailing data
+	}
+	return items, true
 }
 
 // measureExchange packs one exchange into its measure:
@@ -1067,16 +1142,13 @@ func formEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 	if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
 		return nil, 0, false
 	}
-	if operations, ok := multipartField(body, "operations"); ok {
-		groups, batch, ok := dupEnvelopeOps(strings.TrimSpace(operations))
-		return groups, batch, ok
+	if operations := multipartFields(body, "operations"); len(operations) > 0 {
+		return worstOperations(operations)
 	}
 	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
-	for _, operations := range formValues(values, "operations") {
-		if groups, batch, ok := dupEnvelopeOps(
-			strings.TrimSpace(operations)); ok {
-			return groups, batch, true
-		}
+	if groups, batch, ok := worstOperations(
+		formValues(values, "operations")); ok {
+		return groups, batch, true
 	}
 	queries := formValues(values, "query")
 	if !anyNonEmpty(queries) {
@@ -1089,12 +1161,115 @@ func formEnvelopeOps(body string) ([][]gqlOp, int, bool) {
 var multipartNameRe = regexp.MustCompile(
 	`(?i)content-disposition:\s*form-data;[^\r\n]*?name=(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
 
-// multipartField returns one form-data field's value
-// from a multipart body, bounded by the next boundary.
-func multipartField(body, want string) (string, bool) {
-	if !strings.HasPrefix(strings.TrimSpace(body), "--") {
-		return "", false
+// worstOperations judges duplicate "operations" field
+// values worst-first, like duplicate JSON keys: parsers
+// disagree on first vs last, so a benign first value
+// must not hide a batch in a later one (2026-12-29).
+// Distinct values are capped so a body full of repeats
+// cannot multiply the measuring work.
+func worstOperations(values []string) ([][]gqlOp, int, bool) {
+	seen := map[string]bool{}
+	var bestGroups [][]gqlOp
+	bestBatch := 0
+	var bestScore [4]int
+	found := false
+	for _, operations := range values {
+		operations = strings.TrimSpace(operations)
+		if seen[operations] || len(seen) >= maxEnvelopeVariants {
+			continue
+		}
+		seen[operations] = true
+		groups, batch, ok := dupEnvelopeOps(operations)
+		if !ok {
+			continue
+		}
+		score := operationsScore(groups, batch)
+		if !found || scoreGreater(score, bestScore) {
+			bestGroups, bestBatch, bestScore, found = groups, batch, score, true
+		}
 	}
+	return bestGroups, bestBatch, found
+}
+
+func scoreGreater(a, b [4]int) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return false
+}
+
+// operationsScore ranks one operations candidate by the
+// shapes Analyze judges loudest first: sensitive-field
+// repeats, a dangerous (mutation/sensitive) batch's
+// size, batch size, then alias total. Each operation
+// contributes its worst duplicate variant, mirroring
+// measureExchange.
+func operationsScore(groups [][]gqlOp, batch int) [4]int {
+	sensitive, aliases := 0, 0
+	dangerous := false
+	fieldCounts := map[string]int{}
+	for _, group := range groups {
+		bestSensitive, bestAliases := -1, -1
+		var bestCounts map[string]int
+		for _, q := range group {
+			expanded := expandDocument(
+				resolveDirectiveVariables(q.query, q.vars), q.opName)
+			if isMutationOperation(expanded) ||
+				sensitiveFieldPresent(expanded) {
+				dangerous = true
+			}
+			total, counts := scanAliases(expanded)
+			executions := fieldExecutions(expanded)
+			for field, n := range counts {
+				if isSensitiveField(field) && executions[field] > n {
+					counts[field] = n + 1
+				}
+			}
+			for field, n := range executions {
+				if n > 0 && counts[field] == 0 && isSensitiveField(field) {
+					counts[field] = 1
+				}
+			}
+			s := 0
+			for field, n := range counts {
+				if isSensitiveField(field) && n > s {
+					s = n
+				}
+			}
+			if s > bestSensitive || s == bestSensitive && total > bestAliases {
+				bestSensitive, bestAliases, bestCounts = s, total, counts
+			}
+		}
+		if bestAliases > 0 {
+			aliases += bestAliases
+		}
+		for field, n := range bestCounts {
+			fieldCounts[field] += n
+		}
+	}
+	for field, n := range fieldCounts {
+		if isSensitiveField(field) && n > sensitive {
+			sensitive = n
+		}
+	}
+	loudBatch := 0
+	if dangerous {
+		loudBatch = batch
+	}
+	return [4]int{sensitive, loudBatch, batch, aliases}
+}
+
+// multipartFields returns every form-data field value
+// with the given name from a multipart body, each
+// bounded by the next boundary: duplicates are variants
+// judged worst-first by the caller, never first-wins.
+func multipartFields(body, want string) []string {
+	if !strings.HasPrefix(strings.TrimSpace(body), "--") {
+		return nil
+	}
+	var values []string
 	for _, loc := range multipartNameRe.FindAllStringSubmatchIndex(body, 1024) {
 		name := ""
 		for _, pair := range [][2]int{{loc[2], loc[3]}, {loc[4], loc[5]}, {loc[6], loc[7]}} {
@@ -1112,7 +1287,7 @@ func multipartField(body, want string) (string, bool) {
 			sep, sepLen = strings.Index(rest, "\n\n"), 2
 		}
 		if sep < 0 {
-			return "", false
+			continue
 		}
 		value := rest[sep+sepLen:]
 		if end := strings.Index(value, "\r\n--"); end >= 0 {
@@ -1120,9 +1295,9 @@ func multipartField(body, want string) (string, bool) {
 		} else if end := strings.Index(value, "\n--"); end >= 0 {
 			value = value[:end]
 		}
-		return value, true
+		values = append(values, value)
 	}
-	return "", false
+	return values
 }
 
 func dupEnvelopeOps(body string) ([][]gqlOp, int, bool) {
@@ -1800,9 +1975,13 @@ func defName(header string) string {
 // fragment body, each spread counting once. Depth and a
 // total expansion budget bound cyclic or exponentially
 // multiplying fragments: a recorded document cannot make
-// measuring hang or blow up.
+// measuring hang or blow up. The depth cap matches the
+// selection-depth cap, not 10: a chain of fragment
+// wrappers adds no selection depth, so eleven spreads
+// hid a sensitive alias pack a server still executes
+// (2026-12-29).
 func expandSpreads(text string, fragments map[string]string, depth int, budget *int) string {
-	if depth >= 10 || len(fragments) == 0 {
+	if depth >= maxSelectionDepth || len(fragments) == 0 {
 		return text
 	}
 	var out strings.Builder

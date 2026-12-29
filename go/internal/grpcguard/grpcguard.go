@@ -135,6 +135,10 @@ var sensitiveKeywords = []string{
 	"disable", "wipe",
 	// 2026-12-28b: suspension / approval / refund.
 	"suspend", "approve", "refund",
+	// 2026-12-29 second pass: money movement.
+	"transfer", "withdraw", "payout",
+	// 2026-12-29 third pass: privilege elevation.
+	"elevate", "promote", "demote",
 }
 
 // Entry is one gRPC signal for one (method, template)
@@ -243,14 +247,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if err != nil {
 			continue
 		}
-		segments := pathSegments(parsed.Path)
+		segments := pathSegments(parsed)
 		if !isGRPC(e, segments) {
 			continue
 		}
 		template := templateOf(segments)
 		rawService, rawMethod := serviceMethod(segments)
-		service := models.FoldPathSegment(rawService)
-		rpcMethod := models.FoldPathSegment(rawMethod)
+		service := foldSegment(rawService)
+		rpcMethod := foldSegment(rawMethod)
 
 		// Error detail is judged on any status: an error
 		// response is where leaked detail lives.
@@ -479,17 +483,48 @@ func isLetter(r rune) bool       { return unicode.IsLetter(r) }
 func isLowerOrDigit(r rune) bool { return isLower(r) || isDigit(r) }
 
 // pathSegments splits a URL path into its non-empty
-// segments.
-func pathSegments(path string) []string {
+// segments. Segments are split on the escaped path and
+// unescaped one by one, so exactly one decoding pass
+// applies: %44eleteUser is DeleteUser, but an encoded
+// slash (%2F) stays inside its segment and cannot
+// fabricate a service/method pair (review 2026-12-29).
+func pathSegments(parsed *url.URL) []string {
 	segments := []string{}
-	for _, seg := range strings.Split(path, "/") {
-		// Matrix parameters and decoded controls never
-		// reach the template or the method name.
+	for _, raw := range strings.Split(parsed.EscapedPath(), "/") {
+		// Matrix parameters are stripped before
+		// unescaping, so an encoded %3B does not
+		// become a parameter separator.
+		if i := strings.Index(raw, ";"); i >= 0 {
+			raw = raw[:i]
+		}
+		seg, err := url.PathUnescape(raw)
+		if err != nil {
+			seg = raw
+		}
+		// Decoded controls never reach the template
+		// or the method name.
 		if seg = cleanSegment(seg); seg != "" {
 			segments = append(segments, seg)
 		}
 	}
 	return segments
+}
+
+// foldSegment folds one segment for display. A segment
+// carrying a decoded separator (%2F/%5C) is judged
+// joined as well as whole: a token split into short
+// chunks by encoded slashes is still one token and
+// must not print chunk by chunk.
+func foldSegment(seg string) string {
+	if strings.ContainsAny(seg, `/\`) {
+		joined := strings.NewReplacer("/", "", `\`, "").Replace(seg)
+		if models.IsTokenPathSegment(joined) ||
+			reviewSecretShaped(joined) ||
+			reviewCredentialPair(joined) {
+			return "{id}"
+		}
+	}
+	return models.FoldPathSegment(seg)
 }
 
 // serviceMethod returns the final two segments as the
@@ -517,7 +552,7 @@ func templateOf(segments []string) string {
 		if reviewIDSegment(seg) || reviewSecretShaped(seg) {
 			folded[i] = "{id}"
 		} else {
-			folded[i] = models.FoldPathSegment(seg)
+			folded[i] = foldSegment(seg)
 		}
 	}
 	return "/" + strings.Join(folded, "/")

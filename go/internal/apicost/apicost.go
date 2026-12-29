@@ -725,8 +725,10 @@ func parseDupValue(dec *json.Decoder, depth int) (*dupNode, error) {
 		return &dupNode{kind: 's', scalar: t}, nil
 	case json.Number:
 		return &dupNode{kind: 's', scalar: t.String()}, nil
-	default:
-		return &dupNode{kind: 'x'}, nil
+	case bool:
+		return &dupNode{kind: 'x', scalar: strconv.FormatBool(t)}, nil
+	default: // null
+		return &dupNode{kind: 'x', scalar: "null"}, nil
 	}
 }
 
@@ -827,53 +829,201 @@ func listLength(body string) (int, string, bool) {
 // a JSON envelope's "query" (single or batch array,
 // duplicate keys all read), a raw GraphQL body
 // (application/graphql, shorthand included), a form
-// body's query field, or the ?query= parameter.
-// Persisted envelopes yield none.
+// body's query field, or the ?query= parameter. The
+// Apollo upload wrapper is read too: an "operations"
+// field (urlencoded, multipart form-data, or a
+// JSON-in-JSON string) carrying the envelope or batch
+// itself, duplicates all read so a benign first value
+// cannot hide a deep later one (2026-12-29c, amplify's
+// rule). Persisted envelopes yield none.
 func graphqlQueries(ex models.Exchange) []string {
 	var out []string
+	// collectEnvelope reads query text from one envelope
+	// node (object, or batch array of objects), unwrapping
+	// a nested operations value a bounded number of times
+	// so crafted JSON-in-JSON cannot nest without limit.
+	var collectEnvelope func(node *dupNode, depth int)
+	collectEnvelope = func(node *dupNode, depth int) {
+		if node == nil || depth > 3 {
+			return
+		}
+		switch node.kind {
+		case 'a':
+			for _, item := range node.arr {
+				collectEnvelope(item, depth)
+			}
+		case 'o':
+			for i, key := range node.keys {
+				child := node.vals[i]
+				switch {
+				case strings.EqualFold(key, "query") &&
+					child.kind == 's' && child.scalar != "":
+					// Struct-decoding servers accept
+					// "Query" beside "query" (amplify's
+					// rule); the capitalised spelling
+					// must not hide the document
+					// (2026-12-29).
+					out = append(out, child.scalar)
+				case strings.EqualFold(key, "operations"):
+					if child.kind == 's' {
+						if inner, err := parseDupJSON(
+							strings.TrimSpace(child.scalar)); err == nil {
+							collectEnvelope(inner, depth+1)
+						}
+					} else {
+						collectEnvelope(child, depth+1)
+					}
+				}
+			}
+		}
+	}
+	collectOperations := func(values []string) {
+		seen := map[string]bool{}
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			if seen[value] || len(seen) >= 64 {
+				continue
+			}
+			seen[value] = true
+			if root, err := parseDupJSON(value); err == nil {
+				collectEnvelope(root, 1)
+			}
+		}
+	}
 	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if isRawGraphQL(body) {
 		out = append(out, body)
 	} else if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
 		if root, err := parseDupJSON(body); err == nil {
-			collectQuery := func(node *dupNode) {
-				if node == nil || node.kind != 'o' {
-					return
-				}
-				for i, key := range node.keys {
-					if key == "query" && node.vals[i].kind == 's' &&
-						node.vals[i].scalar != "" {
-						out = append(out, node.vals[i].scalar)
-					}
-				}
-			}
-			if root.kind == 'a' {
-				for _, item := range root.arr {
-					collectQuery(item)
-				}
-			} else {
-				collectQuery(root)
-			}
+			collectEnvelope(root, 0)
 		}
+	} else if operations := multipartOperations(body); len(operations) > 0 {
+		collectOperations(operations)
 	} else if strings.Contains(body, "=") {
 		if values, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil {
-			for _, q := range values["query"] {
-				if q != "" {
-					out = append(out, q)
-				}
-			}
+			out = append(out, queryFieldValues(values)...)
+			collectOperations(fieldValues(values, "operations"))
 		}
 	}
 	if parsed, err := url.Parse(wsStripReplacer.Replace(ex.URL)); err == nil {
 		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
-			for _, q := range values["query"] {
-				if q != "" {
-					out = append(out, q)
-				}
+			out = append(out, queryFieldValues(values)...)
+		}
+	}
+	return out
+}
+
+// fieldValues collects a form parameter under any casing
+// of its name, exact key first and the remaining
+// spellings sorted so the result is deterministic.
+func fieldValues(values url.Values, name string) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		if key != name && strings.EqualFold(key, name) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, key := range append([]string{name}, keys...) {
+		out = append(out, values[key]...)
+	}
+	return out
+}
+
+var multipartNameRe = regexp.MustCompile(
+	`(?i)content-disposition:\s*form-data;[^\r\n]*?name=(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
+
+// multipartOperations returns every form-data
+// "operations" field value from a multipart body, each
+// bounded by the next boundary: duplicates are variants
+// judged worst-first by the caller, never first-wins.
+func multipartOperations(body string) []string {
+	if !strings.HasPrefix(strings.TrimSpace(body), "--") {
+		return nil
+	}
+	var values []string
+	for _, loc := range multipartNameRe.FindAllStringSubmatchIndex(body, 1024) {
+		name := ""
+		for _, pair := range [][2]int{{loc[2], loc[3]}, {loc[4], loc[5]}, {loc[6], loc[7]}} {
+			if pair[0] >= 0 {
+				name = body[pair[0]:pair[1]]
+				break
+			}
+		}
+		if !strings.EqualFold(name, "operations") {
+			continue
+		}
+		rest := body[loc[1]:]
+		sep, sepLen := strings.Index(rest, "\r\n\r\n"), 4
+		if sep < 0 {
+			sep, sepLen = strings.Index(rest, "\n\n"), 2
+		}
+		if sep < 0 {
+			continue
+		}
+		value := rest[sep+sepLen:]
+		if end := strings.Index(value, "\r\n--"); end >= 0 {
+			value = value[:end]
+		} else if end := strings.Index(value, "\n--"); end >= 0 {
+			value = value[:end]
+		}
+		values = append(values, value)
+	}
+	return values
+}
+
+// queryFieldValues collects a form/query-string GraphQL
+// document under any casing of the field name ("Query"
+// beside "query", as in the JSON envelope), exact key
+// first and the remaining spellings sorted so the result
+// is deterministic.
+func queryFieldValues(values url.Values) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		if key != "query" && strings.EqualFold(key, "query") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, key := range append([]string{"query"}, keys...) {
+		for _, q := range values[key] {
+			if q != "" {
+				out = append(out, q)
 			}
 		}
 	}
 	return out
+}
+
+// dupErrorsOnly reports whether one response object is
+// errors-only under every duplicate-key reading: parsers
+// disagree on first vs last, so each "errors" occurrence
+// must be a non-empty array and no "data" occurrence may
+// carry a non-null value — a trailing "data":null beside
+// real data executed, however a last-wins map reads it
+// (2026-12-29b).
+func dupErrorsOnly(node *dupNode) bool {
+	if node == nil || node.kind != 'o' {
+		return false
+	}
+	errorsSeen := false
+	for i, key := range node.keys {
+		child := node.vals[i]
+		switch key {
+		case "errors":
+			if child.kind != 'a' || len(child.arr) == 0 {
+				return false
+			}
+			errorsSeen = true
+		case "data":
+			if child.kind != 'x' || child.scalar != "null" {
+				return false
+			}
+		}
+	}
+	return errorsSeen
 }
 
 // graphqlErrorsOnly reports whether a response body is
@@ -887,31 +1037,19 @@ func graphqlErrorsOnly(body string) bool {
 	if trimmed == "" {
 		return false
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	root, err := parseDupJSON(trimmed)
+	if err != nil {
 		return false
 	}
-	errorsOnly := func(v any) bool {
-		obj, ok := v.(map[string]any)
-		if !ok {
+	switch root.kind {
+	case 'o':
+		return dupErrorsOnly(root)
+	case 'a':
+		if len(root.arr) == 0 {
 			return false
 		}
-		errs, ok := obj["errors"].([]any)
-		if !ok || len(errs) == 0 {
-			return false
-		}
-		data, present := obj["data"]
-		return !present || data == nil
-	}
-	switch t := parsed.(type) {
-	case map[string]any:
-		return errorsOnly(t)
-	case []any:
-		if len(t) == 0 {
-			return false
-		}
-		for _, item := range t {
-			if !errorsOnly(item) {
+		for _, item := range root.arr {
+			if !dupErrorsOnly(item) {
 				return false
 			}
 		}
@@ -929,26 +1067,13 @@ func graphqlErrorsOnlyMask(body string) []bool {
 	if trimmed == "" {
 		return nil
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	root, err := parseDupJSON(trimmed)
+	if err != nil || root.kind != 'a' || len(root.arr) == 0 {
 		return nil
 	}
-	arr, isArr := parsed.([]any)
-	if !isArr || len(arr) == 0 {
-		return nil
-	}
-	mask := make([]bool, len(arr))
-	for i, item := range arr {
-		obj, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		errs, ok := obj["errors"].([]any)
-		if !ok || len(errs) == 0 {
-			continue
-		}
-		data, present := obj["data"]
-		mask[i] = !present || data == nil
+	mask := make([]bool, len(root.arr))
+	for i, item := range root.arr {
+		mask[i] = dupErrorsOnly(item)
 	}
 	return mask
 }

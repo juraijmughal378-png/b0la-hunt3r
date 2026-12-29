@@ -117,9 +117,117 @@ type Entry struct {
 	origin              string   // canonical origin, grouping/sort only
 }
 
+// detailSafe renders a caller-supplied Entry field for
+// Detail: controls/format characters flattened, secret
+// shapes redacted, length bounded — a hand-built Entry
+// must not inject lines or leak a credential through
+// Detail any more than a recorded one can (review
+// 2026-12-29; enumeration/actionlevel parity).
+func detailSafe(s string) string {
+	if containsSecretShape(s) {
+		return "{redacted}"
+	}
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || isFormatRune(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if runes := []rune(s); len(runes) > 128 {
+		s = string(runes[:128])
+	}
+	return s
+}
+
+func detailSafeList(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = detailSafe(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // Detail explains the verdict and carries the fix an
 // operator would apply if the oracle later confirms it.
+// A hand-built Entry whose counts refute its verdict is
+// downgraded to what the counts support, never claimed
+// as-is (review 2026-12-29).
 func (e Entry) Detail() string {
+	e.Operation = detailSafe(e.Operation)
+	if e.Operation == "" {
+		e.Operation = "unknown"
+	}
+	e.RootField = detailSafe(e.RootField)
+	if e.RootField == "" {
+		e.RootField = "unknown"
+	}
+	e.GlobalIDTypes = detailSafeList(e.GlobalIDTypes)
+	e.ServedTo = detailSafeList(e.ServedTo)
+	e.SensitiveFields = detailSafeList(e.SensitiveFields)
+	clamp := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		return n
+	}
+	e.Served, e.Refused, e.Inconclusive = clamp(e.Served),
+		clamp(e.Refused), clamp(e.Inconclusive)
+	e.CrossIDValues = clamp(e.CrossIDValues)
+	e.CrossGlobalIDValues = clamp(e.CrossGlobalIDValues)
+	e.TypeConfusionLocals = clamp(e.TypeConfusionLocals)
+	servedEvidence := e.Served > 0 || len(e.ServedTo) > 0
+	fallback := VerdictInconclusive
+	if servedEvidence {
+		fallback = VerdictServed
+	} else if e.Refused > 0 {
+		fallback = VerdictRefusedOnly
+	}
+	switch e.Verdict {
+	case VerdictGlobalIDCrossServed:
+		if e.CrossGlobalIDValues == 0 {
+			e.Verdict = fallback
+		}
+	case VerdictCrossIDServed:
+		if e.CrossIDValues == 0 {
+			e.Verdict = fallback
+		}
+	case VerdictTypeConfusion:
+		if e.TypeConfusionLocals == 0 {
+			e.Verdict = fallback
+		}
+	case VerdictIntrospectionServed, VerdictNodeGlobalIDServed,
+		VerdictGlobalIDServed:
+		if !servedEvidence {
+			e.Verdict = fallback
+		}
+	case VerdictSensitiveServed:
+		if len(e.SensitiveFields) == 0 {
+			e.Verdict = fallback
+		}
+	case VerdictMutationMulti:
+		unique := map[string]bool{}
+		for _, id := range e.ServedTo {
+			unique[id] = true
+		}
+		if len(unique) < 2 {
+			e.Verdict = fallback
+		}
+	case VerdictRefusedOnly:
+		if e.Refused == 0 || e.Served > 0 {
+			e.Verdict = fallback
+		}
+	case VerdictInconclusive:
+		if e.Inconclusive == 0 {
+			e.Verdict = fallback
+		}
+	default:
+		if !servedEvidence {
+			e.Verdict = fallback
+		}
+	}
 	subject := e.Operation + " " + e.RootField
 	switch e.Verdict {
 	case VerdictGlobalIDCrossServed:
@@ -1154,7 +1262,7 @@ type defaultValue struct {
 	fromObject bool
 }
 
-var varDefNameRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)\s*:`)
+var varDefNameRe = regexp.MustCompile(`\$\s*([A-Za-z_][A-Za-z0-9_]*)\s*:`)
 
 // variableDefaults harvests ID-shaped variable default
 // values from the chosen operation's variable
@@ -1193,7 +1301,7 @@ func variableDefaults(query, opName string) map[string][]defaultValue {
 		start := m[1] + i + 1
 		for start < len(header) && (header[start] == ' ' ||
 			header[start] == '\t' || header[start] == '\n' ||
-			header[start] == '\r') {
+			header[start] == '\r' || header[start] == ',') {
 			start++
 		}
 		if start >= len(header) {
@@ -1254,9 +1362,13 @@ func valueSpan(masked, orig string, start int) int {
 		}
 		return len(masked)
 	default:
+		// A scalar default is one token: it ends at the
+		// first separator, and a comma separator is a
+		// space in the mask (lane BJ 2026-12-29).
 		i := start
 		for i < len(masked) && masked[i] != ',' && masked[i] != ')' &&
-			masked[i] != '@' && masked[i] != '\n' {
+			masked[i] != '@' && masked[i] != '\n' &&
+			masked[i] != ' ' && masked[i] != '\t' && masked[i] != '\r' {
 			i++
 		}
 		for i > start && (masked[i-1] == ' ' || masked[i-1] == '\t' ||
@@ -1331,7 +1443,7 @@ func defaultLeaves(raw string) []defaultValue {
 }
 
 var boolDefaultRe = regexp.MustCompile(
-	`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Boolean!?\s*=\s*(true|false)\b`)
+	`\$\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*Boolean!?\s*=\s*(true|false)\b`)
 
 // boolVariableDefaults reads Boolean variable defaults
 // for directive-condition resolution.
@@ -1773,7 +1885,14 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 // maskStringsAndComments blanks string, block-string and
 // comment contents to spaces, preserving length and
 // newlines: the mask aligns byte-for-byte with the
-// original document.
+// original document. Commas and a BOM outside strings are
+// blanked too: both are ignored tokens in GraphQL, so
+// they may separate any two tokens (profile , : user,
+// ... , Bits, fragment , Bits , on , Query) and the
+// structure reader must see the same token stream a
+// server does (lane BJ 2026-12-29). Commas inside string
+// literals are data and stay in the original for value
+// harvesting.
 func maskStringsAndComments(query string) string {
 	b := []byte(query)
 	blank := func(i int) {
@@ -1783,6 +1902,13 @@ func maskStringsAndComments(query string) string {
 	}
 	for i := 0; i < len(b); i++ {
 		switch {
+		case b[i] == ',':
+			blank(i)
+		case b[i] == 0xef && i+2 < len(b) && b[i+1] == 0xbb && b[i+2] == 0xbf:
+			blank(i)
+			blank(i + 1)
+			blank(i + 2)
+			i += 2
 		case b[i] == '#':
 			for i < len(b) && b[i] != '\n' {
 				blank(i)
@@ -1879,9 +2005,9 @@ type spreadRef struct {
 }
 
 var directiveIfRe = regexp.MustCompile(
-	`\bif\s*:\s*(?:\$([A-Za-z_][A-Za-z0-9_]*)|(true|false)\b)`)
+	`\bif\s*:\s*(?:\$\s*([A-Za-z_][A-Za-z0-9_]*)|(true|false)\b)`)
 
-var varUseRe = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
+var varUseRe = regexp.MustCompile(`\$\s*([A-Za-z_][A-Za-z0-9_]*)`)
 
 // walkSelection walks one selection set returning root
 // fields (with response keys), all selected names,
@@ -2036,11 +2162,13 @@ func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []
 			noteVars(body[start:i])
 		case c == '$':
 			i++
+			i = skipIgnored(body, i)
 			if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
 				i += loc[1]
 			}
 		case c == '@':
 			i++
+			i = skipIgnored(body, i)
 			dir := directiveUse{}
 			if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
 				dir.name = body[i : i+loc[1]]
@@ -2191,6 +2319,19 @@ func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []
 		}
 	}
 	return finish()
+}
+
+// skipIgnored advances past ignored-token whitespace in
+// masked text (commas and BOMs are already blanked to
+// spaces there), so '@ , skip' and '$ , id' read as the
+// directive and variable a server sees (lane BJ
+// 2026-12-29).
+func skipIgnored(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' ||
+		s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
 }
 
 func isIdentStart(c byte) bool {
@@ -2523,6 +2664,7 @@ func harvestInlineIDs(segments []docSegment, skip func([]directiveUse) bool) (ma
 				}
 			case c == '@':
 				i++
+				i = skipIgnored(body, i)
 				dir := directiveUse{}
 				if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
 					dir.name = body[i : i+loc[1]]
@@ -2569,6 +2711,7 @@ func harvestInlineIDs(segments []docSegment, skip func([]directiveUse) bool) (ma
 				}
 			case c == '$':
 				i++
+				i = skipIgnored(body, i)
 				if loc := identRe.FindStringIndex(body[i:]); loc != nil && loc[0] == 0 {
 					i += loc[1]
 				}
