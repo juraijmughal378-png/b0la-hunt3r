@@ -178,9 +178,9 @@ var (
 	hidNavCallRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	hidMethodRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\b`)
+		`^\s*\(?\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?navigator\s*\.\s*hid\s*\.\s*(requestDevice|getDevices)\b`)
 	hidNavRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\b`)
+		`^\s*\(?\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?navigator\b`)
 	hidAliasMemberRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(hid|requestDevice|getDevices)\b`)
 	// Tracked-alias uses (wave 31): receiver captured,
@@ -194,7 +194,7 @@ var (
 	hidAliasHandlerRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*on(connect|disconnect)\s*=`)
 	hidRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*hid\b`)
+		`^\s*\(?\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?navigator\s*\.\s*hid\b`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -241,13 +241,21 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
 		code = reviewCNormalize(code, literals)
 		navShadowed := shadowedGlobal(code, "navigator")
+		frameShadowed := frameShadowedNames(code)
+		shadowedFrameUse := func(match string) bool {
+			return usesShadowedFrame(match, frameShadowed)
+		}
+		qualShadowed := func(rhs string, m []int) bool {
+			return m[2] >= 0 && shadowedFrameUse(rhs[m[2]:m[3]])
+		}
 		bareNav := func(match string) bool {
 			match = strings.TrimLeft(match, "( \t")
 			match = strings.TrimPrefix(match, "0,")
 			match = strings.TrimLeft(match, "( \t")
-			return navShadowed && strings.HasPrefix(match, "navigator")
+			return shadowedFrameUse(match) || navShadowed && strings.HasPrefix(match, "navigator")
 		}
 		boundaryOK := func(i int) bool {
 			return boundaryBefore(code, i) || i < len(code) && code[i] == '('
@@ -262,16 +270,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
 				regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
 		}
-		bindings := collectBindings(code,
+		bindings := collectBindings(code, frameShadowed,
 			func(rhs string, live map[string]string) string {
 				if m := hidMethodRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if m[2] < 0 && navShadowed || !restBindOrEnd(rhs[m[1]:]) {
+					if m[2] < 0 && navShadowed || qualShadowed(rhs, m) || !restBindOrEnd(rhs[m[1]:]) {
 						return ""
 					}
 					return "method:" + rhs[m[4]:m[5]]
 				}
 				if m := hidRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed || qualShadowed(rhs, m) {
 						return ""
 					}
 					return "hid"
@@ -286,7 +294,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					}
 				}
 				if m := hidNavRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && navShadowed || qualShadowed(rhs, m) {
 						return ""
 					}
 					return "nav"
@@ -306,7 +314,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 							out[alias] = "method:" + method
 						}
 					}
-				case rhsName == "window" || rhsName == "globalThis" || rhsName == "self":
+				case rhsName == "window" || rhsName == "globalThis" || rhsName == "self" ||
+					rhsName == "top" || rhsName == "parent" || rhsName == "frames" || rhsName == "opener":
 					if alias, ok := entries["navigator"]; ok {
 						out[alias] = "nav"
 					}
@@ -407,9 +416,41 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 // globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
+// (window., top., frames[0]., opener., ...;
+// 2026-12-29); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*`
+
+// frameShadowedNames reports which frame-object names
+// (top, parent, frames, opener — window objects like
+// window itself, 2026-12-29) the snippet binds locally,
+// so a locally bound frame stays inert while the real
+// frame qualifier counts.
+func frameShadowedNames(code string) map[string]bool {
+	out := map[string]bool{}
+	for _, name := range []string{"top", "parent", "frames", "opener"} {
+		if shadowedGlobal(code, name) {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+var frameNameRe = regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
+
+// usesShadowedFrame reports whether match spells a
+// locally bound frame name.
+func usesShadowedFrame(match string, shadowed map[string]bool) bool {
+	if len(shadowed) == 0 {
+		return false
+	}
+	for _, name := range frameNameRe.FindAllString(match, -1) {
+		if shadowed[name] {
+			return true
+		}
+	}
+	return false
+}
 
 // shadowedGlobal reports whether the snippet declares a
 // local binding with the global's name (class/function/
@@ -443,7 +484,7 @@ func shadowedGlobal(code, name string) bool {
 		}
 	}
 	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true
@@ -452,7 +493,8 @@ func shadowedGlobal(code, name string) bool {
 	destructureRe := regexp.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
-		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" &&
+			m[1] != "top" && m[1] != "parent" && m[1] != "frames" && m[1] != "opener" {
 			return true
 		}
 	}
@@ -482,7 +524,7 @@ var (
 	chainRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:;|,|\)|\]|$)`)
 	destructureRe = regexp.MustCompile(
-		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
+		`\{([^{}]*)\}\s*=\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*\[\s*[0-9]+\s*\])?(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
 	chainAssignRe = regexp.MustCompile(
 		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
 	postfixEventRe = regexp.MustCompile(
@@ -507,7 +549,7 @@ type rawBinding struct {
 // events, then resolves them in source order with the
 // package's RHS classifier (which may consult the live
 // binding state for alias chains).
-func collectBindings(code string,
+func collectBindings(code string, frameShadowed map[string]bool,
 	classify func(rhs string, live map[string]string) string,
 	destructure func(rhsName string, entries map[string]string) map[string]string,
 ) map[string][]bindingEvent {
@@ -566,11 +608,14 @@ func collectBindings(code string,
 				entries[key] = alias
 			}
 		}
-		rhsName := code[m[4]:m[5]]
-		if m[6] >= 0 {
-			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[6]:m[7]], " ", ""), "\t", "")
+		rhsName := code[m[6]:m[7]]
+		if m[10] >= 0 {
+			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[10]:m[11]], " ", ""), "\t", "")
 		}
 		kinds := destructure(rhsName, entries)
+		if usesShadowedFrame(code[m[4]:m[5]], frameShadowed) || frameShadowed[code[m[6]:m[7]]] {
+			kinds = map[string]string{}
+		}
 		for _, alias := range entries {
 			// A destructured name the classifier does not
 			// track is still rebound: invalidate any prior

@@ -787,8 +787,7 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		referrerWeak(strings.Join(vs, ", ")) {
 		add(VerdictReferrerWeak)
 	}
-	if !hasHeaderFolded(resp, "permissions-policy") &&
-		!hasHeaderFolded(resp, "feature-policy") {
+	if !permissionsPolicyPresent(resp) {
 		add(VerdictPermissionsMissing)
 	}
 	for _, c := range cookieFlagsOf(ex) {
@@ -828,6 +827,31 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		out = filtered
 	}
 	return out
+}
+
+// permissionsPolicyPresent reports whether a
+// Permissions-Policy or legacy Feature-Policy header
+// actually restricts anything. A header recorded with a
+// known-empty value (whitespace or separators only)
+// restricts nothing and counts as missing; a present
+// header whose value was not recorded stays unjudgeable,
+// per the absent-is-unjudgeable rule (2026-12-29 lane K).
+func permissionsPolicyPresent(resp []models.HeaderRecord) bool {
+	for _, name := range []string{"permissions-policy", "feature-policy"} {
+		if !hasHeaderFolded(resp, name) {
+			continue
+		}
+		values := headerValuesFolded(resp, name)
+		if len(values) == 0 {
+			return true // value not recorded: unjudgeable
+		}
+		for _, v := range values {
+			if strings.Trim(v, " \t,;") != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func rank(verdict string) int {
@@ -1150,6 +1174,11 @@ func canonicalHostname(host string) string {
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = decoded
 	}
+	// Ideographic/fullwidth/halfwidth dots are label
+	// separators under UTS46 (2026-12-29 lane AX third
+	// pass).
+	host = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").
+		Replace(host)
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	host = canonicalOriginHost(host)
 	if isLoopbackHost(host) {

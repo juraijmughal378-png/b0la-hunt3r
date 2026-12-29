@@ -185,6 +185,11 @@ var securityParams = map[string]bool{
 	// quiet (2026-12-28 second pass).
 	"host": true, "hostname": true, "redirectto": true,
 	"isstaff": true, "issuperuser": true,
+	// Authorisation/money compound names that stayed
+	// quiet inventory when duplicated (2026-12-29 lane K).
+	"userrole": true, "accesslevel": true,
+	"accounttype": true, "usertype": true,
+	"tier": true, "credits": true, "quantity": true,
 }
 
 func isSecurityParam(name string) bool {
@@ -569,6 +574,10 @@ func canonicalOrigin(rawURL string) string {
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	host := strings.ToLower(foldLookalikes(parsed.Hostname()))
+	// UTS46 label separators: the ideographic full stops
+	// name the same host as the ASCII dot
+	// (2026-12-29 lane AF second pass).
+	host = strings.NewReplacer("\u3002", ".", "\uff61", ".").Replace(host)
 	host = strings.TrimRight(host, ".")
 	if strings.Contains(host, "xn--") {
 		labels := strings.Split(host, ".")
@@ -1201,11 +1210,52 @@ func parseJSONBody(body string) *paramValues {
 			return newParamValues()
 		}
 		s.skipWS()
-		value, comparable, ok := s.parseValue(0)
-		if !ok {
-			return newParamValues()
+		if s.i < len(s.s) && s.s[s.i] == '[' {
+			// A string-array value carries one copy of
+			// the parameter per element
+			// ({"role":["viewer","admin"]}), exactly
+			// like duplicated keys (2026-12-29 lane AX
+			// third pass). Any other array stays one
+			// composite value, so identical composite
+			// copies remain the same value.
+			s.i++
+			var elements []string
+			allStrings := true
+			s.skipWS()
+			if !s.consume(']') {
+				for {
+					s.skipWS()
+					value, _, ok := s.parseValue(1)
+					if !ok {
+						return newParamValues()
+					}
+					if !strings.HasPrefix(value, "s:") {
+						allStrings = false
+					}
+					elements = append(elements, value)
+					s.skipWS()
+					if s.consume(']') {
+						break
+					}
+					if !s.consume(',') {
+						return newParamValues()
+					}
+				}
+			}
+			if allStrings && len(elements) > 0 {
+				for _, value := range elements {
+					p.add(key, value, true)
+				}
+			} else {
+				p.add(key, "c:["+strings.Join(elements, ",")+"]", false)
+			}
+		} else {
+			value, comparable, ok := s.parseValue(0)
+			if !ok {
+				return newParamValues()
+			}
+			p.add(key, value, comparable)
 		}
-		p.add(key, value, comparable)
 		s.skipWS()
 		if s.consume('}') {
 			break

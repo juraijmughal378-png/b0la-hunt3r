@@ -138,12 +138,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // qualified); member lookalikes stay inert via the
 // boundary check.
 var directoryRe = regexp.MustCompile(
-	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*storage\s*\.\s*getDirectory\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+	`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*storage\s*\.\s*getDirectory\s*(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 
 // syncHandleRe matches a createSyncAccessHandle call on
 // some receiver (an OPFS file handle in real code); the
-// method name is OPFS-specific.
-var syncHandleRe = regexp.MustCompile(`\.\s*createSyncAccessHandle\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+// method name is OPFS-specific. .bind spellings are the
+// same call (2026-12-29).
+var syncHandleRe = regexp.MustCompile(`\.\s*createSyncAccessHandle\s*(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 
 // scan inventories one body: executable snippets only,
 // lexed so quoted or commented code is inert.
@@ -161,13 +162,30 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if !snippetMayMatch(snippet) {
 			continue
 		}
-		code, _ := lexJSStringEvalC(snippet)
-		for _, m := range directoryRe.FindAllStringIndex(code, -1) {
-			if boundaryBefore(code, m[0]) {
-				emit(VerdictGetDirectory, "storage.getDirectory")
-			}
+		code, literals := lexJSStringEvalC(snippet)
+		code = h29bNormalizeReflectGet(code, literals)
+		shadowed := map[string]bool{}
+		for _, name := range []string{"navigator", "window",
+			"globalThis", "self", "top", "parent", "frames",
+			"opener", "document"} {
+			shadowed[name] = h29Shadowed(code, name)
 		}
-		scanStorageAliases(code, emit)
+		code = h29NormalizeFrameNavigator(code, shadowed)
+		for _, m := range directoryRe.FindAllStringIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			// A shadowed bare navigator, or a shadowed
+			// qualifier, is a local object, not the
+			// global navigator (2026-12-29).
+			head := h29IdentRe.FindString(code[m[0]:m[1]])
+			if shadowed[head] {
+				continue
+			}
+			emit(VerdictGetDirectory, "storage.getDirectory")
+		}
+		scanStorageAliases(code, shadowed, emit)
+		h29ScanNavigatorAliases(code, shadowed, emit)
 		for range syncHandleRe.FindAllStringIndex(code, -1) {
 			emit(VerdictSyncHandle, "createSyncAccessHandle")
 		}

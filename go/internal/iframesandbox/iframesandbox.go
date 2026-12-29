@@ -200,7 +200,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			if scheme == "about" {
 				continue
 			}
-			if scheme == "data" || scheme == "blob" {
+			if scheme == "data" || scheme == "blob" || scheme == "javascript" {
 				shape := scheme + ":" + sandboxClass
 				if escape {
 					add(ex, template, VerdictEscapeCombo, true, shape)

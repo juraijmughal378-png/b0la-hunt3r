@@ -203,7 +203,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, literals := lexJSStringEval29(snippet)
+		code = normalize20261229b(code, literals)
 		for _, p := range ctorPatterns {
 			for _, m := range p.re.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {

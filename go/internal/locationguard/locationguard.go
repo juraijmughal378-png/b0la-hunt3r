@@ -309,7 +309,7 @@ func hexDigit(c byte) (int, bool) {
 
 // scan inventories one body. add records one hit.
 func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	body := codeView(rawBody)
+	body := normalize20261229b(normalize20261229(codeView(rawBody)))
 	emit := func(kind, literal string) {
 		target := targetKind(page, literal)
 		shape := kind + ":" + target
@@ -339,7 +339,7 @@ func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, sha
 		} else {
 			kind = body[m[4]:m[5]]
 		}
-		if literal, _, ok := parseLiteral(body, m[1]); ok {
+		if literal, _, ok := parseLiteralExpr(body, m[1]); ok {
 			emit(kind, literal)
 		}
 	}
@@ -356,7 +356,7 @@ func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, sha
 			// exclude == and =>); the literal search
 			// starts just after '=' itself.
 			eq := strings.Index(body[m[0]:m[1]], "=")
-			if literal, _, ok := parseLiteral(body, m[0]+eq+1); ok {
+			if literal, _, ok := parseLiteralExpr(body, m[0]+eq+1); ok {
 				emit(kind, literal)
 			}
 		}

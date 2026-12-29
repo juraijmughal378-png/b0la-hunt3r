@@ -63,6 +63,25 @@ func cssCandidates(css string, allowImport bool) []cssCandidate {
 				}
 			}
 			i += 3
+		case allowImport && css[i] == '@' &&
+			func() bool { _, _, ok := cssEscapedImportAt(css, i); return ok }():
+			// Escaped-identifier @import (@\69mport),
+			// review 2026-12-29.
+			raw, next, _ := cssEscapedImportAt(css, i)
+			if raw != "" {
+				out = append(out, cssCandidate{raw, true})
+			}
+			i = next
+		case (i == 0 || !isCSSIdent(css[i-1])) &&
+			(css[i] == '\\' || css[i] == 'u' || css[i] == 'U') &&
+			func() bool { _, _, ok := cssEscapedURLAt(css, i); return ok }():
+			// Escaped-identifier url() (u\72l(...)),
+			// review 2026-12-29.
+			raw, next, _ := cssEscapedURLAt(css, i)
+			if raw != "" {
+				out = append(out, cssCandidate{raw, false})
+			}
+			i = next
 		default:
 			i++
 		}

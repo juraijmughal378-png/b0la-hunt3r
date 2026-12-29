@@ -61,7 +61,9 @@ package hostinject
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -70,7 +72,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -129,6 +130,13 @@ var hostHeaderNames = map[string]string{
 	"forwarded": "forwarded", "xoriginalhost": "x-original-host",
 	"xforwardedserver":  "x-forwarded-server",
 	"xhttphostoverride": "x-http-host-override",
+	// Host-steering spellings of the same trust
+	// (2026-12-29 lane K).
+	"xhostoverride":     "x-host-override",
+	"xrealhost":         "x-real-host",
+	"xoriginalhostname": "x-original-hostname",
+	"xforwardeddomain":  "x-forwarded-domain",
+	"xvirtualhost":      "x-virtual-host",
 }
 
 // foldFullwidth maps fullwidth ASCII and ideographic /
@@ -790,6 +798,13 @@ func neutraliseStrayPercents(s string) string {
 // lowercase alphanumerics only, so underscore, colon and
 // spacing spellings of one header aggregate.
 func normaliseHeaderName(name string) string {
+	// A percent-encoded dash (x%2dforwarded%2dhost) is
+	// read as the plain header by a layer that
+	// percent-decodes header names (2026-12-29 lane AX
+	// third pass).
+	if decoded, err := url.PathUnescape(name); err == nil {
+		name = decoded
+	}
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'A' && r <= 'Z':
@@ -1000,6 +1015,78 @@ func queryParams(parsed *url.URL) []paramValue {
 	return params
 }
 
+// duplicateJSONObject is a JSON object preserving every
+// key copy in document order: stacks disagree on
+// first-vs-last duplicate keys, so a last-wins parse
+// hides the copy a first-wins stack reads
+// (2026-12-29 lane AF second pass).
+type duplicateJSONObject struct {
+	keys   []string
+	values []any
+}
+
+func parseDuplicateJSON(body string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	v, ok := parseDuplicateJSONValue(dec, 0)
+	if !ok {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+func parseDuplicateJSONValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 1000 {
+		return nil, false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, true
+	}
+	switch delim {
+	case '{':
+		obj := &duplicateJSONObject{}
+		for dec.More() {
+			kt, err := dec.Token()
+			key, isKey := kt.(string)
+			if err != nil || !isKey {
+				return nil, false
+			}
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj.keys = append(obj.keys, key)
+			obj.values = append(obj.values, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return obj, true
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return arr, true
+	}
+	return nil, false
+}
+
 // bodyParams returns the string fields of a request body:
 // JSON object fields at any nesting depth (array elements
 // keep their field's name), or form-encoded fields when
@@ -1013,8 +1100,8 @@ func bodyParams(body string) []paramValue {
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		parsed, err := jsonx.Parse([]byte(trimmed))
-		if err != nil {
+		parsed, ok := parseDuplicateJSON(trimmed)
+		if !ok {
 			return nil
 		}
 		out := []paramValue{}
@@ -1024,9 +1111,9 @@ func bodyParams(body string) []paramValue {
 				return
 			}
 			switch v := value.(type) {
-			case *jsonx.Object:
-				for _, key := range v.Keys {
-					walk(v.Values[key], key, depth-1)
+			case *duplicateJSONObject:
+				for i, key := range v.keys {
+					walk(v.values[i], key, depth-1)
 				}
 			case []any:
 				for _, item := range v {

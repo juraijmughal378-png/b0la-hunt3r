@@ -17,22 +17,23 @@ var (
 	storageAssignRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
 	storageRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?` +
+		`^\s*\(?\s*(?:(window|globalThis|self)\s*\.\s*)?` +
 			`navigator\s*\.\s*storage\s*\)?\s*(?:[;,\])|&?:]|$)`)
 	storageCopyRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:[;,\])|&?:]|$)`)
 	storageDestructureRe = regexp.MustCompile(
 		`\{\s*([^{}]*)\}\s*=\s*\(?\s*` +
-			`(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\)?` +
+			`(?:(window|globalThis|self)\s*\.\s*)?navigator\s*\)?` +
 			`\s*(?:[;,\])|&?:]|$)`)
 	storageEntryRe = regexp.MustCompile(
 		`^storage(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?$`)
 	storageUseRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*getDirectory\s*` +
-			`(?:\.\s*(?:call|apply)\s*)?\(`)
+			`(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 )
 
-func scanStorageAliases(code string, emit func(verdict, shape string)) {
+func scanStorageAliases(code string, shadowed map[string]bool,
+	emit func(verdict, shape string)) {
 	type event struct {
 		at     int
 		assign bool
@@ -57,6 +58,15 @@ func scanStorageAliases(code string, emit func(verdict, shape string)) {
 	}
 	for _, m := range storageDestructureRe.FindAllStringSubmatchIndex(code, -1) {
 		if !destructureBoundary(code, m[0]) {
+			continue
+		}
+		// A shadowed navigator/qualifier is a local
+		// object, not the global one (2026-12-29).
+		if m[4] >= 0 {
+			if shadowed[code[m[4]:m[5]]] {
+				continue
+			}
+		} else if shadowed["navigator"] {
 			continue
 		}
 		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
@@ -91,8 +101,16 @@ func scanStorageAliases(code string, emit func(verdict, shape string)) {
 			}
 			continue
 		}
+		rhsStorage := false
+		if m := storageRHSRe.FindStringSubmatch(e.rhs); m != nil {
+			if m[1] != "" {
+				rhsStorage = !shadowed[m[1]]
+			} else {
+				rhsStorage = !shadowed["navigator"]
+			}
+		}
 		switch {
-		case e.forced || storageRHSRe.MatchString(e.rhs):
+		case e.forced || rhsStorage:
 			tracked[e.name] = true
 		case storageCopyRHSRe.MatchString(e.rhs):
 			src := storageCopyRHSRe.FindStringSubmatch(e.rhs)[1]

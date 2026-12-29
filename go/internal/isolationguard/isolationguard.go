@@ -119,6 +119,19 @@ var sensitiveFeatures = map[string]bool{
 	"storage-access": true, "all-screens-capture": true,
 	"speaker-selection":        true,
 	"captured-surface-control": true,
+	// 2026-12-29: privacy-sandbox tracking/measurement
+	// and device-data features.
+	"attribution-reporting":          true,
+	"browsing-topics":                true,
+	"join-ad-interest-group":         true,
+	"run-ad-auction":                 true,
+	"shared-storage":                 true,
+	"shared-storage-select-url":      true,
+	"private-state-token-issuance":   true,
+	"private-state-token-redemption": true,
+	"compute-pressure":               true,
+	"gamepad":                        true,
+	"keyboard-map":                   true,
 }
 
 // Entry is one aggregated isolationguard signal.
@@ -264,7 +277,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// isolating value, and isolation is claimed only
 		// when every recorded COOP value isolates.
 		coopPresent := hasHeaderFolded(resp, "cross-origin-opener-policy")
-		coopValues := headerTokens(resp, "cross-origin-opener-policy")
+		coopValues := headerTokensCombined(resp, "cross-origin-opener-policy")
 		coopUnsafe := false
 		coopIsolating := len(coopValues) > 0
 		for _, v := range coopValues {
@@ -406,6 +419,25 @@ func headerTokens(headers []models.HeaderRecord, name string) []string {
 	return tokens
 }
 
+// headerTokensCombined is headerTokens for COOP/COEP, where
+// duplicate headers combine into one comma-joined value
+// (review 2026-12-29b/c): every item is judged, as with
+// separate recorded values, so a combined unsafe-none
+// cannot hide behind a first isolating token. A comma
+// inside a quoted parameter is not a separator.
+func headerTokensCombined(headers []models.HeaderRecord, name string) []string {
+	values := headerValuesFolded(headers, name)
+	tokens := make([]string, 0, len(values))
+	for _, v := range values {
+		for _, item := range splitDirectives(v) {
+			if tok := tokenOf(item); tok != "" {
+				tokens = append(tokens, tok)
+			}
+		}
+	}
+	return tokens
+}
+
 // coepIsEmbedderPolicy reports whether a COEP header
 // actually restricts embedding: require-corp or
 // credentialless. unsafe-none is the explicit no-policy
@@ -417,7 +449,7 @@ func coepIsEmbedderPolicy(headers []models.HeaderRecord) bool {
 	if !hasHeaderFolded(headers, "cross-origin-embedder-policy") {
 		return false
 	}
-	values := headerTokens(headers, "cross-origin-embedder-policy")
+	values := headerTokensCombined(headers, "cross-origin-embedder-policy")
 	if len(values) == 0 {
 		return true
 	}

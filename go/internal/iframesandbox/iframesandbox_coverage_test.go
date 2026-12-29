@@ -38,15 +38,16 @@ func TestCoverageStatusAndEmpty(t *testing.T) {
 		t.Fatalf("entries = %+v", entries)
 	}
 	cases := map[string]models.Exchange{
-		"empty":      page("https://app.example.test/home", ""),
-		"no iframe":  page("https://app.example.test/home", `<p>hi</p>`),
-		"relative":   page("/home", covBody),
-		"bad url":    page("https://exa mple.test/home", covBody),
-		"no src":     page("https://app.example.test/home", `<iframe></iframe>`),
-		"empty src":  page("https://app.example.test/home", `<iframe src=""></iframe>`),
-		"about":      page("https://app.example.test/home", `<iframe src="about:blank"></iframe>`),
-		"javascript": page("https://app.example.test/home", `<iframe src="javascript:void(0)"></iframe>`),
-		"bad src":    page("https://app.example.test/home", "<iframe src=\"https://exa mple.test/\"></iframe>"),
+		"empty":     page("https://app.example.test/home", ""),
+		"no iframe": page("https://app.example.test/home", `<p>hi</p>`),
+		"relative":  page("/home", covBody),
+		"bad url":   page("https://exa mple.test/home", covBody),
+		"no src":    page("https://app.example.test/home", `<iframe></iframe>`),
+		"empty src": page("https://app.example.test/home", `<iframe src=""></iframe>`),
+		"about":     page("https://app.example.test/home", `<iframe src="about:blank"></iframe>`),
+		// javascript: src is loud since 2026-12-29
+		// (review_20261229_test.go), not empty.
+		"bad src": page("https://app.example.test/home", "<iframe src=\"https://exa mple.test/\"></iframe>"),
 	}
 	for name, ex := range cases {
 		if entries := Analyze([]models.Exchange{ex}); len(entries) != 0 {

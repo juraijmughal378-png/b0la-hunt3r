@@ -173,7 +173,7 @@ var (
 	idleReflectStartRe = regexp.MustCompile(
 		`Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\b`)
 	idleFeatureRe = regexp.MustCompile(
-		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:window|globalThis|self)\\b")
+		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s+\\(?\\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\\s*\\[\\s*[0-9]+\\s*\\])*\\s*\\.\\s*)*(?:window|globalThis|self|top|parent|frames|opener)(?:\\s*\\[\\s*[0-9]+\\s*\\])*")
 	idleTypeofRe = regexp.MustCompile(
 		`typeof\s*(?:\(\s*)?` + globalQualifier + `IdleDetector`)
 	idleStartChainRe = regexp.MustCompile(
@@ -190,19 +190,19 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	// RHS classifiers for collectBindings.
 	idleCtorRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+		`^\s*\(?\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?IdleDetector\b`)
 	idleInstanceRHSRe = regexp.MustCompile(
-		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?IdleDetector\b`)
 	idleAliasInstanceRHSRe = regexp.MustCompile(
 		`^\s*(?:await\s*)?\(?\s*new\s*(?:\(\s*)*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	idlePermRHSRe = regexp.MustCompile(
-		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\s*\.\s*requestPermission\b`)
+		`^\s*\(?\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?IdleDetector\s*\.\s*requestPermission\b`)
 	idleStartRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*start\b`)
 	idleReflectInstanceRHSRe = regexp.MustCompile(
-		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?Reflect\s*\.\s*construct\s*\(\s*((?:window|globalThis|self)\s*\.\s*)?IdleDetector\b`)
+		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*Reflect\s*\.\s*construct\s*\(\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+)?IdleDetector\b`)
 	idleReflectAliasInstanceRHSRe = regexp.MustCompile(
-		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?Reflect\s*\.\s*construct\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
+		`^\s*(?:await\s*)?\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*Reflect\s*\.\s*construct\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -214,7 +214,14 @@ var scanNeedles = []string{"idle", "detector", `\u`}
 func qualifiedIdle(match string) bool {
 	return strings.Contains(match, "window.") ||
 		strings.Contains(match, "globalThis.") ||
-		strings.Contains(match, "self.")
+		strings.Contains(match, "self.") ||
+		strings.Contains(match, "top.") ||
+		strings.Contains(match, "parent.") ||
+		strings.Contains(match, "frames.") ||
+		strings.Contains(match, "opener.") ||
+		strings.Contains(match, "frames[") ||
+		strings.Contains(match, "window[") ||
+		strings.Contains(match, "opener[")
 }
 
 // scan inventories one body: executable snippets only,
@@ -246,10 +253,18 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
 		code = reviewCNormalize(code, literals)
 		shadowed := shadowedGlobal(code, "IdleDetector")
+		frameShadowed := frameShadowedNames(code)
+		shadowedFrameUse := func(match string) bool {
+			return usesShadowedFrame(match, frameShadowed)
+		}
+		qualShadowed := func(rhs string, m []int) bool {
+			return m[2] >= 0 && shadowedFrameUse(rhs[m[2]:m[3]])
+		}
 		bare := func(match string) bool {
-			return shadowed && !qualifiedIdle(match)
+			return shadowedFrameUse(match) || shadowed && !qualifiedIdle(match)
 		}
 		for _, re := range []*regexp.Regexp{idleCtorRe, idleReflectRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
@@ -277,7 +292,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			for _, p := range placeholderRe.FindAllStringSubmatch(code[m[2]:m[3]], -1) {
 				name += literalValue(literals, p[1])
 			}
-			if name == "IdleDetector" {
+			if name == "IdleDetector" && !shadowedFrameUse(code[m[0]:m[1]]) {
 				emit(VerdictDetector, "IdleDetector")
 			}
 		}
@@ -299,10 +314,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
 				regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
 		}
-		bindings := collectBindings(code,
+		bindings := collectBindings(code, frameShadowed,
 			func(rhs string, live map[string]string) string {
 				if m := idlePermRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if m[2] < 0 && shadowed || !restBindOrEnd(rhs[m[1]:]) {
+					if m[2] < 0 && shadowed || qualShadowed(rhs, m) || !restBindOrEnd(rhs[m[1]:]) {
 						return ""
 					}
 					return "permission"
@@ -315,17 +330,19 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					return ""
 				}
 				if m := idleReflectInstanceRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if m[2] < 0 && shadowed {
+					if m[2] < 0 && shadowed || qualShadowed(rhs, m) ||
+						shadowedFrameUse(rhs[:strings.Index(rhs, "Reflect")]) {
 						return ""
 					}
 					return "instance"
 				}
 				if m := idleReflectAliasInstanceRHSRe.FindStringSubmatch(rhs); m != nil &&
-					live[m[1]] == "ctor" {
+					live[m[1]] == "ctor" &&
+					!shadowedFrameUse(rhs[:strings.Index(rhs, "Reflect")]) {
 					return "instance"
 				}
 				if m := idleInstanceRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if m[2] < 0 && shadowed {
+					if m[2] < 0 && shadowed || qualShadowed(rhs, m) {
 						return ""
 					}
 					// const st = new IdleDetector().start
@@ -342,7 +359,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					return "instance"
 				}
 				if m := idleCtorRHSRe.FindStringSubmatchIndex(rhs); m != nil {
-					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && shadowed {
+					if rhsMemberAfter(rhs, m[1]) || m[2] < 0 && shadowed || qualShadowed(rhs, m) {
 						return ""
 					}
 					return "ctor"
@@ -351,7 +368,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			},
 			func(rhsName string, entries map[string]string) map[string]string {
 				out := map[string]string{}
-				if rhsName == "window" || rhsName == "globalThis" || rhsName == "self" {
+				if rhsName == "window" || rhsName == "globalThis" || rhsName == "self" ||
+					rhsName == "top" || rhsName == "parent" || rhsName == "frames" || rhsName == "opener" {
 					if alias, ok := entries["IdleDetector"]; ok {
 						out[alias] = "ctor"
 					}
@@ -431,9 +449,41 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 // globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
+// (window., top., frames[0]., opener., ...;
+// 2026-12-29); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*`
+
+// frameShadowedNames reports which frame-object names
+// (top, parent, frames, opener — window objects like
+// window itself, 2026-12-29) the snippet binds locally,
+// so a locally bound frame stays inert while the real
+// frame qualifier counts.
+func frameShadowedNames(code string) map[string]bool {
+	out := map[string]bool{}
+	for _, name := range []string{"top", "parent", "frames", "opener"} {
+		if shadowedGlobal(code, name) {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+var frameNameRe = regexp.MustCompile(`[A-Za-z_$][A-Za-z0-9_$]*`)
+
+// usesShadowedFrame reports whether match spells a
+// locally bound frame name.
+func usesShadowedFrame(match string, shadowed map[string]bool) bool {
+	if len(shadowed) == 0 {
+		return false
+	}
+	for _, name := range frameNameRe.FindAllString(match, -1) {
+		if shadowed[name] {
+			return true
+		}
+	}
+	return false
+}
 
 // shadowedGlobal reports whether the snippet declares a
 // local binding with the global's name (class/function/
@@ -467,7 +517,7 @@ func shadowedGlobal(code, name string) bool {
 		}
 	}
 	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true
@@ -476,7 +526,8 @@ func shadowedGlobal(code, name string) bool {
 	destructureRe := regexp.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
-		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {
+		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" &&
+			m[1] != "top" && m[1] != "parent" && m[1] != "frames" && m[1] != "opener" {
 			return true
 		}
 	}
@@ -506,7 +557,7 @@ var (
 	chainRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*(?:;|,|\)|\]|$)`)
 	destructureRe = regexp.MustCompile(
-		`\{([^{}]*)\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
+		`\{([^{}]*)\}\s*=\s*((?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*)([A-Za-z_$][A-Za-z0-9_$]*)(\s*\[\s*[0-9]+\s*\])?(\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)?`)
 	chainAssignRe = regexp.MustCompile(
 		`^\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=`)
 	postfixEventRe = regexp.MustCompile(
@@ -531,7 +582,7 @@ type rawBinding struct {
 // events, then resolves them in source order with the
 // package's RHS classifier (which may consult the live
 // binding state for alias chains).
-func collectBindings(code string,
+func collectBindings(code string, frameShadowed map[string]bool,
 	classify func(rhs string, live map[string]string) string,
 	destructure func(rhsName string, entries map[string]string) map[string]string,
 ) map[string][]bindingEvent {
@@ -590,11 +641,14 @@ func collectBindings(code string,
 				entries[key] = alias
 			}
 		}
-		rhsName := code[m[4]:m[5]]
-		if m[6] >= 0 {
-			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[6]:m[7]], " ", ""), "\t", "")
+		rhsName := code[m[6]:m[7]]
+		if m[10] >= 0 {
+			rhsName += strings.ReplaceAll(strings.ReplaceAll(code[m[10]:m[11]], " ", ""), "\t", "")
 		}
 		kinds := destructure(rhsName, entries)
+		if usesShadowedFrame(code[m[4]:m[5]], frameShadowed) || frameShadowed[code[m[6]:m[7]]] {
+			kinds = map[string]string{}
+		}
 		for _, alias := range entries {
 			// A destructured name the classifier does not
 			// track is still rebound: invalidate any prior

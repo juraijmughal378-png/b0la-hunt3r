@@ -108,11 +108,11 @@ var (
 	// recorded as "other" so an attacker-chosen header
 	// string cannot ride into a report.
 	headerValueRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,31}$`)
-	unionRe       = regexp.MustCompile(`(?i)(?:\bunion(?:[ \t\r\n]|%20|%09|%0a|%0b|%0c|%0d|\+)+(?:all(?:[ \t\r\n]|%20|%09|%0a|%0b|%0c|%0d|\+)+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
+	unionRe       = regexp.MustCompile(`(?i)(?:\bunion(?:[ \t\r\n(]|%20|%09|%0a|%0b|%0c|%0d|\+)+(?:all(?:[ \t\r\n(]|%20|%09|%0a|%0b|%0c|%0d|\+)+)?select\b|\bunion/\*|^[ \t]*union[ \t]*$)`)
 	// Boolean/stacked-query kid shapes that need no quote
 	// (2026-12-19): "1 OR 1=1", "x; DROP TABLE keys".
 	orTautologyRe = regexp.MustCompile(`(?i)\bor\s+\d+\s*=\s*\d+`)
-	stackedRe     = regexp.MustCompile(`(?i);\s*(?:drop|delete|insert|update|alter|truncate)\b`)
+	stackedRe     = regexp.MustCompile(`(?i);\s*(?:drop|delete|insert|update|alter|truncate|select)\b`)
 	schemeKidRe   = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://`)
 )
 
@@ -539,9 +539,14 @@ func decodeHeader(token string) (headerShape, bool) {
 				// A non-string duplicate must not hide a
 				// string alg beside it (worst-first, wave
 				// 43); a lone non-string alg still fails
-				// the len(algs) gate below.
+				// the len(algs) gate below. An array alg
+				// (["HS256","none"]) contributes its
+				// string elements the same way
+				// (2026-12-29c).
 				if isString {
 					algs = append(algs, text)
+				} else {
+					algs = append(algs, algStrings(value)...)
 				}
 			case "typ":
 				if isString && !typSeen {
@@ -554,7 +559,11 @@ func decodeHeader(token string) (headerShape, bool) {
 				shape.hasKeyURL = true
 			case "kid":
 				shape.hasKid = true
-				if isString && kidInjectionShaped(text) {
+				// An array kid (["x UNION SELECT"]) is
+				// the same shape to a lookup that
+				// coerces or takes an element
+				// (2026-12-29b).
+				if kidValueInjectionShaped(value) {
 					shape.kidInjectionShaped = true
 				}
 				// A NoSQL-operator kid ({"$gt":""}, nested
@@ -589,6 +598,47 @@ func decodeHeader(token string) (headerShape, bool) {
 		}
 	}
 	return shape, true
+}
+
+// algStrings collects the string elements of an array
+// alg value at any nesting depth (2026-12-29c).
+func algStrings(value any) []string {
+	items, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, item := range items {
+		if text, ok := item.(string); ok {
+			out = append(out, text)
+		} else {
+			out = append(out, algStrings(item)...)
+		}
+	}
+	return out
+}
+
+// kidValueInjectionShaped reports whether a kid value
+// of any JSON shape carries an injection-shaped string
+// at any depth (2026-12-29b).
+func kidValueInjectionShaped(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return kidInjectionShaped(v)
+	case []any:
+		for _, nested := range v {
+			if kidValueInjectionShaped(nested) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, nested := range v {
+			if kidValueInjectionShaped(nested) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // kidOperatorShaped reports whether a non-string kid

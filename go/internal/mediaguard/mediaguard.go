@@ -109,7 +109,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		lower := strings.ToLower(body)
 		if !(strings.Contains(lower, "<video") || strings.Contains(lower, "<audio") ||
-			strings.Contains(lower, "<source") || strings.Contains(lower, "<track")) {
+			strings.Contains(lower, "<source") || strings.Contains(lower, "<track") ||
+			strings.Contains(lower, "srcdoc")) {
 			continue
 		}
 		page, err := reviewParsePage(ex.URL)
@@ -184,9 +185,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // <base href> re-targets relative and protocol-relative
 // sources after it, as a browser resolves them.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	scanDepth(body, page, add, 0)
+}
+
+// scanDepth inventories one document; an iframe srcdoc
+// is a nested document whose media loads like top-level
+// media (2026-12-29 second pass, named frames), so it
+// is scanned recursively to a bounded depth. Template,
+// comment and foreign-content srcdoc never reaches the
+// tag callback, and an external iframe src is a separate
+// recording, not this body.
+func scanDepth(body string, page *url.URL, add func(verdict string, loud bool, shape string), depth int) {
 	base := page
 	baseSet := false
 	scanTags(body, func(tag htmlTag) {
+		if tag.name == "iframe" && depth < 16 {
+			if srcdoc, ok := tag.attrs["srcdoc"]; ok && srcdoc != "" {
+				scanDepth(srcdoc, page, add, depth+1)
+			}
+			return
+		}
 		if tag.name == "base" {
 			if href, ok := tag.attrs["href"]; ok && !baseSet {
 				baseSet = true

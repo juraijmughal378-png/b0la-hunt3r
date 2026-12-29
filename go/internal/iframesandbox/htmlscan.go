@@ -26,6 +26,12 @@ type htmlTag struct {
 func scanTags(body string) []htmlTag {
 	var tags []htmlTag
 	var stack []foreignFrame
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore iframe/base tokens; script and template
+	// are still processed in select.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
 	lower := strings.ToLower(body)
 	i := 0
 	for i < len(body) {
@@ -48,6 +54,19 @@ func scanTags(body string) []htmlTag {
 				if j := strings.IndexAny(name, " \t\n\f\r/>"); j >= 0 {
 					name = name[:j]
 				}
+				if !inForeign(stack) {
+					switch name {
+					case "select":
+						inSelect = false
+					case "frameset":
+						if framesetDepth > 0 {
+							framesetDepth--
+							if framesetDepth == 0 {
+								framesetDone = true
+							}
+						}
+					}
+				}
 				stack = popFrame(stack, name)
 			}
 			i += end + 1
@@ -60,18 +79,64 @@ func scanTags(body string) []htmlTag {
 		selfClosing := next >= 2 && body[next-2:next] == "/>"
 		i = next
 		if tag.name == "plaintext" {
+			if inSelect || framesetDepth > 0 || framesetDone {
+				continue
+			}
 			tags = append(tags, tag)
 			return tags
 		}
-		stack = popBreakout(stack, tag.name)
+		stack = popBreakout(stack, tag.name, tag.attrs)
 		emit := !inForeign(stack)
-		switch tag.name {
-		case "script", "style", "textarea", "title", "iframe",
-			"xmp", "noembed", "noframes", "noscript":
+		if emit && inSelect {
+			switch tag.name {
+			case "script", "template", "input", "keygen", "textarea", "table":
+				if tag.name != "script" && tag.name != "template" {
+					inSelect = false
+				}
+			case "select":
+				inSelect = false
+				emit = false
+			default:
+				emit = false
+				continue
+			}
+		} else if emit && (framesetDepth > 0 || framesetDone) {
+			switch tag.name {
+			case "script", "frame", "frameset", "noframes":
+				if framesetDone && tag.name != "script" {
+					emit = false
+					continue
+				}
+				if tag.name == "frameset" && framesetDepth > 0 {
+					framesetDepth++
+				}
+			default:
+				emit = false
+				continue
+			}
+		} else if emit {
+			switch tag.name {
+			case "select":
+				inSelect = true
+			case "frameset":
+				framesetDepth = 1
+			}
+		}
+		switch {
+		case (tag.name == "title" || tag.name == "desc") && inForeign(stack):
+			// SVG desc/title are HTML integration
+			// points (2026-12-29): their children are
+			// live HTML, not raw text.
+			stack = pushFrame(stack, tag.name, tag.attrs, selfClosing)
+		case tag.name == "script" || tag.name == "style" ||
+			tag.name == "textarea" || tag.name == "title" ||
+			tag.name == "iframe" || tag.name == "xmp" ||
+			tag.name == "noembed" || tag.name == "noframes" ||
+			tag.name == "noscript":
 			content, after := rawTextContent(body, lower, i, tag.name)
 			tag.content = content
 			i = after
-		case "template":
+		case tag.name == "template":
 			i = skipTemplate(body, lower, i)
 		default:
 			stack = pushFrame(stack, tag.name, tag.attrs, selfClosing)
@@ -415,7 +480,7 @@ var voidElements = map[string]bool{
 
 func integrationPoint(name string, attrs map[string]string) bool {
 	switch name {
-	case "foreignobject", "mi", "mo", "mn", "ms", "mtext":
+	case "foreignobject", "desc", "title", "mi", "mo", "mn", "ms", "mtext":
 		return true
 	case "annotation-xml":
 		enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
@@ -427,8 +492,18 @@ func integrationPoint(name string, attrs map[string]string) bool {
 // foreignContext reports whether the open-element stack
 // is currently inside foreign content, applying the
 // breakout rule for a start tag named name.
-func popBreakout(stack []foreignFrame, name string) []foreignFrame {
-	if !breakoutElements[name] {
+func popBreakout(stack []foreignFrame, name string,
+	attrs map[string]string) []foreignFrame {
+	// <font> breaks out only with color/face/size
+	// (2026-12-29).
+	if name == "font" {
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		if !color && !face && !size {
+			return stack
+		}
+	} else if !breakoutElements[name] {
 		return stack
 	}
 	for len(stack) > 0 && stack[len(stack)-1].foreign {

@@ -257,7 +257,13 @@ func foldHeaderName(name string) string {
 		}
 		return r
 	}, name)
-	return strings.ToLower(strings.TrimSpace(name))
+	// Underscore and dot spellings fold to the hyphen
+	// spelling CGI-style stacks route on, as cachepoison
+	// and methodoverride already fold them
+	// (2026-12-29 lane AF second pass).
+	name = strings.NewReplacer("_", "-", ".", "-").Replace(
+		strings.ToLower(strings.TrimSpace(name)))
+	return name
 }
 
 var homoglyphLetters = map[rune]rune{

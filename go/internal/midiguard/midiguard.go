@@ -218,8 +218,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if !snippetMayMatch(snippet, "IDI", "ccess", "ysex", "tatechange") {
 			continue
 		}
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEval29(snippet)
 		code = reviewCNormalize(code, literals)
+		code = normalize20261229b(code, literals)
 		// A locally declared navigator shadows the
 		// global: only global-qualified shapes count.
 		requestRe, featureRe := midiRequestRe, midiFeatureRe

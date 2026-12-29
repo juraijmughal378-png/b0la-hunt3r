@@ -496,16 +496,11 @@ func walkJSONValue(raw json.RawMessage, out *[]codeParam) {
 				return
 			}
 			if normalized, ok := normalizeCodeName(key); ok {
-				var text string
-				if err := json.Unmarshal(member, &text); err == nil {
-					if strings.TrimSpace(text) != "" {
-						*out = append(*out, shapeOf(normalized, text))
-					}
-					continue
-				}
-				if isAllDigits(strings.TrimSpace(string(member))) {
-					*out = append(*out,
-						shapeOf(normalized, strings.TrimSpace(string(member))))
+				// An array value ({"otp":["1234"]},
+				// nested arrays included) is the same
+				// submission in list spelling
+				// (2026-12-29, nesting 2026-12-29c).
+				if collectCodeValue(normalized, member, out, 0) {
 					continue
 				}
 			}
@@ -520,6 +515,37 @@ func walkJSONValue(raw json.RawMessage, out *[]codeParam) {
 			walkJSONValue(item, out)
 		}
 	}
+}
+
+// collectCodeValue collects a code value spelled as a
+// string, a bare number, or an array of either at any
+// nesting depth (2026-12-29c). It reports whether the
+// value was one of those shapes at all.
+func collectCodeValue(normalized string, raw json.RawMessage,
+	out *[]codeParam, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err == nil {
+		for _, item := range items {
+			collectCodeValue(normalized, item, out, depth+1)
+		}
+		return true
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		if strings.TrimSpace(text) != "" {
+			*out = append(*out, shapeOf(normalized, text))
+		}
+		return true
+	}
+	if isAllDigits(strings.TrimSpace(string(raw))) {
+		*out = append(*out,
+			shapeOf(normalized, strings.TrimSpace(string(raw))))
+		return true
+	}
+	return false
 }
 
 // isOTPEndpoint reports whether a path segment names a
@@ -559,7 +585,12 @@ extensionsDone:
 	joined := strings.Join(tokens, "")
 	switch joined {
 	case "verifycode", "onetime", "onetimecode",
-		"verificationcode", "verifyotp":
+		"verificationcode", "verifyotp",
+		// 2026-12-29: one-time-password, two-factor
+		// and confirm-code endpoints name the same
+		// verification step.
+		"onetimepassword", "twofactor", "twofactorauth",
+		"twofactorauthentication", "confirmcode":
 		return true
 	}
 	for _, tok := range tokens {

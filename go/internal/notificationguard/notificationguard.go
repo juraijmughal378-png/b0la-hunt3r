@@ -209,14 +209,15 @@ func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, sha
 	}
 	for _, snippet := range extractJS(rawBody) {
 		lower := strings.ToLower(snippet)
-		if !(strings.Contains(lower, "notification") ||
+		if !(strings.Contains(lower, "noti") ||
 			strings.Contains(lower, `\u`) || strings.Contains(lower, "eval") ||
 			strings.Contains(lower, "function") ||
 			strings.Contains(lower, "settimeout") ||
 			strings.Contains(lower, "setinterval")) {
 			continue
 		}
-		code, _ := lexJSStringEvalC(snippet)
+		code, literals := lexJSStringEvalC(snippet)
+		code = normalize20261229b(code, literals)
 		scanCode(code, emit)
 	}
 }

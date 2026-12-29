@@ -198,8 +198,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEval29(snippet)
 		code = reviewCNormalize(code, literals)
+		code = normalize20261229b(code, literals)
 		// A locally declared MediaRecorder shadows the
 		// global: only global-qualified shapes count.
 		shadowed := shadowedName(code, "MediaRecorder", recorderRealAssignRe)

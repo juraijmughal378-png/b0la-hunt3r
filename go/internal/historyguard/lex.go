@@ -51,6 +51,18 @@ func extractJSAt(body string, depth int) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
+			// Abrupt closing <!--> / <!---> is a complete
+			// comment (review 2026-12-29b).
+			if strings.HasPrefix(body[i+4:], ">") {
+				i += 5
+				sawMarkup = true
+				continue
+			}
+			if strings.HasPrefix(body[i+4:], "->") {
+				i += 6
+				sawMarkup = true
+				continue
+			}
 			end := strings.Index(body[i+4:], "-->")
 			if end < 0 {
 				break
@@ -77,6 +89,15 @@ func extractJSAt(body string, depth int) []string {
 		start := k
 		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
 			k++
+		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <script:foo> is an unknown element, not a
+		// script (review 2026-12-29c).
+		if start < k {
+			for k < len(body) && !isHTMLSpace(body[k]) &&
+				body[k] != '/' && body[k] != '>' && body[k] != 0 {
+				k++
+			}
 		}
 		if start == k {
 			i++
@@ -240,6 +261,15 @@ func skipInertContent(body, lower string, from int, name string) int {
 		start := k
 		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
 			k++
+		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <script:foo> is an unknown element, not a
+		// script (review 2026-12-29c).
+		if start < k {
+			for k < len(body) && !isHTMLSpace(body[k]) &&
+				body[k] != '/' && body[k] != '>' && body[k] != 0 {
+				k++
+			}
 		}
 		if start == k {
 			i++
@@ -414,6 +444,14 @@ func parseAttrs(s string) map[string]string {
 			i++
 		}
 		name := strings.ToLower(s[start:i])
+		if name == "" {
+			// Stray "=" or ">" in attribute text (a
+			// quoted value ended early): skip one byte
+			// so the loop always progresses
+			// (review 2026-12-29b).
+			i++
+			continue
+		}
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}

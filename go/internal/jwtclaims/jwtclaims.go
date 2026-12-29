@@ -63,6 +63,10 @@ var AuthzClaimNames = map[string]bool{
 	"tier": true, "plan": true, "level": true, "rank": true,
 	// 2026-12-28b: membership/entitlement/access.
 	"membership": true, "entitlement": true, "access": true,
+	// 2026-12-29: plural membership, Laravel abilities,
+	// team tenancy and moderator/staff flags.
+	"memberships": true, "abilities": true, "team_id": true,
+	"is_moderator": true, "staff": true,
 }
 
 // IDClaimNames are the claims that identify the subject of the
@@ -84,6 +88,8 @@ var IDClaimNames = map[string]bool{
 	// 2026-12-28b: person/contact ids.
 	"person_id": true, "personId": true,
 	"contact_id": true, "contactId": true,
+	// 2026-12-29: login/handle subject spellings.
+	"login": true, "handle": true,
 }
 
 var sigRe = regexp.MustCompile(`^[A-Za-z0-9_+\-/]+={0,2}$`)
@@ -254,7 +260,7 @@ func tokenCandidates(identity models.Identity) []string {
 			value := identity.Cookies[cookieName]
 			value = strings.Trim(strings.TrimSpace(value), `"'`)
 			if fields := strings.Fields(value); len(fields) == 2 &&
-				strings.EqualFold(fields[0], "bearer") {
+				tokenScheme(fields[0]) {
 				value = fields[1]
 			}
 			if value != "" {
@@ -282,13 +288,23 @@ func tokenFromHeaders(identity models.Identity) []string {
 	out := []string{}
 	for _, name := range sortedNameVariants(identity.AuthHeaders, "authorization") {
 		// Quoted spelling, as cookie/X-*-Token values
-		// already allow (2026-12-23).
+		// already allow (2026-12-23). Duplicate
+		// Authorization headers merged by a proxy
+		// arrive comma-joined, and a doubled scheme
+		// word (Bearer Bearer <jwt>) names the same
+		// carrier (2026-12-29b).
 		value := strings.Trim(strings.TrimSpace(identity.AuthHeaders[name]), `"'`)
-		if fields := strings.Fields(value); len(fields) == 2 &&
-			strings.EqualFold(fields[0], "bearer") {
-			out = append(out, fields[1])
-		} else if jwtShaped(value) {
-			out = append(out, value)
+		for _, part := range strings.Split(value, ",") {
+			fields := strings.Fields(strings.TrimSpace(part))
+			for len(fields) > 2 && tokenScheme(fields[0]) &&
+				tokenScheme(fields[1]) {
+				fields = fields[1:]
+			}
+			if len(fields) == 2 && tokenScheme(fields[0]) {
+				out = append(out, fields[1])
+			} else if jwtShaped(strings.TrimSpace(part)) {
+				out = append(out, strings.TrimSpace(part))
+			}
 		}
 	}
 	for _, header := range []string{
@@ -297,7 +313,7 @@ func tokenFromHeaders(identity models.Identity) []string {
 		for _, name := range sortedNameVariants(identity.AuthHeaders, header) {
 			value := strings.Trim(strings.TrimSpace(identity.AuthHeaders[name]), `"'`)
 			if fields := strings.Fields(value); len(fields) == 2 &&
-				strings.EqualFold(fields[0], "bearer") {
+				tokenScheme(fields[0]) {
 				value = fields[1]
 			}
 			if value != "" {
@@ -306,6 +322,18 @@ func tokenFromHeaders(identity models.Identity) []string {
 		}
 	}
 	return out
+}
+
+// tokenScheme reports whether an Authorization scheme
+// word names a JWT carrier: Bearer, plus the Token and
+// JWT schemes some stacks use for the same token
+// (2026-12-29). Basic is not a JWT carrier.
+func tokenScheme(scheme string) bool {
+	switch strings.ToLower(scheme) {
+	case "bearer", "token", "jwt":
+		return true
+	}
+	return false
 }
 
 // jwtShaped reports whether a value has the three
@@ -819,6 +847,21 @@ func idShapedClaimName(name string) bool {
 }
 
 func normaliseAlg(value any) string {
+	// An array alg (["HS256","none"]) is judged
+	// worst-first over its elements, as duplicate
+	// keys are (2026-12-29c).
+	if items, ok := value.([]any); ok {
+		algorithm := "other"
+		for _, item := range items {
+			if normaliseAlg(item) == "none" {
+				return "none"
+			}
+			if algorithm == "other" {
+				algorithm = normaliseAlg(item)
+			}
+		}
+		return algorithm
+	}
 	alg, ok := value.(string)
 	if !ok {
 		return "other"

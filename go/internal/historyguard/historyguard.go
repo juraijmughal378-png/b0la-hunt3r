@@ -214,12 +214,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	return out
 }
 
+// Frame qualifiers (frames, frames[0], window[0],
+// window.frames[1]) reach the same History object as
+// top/parent (review 2026-12-29).
 var (
 	historyCallRe = regexp.MustCompile(
-		`(?:\(\s*0\s*,\s*)?(?:\(\s*)?(?:\b(window|self|globalThis|top|parent)(?:\s*\))?\s*\.\s*(?:\(\s*)?history(?:\s*\))?|\bhistory(?:\s*\))?)` +
+		`(?:\(\s*0\s*,\s*)?(?:\(\s*)?(?:\b((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:\s*\))?\s*\.\s*(?:\(\s*)?history(?:\s*\))?|\bhistory(?:\s*\))?)` +
 			`\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?(?:\(|\)\s*\()`)
 	historyReflectRe = regexp.MustCompile(
-		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?(?:(window|self|globalThis|top|parent)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)\b`)
+		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)\b`)
 	stateKeyRe = regexp.MustCompile(
 		`(?:\x01([0-9]+)\x02|\[\s*\x01([0-9]+)\x02\s*\]|(?:^|[{,])\s*\.?\s*([A-Za-z_$][\w$]*))\s*:`)
 	shorthandKeyRe = regexp.MustCompile(
@@ -238,18 +241,20 @@ var (
 	shadowDestructureRe = regexp.MustCompile(
 		`\{[^{}]*\bhistory\s*(?::\s*history\b)?\s*(?:=[^},]*)?(?:,|\})\s*=\s*([A-Za-z_$][\w$]*)`)
 	aliasRe = regexp.MustCompile(
-		`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*` +
-			`(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\b`)
+		`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*` +
+			`(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*\s*\.\s*))?history\b`)
 	historyDestructureRe = regexp.MustCompile(
-		`\{[^{}]*\bhistory\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:window|self|globalThis|top|parent)\b`)
+		`\{[^{}]*\bhistory\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:[^\w$]|$)`)
 	methodAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\s*\.\s*(pushState|replaceState)\b`)
+		`([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*\s*\.\s*))?history\s*\.\s*(pushState|replaceState)\b`)
 	methodDestructureRe = regexp.MustCompile(
 		`\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\b`)
 	nestedMethodDestructureRe = regexp.MustCompile(
-		`\{[^{}]*\bhistory\s*:\s*\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*(?:window|self|globalThis|top|parent)\b`)
+		`\{[^{}]*\bhistory\s*:\s*\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*(?:(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:[^\w$]|$)`)
 	chainAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*(pushState|replaceState)\b)?`)
+		`([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*(pushState|replaceState|history)\b)?`)
+	windowAliasRe = regexp.MustCompile(
+		`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*(?:window|self|globalThis)\b`)
 )
 
 // scan inventories one body: only executable JS (script
@@ -345,7 +350,7 @@ func scanCode(code string, literals []string, page *url.URL,
 	}
 	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 		name := code[am[2]:am[3]]
-		if name == "history" || shadowed && am[4] < 0 {
+		if gluedBefore(code, am[2]) || name == "history" || shadowed && am[4] < 0 {
 			continue
 		}
 		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
@@ -385,6 +390,18 @@ func scanCode(code string, literals []string, page *url.URL,
 		}
 		addDef(alias, code[am[2]:am[3]], am[1])
 	}
+	for _, am := range windowAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if gluedBefore(code, am[2]) {
+			continue
+		}
+		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
+			strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
+			continue
+		}
+		// method "window" marks a window-object alias
+		// (review 2026-12-29b).
+		addDef(code[am[2]:am[3]], "window", am[1])
+	}
 	// Alias chains and methods taken off an alias:
 	// const h2 = h; const p = h.pushState; const q = p.
 	for changed := true; changed; {
@@ -399,7 +416,9 @@ func scanCode(code string, literals []string, page *url.URL,
 					continue
 				}
 				switch {
-				case am[6] >= 0 && d.method == "":
+				case am[6] >= 0 && code[am[6]:am[7]] == "history" && d.method == "window":
+					changed = addDef(name, "", am[1]) || changed
+				case am[6] >= 0 && code[am[6]:am[7]] != "history" && d.method == "":
 					changed = addDef(name, code[am[6]:am[7]], am[1]) || changed
 				case am[6] < 0:
 					changed = addDef(name, d.method, am[1]) || changed
@@ -418,9 +437,13 @@ func scanCode(code string, literals []string, page *url.URL,
 		live := func(pos int) bool {
 			return pos >= d.defEnd && pos < end && !precededByMember(code, pos)
 		}
-		if d.method == "" {
+		if d.method == "" || d.method == "window" {
+			recv := `\s*\.\s*`
+			if d.method == "window" {
+				recv = `\s*\.\s*history\s*\.\s*`
+			}
 			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
-				`\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
+				recv + `(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
 			for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 				if live(m[0]) {
 					mode := ""

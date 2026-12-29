@@ -240,9 +240,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		code = reviewCNormalize(code, literals)
 		shadowed := map[string]bool{}
 		for _, name := range []string{"indexedDB", "webkitIndexedDB",
-			"mozIndexedDB", "window", "globalThis", "self"} {
+			"mozIndexedDB", "window", "globalThis", "self",
+			"top", "parent", "frames", "opener", "document"} {
 			shadowed[name] = shadowedGlobal(code, name)
 		}
+		code = h29NormalizeFrameFactory(code, shadowed)
 		for _, m := range idbMethodRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) ||
 				receiverShadowed(code, m, shadowed) {

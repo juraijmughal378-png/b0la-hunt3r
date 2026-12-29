@@ -189,6 +189,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJSStringEvalC(snippet)
+		code = normalize20261229b(code, literals)
 		for _, m := range motionPermRe.FindAllStringIndex(code, -1) {
 			// A feature-check reference counts; a lookalike
 			// member (requestPermission2) does not.

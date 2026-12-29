@@ -103,6 +103,9 @@ var overrideHeaders = []string{
 	// (review 2026-12-28, second pass).
 	"x-original-method",
 	"x-method",
+	// Bare spelling of the same carrier (2026-12-29
+	// lane K).
+	"http-method",
 }
 
 var mutatingVerbs = map[string]bool{
@@ -252,6 +255,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		refused := ex.Status >= 400 && ex.Status < 500
 		targets := methodParamTargets(ex)
 		headers := overrideHeaderNames(ex)
+		headerTargets := overrideHeaderTargets(ex)
 
 		mutating := []string{}
 		safe := []string{}
@@ -269,9 +273,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 
+		mutatingHeader := []string{}
+		for _, t := range headerTargets {
+			if mutatingVerbs[t] ||
+				t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS") {
+				mutatingHeader = append(mutatingHeader, t)
+			}
+		}
+
 		switch {
 		case served && len(mutating) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS"):
 			add(ex, VerdictMutatingTunnel, true, []string{"_method"}, mutating)
+		case served && len(mutatingHeader) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS"):
+			// A recorded mutating verb in an override
+			// header is the tunnel itself, not mere
+			// header presence (2026-12-29 lane AX third
+			// pass).
+			add(ex, VerdictMutatingTunnel, true, headers, mutatingHeader)
 		case served && len(headers) > 0 && (method == "GET" || method == "HEAD" || method == "OPTIONS"):
 			add(ex, VerdictHeaderOnSafe, true, headers, targets)
 		case served && len(headers) > 0 && method == "POST":
@@ -570,15 +588,56 @@ func carriersOf(headers, targets []string) []string {
 	return out
 }
 
+// overrideHeaderTargets reads the recorded verb values
+// of every override header copy: stacks disagree on
+// first-vs-last duplicate headers, so a mutating verb in
+// any copy counts (2026-12-29 lane AX third pass). A
+// present-but-unrecorded value contributes nothing.
+func overrideHeaderTargets(ex models.Exchange) []string {
+	found := map[string]bool{}
+	for _, header := range ex.RequestHeaders {
+		if !header.Present || header.Value == "" {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(header.Name))
+		matched := false
+		for _, canonical := range overrideHeaders {
+			underscore := strings.ReplaceAll(canonical, "-", "_")
+			if name == canonical || name == underscore ||
+				name == "http_"+underscore {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		folded := strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldLookalike(r)
+		}, header.Value)
+		if verb := strings.ToUpper(strings.Trim(folded, " \t\r\n\f\v")); isVerb(verb) {
+			found[verb] = true
+		}
+	}
+	return sortedKeys(found)
+}
+
 // overrideHeaderNames names the override headers present
 // in the captured request headers.
 func overrideHeaderNames(ex models.Exchange) []string {
 	found := map[string]bool{}
 	for _, name := range overrideHeaders {
 		// Underscore spelling is the CGI-style conversion
-		// some stacks apply to header names.
+		// some stacks apply to header names, and the
+		// HTTP_ prefix is the CGI environment form of the
+		// same header (2026-12-29 lane K).
+		underscore := strings.ReplaceAll(name, "-", "_")
 		if models.HasHeader(ex.RequestHeaders, name) ||
-			models.HasHeader(ex.RequestHeaders, strings.ReplaceAll(name, "-", "_")) {
+			models.HasHeader(ex.RequestHeaders, underscore) ||
+			models.HasHeader(ex.RequestHeaders, "http_"+underscore) {
 			found[name] = true
 		}
 	}
@@ -626,6 +685,16 @@ func methodParamTargets(ex models.Exchange) []string {
 		}
 	}
 	isCarrierField := func(name string) bool {
+		// Array-notation carriers (_method[]=DELETE,
+		// _method[0]=DELETE) are the same field to
+		// PHP/Rails-style parameter parsing
+		// (2026-12-29 lane AF second pass).
+		if i := strings.Index(name, "["); i > 0 && strings.HasSuffix(name, "]") {
+			inner := name[i+1 : len(name)-1]
+			if inner == "" || strings.Trim(inner, "0123456789") == "" {
+				name = name[:i]
+			}
+		}
 		switch strings.ToLower(name) {
 		case "_method", "http_method_override",
 			"x_http_method_override", "x-http-method-override",

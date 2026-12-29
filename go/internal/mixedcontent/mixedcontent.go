@@ -237,7 +237,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// Primary subresource attribute per element.
 			attr := ""
 			switch tag {
-			case "script", "img", "iframe", "video", "audio",
+			case "script", "img", "image", "iframe", "video", "audio",
 				"source", "track", "embed", "input":
 				attr = "src"
 			case "link":
@@ -250,7 +250,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			inputType := strings.ToLower(strings.TrimSpace(attrs["type"]))
 			if attr != "" && !(tag == "input" && inputType != "image") {
 				if raw, ok := attrs[attr]; ok {
-					candidates = append(candidates, candidate{tag, raw, isActive(tag, attrs)})
+					// In HTML content <image> is renamed to
+					// <img> by the parser, so its src loads
+					// like an img src (review 2026-12-29c).
+					shapeTag := tag
+					if tag == "image" {
+						shapeTag = "img"
+					}
+					candidates = append(candidates, candidate{shapeTag, raw, isActive(tag, attrs)})
 				}
 			}
 			// formaction overrides the form action on submit
@@ -271,9 +278,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					candidates = append(candidates, candidate{"video-poster", raw, false})
 				}
 			}
-			if tag == "img" || tag == "source" {
+			if tag == "img" || tag == "image" || tag == "source" {
 				for _, raw := range srcsetURLs(attrs["srcset"]) {
-					candidates = append(candidates, candidate{tag + "-srcset", raw, false})
+					shapeTag := tag
+					if tag == "image" {
+						shapeTag = "img"
+					}
+					candidates = append(candidates, candidate{shapeTag + "-srcset", raw, false})
 				}
 			}
 			if tag == "link" && relHasToken(attrs["rel"], "preload") {

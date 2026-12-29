@@ -18,7 +18,7 @@ import (
 
 var (
 	reviewCReflectGetRe = regexp.MustCompile(
-		`\bReflect\s*\.\s*get\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*)\s*,\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)\s*\)`)
+		`\bReflect\s*\.\s*get\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*)\s*,\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)(?:\s*,\s*(?:[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*|\s*\[\s*[0-9]+\s*\])*|\x01[0-9]+\x02))?\s*\)`)
 	reviewCArrayDestructureRe = regexp.MustCompile(
 		`\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*=\s*\[\s*([^\[\]]*?)\s*\]`)
 	reviewCSequenceRe      = regexp.MustCompile(`\(\s*(?:0|void\s+0)\s*,\s*`)
@@ -34,6 +34,7 @@ var (
 
 func reviewCNormalize(code string, literals []string) string {
 	if !reviewCReflectShadowRe.MatchString(code) {
+		code = h29cNormalizeReflectAliases(code)
 		code = reviewCReflectGetRe.ReplaceAllStringFunc(code, func(m string) string {
 			sub := reviewCReflectGetRe.FindStringSubmatch(m)
 			name := ""

@@ -1,6 +1,7 @@
 package otpguard
 
 import (
+	"html"
 	"regexp"
 	"strings"
 )
@@ -29,7 +30,13 @@ func multipartCodeParams(body string) []codeParam {
 	out := []codeParam{}
 	for _, m := range multipartNameRe.FindAllStringSubmatchIndex(body, -1) {
 		name := body[m[2]:m[3]]
-		normalized, ok := normalizeCodeName(name)
+		// A prefixed field name (x:otp) names the
+		// same code by its local name (2026-12-29).
+		local := name
+		if i := strings.LastIndex(local, ":"); i >= 0 {
+			local = local[i+1:]
+		}
+		normalized, ok := normalizeCodeName(local)
 		if !ok {
 			continue
 		}
@@ -64,14 +71,47 @@ func multipartCodeParams(body string) []codeParam {
 	return out
 }
 
+var cdataSectionRe = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
+
 var xmlOpenRe = regexp.MustCompile(
-	`<([A-Za-z][A-Za-z0-9_.-]*)(?:\s[^>]*)?>`)
+	`<([A-Za-z][A-Za-z0-9_.:-]*)(?:\s[^>]*)?>`)
+
+var xmlAttrRe = regexp.MustCompile(
+	`([A-Za-z][A-Za-z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 
 func xmlCodeParams(body string) []codeParam {
 	out := []codeParam{}
 	for _, m := range xmlOpenRe.FindAllStringSubmatchIndex(body, -1) {
+		// A code carried as an attribute (<req
+		// otp="…"/>, namespaced or reference-spelled)
+		// is the same submission as the element form
+		// (2026-12-29c).
+		for _, a := range xmlAttrRe.FindAllStringSubmatch(body[m[0]:m[1]], -1) {
+			local := a[1]
+			if i := strings.LastIndex(local, ":"); i >= 0 {
+				local = local[i+1:]
+			}
+			normalized, ok := normalizeCodeName(local)
+			if !ok {
+				continue
+			}
+			value := a[2]
+			if value == "" {
+				value = a[3]
+			}
+			value = html.UnescapeString(value)
+			if strings.TrimSpace(value) != "" {
+				out = append(out, shapeOf(normalized, value))
+			}
+		}
 		name := body[m[2]:m[3]]
-		normalized, ok := normalizeCodeName(name)
+		// A namespaced element (<x:otp>) names the
+		// same code by its local name (2026-12-29).
+		local := name
+		if i := strings.LastIndex(local, ":"); i >= 0 {
+			local = local[i+1:]
+		}
+		normalized, ok := normalizeCodeName(local)
 		if !ok {
 			continue
 		}
@@ -82,10 +122,15 @@ func xmlCodeParams(body string) []codeParam {
 			continue
 		}
 		value := rest[:i]
+		// Character references (&#55;, &#x37;) and
+		// CDATA spell the same code to the XML
+		// parser (2026-12-29b).
+		value = cdataSectionRe.ReplaceAllString(value, "$1")
 		if strings.Contains(value, "<") ||
 			strings.TrimSpace(value) == "" {
 			continue
 		}
+		value = html.UnescapeString(value)
 		out = append(out, shapeOf(normalized, value))
 	}
 	return out

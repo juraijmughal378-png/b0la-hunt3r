@@ -205,8 +205,9 @@ func scan(body, contentType string, page *url.URL, add func(verdict string, loud
 			!strings.Contains(snippet, `\u`) {
 			continue
 		}
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEval29(snippet)
 		code = reviewCNormalize(code, literals)
+		code = normalize20261229b(code, literals)
 		// A locally declared navigator shadows the global:
 		// only global-qualified shapes count, and a
 		// shadowed qualifier counts for nothing.

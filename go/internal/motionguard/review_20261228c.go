@@ -16,9 +16,12 @@ import (
 // and appends it, placeholder indices offset into the merged
 // literal table. Depth is capped; inert strings stay inert.
 var stringEvalCallReC = regexp.MustCompile(
-	`(?:^|[^A-Za-z0-9_$.])(?:(?:window|globalThis|self)\s*\.\s*)?` +
-		`(?:eval|Function|setTimeout|setInterval)\s*\(\s*` +
-		`(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)`)
+	`(?:^|[^A-Za-z0-9_$.])(?:` +
+		`(?:(?:window|globalThis|self)\s*\.\s*)?(?:eval|Function|setTimeout|setInterval)\s*\(\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
+		`|\(\s*(?:0|void\s+0)\s*,\s*(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\)\s*\(\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
+		`|(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\.\s*call\s*\(\s*[^,()]*,\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
+		`|(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)\s*\]` +
+		`|Reflect\s*\.\s*construct\s*\(\s*(?:(?:window|globalThis|self)\s*\.\s*)?Function\s*,\s*\[\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)\s*\])`)
 
 var stringEvalPlaceholderReC = regexp.MustCompile("\x01([0-9]+)\x02")
 
@@ -32,10 +35,20 @@ func lexJSStringEvalDepthC(snippet string, depth int) (string, []string) {
 		return code, literals
 	}
 	for _, m := range stringEvalCallReC.FindAllStringSubmatchIndex(code, -1) {
+		start, end := -1, -1
+		for g := 1; 2*g+1 < len(m); g++ {
+			if m[2*g] >= 0 {
+				start, end = m[2*g], m[2*g+1]
+				break
+			}
+		}
+		if start < 0 {
+			continue
+		}
 		var inner strings.Builder
 		ok := true
 		for _, p := range stringEvalPlaceholderReC.FindAllStringSubmatch(
-			code[m[2]:m[3]], -1) {
+			code[start:end], -1) {
 			n, err := strconv.Atoi(p[1])
 			if err != nil || n < 0 || n >= len(literals) {
 				ok = false

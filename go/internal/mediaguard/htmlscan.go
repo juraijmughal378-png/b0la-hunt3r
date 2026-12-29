@@ -46,6 +46,12 @@ func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
 	var stack []foreignFrame
+	// shadowStack holds the open-element stack length at
+	// each open declarative shadow root, restored when
+	// its template closes: shadow content is a separate
+	// tree, so elements left open inside it do not leak
+	// into the outer document (2026-12-29 third pass).
+	var shadowStack []int
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -103,6 +109,10 @@ func scanTags(body string, fn func(htmlTag)) {
 		if closing {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
+			} else if name == "template" && len(shadowStack) > 0 {
+				stack = stack[:shadowStack[len(shadowStack)-1]]
+				shadowStack = shadowStack[:len(shadowStack)-1]
+				continue
 			}
 			if templateDepth == 0 {
 				stack = popFrame(stack, name)
@@ -135,10 +145,27 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		if name == "template" {
+			// A declarative shadow root renders its
+			// content in the host's shadow tree, unlike
+			// a plain template: scan it as live markup
+			// when the mode is open/closed, the parent
+			// is a valid shadow host (a custom element
+			// or a listed element) with no shadow root
+			// yet, and it is not foreign content.
+			mode := strings.TrimSpace(attrs["shadowrootmode"])
+			if (strings.EqualFold(mode, "open") ||
+				strings.EqualFold(mode, "closed")) &&
+				len(stack) > 0 && !inForeign(stack) &&
+				!stack[len(stack)-1].hasShadow &&
+				validShadowHost(stack[len(stack)-1].name) {
+				stack[len(stack)-1].hasShadow = true
+				shadowStack = append(shadowStack, len(stack))
+				continue
+			}
 			templateDepth = 1
 			continue
 		}
-		stack = popBreakout(stack, name)
+		stack = popBreakout(stack, name, attrs)
 		emit := !inForeign(stack)
 		mediaHasSrc := false
 		for j := len(stack) - 1; j >= 0; j-- {
@@ -376,9 +403,26 @@ func asciiLower(s string) string {
 // integration points) or a breakout element pops back
 // to HTML content. Only HTML-context tags are scanned.
 type foreignFrame struct {
-	name    string
-	foreign bool // children are foreign content
-	hasSrc  bool // video/audio src attribute present
+	name      string
+	foreign   bool // children are foreign content
+	hasSrc    bool // video/audio src attribute present
+	hasShadow bool // a declarative shadow root attached
+}
+
+// validShadowHost reports whether name can host a
+// declarative shadow root: a custom element (hyphenated)
+// or one of the elements the DOM spec lists.
+func validShadowHost(name string) bool {
+	if strings.Contains(name, "-") {
+		return true
+	}
+	switch name {
+	case "article", "aside", "blockquote", "body", "div",
+		"footer", "h1", "h2", "h3", "h4", "h5", "h6",
+		"header", "main", "nav", "p", "section", "span":
+		return true
+	}
+	return false
 }
 
 var breakoutElements = map[string]bool{
@@ -402,13 +446,31 @@ var voidElements = map[string]bool{
 	"track": true, "wbr": true,
 }
 
-func integrationPoint(name string, attrs map[string]string) bool {
+// integrationPoint reports whether name, inside the
+// innermost foreign root on stack, is an HTML integration
+// point whose children parse as HTML: SVG foreignObject
+// and desc, MathML text integration points, and
+// annotation-xml with an HTML encoding (2026-12-29: desc
+// was missing, and each point only counts in its own
+// foreign vocabulary).
+func integrationPoint(stack []foreignFrame, name string,
+	attrs map[string]string) bool {
+	root := ""
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].name == "svg" || stack[i].name == "math" {
+			root = stack[i].name
+			break
+		}
+	}
 	switch name {
-	case "foreignobject", "mi", "mo", "mn", "ms", "mtext":
-		return true
+	case "foreignobject", "desc":
+		return root == "svg"
+	case "mi", "mo", "mn", "ms", "mtext":
+		return root == "math"
 	case "annotation-xml":
 		enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
-		return enc == "text/html" || enc == "application/xhtml+xml"
+		return root == "math" &&
+			(enc == "text/html" || enc == "application/xhtml+xml")
 	}
 	return false
 }
@@ -416,8 +478,18 @@ func integrationPoint(name string, attrs map[string]string) bool {
 // foreignContext reports whether the open-element stack
 // is currently inside foreign content, applying the
 // breakout rule for a start tag named name.
-func popBreakout(stack []foreignFrame, name string) []foreignFrame {
-	if !breakoutElements[name] {
+func popBreakout(stack []foreignFrame, name string,
+	attrs map[string]string) []foreignFrame {
+	// A font start tag breaks out of foreign content only
+	// when it carries a color, face or size attribute.
+	if name == "font" {
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		if !color && !face && !size {
+			return stack
+		}
+	} else if !breakoutElements[name] {
 		return stack
 	}
 	for len(stack) > 0 && stack[len(stack)-1].foreign {
@@ -436,9 +508,9 @@ func pushFrame(stack []foreignFrame, name string,
 		return stack
 	}
 	foreign := name == "svg" || name == "math" ||
-		(inForeign(stack) && !integrationPoint(name, attrs))
+		(inForeign(stack) && !integrationPoint(stack, name, attrs))
 	_, hasSrc := attrs["src"]
-	return append(stack, foreignFrame{name, foreign, hasSrc})
+	return append(stack, foreignFrame{name: name, foreign: foreign, hasSrc: hasSrc})
 }
 
 func popFrame(stack []foreignFrame, name string) []foreignFrame {

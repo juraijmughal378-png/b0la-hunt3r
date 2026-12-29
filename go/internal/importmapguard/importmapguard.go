@@ -199,8 +199,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, content := range importMapScripts(body) {
-			im, ok := parseImportMap(content)
+		for _, script := range importMapScripts(body) {
+			// Relative targets resolve against the
+			// document base URL (2026-12-29): the first
+			// <base href> before the map retargets them.
+			base := page
+			if script.baseSeen {
+				if ref, err := url.Parse(cleanURLReference(
+					strings.ReplaceAll(script.baseHref, `\`, "/"))); err == nil {
+					if resolved := page.ResolveReference(ref); resolved.Host != "" &&
+						(strings.EqualFold(resolved.Scheme, "http") ||
+							strings.EqualFold(resolved.Scheme, "https")) {
+						base = resolved
+					}
+				}
+			}
+			im, ok := parseImportMap(script.content)
 			if !ok {
 				add(ex, template, VerdictMalformed, false, "importmap:malformed-json")
 				continue
@@ -240,7 +254,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					add(ex, template, VerdictMalformed, false, section+":malformed")
 					return
 				}
-				t := classifyTarget(page, value)
+				t := classifyTargetBase(page, base, value)
 				shape := section + ":" + t.Form
 				switch {
 				case t.Form == "data" || t.Form == "blob":
@@ -253,14 +267,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					// Loopback http is a secure context:
 					// quiet cross-origin inventory, not loud.
 					cover := "no-integrity"
-					if integrityCovers(page, im.Integrity, value) {
+					if integrityCovers(base, im.Integrity, value) {
 						cover = "integrity"
 					}
 					add(ex, template, VerdictCrossOriginTarget, false,
 						shape+":"+t.Relation+":"+cover)
 				case t.Relation == "cross-origin":
 					cover := "no-integrity"
-					if integrityCovers(page, im.Integrity, value) {
+					if integrityCovers(base, im.Integrity, value) {
 						cover = "integrity"
 					}
 					add(ex, template, VerdictCrossOriginTarget, false,
@@ -359,6 +373,14 @@ func normalizedHost(u *url.URL) string {
 // classifyTarget categorises raw against the page origin
 // without retaining the URL itself in any output.
 func classifyTarget(page *url.URL, raw string) target {
+	return classifyTargetBase(page, page, raw)
+}
+
+// classifyTargetBase resolves relative and
+// protocol-relative references against base (the
+// document base URL) while judging relation against
+// the page origin (2026-12-29).
+func classifyTargetBase(page, base *url.URL, raw string) target {
 	raw = cleanURLReference(raw)
 	if raw == "" {
 		return target{Form: "malformed", Relation: "malformed"}
@@ -388,16 +410,17 @@ func classifyTarget(page *url.URL, raw string) target {
 	}
 	if ref.Host != "" {
 		resolved := *ref
-		resolved.Scheme = strings.ToLower(page.Scheme)
+		resolved.Scheme = strings.ToLower(base.Scheme)
 		return target{Form: "protocol-relative",
-			Scheme:   strings.ToLower(page.Scheme),
+			Scheme:   strings.ToLower(base.Scheme),
 			Relation: originRelation(page, &resolved), Host: normalizedHost(&resolved),
 			Loopback: isLoopbackHost(resolved.Hostname())}
 	}
+	resolved := base.ResolveReference(ref)
 	return target{Form: "relative",
-		Scheme:   strings.ToLower(page.Scheme),
-		Relation: "same-origin", Host: normalizedHost(page),
-		Loopback: isLoopbackHost(page.Hostname())}
+		Scheme:   strings.ToLower(resolved.Scheme),
+		Relation: originRelation(page, resolved), Host: normalizedHost(resolved),
+		Loopback: isLoopbackHost(resolved.Hostname())}
 }
 
 // originRelation classifies ref against page. A scheme
@@ -534,9 +557,44 @@ var inertContainers = map[string]bool{
 	"svg": true, "math": true,
 }
 
-func importMapScripts(body string) []string {
+type importMapScript struct {
+	content  string
+	baseHref string
+	baseSeen bool
+}
+
+type foreignFrame struct {
+	name    string
+	foreign bool
+}
+
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "meta": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+func importMapScripts(body string) []importMapScript {
 	lower := strings.ToLower(body)
-	var out []string
+	var out []importMapScript
+	var stack []foreignFrame
+	baseHref, baseSeen := "", false
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore a base token; script is still processed.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
+	inForeign := func() bool {
+		return len(stack) > 0 && stack[len(stack)-1].foreign
+	}
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -545,7 +603,6 @@ func importMapScripts(body string) []string {
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
 			rest := body[i+4:]
-			// Abrupt comment closes: <!--> and <!--->.
 			if strings.HasPrefix(rest, ">") {
 				i += 5
 				continue
@@ -599,15 +656,104 @@ func importMapScripts(body string) []string {
 		if start < k {
 			name = lower[start:k]
 		}
-		if !closing && name == "plaintext" {
+		selfClosing := strings.HasSuffix(
+			strings.TrimSpace(body[i:end]), "/")
+		if closing {
+			if !inForeign() {
+				switch name {
+				case "select":
+					inSelect = false
+				case "frameset":
+					if framesetDepth > 0 {
+						framesetDepth--
+						if framesetDepth == 0 {
+							framesetDone = true
+						}
+					}
+				}
+			}
+			for d := len(stack) - 1; d >= 0; d-- {
+				if stack[d].name == name {
+					stack = stack[:d]
+					break
+				}
+			}
+			i = end + 1
+			continue
+		}
+		if name == "plaintext" && !inForeign() {
+			if inSelect || framesetDepth > 0 || framesetDone {
+				i = end + 1
+				continue
+			}
 			break
 		}
-		if !closing && (name == "template" || inertContainers[name]) &&
-			!strings.HasSuffix(strings.TrimSpace(body[i:end]), "/") {
-			// Skip the whole inert container. Nesting
-			// counts only for template/svg/math; raw-text
-			// elements end at their first close tag.
-			nests := name == "template" || name == "svg" || name == "math"
+		if inForeign() {
+			attrs := parseTagAttrs(body[i : end+1])
+			breakout := breakoutElements[name]
+			if name == "font" {
+				_, color := attrs["color"]
+				_, face := attrs["face"]
+				_, size := attrs["size"]
+				breakout = color || face || size
+			}
+			if breakout {
+				// A breakout element pops foreign
+				// content (2026-12-29).
+				for len(stack) > 0 && stack[len(stack)-1].foreign {
+					stack = stack[:len(stack)-1]
+				}
+			} else if isIntegrationPoint(name, attrs, stack) {
+				if !selfClosing {
+					stack = append(stack, foreignFrame{name, false})
+				}
+				i = end + 1
+				continue
+			} else {
+				if name == "script" || name == "style" {
+					// Foreign script/style content is
+					// raw text: a close spelled there
+					// does not pop the foreign root.
+					close := strings.Index(lower[end+1:], "</"+name)
+					if close < 0 {
+						break
+					}
+					gt := strings.IndexByte(body[end+1+close:], '>')
+					if gt < 0 {
+						break
+					}
+					i = end + 1 + close + gt + 1
+					continue
+				}
+				if !selfClosing {
+					stack = append(stack, foreignFrame{name, true})
+				}
+				i = end + 1
+				continue
+			}
+		}
+		if (name == "svg" || name == "math") && !selfClosing &&
+			!inSelect && framesetDepth == 0 && !framesetDone {
+			stack = append(stack, foreignFrame{name, true})
+			i = end + 1
+			continue
+		}
+		if inSelect && name != "template" && name != "textarea" &&
+			inertContainers[name] {
+			i = end + 1 // ignored token; content stays in select
+			continue
+		}
+		if (framesetDepth > 0 || framesetDone) && name != "noframes" &&
+			inertContainers[name] {
+			i = end + 1
+			continue
+		}
+		if name == "textarea" && inSelect {
+			inSelect = false // textarea pops the select (2026-12-29c)
+		}
+		if (name == "template" || inertContainers[name]) &&
+			name != "svg" && name != "math" && !selfClosing {
+			nests := name == "template"
 			depth := 1
 			pos := end + 1
 			for pos < len(body) && depth > 0 {
@@ -627,7 +773,6 @@ func importMapScripts(body string) []string {
 					depth--
 					pos += closeIdx + 2 + len(name)
 				default:
-					// Lookalike (</textareax>): step past.
 					if open >= 0 && (closeIdx < 0 || open < closeIdx) {
 						pos += open + 1
 					} else {
@@ -642,7 +787,21 @@ func importMapScripts(body string) []string {
 			}
 			continue
 		}
-		if !closing && name == "script" {
+		switch {
+		case name == "select" && framesetDepth == 0 && !framesetDone:
+			inSelect = !inSelect
+		case name == "frameset" && !inSelect && !framesetDone:
+			framesetDepth++
+		case name == "input" || name == "keygen":
+			inSelect = false
+		}
+		if name == "base" && !baseSeen && !inSelect &&
+			framesetDepth == 0 && !framesetDone {
+			if href, ok := attrValue(body[i:end+1], "href"); ok {
+				baseHref, baseSeen = href, true
+			}
+		}
+		if name == "script" {
 			tag := body[i : end+1]
 			contentStart := end + 1
 			close := -1
@@ -673,15 +832,47 @@ func importMapScripts(body string) []string {
 					i = close + gt + 1
 				}
 			}
-			if typ, ok := attrValue(tag, "type"); ok &&
+			// A src attribute makes the browser skip
+			// the element entirely (2026-12-29b):
+			// external import maps are unsupported.
+			_, hasSrc := attrValue(tag, "src")
+			if typ, ok := attrValue(tag, "type"); ok && !hasSrc && !framesetDone &&
 				strings.EqualFold(strings.TrimSpace(typ), "importmap") {
-				out = append(out, content)
+				out = append(out, importMapScript{
+					content: content, baseHref: baseHref,
+					baseSeen: baseSeen})
 			}
 			continue
 		}
 		i = end + 1
 	}
 	return out
+}
+
+// isIntegrationPoint reports name opens HTML content
+// inside the nearest foreign root on the stack.
+func isIntegrationPoint(name string, attrs map[string]string,
+	stack []foreignFrame) bool {
+	root := ""
+	for d := len(stack) - 1; d >= 0; d-- {
+		if stack[d].name == "svg" || stack[d].name == "math" {
+			root = stack[d].name
+			break
+		}
+	}
+	switch root {
+	case "svg":
+		return name == "foreignobject" || name == "desc" || name == "title"
+	case "math":
+		switch name {
+		case "mi", "mo", "mn", "ms", "mtext":
+			return true
+		case "annotation-xml":
+			enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
+			return enc == "text/html" || enc == "application/xhtml+xml"
+		}
+	}
+	return false
 }
 
 func tagNameBoundary(lower string, i int) bool {
