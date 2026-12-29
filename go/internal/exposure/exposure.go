@@ -87,6 +87,37 @@ var SensitiveNameTokens = map[string]bool{
 	// 2026-12-28: a reset code is the reset credential
 	// itself; bare "code" stays quiet (statusCode).
 	"resetcode": true,
+	// 2026-12-29: credential-code compounds and
+	// key-material names the differ already masks;
+	// bare "code"/"key"/"seed" stay quiet.
+	"sshkey": true, "masterkey": true, "gpgkey": true,
+	"walletseed": true, "keymaterial": true,
+	"verificationcode": true, "confirmationcode": true,
+	"authcode": true, "recoverycode": true,
+	"backupcode": true, "onetimecode": true,
+	"securityanswer": true,
+	// 2026-12-29b: secret compounds with no trigger word
+	// and the *_key family the differ masks; bare
+	// "seed"/"phrase"/"key" stay quiet.
+	"recoveryphrase": true, "backupphrase": true,
+	"masterseed": true, "backupseed": true,
+	"seedwords": true, "hmackey": true, "aeskey": true,
+	"pgpkey": true, "deploykey": true,
+	"presharedkey": true, "sharedkey": true,
+	"accountkey": true, "clientkey": true,
+	"authkey": true, "recoverykey": true,
+	"decryptionkey": true, "licensekey": true,
+	"webhookkey": true, "appkey": true,
+	"consumerkey": true, "activationkey": true,
+	// 2026-12-29d: access/activation/unlock/invite/
+	// pairing/totp/authenticator codes, derived/root/
+	// backup/vault keys and connection strings.
+	"accesscode": true, "activationcode": true,
+	"unlockcode": true, "invitecode": true,
+	"pairingcode": true, "totpcode": true,
+	"authenticatorcode": true, "derivedkey": true,
+	"rootkey": true, "backupkey": true, "vaultkey": true,
+	"connectionstring": true,
 }
 
 // homoglyphs folds lookalike letters (Cyrillic and Greek
@@ -296,7 +327,7 @@ func fieldNameTokensMode(name string, acronym, foldLeet bool) []string {
 // maxSensitiveTokenLen bounds the concatenation window in
 // IsSensitiveName (the longest sensitive token,
 // "authorization").
-const maxSensitiveTokenLen = 13
+const maxSensitiveTokenLen = 17 // "authenticatorcode" (2026-12-29d)
 
 // tokenForms returns the spellings a token is checked under:
 // as-is, with a trailing digit suffix stripped ("password1"),

@@ -94,7 +94,9 @@ func signalSensitiveLabel(label string) bool {
 		switch parts[n-2] {
 		case "signing", "encryption", "master", "access",
 			"shared", "private", "secret", "api", "session",
-			"auth", "credential", "hmac":
+			"auth", "credential", "hmac",
+			// 2026-12-29d key compounds.
+			"derived", "root", "backup", "vault":
 			return true
 		}
 		return false
@@ -141,13 +143,46 @@ func signalSensitiveLabel(label string) bool {
 		return true
 	}
 	// Glued compounds with no separator left to split.
+	// Compact form also catches separator spellings of
+	// the code/phrase labels (2026-12-29c).
+	compact := label
+	if strings.ContainsAny(label, "-_./") {
+		var b strings.Builder
+		b.Grow(len(label))
+		for i := 0; i < len(label); i++ {
+			if c := label[i]; c != '-' && c != '_' && c != '.' && c != '/' {
+				b.WriteByte(c)
+			}
+		}
+		compact = b.String()
+	}
 	for _, marker := range []string{
 		"password", "passwd", "passphrase", "apikey",
 		"accesstoken", "refreshtoken", "clientsecret",
-		"privatekey", "sessionid", "secretkey",
+		"privatekey", "sessionid", "secretkey", "connectionstring",
 	} {
-		if strings.Contains(label, marker) {
+		if strings.Contains(compact, marker) {
 			return true
+		}
+	}
+	if strings.Contains(compact, "code") ||
+		strings.Contains(compact, "mnemonic") ||
+		strings.Contains(compact, "exponent") ||
+		strings.Contains(compact, "key") ||
+		strings.Contains(compact, "cookie") {
+		for _, marker := range []string{
+			"resetcode", "twofactorcode", "securitycode",
+			"mnemonic", "privateexponent", "pincode",
+			"setcookie", "recoverycode", "backupcode",
+			// 2026-12-29d code compounds.
+			"accesscode", "activationcode", "unlockcode",
+			"invitecode", "pairingcode", "totpcode",
+			"authenticatorcode", "derivedkey", "rootkey",
+			"backupkey", "vaultkey",
+		} {
+			if strings.Contains(compact, marker) {
+				return true
+			}
 		}
 	}
 	return false

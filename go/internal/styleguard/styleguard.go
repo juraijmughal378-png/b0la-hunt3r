@@ -179,23 +179,64 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		type chunk struct{ context, css string }
+		type chunk struct {
+			context, css string
+			base         *url.URL
+		}
 		var chunks []chunk
 		if isServedCSS(ex, page) {
-			chunks = append(chunks, chunk{"served-css", body})
+			chunks = append(chunks, chunk{"served-css", body, page})
 		} else {
 			// Only markup a browser acts on: style blocks
 			// and exact style attributes on real tags.
 			// Commented, templated, raw-text or quoted
 			// lookalikes (data-style, title text) are inert.
-			for _, tag := range scanTags(body) {
-				if tag.name == "style" && styleApplies(tag) {
-					chunks = append(chunks, chunk{"style-block", tag.content})
-				}
-				if value, ok := tag.attrs["style"]; ok && value != "" {
-					chunks = append(chunks, chunk{"inline-style", value})
+			// A <base href> rebases the relative CSS
+			// references that follow it (2026-12-29
+			// review): the first base element with an href
+			// sets the document base for later chunks,
+			// earlier chunks keep the page URL, and a
+			// non-http(s) or unparseable href leaves the
+			// base at the page, as browsers do.
+			// An <iframe srcdoc> carries a nested HTML
+			// document the browser renders (2026-12-29b
+			// review): its style blocks and inline styles
+			// are fetched exactly like the outer page's,
+			// so collection recurses into srcdoc (depth
+			// capped; each level is an attribute value
+			// inside the last, so nesting shrinks fast).
+			// The nested document inherits the base in
+			// effect at the iframe, and its own first
+			// <base href> rebases from there.
+			var collect func(doc string, startBase *url.URL, depth int)
+			collect = func(doc string, startBase *url.URL, depth int) {
+				base := startBase
+				baseSeen := false
+				for _, tag := range scanTags(doc) {
+					if tag.name == "style" && styleApplies(tag) {
+						chunks = append(chunks, chunk{"style-block", tag.content, base})
+					}
+					if value, ok := tag.attrs["style"]; ok && value != "" {
+						chunks = append(chunks, chunk{"inline-style", value, base})
+					}
+					if tag.name == "base" && !baseSeen {
+						if href, ok := tag.attrs["href"]; ok {
+							baseSeen = true
+							if resolved, err := resolveRef(startBase, trimC0Space(href)); err == nil &&
+								(resolved.Scheme == "http" || resolved.Scheme == "https") &&
+								resolved.Host != "" {
+								base = resolved
+							}
+						}
+					}
+					if tag.name == "iframe" && depth < 8 {
+						if srcdoc, ok := tag.attrs["srcdoc"]; ok && srcdoc != "" {
+							collect(srcdoc, base, depth+1)
+						}
+					}
 				}
 			}
+			collect(body, page, 0)
 		}
 
 		for _, c := range chunks {
@@ -255,7 +296,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					strings.HasPrefix(asciiLower(ref), "data:") {
 					continue
 				}
-				resolved, cross, ok := classify(page, ref)
+				resolved, cross, ok := classify(page, c.base, ref)
 				if !ok {
 					continue
 				}
@@ -304,7 +345,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if !strings.EqualFold(page.Scheme, "https") {
 					continue
 				}
-				resolved, _, ok := classify(page, ref)
+				resolved, _, ok := classify(page, c.base, ref)
 				if ok && strings.EqualFold(resolved.Scheme, "http") &&
 					!isLoopback(resolved.Hostname()) {
 					add(ex, template, VerdictHTTPURLInHTTPS, false,
@@ -324,7 +365,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if !strings.EqualFold(page.Scheme, "https") {
 					continue
 				}
-				resolved, _, ok := classify(page, ref)
+				resolved, _, ok := classify(page, c.base, ref)
 				if ok && strings.EqualFold(resolved.Scheme, "http") &&
 					!isLoopback(resolved.Hostname()) {
 					add(ex, template, VerdictHTTPURLInHTTPS, false,
@@ -425,8 +466,13 @@ func groupAt(css string, loc []int, group int) string {
 	return css[loc[2*group]:loc[2*group+1]]
 }
 
-func classify(page *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
-	resolved, err := resolveRef(page, trimC0Space(ref))
+// classify resolves ref against base (the document base:
+// the page URL, or a <base href> target for chunks after
+// it) and reports cross-origin against the page itself,
+// so a relative reference rebased onto another host is
+// the cross-origin fetch the browser makes.
+func classify(page, base *url.URL, ref string) (resolved *url.URL, cross, ok bool) {
+	resolved, err := resolveRef(base, trimC0Space(ref))
 	if err != nil {
 		return nil, false, false
 	}

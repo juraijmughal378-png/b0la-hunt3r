@@ -122,6 +122,9 @@ var durationParams = map[string]bool{
 	"validfor": true, "expiresafter": true,
 	"lifetime": true, "maxage": true,
 	"xossexpires": true,
+	// Unit-naming duration spellings (2026-12-29b).
+	"expiresinseconds": true, "ttlseconds": true,
+	"validityseconds": true,
 }
 
 // epochParams carry an absolute expiry instant.
@@ -130,6 +133,8 @@ var epochParams = map[string]bool{
 	"expiresat": true, "expiration": true, "validuntil": true,
 	"expire": true, "expireat": true, "validto": true,
 	"deadline": true, "notafter": true, "until": true,
+	// Epoch spellings (2026-12-29b).
+	"expireson": true, "expirydate": true,
 }
 
 var urlRe = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
@@ -559,7 +564,7 @@ func observe(raw string) (observation, bool) {
 	epochExpiries := valuesOf("exp", "expires", "expiry", "se",
 		"expiresat", "expiration", "validuntil",
 		"expire", "expireat", "validto", "deadline",
-		"notafter", "until")
+		"notafter", "until", "expireson", "expirydate")
 	if param, life, ok := epochWindow(
 		valuesOf("iat", "issuedat", "validfrom", "nbf", "st"),
 		epochExpiries); ok {
@@ -1220,6 +1225,16 @@ func canonicalParam(norm, name string) string {
 		return "expire_at"
 	case "validto":
 		return "valid_to"
+	case "expiresinseconds":
+		return "expires_in_seconds"
+	case "ttlseconds":
+		return "ttl_seconds"
+	case "validityseconds":
+		return "validity_seconds"
+	case "expireson":
+		return "expires_on"
+	case "expirydate":
+		return "expiry_date"
 	}
 	return name
 }
@@ -1371,15 +1386,28 @@ func jwtClaims(value string) (iat, exp int64, hasIat, hasExp bool) {
 			return 0, 0, false, false
 		}
 	}
-	var claims map[string]any
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	// Duplicate iat/exp keys (2026-12-29c): a map decode is
+	// last-wins, but duplicated parameters prove the longest
+	// window, so every occurrence is read — earliest iat,
+	// latest exp.
+	dec := json.NewDecoder(strings.NewReader(string(payload)))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
 		return 0, 0, false, false
 	}
-	claim := func(name string) (int64, bool) {
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return 0, 0, false, false
+	}
+	claim := func(v any) (int64, bool) {
 		var n float64
-		switch v := claims[name].(type) {
-		case float64:
-			n = v
+		switch v := v.(type) {
+		case json.Number:
+			parsed, err := v.Float64()
+			if err != nil {
+				return 0, false
+			}
+			n = parsed
 		case string:
 			// Some minters stringify NumericDate claims.
 			parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
@@ -1393,16 +1421,43 @@ func jwtClaims(value string) (iat, exp int64, hasIat, hasExp bool) {
 		if math.IsNaN(n) || math.IsInf(n, 0) {
 			return 0, false
 		}
-		// Millisecond-scale claims read as milliseconds,
-		// as epoch parameters already do; reading them as
-		// seconds invents a 1000x lifetime.
+		// Millisecond- and microsecond-scale claims read
+		// as such, as epoch parameters already do;
+		// reading them as seconds invents a 1000x (or
+		// 1e6x, review 2026-12-29) lifetime.
 		if n >= 100_000_000_000 && n < 100_000_000_000_000 {
 			n /= 1000
+		} else if n >= 100_000_000_000_000 && n < 100_000_000_000_000_000 {
+			n /= 1_000_000
 		}
 		return int64(n), true
 	}
-	iat, hasIat = claim("iat")
-	exp, hasExp = claim("exp")
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return 0, 0, false, false
+		}
+		key, _ := ktok.(string)
+		var raw any
+		if err := dec.Decode(&raw); err != nil {
+			return 0, 0, false, false
+		}
+		// Nested values decode as maps with float64 leaves;
+		// only top-level scalar iat/exp are judged, as before.
+		if f, ok := raw.(float64); ok {
+			raw = json.Number(strconv.FormatFloat(f, 'g', -1, 64))
+		}
+		switch key {
+		case "iat":
+			if v, ok := claim(raw); ok && (!hasIat || v < iat) {
+				iat, hasIat = v, true
+			}
+		case "exp":
+			if v, ok := claim(raw); ok && (!hasExp || v > exp) {
+				exp, hasExp = v, true
+			}
+		}
+	}
 	return iat, exp, hasIat, hasExp
 }
 

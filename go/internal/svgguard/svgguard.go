@@ -20,7 +20,9 @@
 //   - svgguard_javascript_href (loud): href/xlink:href
 //     with a javascript: target (entity/whitespace
 //     obfuscation normalised before judging), including
-//     an <animate>/<set> that retargets href to one.
+//     an <animate>/<set> that retargets href to one and
+//     a form action / button-or-input formaction with
+//     one inside <foreignObject> HTML (2026-12-29).
 //   - svgguard_foreign_object (quiet): <foreignObject>
 //     element — embedded HTML surface.
 //   - svgguard_clean_svg (quiet): SVG block with none of
@@ -36,6 +38,7 @@
 package svgguard
 
 import (
+	"encoding/base64"
 	"fmt"
 	"html"
 	"net/url"
@@ -125,6 +128,13 @@ var knownSVGEvents = map[string]bool{
 const maxBodyScan = 256 * 1024
 
 var svgOpenRe = regexp.MustCompile(`(?is)<svg\b`)
+
+// nestedCarrierRe matches the elements that can carry a
+// whole nested document (iframe srcdoc, a data: document
+// in iframe/object/embed): the SVG inside one may be
+// percent- or base64-encoded, with no literal <svg in
+// the outer body for svgOpenRe to find (2026-12-29c).
+var nestedCarrierRe = regexp.MustCompile(`(?is)<(?:iframe|object|embed)\b`)
 
 // Entry is one aggregated svgguard signal. Shapes carries
 // "inline:script"/"served:event-handler:onload" style
@@ -220,7 +230,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !svgOpenRe.MatchString(body) {
+		if !svgOpenRe.MatchString(body) &&
+			!nestedCarrierRe.MatchString(body) {
 			continue
 		}
 		// A JSON body quoting SVG markup is data, not a
@@ -404,6 +415,78 @@ func decodeAttrValue(raw string, xml bool) (string, bool) {
 	return b.String(), true
 }
 
+// decodeDataDocument decodes a data: URL attribute
+// value that loads as a document — image/svg+xml (XML)
+// or text/html / application/xhtml+xml — returning the
+// nested document text. Percent-encoding and base64
+// payloads both decode; any other mediatype (text/plain
+// included, the data: default) is not a document a
+// browser renders as markup. ok is false for a value
+// that is not such a data: URL.
+func decodeDataDocument(raw string, xml bool) (string, bool, bool) {
+	decoded, ok := decodeAttrValue(raw, xml)
+	if !ok {
+		return "", false, false
+	}
+	// URL cleanup: tab/LF/CR vanish anywhere and leading/
+	// trailing C0 controls and spaces strip.
+	var b strings.Builder
+	for i := 0; i < len(decoded); i++ {
+		if c := decoded[i]; c != '\t' && c != '\n' && c != '\r' {
+			b.WriteByte(c)
+		}
+	}
+	s := b.String()
+	for len(s) > 0 && s[0] <= ' ' {
+		s = s[1:]
+	}
+	for len(s) > 0 && s[len(s)-1] <= ' ' {
+		s = s[:len(s)-1]
+	}
+	if len(s) < 5 || !strings.EqualFold(s[:5], "data:") {
+		return "", false, false
+	}
+	rest := s[5:]
+	comma := strings.IndexByte(rest, ',')
+	if comma < 0 {
+		return "", false, false
+	}
+	meta, payload := rest[:comma], rest[comma+1:]
+	parts := strings.Split(meta, ";")
+	mediatype := asciiLower(strings.TrimSpace(parts[0]))
+	nestedXML := false
+	switch mediatype {
+	case "image/svg+xml", "application/xhtml+xml":
+		nestedXML = true
+	case "text/html":
+	default:
+		return "", false, false
+	}
+	if len(parts) > 1 &&
+		strings.EqualFold(strings.TrimSpace(parts[len(parts)-1]), "base64") {
+		// Forgiving base64: whitespace is dropped and
+		// missing padding restored.
+		payload = strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r' {
+				return -1
+			}
+			return r
+		}, payload)
+		if rem := len(payload) % 4; rem != 0 {
+			payload += strings.Repeat("=", 4-rem)
+		}
+		raw, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			return "", false, false
+		}
+		return string(raw), nestedXML, true
+	}
+	if unescaped, err := url.PathUnescape(payload); err == nil {
+		payload = unescaped
+	}
+	return payload, nestedXML, true
+}
+
 // xmlCharRef parses a numeric character reference body
 // ("#106" / "#x6a") and reports the rune only when it is
 // a character XML allows.
@@ -492,6 +575,12 @@ type svgAttr struct{ name, value string }
 // them.
 func scanSVG(body, context string, xml bool,
 	add func(verdict string, loud bool, shape string)) {
+	scanSVGAt(body, context, xml, add, 0)
+}
+
+func scanSVGAt(body, context string, xml bool,
+	add func(verdict string, loud bool, shape string),
+	nestedDepth int) {
 	depth := 0
 	mathDepth := 0
 	templateDepth := 0
@@ -548,6 +637,18 @@ func scanSVG(body, context string, xml bool,
 	// is real character data.
 	htmlContent := func() bool {
 		return effective() > 0 || depth == 0 && mathDepth == 0
+	}
+	// inForeignObject reports whether a foreignObject
+	// integration point is open in the current SVG: its
+	// HTML children are rendered (a form there submits),
+	// unlike desc/title integration content.
+	inForeignObject := func() bool {
+		for k := integrationBase; k < len(integration); k++ {
+			if integration[k] == "foreignobject" {
+				return true
+			}
+		}
+		return false
 	}
 	blockFound := false
 	emit := func(verdict string, loud bool, shape string) {
@@ -733,7 +834,54 @@ func scanSVG(body, context string, xml bool,
 			parent = elemStack[n-1]
 		}
 		inside := depth > 0 || isSVG
+		// A nested document — an iframe srcdoc, or a
+		// data: URL an iframe/object/embed loads as a
+		// document — renders its SVG with the serving
+		// origin's privileges, script and handlers
+		// included, so collection recurses into it
+		// (2026-12-29c; depth capped, each level is an
+		// attribute value inside the last). Only where
+		// the carrier is a real HTML element: in HTML
+		// content or at an integration point, or in an
+		// XML document. The same spelling in pure SVG
+		// content is a foreign element and loads
+		// nothing, and an SVG loaded as an image
+		// (<img>/<use>/<image>) never runs script, so
+		// those carriers are not recursed into. A
+		// srcdoc shadows the src, as in a browser.
+		if nestedDepth < 8 && (xml || htmlContent()) {
+			switch local {
+			case "iframe":
+				if raw, ok := attrValue(attrs, "srcdoc", xml); ok {
+					if doc, ok := decodeAttrValue(raw, xml); ok && doc != "" {
+						scanSVGAt(doc, context, false, add, nestedDepth+1)
+					}
+				} else if raw, ok := attrValue(attrs, "src", xml); ok {
+					if doc, nestedXML, ok := decodeDataDocument(raw, xml); ok {
+						scanSVGAt(doc, context, nestedXML, add, nestedDepth+1)
+					}
+				}
+			case "object":
+				if raw, ok := attrValue(attrs, "data", xml); ok {
+					if doc, nestedXML, ok := decodeDataDocument(raw, xml); ok {
+						scanSVGAt(doc, context, nestedXML, add, nestedDepth+1)
+					}
+				}
+			case "embed":
+				if raw, ok := attrValue(attrs, "src", xml); ok {
+					if doc, nestedXML, ok := decodeDataDocument(raw, xml); ok {
+						scanSVGAt(doc, context, nestedXML, add, nestedDepth+1)
+					}
+				}
+			}
+		}
 		if inside && !brokeOut {
+			// href and xlink:href are duplicate spellings
+			// of one link target, and the plain href wins
+			// when both are present (SVG2), whatever
+			// their order: a shadowed xlink:href naming
+			// javascript: navigates nowhere (2026-12-29b).
+			_, hasPlainHref := attrValue(attrs, "href", xml)
 			for _, attr := range attrs {
 				attrName := attr.name
 				if !xml {
@@ -749,8 +897,26 @@ func scanSVG(body, context string, xml bool,
 				// (review 2026-12-28).
 				if (local == "a" || local == "area") &&
 					isHrefAttr(attrName, xml) &&
+					(attrName == "href" || !hasPlainHref) &&
 					isJavaScriptTargetMode(attr.value, xml) {
 					emit(VerdictJavaScriptHref, true, "javascript-href")
+				}
+				// A form action / formaction with a
+				// javascript: target runs script on submit
+				// exactly like a javascript: link, but only
+				// where the form is real HTML: inside a
+				// <foreignObject> integration point (or an
+				// XML document, where an XHTML-namespaced
+				// form is judged by local name like a link).
+				// A form in pure SVG content is a foreign
+				// element and submits nothing (2026-12-29).
+				if (xml || inForeignObject()) &&
+					isJavaScriptTargetMode(attr.value, xml) &&
+					(local == "form" && attrName == "action" ||
+						(local == "button" || local == "input") &&
+							attrName == "formaction") {
+					emit(VerdictJavaScriptHref, true,
+						"javascript-form-action")
 				}
 			}
 			if depth > 0 && local == "script" &&

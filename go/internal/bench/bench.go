@@ -148,6 +148,12 @@ func ParseArgs(argv []string) (Args, error) {
 	if len(args.Exports) == 0 {
 		return Args{}, errors.New("no export files given")
 	}
+	// The same file as both spec and export is a duplicate
+	// field: one recording parsed as the spec and counted
+	// as an export (2026-12-29b).
+	if args.SpecPath != "" && seenExports[filepath.Clean(args.SpecPath)] {
+		return Args{}, errors.New("spec file is also an export file (duplicate)")
+	}
 	return args, nil
 }
 
@@ -194,7 +200,8 @@ func hasHostileChars(s string) bool {
 			r >= '\u17b4' && r <= '\u17b5' ||
 			r >= '\u180b' && r <= '\u180f' ||
 			r == '\u115f' || r == '\u1160' ||
-			r == '\u3164' || r == '\uffa0' ||
+			r == '\u3164' || r == '\uffa0' || r == '\u2800' ||
+			r >= '\ufff9' && r <= '\ufffc' ||
 			r >= '\ufe00' && r <= '\ufe0f' ||
 			r >= '\U000e0100' && r <= '\U000e01ef'
 	})

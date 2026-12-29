@@ -22,11 +22,11 @@ package soft200corpus
 
 import (
 	"fmt"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soft200"
 	"sort"
 	"strings"
 	"unicode"
-
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/soft200"
+	"unicode/utf8"
 )
 
 // Family groups cases by the rule family they calibrate.
@@ -563,6 +563,10 @@ func Corpus() []Case {
 		resp(200, `{"error":"forbidden"}`), "canary-abc-123",
 		soft200.Enforced, soft200.RuleSoft200Error, true,
 		"Planted marker absent from a soft-200 error body: clean enforced refusal.")
+	add("canary-in-declared-public-object", FamilyCanaryProof,
+		resp(200, `{"id":42,"note":"canary-abc-123","is_public":true}`), "canary-abc-123",
+		soft200.Inconclusive, soft200.RuleCanaryDeclaredPublic, false,
+		"Marker received cross-identity, but the served object declares itself public, so legitimate access cannot be excluded: inconclusive, never proof.")
 
 	// --- Clean refusal statuses and authorisation-shaped
 	// ambiguous 4xx. ---
@@ -697,16 +701,21 @@ func Validate(cases []Case) error {
 		// JudgeEnforcement trims the canary, so the
 		// duplicate key does too (2026-12-28): a
 		// space-padded copy is the same input twice.
-		key := inputKey{c.Owner, c.Cross, strings.TrimSpace(c.Canary)}
+		key := inputKey{c.Owner, c.Cross, canaryDuplicateKey(c.Canary)}
 		switch {
 		case id == "":
 			return fmt.Errorf("soft200corpus: case with empty ID")
 		case seen[id]:
 			return fmt.Errorf("soft200corpus: duplicate case ID %q", c.ID)
-		case strings.ContainsFunc(c.ID, func(r rune) bool {
-			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-				r == '\u2028' || r == '\u2029'
-		}):
+		case !utf8.ValidString(c.ID) ||
+			strings.ContainsFunc(c.ID, invisibleIDChar):
+			// Invisible characters outside Cf (variation
+			// selectors, grapheme joiner, inherent marks,
+			// Hangul fillers) render as nothing, so an ID
+			// carrying one prints identically to the same
+			// ID without it — a duplicate uniqueness
+			// cannot tell apart (2026-12-29b review).
+			// Invalid UTF-8 prints mangled the same way.
 			return fmt.Errorf("soft200corpus: case ID %q carries control or format characters", c.ID)
 		case seenInputs[key] != "":
 			// Identical owner/cross/canary input under
@@ -736,25 +745,76 @@ func Validate(cases []Case) error {
 	return nil
 }
 
+// canaryDuplicateKey is the canary as JudgeEnforcement
+// effectively sees it for duplicate-input purposes: it
+// trims surrounding space and case-folds the marker when
+// matching, so a copy differing only in padding or case
+// is the same calibration point twice (2026-12-29c
+// review). The one case-sensitive judgement left is the
+// weak-entropy floor's distinct-rune count, so whether
+// that count is at most two rides along: "aA1aA1aA"
+// (three distinct runes) is not its lower-case spelling
+// (two) to the judge, and the pair stays valid.
+func canaryDuplicateKey(canary string) string {
+	canary = strings.TrimSpace(canary)
+	distinct := map[rune]bool{}
+	for _, r := range canary {
+		distinct[r] = true
+	}
+	weak := "strong"
+	if len(distinct) <= 2 {
+		weak = "weak"
+	}
+	return strings.ToLower(canary) + "\x00" + weak
+}
+
+// invisibleIDChar reports whether r renders as nothing
+// in a printed ID: control/format characters, line and
+// paragraph separators, variation selectors, the combining
+// grapheme joiner, Khmer/Mongolian inherent marks and
+// the Hangul fillers. Visible combining marks (accents)
+// are not invisible and stay allowed.
+func invisibleIDChar(r rune) bool {
+	switch {
+	case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+		return true
+	case r == '\u2028' || r == '\u2029' || r == '\u034f':
+		return true
+	case r >= '\u17b4' && r <= '\u17b5':
+		return true
+	case r >= '\u180b' && r <= '\u180d' || r == '\u180f':
+		return true
+	case r == '\u115f' || r == '\u1160' ||
+		r == '\u3164' || r == '\uffa0':
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f':
+		return true
+	case r >= '\U000e0000' && r <= '\U000e01ef':
+		return true
+	}
+	return false
+}
+
 // knownRules is the closed JudgeEnforcement rule
 // vocabulary Validate accepts (batch rules excluded:
 // batch patterns are not in this corpus).
 var knownRules = map[string]bool{
-	soft200.RuleCanaryMarker:       true,
-	soft200.RuleIdenticalBody:      true,
-	soft200.RuleRefusedStatus:      true,
-	soft200.RuleSoft200Error:       true,
-	soft200.RuleEmptyResult:        true,
-	soft200.RuleNoDataEnvelope:     true,
-	soft200.RuleInvalidBaseline:    true,
-	soft200.RuleServerError:        true,
-	soft200.RuleRedirect:           true,
-	soft200.RuleTransportError:     true,
-	soft200.RuleUnproven2xx:        true,
-	soft200.RulePartialData:        true,
-	soft200.RuleBodyTooLarge:       true,
-	soft200.RuleAmbiguous4xx:       true,
-	soft200.RuleWeakCanary:         true,
-	soft200.RuleRefusalWithData:    true,
-	soft200.RuleOwnerDataInRefusal: true,
+	soft200.RuleCanaryMarker:         true,
+	soft200.RuleIdenticalBody:        true,
+	soft200.RuleRefusedStatus:        true,
+	soft200.RuleSoft200Error:         true,
+	soft200.RuleEmptyResult:          true,
+	soft200.RuleNoDataEnvelope:       true,
+	soft200.RuleInvalidBaseline:      true,
+	soft200.RuleServerError:          true,
+	soft200.RuleRedirect:             true,
+	soft200.RuleTransportError:       true,
+	soft200.RuleUnproven2xx:          true,
+	soft200.RulePartialData:          true,
+	soft200.RuleBodyTooLarge:         true,
+	soft200.RuleAmbiguous4xx:         true,
+	soft200.RuleWeakCanary:           true,
+	soft200.RuleRefusalWithData:      true,
+	soft200.RuleOwnerDataInRefusal:   true,
+	soft200.RuleCanaryDeclaredPublic: true,
 }

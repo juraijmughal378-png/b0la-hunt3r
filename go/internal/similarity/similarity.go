@@ -40,6 +40,7 @@ package similarity
 import (
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"strconv"
 	"strings"
@@ -407,8 +408,223 @@ func foldCase(s string) string {
 	return b.String()
 }
 
+// renderedText reduces a body to the text a browser
+// renders: comments and inline-element tags vanish
+// ("log<b>in</b>" is the one word "login"), block-level
+// tags become a space so halves in separate blocks stay
+// separate words, attribute values vanish with their tag,
+// and script/style content — never rendered as page text —
+// is dropped whole (2026-12-29b review), as is inert
+// <template> content (2026-12-29c review). A '<' that cannot
+// start a tag is literal text. Markup is stripped before
+// character-reference decoding, so an encoded tag
+// ("log&#60;b&#62;in") stays the literal text it renders
+// as instead of joining the halves.
+func renderedText(body string) string {
+	inline := map[string]bool{
+		"a": true, "abbr": true, "b": true, "bdi": true,
+		"bdo": true, "cite": true, "code": true, "data": true,
+		"dfn": true, "em": true, "i": true, "kbd": true,
+		"mark": true, "q": true, "ruby": true, "s": true,
+		"samp": true, "small": true, "span": true,
+		"strong": true, "sub": true, "sup": true, "time": true,
+		"u": true, "var": true, "wbr": true,
+	}
+	var b strings.Builder
+	b.Grow(len(body))
+	for i := 0; i < len(body); {
+		lt := strings.IndexByte(body[i:], '<')
+		if lt < 0 {
+			b.WriteString(body[i:])
+			break
+		}
+		b.WriteString(body[i : i+lt])
+		i += lt
+		rest := body[i:]
+		if strings.HasPrefix(rest, "<!--") {
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				break
+			}
+			i += 4 + end + 3
+			continue
+		}
+		j := 1
+		closing := false
+		if j < len(rest) && rest[j] == '/' {
+			closing = true
+			j++
+		}
+		nameStart := j
+		for j < len(rest) && (rest[j] >= 'a' && rest[j] <= 'z' ||
+			rest[j] >= 'A' && rest[j] <= 'Z' ||
+			rest[j] >= '0' && rest[j] <= '9' || rest[j] == '-') {
+			j++
+		}
+		name := strings.ToLower(rest[nameStart:j])
+		if name == "" || name[0] < 'a' || name[0] > 'z' {
+			if len(rest) > 1 && (rest[1] == '!' || rest[1] == '?') {
+				// Declaration or bogus comment: renders
+				// as nothing.
+				if end := strings.IndexByte(rest, '>'); end >= 0 {
+					i += end + 1
+					continue
+				}
+			}
+			b.WriteByte('<')
+			i++
+			continue
+		}
+		// Tag end, honouring quoted attribute values.
+		var quote byte
+		end := -1
+		for k := j; k < len(rest); k++ {
+			c := rest[k]
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				}
+			case c == '"' || c == '\'':
+				quote = c
+			case c == '>':
+				end = k
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			b.WriteString(rest)
+			break
+		}
+		i += end + 1
+		switch {
+		case !closing && name == "template":
+			// Template content is inert: parsed into a
+			// separate fragment, rendered nowhere until
+			// script clones it. Drop through the matching
+			// close, counting nested templates.
+			i = skipTemplate(body, i)
+			b.WriteByte(' ')
+		case !closing && (name == "script" || name == "style"):
+			// Drop the element's content through its
+			// closing tag; unterminated drops the rest.
+			close := "</" + name
+			idx := -1
+			for from := i; from < len(body); {
+				lt := strings.IndexByte(body[from:], '<')
+				if lt < 0 {
+					break
+				}
+				at := from + lt
+				if at+len(close) <= len(body) &&
+					strings.EqualFold(body[at:at+len(close)], close) {
+					idx = at - i
+					break
+				}
+				from = at + 1
+			}
+			if idx < 0 {
+				i = len(body)
+			} else if gt := strings.IndexByte(body[i+idx:], '>'); gt >= 0 {
+				i += idx + gt + 1
+			} else {
+				i = len(body)
+			}
+			b.WriteByte(' ')
+		case inline[name]:
+			// Renders as nothing between the halves.
+		default:
+			b.WriteByte(' ')
+		}
+	}
+	return b.String()
+}
+
+// skipTemplate returns the index just past the
+// </template> matching a template whose content starts at
+// i, counting nested templates so an inner close does not
+// end the outer one's inert content. Comments and quoted
+// attribute values inside cannot forge a close; an
+// unterminated template swallows the rest of the body.
+func skipTemplate(body string, i int) int {
+	depth := 1
+	for i < len(body) {
+		lt := strings.IndexByte(body[i:], '<')
+		if lt < 0 {
+			return len(body)
+		}
+		i += lt
+		rest := body[i:]
+		if strings.HasPrefix(rest, "<!--") {
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				return len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
+		j := 1
+		closing := false
+		if j < len(rest) && rest[j] == '/' {
+			closing = true
+			j++
+		}
+		nameStart := j
+		for j < len(rest) && (rest[j] >= 'a' && rest[j] <= 'z' ||
+			rest[j] >= 'A' && rest[j] <= 'Z' ||
+			rest[j] >= '0' && rest[j] <= '9' || rest[j] == '-') {
+			j++
+		}
+		name := strings.ToLower(rest[nameStart:j])
+		var quote byte
+		end := -1
+		for k := j; k < len(rest); k++ {
+			c := rest[k]
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				}
+			case c == '"' || c == '\'':
+				quote = c
+			case c == '>':
+				end = k
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return len(body)
+		}
+		if name == "template" {
+			switch {
+			case closing:
+				depth--
+				if depth == 0 {
+					return i + end + 1
+				}
+			case !strings.HasSuffix(strings.TrimSpace(rest[:end]), "/"):
+				depth++
+			}
+		}
+		i += end + 1
+	}
+	return len(body)
+}
+
 func (f Flagger) denyMatch(body string) bool {
-	lower := foldInvisible(foldCase(body))
+	// Character references render as the characters they
+	// name ("log&#105;n" is "login" on the page), so decode
+	// them before matching (2026-12-29 review). One pass
+	// only: a double-encoded "&amp;#105;" decodes to the
+	// literal text "&#105;", exactly as a browser renders
+	// it, and stays unmatched. Decoding first also lets
+	// the folds below see an encoded uppercase or
+	// zero-width character.
+	lower := foldInvisible(foldCase(html.UnescapeString(renderedText(body))))
 	for _, p := range f.cfg.DenyPatterns {
 		if strings.Contains(lower, foldInvisible(foldCase(p))) {
 			return true

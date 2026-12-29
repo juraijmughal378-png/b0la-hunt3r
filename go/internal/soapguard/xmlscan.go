@@ -13,6 +13,7 @@ package soapguard
 
 import (
 	"html"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -248,7 +249,72 @@ func namespaceDeclares(attrs, marker string, boundary bool) bool {
 	return false
 }
 
+// decodeXMLRefs decodes the references XML itself
+// defines in an attribute value — the five predefined
+// entities and decimal/hex character references — so a
+// namespace URI spelled "wssecur&#105;ty" compares as the
+// URI the parser binds (2026-12-29b review). One pass
+// only: "&amp;#105;" decodes to the literal text
+// "&#105;". Anything else (an HTML-only named entity, a
+// malformed reference) stays literal, as an XML parser
+// would reject or keep it rather than decode it.
+func decodeXMLRefs(value string) string {
+	if !strings.Contains(value, "&") {
+		return value
+	}
+	var b strings.Builder
+	b.Grow(len(value))
+	for i := 0; i < len(value); {
+		if value[i] != '&' {
+			b.WriteByte(value[i])
+			i++
+			continue
+		}
+		semi := strings.IndexByte(value[i:], ';')
+		if semi < 0 || semi > 12 {
+			b.WriteByte(value[i])
+			i++
+			continue
+		}
+		ref := value[i+1 : i+semi]
+		decoded := ""
+		switch ref {
+		case "amp":
+			decoded = "&"
+		case "lt":
+			decoded = "<"
+		case "gt":
+			decoded = ">"
+		case "quot":
+			decoded = "\""
+		case "apos":
+			decoded = "'"
+		default:
+			if strings.HasPrefix(ref, "#x") || strings.HasPrefix(ref, "#X") {
+				if n, err := strconv.ParseInt(ref[2:], 16, 32); err == nil &&
+					n > 0 && n <= 0x10FFFF {
+					decoded = string(rune(n))
+				}
+			} else if strings.HasPrefix(ref, "#") {
+				if n, err := strconv.ParseInt(ref[1:], 10, 32); err == nil &&
+					n > 0 && n <= 0x10FFFF {
+					decoded = string(rune(n))
+				}
+			}
+		}
+		if decoded == "" {
+			b.WriteByte(value[i])
+			i++
+			continue
+		}
+		b.WriteString(decoded)
+		i += semi + 1
+	}
+	return b.String()
+}
+
 func namespaceValueMatches(value, marker string, boundary bool) bool {
+	value = decodeXMLRefs(value)
 	i := strings.Index(value, marker)
 	if i < 0 {
 		return false
@@ -524,6 +590,39 @@ func conventionalSOAPPrefix(name string) bool {
 func isWSSecurity(t tag, scopes []string) bool {
 	if t.local != "Security" {
 		return false
+	}
+	// A header block targeted at the SOAP "none" role
+	// must not be processed by any node (2026-12-29
+	// review): it is decoration, not security for the
+	// recipient, and must not suppress the loud verdict.
+	// Any other role/actor value may name this endpoint,
+	// which the recording cannot rule out, so it counts.
+	for _, attr := range parseAttrs(t.attrs) {
+		if localName(attr.name) != "role" && localName(attr.name) != "actor" {
+			continue
+		}
+		// Only an envelope-namespace role/actor targets
+		// the block (2026-12-29c review): an unprefixed
+		// role is in no namespace and a foreign prefix
+		// binds some other vocabulary, so a duplicate fake
+		// beside the real attribute must not override it.
+		// A conventional SOAP prefix counts unbound, as it
+		// does for the Envelope element itself.
+		prefix := elementPrefix(attr.name)
+		if prefix == "" ||
+			(!conventionalSOAPPrefix(attr.name) &&
+				!namespaceBound(scopes, prefix,
+					"schemas.xmlsoap.org/soap/envelope", true) &&
+				!namespaceBound(scopes, prefix,
+					"www.w3.org/2003/05/soap-envelope", true)) {
+			continue
+		}
+		value := strings.ToLower(strings.TrimSpace(html.UnescapeString(attr.value)))
+		value = strings.TrimSuffix(value, "/")
+		if strings.HasSuffix(value, "/role/none") ||
+			strings.HasSuffix(value, "/actor/none") {
+			return false
+		}
 	}
 	if prefix := elementPrefix(t.name); strings.EqualFold(prefix, "wsse") {
 		return true

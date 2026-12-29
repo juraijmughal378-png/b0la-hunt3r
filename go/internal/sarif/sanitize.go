@@ -88,7 +88,7 @@ var (
 	// verification / backup codes, account/license/
 	// encryption/master keys, remember-me, nonce, Digest
 	// response and PII labels.
-	sensitiveKVRe = regexp.MustCompile(`(?i)((?:\\?["'])?(?:[A-Za-z0-9]+[-_.])*(?:[A-Za-z]+)?(?:www-authenticate|proxy-authenticate|authorization|cookie|verification[-_. ]?code|one[-_. ]?time[-_. ]?(?:code|password|pin)|backup[-_. ]?code|recovery[-_. ]?code|auth[-_. ]?code|mfa[-_. ]?code|passphrase|pass[-_. ]?word|password|passwd|pwd|secret|token|api[-_. ]?key|client[-_. ]?secret|private[-_. ]?key|signing[-_. ]?key|encryption[-_. ]?key|account[-_. ]?key|license[-_. ]?key|activation[-_. ]?key|product[-_. ]?key|master[-_. ]?key|ssh[-_. ]?key|access[-_. ]?key|secret[-_. ]?key|session[-_. ]?id|jsessionid|phpsessid|sessid|sid|session|csrf(?:[-_. ]?token)?|remember[-_. ]?me|credentials?|auth|otp|totp|hotp|pin|cvv|cvc|signature|sig|nonce|response|phone|mobile|telephone|passport|cnic|ssn|iban)(?:(?-i:[A-Z])[A-Za-z0-9]*|[-_.][A-Za-z0-9]+|hash|value|cookie|header|field|key)*(?:\\?["'])?(?:\s*[:=]\s*|\s+is\s+))(\\?"[^"\r\n]*\\?"|\\?'[^'\r\n]*\\?'|[^\s,;}\]"']+)`)
+	sensitiveKVRe = regexp.MustCompile(`(?i)((?:\\?["'])?(?:[A-Za-z0-9]+[-_.])*(?:[A-Za-z]+)?(?:www-authenticate|proxy-authenticate|authorization|cookie|verification[-_. ]?code|one[-_. ]?time[-_. ]?(?:code|password|pin)|backup[-_. ]?code|recovery[-_. ]?code|auth[-_. ]?code|mfa[-_. ]?code|passcode|access[-_. ]?code|login[-_. ]?code|(?:security|confirmation|sms|email|authenticator)[-_. ]?code|passphrase|pass[-_. ]?word|password|passwd|pwd|secret|token|api[-_. ]?key|client[-_. ]?secret|private[-_. ]?key|signing[-_. ]?key|encryption[-_. ]?key|account[-_. ]?key|license[-_. ]?key|activation[-_. ]?key|product[-_. ]?key|master[-_. ]?key|ssh[-_. ]?key|access[-_. ]?key|secret[-_. ]?key|session[-_. ]?id|jsessionid|phpsessid|sessid|sid|session|csrf(?:[-_. ]?token)?|remember[-_. ]?me|credentials?|auth|otp|totp|hotp|pin|cvv|cvc|signature|sig|nonce|response|phone|mobile|telephone|passport|cnic|ssn|iban)(?:s)?(?:(?-i:[A-Z])[A-Za-z0-9]*|[-_.][A-Za-z0-9]+|hash|value|cookie|header|field|key)*(?:\\?["'])?(?:\s*[:=]\s*|\s+is\s+))(\\?"[^"\r\n]*\\?"|\\?'[^'\r\n]*\\?'|[^\s,;}\]"']+)`)
 	xmlSecretRe   = regexp.MustCompile(`(?i)<\s*((?:[A-Za-z0-9]+:)?[A-Za-z]*(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?token|client[-_]?secret|private[-_]?key|account[-_]?key|session[-_]?id|sid|credential|signature|otp|totp|pin|cvv|nonce|verification[-_]?code)[A-Za-z]*)\s*(?:\s[^>]*)?>[^<]+</\s*[^>]+>`)
 	b64SlashRe    = regexp.MustCompile(`[A-Za-z0-9+]{8,}(?:/[A-Za-z0-9+]{4,})+={0,2}`)
 	candidateRe   = regexp.MustCompile(`[A-Za-z0-9%_~+=\-]{4,}(?:\.[A-Za-z0-9%_~+=\-]{1,})*`)
@@ -1155,6 +1155,15 @@ func sensitiveKeyName(key string) bool {
 		}
 	}
 	flush()
+	// Plural parts name the same secret (2026-12-29c);
+	// normalise before judging, so backup+codes and
+	// api+keys pair up as their singular forms do.
+	for i, p := range parts {
+		switch p {
+		case "codes", "keys", "tokens", "passwords", "secrets":
+			parts[i] = p[:len(p)-1]
+		}
+	}
 	for i, p := range parts {
 		switch p {
 		case "password", "passwd", "pwd", "passphrase", "secret", "token",
@@ -1167,16 +1176,25 @@ func sensitiveKeyName(key string) bool {
 			"accountkey", "accesskey", "secretkey", "signingkey",
 			"encryptionkey", "licensekey", "masterkey",
 			"verificationcode", "backupcode", "recoverycode",
+			"passcode", "accesscode", "logincode",
 			"authtoken", "clientsecret", "accesstoken",
 			"refreshtoken", "idtoken", "sessiontoken", "csrftoken":
 			return true
 		case "api", "private", "signing", "access", "encryption",
 			"account", "license", "activation", "product",
 			"master", "ssh":
-			if i+1 < len(parts) && parts[i+1] == "key" {
+			if i+1 < len(parts) && (parts[i+1] == "key" ||
+				(p == "access" && parts[i+1] == "code")) {
 				return true
 			}
-		case "verification", "backup", "recovery", "mfa":
+		case "login", "pass":
+			// loginCode / passCode (review 2026-12-29).
+			if i+1 < len(parts) && parts[i+1] == "code" {
+				return true
+			}
+		case "verification", "backup", "recovery", "mfa",
+			"security", "confirmation", "sms", "email",
+			"authenticator":
 			if i+1 < len(parts) && parts[i+1] == "code" {
 				return true
 			}

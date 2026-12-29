@@ -23,7 +23,8 @@
 // fields (and form-encoded bodies) — normalises the names
 // (`user_id`, `userId` and `UserID` are one parameter; the path
 // segment before an ID is its resource name, so `/orders/1043`
-// and `order_id` are one parameter too) and flags three shapes:
+// and `order_id` are one parameter too; JSON, form-encoded,
+// XML and multipart bodies are all read) and flags three shapes:
 //
 //   - cross-location: one parameter with different values in two
 //     or more locations (path vs query, query vs body, path vs
@@ -67,6 +68,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"math/big"
 	"net/url"
 	"regexp"
@@ -997,27 +999,70 @@ func observePath(rawURL string, out *[]observation) {
 
 // normaliseParamName folds bracket parameter spellings:
 // user_id[] and user_id[0] are user_id, user[id] is user_id.
+// A nested wrapper around an identifier field names that
+// field, exactly as the JSON wrapper spelling does:
+// data[user_id] and payload[user][id] are user_id, and a
+// bare id under a wrapper envelope (data[id]) is the bare
+// id itself — gluing the wrapper on (data_user_id)
+// canonicalised it to a different parameter and hid the
+// conflict (2026-12-29b). The dot-wrapper spelling of the
+// same nested binding (data.user_id, payload.user.id,
+// data.id) names the same field (2026-12-29c). A sensitive
+// segment anywhere in the spelling keeps the glued form,
+// so the sensitive check still sees it and nothing is
+// collected.
 func normaliseParamName(name string) string {
 	name = strings.TrimSpace(foldNameString(name))
-	open := strings.Index(name, "[")
-	if open < 0 {
+	var outer string
+	inners := []string{}
+	if open := strings.Index(name, "["); open >= 0 {
+		outer = name[:open]
+		rest := name[open:]
+		for strings.HasPrefix(rest, "[") {
+			close := strings.Index(rest, "]")
+			if close < 0 {
+				break
+			}
+			inners = append(inners, rest[1:close])
+			rest = rest[close+1:]
+		}
+	} else if strings.Contains(name, ".") {
+		parts := strings.Split(name, ".")
+		outer, inners = parts[0], parts[1:]
+	} else {
 		return name
 	}
-	outer := name[:open]
-	rest := name[open:]
-	inners := []string{}
-	for strings.HasPrefix(rest, "[") {
-		close := strings.Index(rest, "]")
-		if close < 0 {
-			break
-		}
-		inners = append(inners, rest[1:close])
-		rest = rest[close+1:]
-	}
+	parts := []string{}
 	for _, inner := range inners {
 		if inner == "" || numericRe.MatchString(inner) {
 			continue
 		}
+		parts = append(parts, inner)
+	}
+	if len(parts) > 0 && !isSensitiveName(outer) {
+		sensitive := false
+		for _, part := range parts[:len(parts)-1] {
+			if isSensitiveName(part) {
+				sensitive = true
+			}
+		}
+		last := parts[len(parts)-1]
+		switch {
+		case sensitive:
+		case isIDName(last) && canonicalKey(last) != "id":
+			// data[user_id], order[user_id]: the inner
+			// field names its own resource.
+			return last
+		case canonicalKey(last) == "id" && len(parts) > 1:
+			// payload[user][id]: resource + bare id.
+			return parts[len(parts)-2] + "_" + last
+		case canonicalKey(last) == "id" &&
+			wrapperParents[canonicalKey(outer)]:
+			// data[id]: the envelope's bare id.
+			return last
+		}
+	}
+	for _, inner := range parts {
 		outer += "_" + inner
 	}
 	return outer
@@ -1405,10 +1450,85 @@ func jsonTooDeep(body string) bool {
 	return false
 }
 
+var (
+	xmlFieldRe      = regexp.MustCompile(`<(?:[A-Za-z][A-Za-z0-9_.\-]*:)?([A-Za-z][A-Za-z0-9_.\-]*)(?:\s[^>]*)?>(?:<!\[CDATA\[)?([^<]*?)(?:\]\]>)?</(?:[A-Za-z][A-Za-z0-9_.\-]*:)?[A-Za-z][^>]*>`)
+	xmlAttrRe       = regexp.MustCompile(`([A-Za-z][A-Za-z0-9_.\-]*(?::[A-Za-z][A-Za-z0-9_.\-]*)?)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	multipartNameRe = regexp.MustCompile(`(?i)content-disposition:[^\r\n]*?\bname=(?:"([^"]*)"|'([^']*)'|([^;\r\n]+))`)
+)
+
+// observeXMLBody collects ID-shaped parameters from an
+// XML body: element text (<user_id>99</user_id>,
+// namespaced and CDATA spellings included) and
+// attribute carriers (<order user_id="99"/>), the same
+// carriers webhook reads (2026-12-29).
+func observeXMLBody(body string, out *[]observation) {
+	pairs := map[string][]string{}
+	for _, m := range xmlFieldRe.FindAllStringSubmatch(body, -1) {
+		value := html.UnescapeString(strings.TrimSpace(
+			strings.TrimSuffix(strings.TrimSpace(m[2]), "]]>")))
+		pairs[m[1]] = append(pairs[m[1]], value)
+	}
+	for _, m := range xmlAttrRe.FindAllStringSubmatch(body, -1) {
+		name := m[1]
+		if i := strings.LastIndex(name, ":"); i >= 0 {
+			name = name[i+1:]
+		}
+		value := m[2]
+		if value == "" {
+			value = m[3]
+		}
+		pairs[name] = append(pairs[name],
+			html.UnescapeString(strings.TrimSpace(value)))
+	}
+	observePairs(pairs, "body", out)
+}
+
+// observeMultipartBody collects ID-shaped parameters
+// from a multipart/form-data body: each part's field
+// name and text value. File parts are skipped — an
+// upload's content is not a field value (2026-12-29).
+func observeMultipartBody(body string, out *[]observation) {
+	pairs := map[string][]string{}
+	for _, loc := range multipartNameRe.FindAllStringSubmatchIndex(body, -1) {
+		lineEnd := strings.IndexAny(body[loc[0]:], "\r\n")
+		if lineEnd < 0 {
+			continue
+		}
+		if strings.Contains(
+			strings.ToLower(body[loc[0]:loc[0]+lineEnd]), "filename=") {
+			continue
+		}
+		rest := body[loc[1]:]
+		blank := strings.Index(rest, "\r\n\r\n")
+		skip := 4
+		if blank < 0 {
+			blank, skip = strings.Index(rest, "\n\n"), 2
+		}
+		if blank < 0 {
+			continue
+		}
+		value := rest[blank+skip:]
+		if i := strings.Index(value, "\r\n--"); i >= 0 {
+			value = value[:i]
+		} else if i := strings.Index(value, "\n--"); i >= 0 {
+			value = value[:i]
+		}
+		name := ""
+		for g := 1; g <= 3; g++ {
+			if loc[2*g] >= 0 {
+				name = strings.TrimSpace(body[loc[2*g]:loc[2*g+1]])
+			}
+		}
+		pairs[name] = append(pairs[name], strings.TrimSpace(value))
+	}
+	observePairs(pairs, "body", out)
+}
+
 // observeBody collects ID-shaped parameters from the request
-// body: JSON bodies are walked; anything else that parses as
+// body: JSON bodies are walked, XML and multipart bodies
+// are read by field, and anything else that parses as
 // form-encoded pairs is treated as a form body. A body that is
-// neither yields nothing.
+// none of those yields nothing.
 func observeBody(body string, out *[]observation) {
 	if len(body) > maxBodyScan {
 		return
@@ -1428,6 +1548,14 @@ func observeBody(body string, out *[]observation) {
 		// duplicate object keys survive as observations.
 		scanner := &jsonScanner{s: trimmed, out: out}
 		scanner.value("", "", "")
+		return
+	}
+	if strings.HasPrefix(trimmed, "<") {
+		observeXMLBody(trimmed, out)
+		return
+	}
+	if strings.Contains(strings.ToLower(trimmed), "content-disposition:") {
+		observeMultipartBody(trimmed, out)
 		return
 	}
 	observePairs(parsePairs(trimmed), "body", out)

@@ -81,7 +81,7 @@ func scrubSecretValues(s string, secrets ...string) string {
 // the space-separated shape the run scanner below
 // judged in isolation and leaked (review 2026-12-28).
 var credentialPhrase = regexp.MustCompile(
-	`(?i)(\b(?:password|passwd|pwd|passcode|passphrase|secret|token|api[_-]?key|authorization|auth|session|cookie|bearer|credential)s?"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})`)
+	`(?i)(\b(?:password|passwd|pwd|passcode|passphrase|secret|token|api[_-]?key|authorization|auth|session|cookie|bearer|credential|confirmation[_-]?code|verification[_-]?code|recovery[_-]?code|backup[_-]?code|one[_-]?time[_-]?code|security[_-]?answer|key[_-]?material|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|wallet[_-]?seed|private[_-]?seed|gpg[_-]?key|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|pre[_-]?shared[_-]?key)s?[0-9]*"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})`)
 
 var bearerPhrase = regexp.MustCompile(
 	`(?i)(\bbearer\s+)([^\s"',;}\]]{6,})`)

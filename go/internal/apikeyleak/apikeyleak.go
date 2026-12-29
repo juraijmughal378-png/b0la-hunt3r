@@ -131,6 +131,13 @@ const (
 	PatternTelegramBotToken  = "telegram_bot_token"
 	PatternLinearAPIKey      = "linear_api_key"
 	PatternSquareAccessToken = "square_access_token"
+	PatternXAIKey            = "xai_api_key"
+	PatternPerplexityKey     = "perplexity_api_key"
+	PatternReplicateToken    = "replicate_token"
+	PatternSupabaseKey       = "supabase_key"
+	PatternSentryToken       = "sentry_auth_token"
+	PatternGoogleOAuthToken  = "google_oauth_token"
+	PatternMailgunKey        = "mailgun_key"
 	PatternLabelledSecret    = "labelled_secret_field"
 )
 
@@ -157,7 +164,7 @@ type patternDef struct {
 var providerPatterns = []patternDef{
 	{PatternAWSAccessKeyID, []string{"AKIA", "ASIA"}, regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{PatternGitHubToken, []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b`)},
-	{PatternGitLabToken, []string{"glpat-", "glrt-"}, regexp.MustCompile(`\b(?:glpat|glrt)-[A-Za-z0-9_-]{20,}\b`)},
+	{PatternGitLabToken, []string{"glpat-", "glrt-", "gldt-", "glsoat-", "glagent-"}, regexp.MustCompile(`\b(?:glpat|glrt|gldt|glsoat|glagent)-[A-Za-z0-9_-]{20,}\b`)},
 	{PatternSlackToken, []string{"xox", "xapp-"}, regexp.MustCompile(`\b(?:xox[baprs]|xapp|xoxe)-[A-Za-z0-9-]{10,}\b`)},
 	{PatternStripeLiveSecret, []string{"k_live_", "whsec_"}, regexp.MustCompile(`\b(?:[rs]k_live|whsec)_[A-Za-z0-9]{16,}\b`)},
 	{PatternGoogleAPIKey, []string{"AIza"}, regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
@@ -166,7 +173,7 @@ var providerPatterns = []patternDef{
 	{PatternSendGridKey, []string{"SG."}, regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b`)},
 	{PatternNPMToken, []string{"npm_"}, regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
 	{PatternPyPIToken, []string{"pypi-"}, regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{32,}\b`)},
-	{PatternDigitalOceanToken, []string{"dop_v1_"}, regexp.MustCompile(`\bdop_v1_[a-f0-9]{64}\b`)},
+	{PatternDigitalOceanToken, []string{"dop_v1_", "doo_v1_", "dor_v1_"}, regexp.MustCompile(`\bdo[opr]_v1_[a-f0-9]{64}\b`)},
 	{PatternShopifyToken, []string{"shp"}, regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[a-f0-9]{32}\b`)},
 	{PatternHuggingFaceToken, []string{"hf_"}, regexp.MustCompile(`\bhf_[A-Za-z0-9]{34,}\b`)},
 	{PatternGroqAPIKey, []string{"gsk_"}, regexp.MustCompile(`\bgsk_[A-Za-z0-9]{40,}\b`)},
@@ -184,6 +191,17 @@ var providerPatterns = []patternDef{
 	// Linear personal API keys and Square access tokens.
 	{PatternLinearAPIKey, []string{"lin_api_"}, regexp.MustCompile(`\blin_api_[A-Za-z0-9]{40}\b`)},
 	{PatternSquareAccessToken, []string{"sq0atp-"}, regexp.MustCompile(`\bsq0atp-[A-Za-z0-9_-]{22}\b`)},
+	// Distinct-prefix provider keys (2026-12-29):
+	// xAI, Perplexity, Replicate, Supabase (PAT and
+	// secret key), Sentry auth tokens, Google OAuth
+	// access tokens and Mailgun keys, all served bare.
+	{PatternXAIKey, []string{"xai-"}, regexp.MustCompile(`\bxai-[A-Za-z0-9]{40,}\b`)},
+	{PatternPerplexityKey, []string{"pplx-"}, regexp.MustCompile(`\bpplx-[A-Za-z0-9]{40,}\b`)},
+	{PatternReplicateToken, []string{"r8_"}, regexp.MustCompile(`\br8_[A-Za-z0-9]{30,}\b`)},
+	{PatternSupabaseKey, []string{"sbp_", "sb_secret_"}, regexp.MustCompile(`\b(?:sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,})\b`)},
+	{PatternSentryToken, []string{"sntrys_"}, regexp.MustCompile(`\bsntrys_eyJ[A-Za-z0-9_-]{20,}\b`)},
+	{PatternGoogleOAuthToken, []string{"ya29."}, regexp.MustCompile(`\bya29\.[A-Za-z0-9_-]{20,}\b`)},
+	{PatternMailgunKey, []string{"key-"}, regexp.MustCompile(`\bkey-[a-f0-9]{32}\b`)},
 	{PatternPrivateKeyPEM, []string{"PRIVATE KEY"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----(?:[ \t]*\n[A-Za-z][A-Za-z-]*:[^\n]*)*(?:[A-Za-z0-9+/=\s]{16,})?`)},
 }
 
@@ -203,7 +221,7 @@ var providerPatterns = []patternDef{
 // colon (bot-token shape) — but not quotes, whitespace
 // or form delimiters.
 var labelledRe = regexp.MustCompile(
-	"(?i)(?:api[_. -]?keys?|apikey|api[_. -]?secret|api[_. -]?token|app[_. -]?secret|bearer[_. -]?token|client[_. -]?secret|consumer[_. -]?secret|master[_. -]?key|oauth[_. -]?token|service[_. -]?key|session[_. -]?secret|session[_. -]?token|shared[_. -]?secret|webhook[_. -]?secret|secret[_. -]?key|secret[_. -]?token|access[_. -]?key|auth[_. -]?key|access[_. -]?token|auth[_. -]?token|refresh[_. -]?token|private[_. -]?key|private[_. -]?token|encryption[_. -]?key|signing[_. -]?key|aws[_. -]?secret[_. -]?access[_. -]?key)(?:[_. -]?v\\d+|\\d+)?(?:\\[\\d*\\])?(?:[\"'`\u201c\u201d\u2018\u2019]?\\s*(?:=>|[:=])\\s*(?:\\[\\s*)?[\"'`\u201c\u201d\u2018\u2019]?|[:=]\\s*[>|][+-]?[ \\t]*\\r?\\n[ \\t]*[\"']?|>\\s*(?:<!\\[CDATA\\[)?)([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
+	"(?i)(?:api[_. -]?keys?|apikey|api[_. -]?secret|api[_. -]?token|app[_. -]?secret|bearer[_. -]?token|client[_. -]?secret|consumer[_. -]?secret|master[_. -]?key|oauth[_. -]?token|service[_. -]?key|session[_. -]?secret|session[_. -]?token|shared[_. -]?secret|webhook[_. -]?secret|secret[_. -]?key|secret[_. -]?token|access[_. -]?key|auth[_. -]?key|access[_. -]?token|auth[_. -]?token|refresh[_. -]?token|private[_. -]?key|private[_. -]?token|encryption[_. -]?key|signing[_. -]?key|aws[_. -]?secret[_. -]?access[_. -]?key|recovery[_. -]?phrase|backup[_. -]?phrase|master[_. -]?seed|backup[_. -]?seed|seed[_. -]?words|hmac[_. -]?key|aes[_. -]?key|pgp[_. -]?key|deploy[_. -]?key|pre[_. -]?shared[_. -]?key)(?:[_. -]?v\\d+|\\d+)?(?:\\[\\d*\\])?(?:[\"'`\u201c\u201d\u2018\u2019]?\\s*(?:=>|[:=])\\s*(?:\\[\\s*)?[\"'`\u201c\u201d\u2018\u2019]?|[:=]\\s*[>|][+-]?[ \\t]*\\r?\\n[ \\t]*[\"']?|>\\s*(?:<!\\[CDATA\\[)?)([A-Za-z0-9!#$%^*~\\-+/_][A-Za-z0-9._\\-+/=:!#$%^*~@]{15,})")
 
 // arrayValueRe continues a labelled array value:
 // api_keys: ["first", "second", …] — every element is
@@ -668,7 +686,11 @@ func scan(text, location string) []occurrence {
 	lowered := strings.ToLower(text)
 	hasLabelWord := strings.Contains(lowered, "key") ||
 		strings.Contains(lowered, "secret") ||
-		strings.Contains(lowered, "token")
+		strings.Contains(lowered, "token") ||
+		// Compound labels with no trigger word
+		// (2026-12-29b).
+		strings.Contains(lowered, "phrase") ||
+		strings.Contains(lowered, "seed")
 	addLabelled := func(value string) {
 		value = strings.TrimRight(value, ".,;!")
 		// Stripe test keys and publishable keys are not

@@ -134,13 +134,22 @@ func TestWave59IdentityTemplateDeterminism(t *testing.T) {
 			"https://app.example.test/items/42;jsessionid=SECRETVALUE", 200, ""),
 	}
 	first, second := Analyze(ex, nil), Analyze(ex, nil)
-	if len(first) != 1 || first[0].Hits != 2 ||
-		len(first[0].Identities) != 1 || first[0].Identities[0] != "alice" {
+	// Since review 2026-12-29 the matrix jsessionid also
+	// aggregates as secret_in_url beside the unsafe write.
+	if len(first) != 2 {
 		t.Fatalf("aggregation: %+v", first)
 	}
-	if strings.Contains(first[0].Subject, "SECRETVALUE") ||
-		strings.Contains(first[0].Detail(), "\n") ||
-		first[0].Detail() != second[0].Detail() {
-		t.Fatalf("leak/injection/determinism: %+v", first[0])
+	for _, entry := range first {
+		if entry.Hits != 2 || len(entry.Identities) != 1 ||
+			entry.Identities[0] != "alice" {
+			t.Fatalf("aggregation: %+v", first)
+		}
+		if strings.Contains(entry.Subject, "SECRETVALUE") ||
+			strings.Contains(entry.Detail(), "\n") {
+			t.Fatalf("leak/injection: %+v", entry)
+		}
+	}
+	if first[0].Detail() != second[0].Detail() {
+		t.Fatalf("determinism: %+v", first[0])
 	}
 }

@@ -86,6 +86,7 @@ func scanTags(body string) []htmlTag {
 	}
 	type templateFrame struct {
 		html         bool
+		shadow       bool
 		snap         snapshot
 		foreignDepth int
 	}
@@ -395,10 +396,26 @@ func scanTags(body string) []htmlTag {
 			savedMathBases = append(savedMathBases, len(integration))
 			mathDepth++
 		case tag.name == "template" && wasHTML:
-			templates = append(templates, templateFrame{
-				html: true, snap: takeSnapshot(),
-			})
-			templateDepth++
+			// A declarative shadow root
+			// (shadowrootmode=open/closed) is not an
+			// inert template: the parser moves its
+			// contents into the host's shadow root, so
+			// its style blocks and inline styles apply
+			// like top-level ones (2026-12-29c). Inside
+			// an inert template it stays inert until
+			// cloned, like everything else there. The
+			// shadow frame only matches the close tag,
+			// so it cannot pop an outer inert template.
+			if templateDepth == 0 && isShadowRootTemplate(tag) {
+				templates = append(templates, templateFrame{
+					shadow: true,
+				})
+			} else {
+				templates = append(templates, templateFrame{
+					html: true, snap: takeSnapshot(),
+				})
+				templateDepth++
+			}
 		case tag.name == "template" && templateDepth > 0:
 			templates = append(templates, templateFrame{
 				foreignDepth: depth + mathDepth,
@@ -453,6 +470,22 @@ func isVoidName(name string) bool {
 		return true
 	}
 	return false
+}
+
+// isShadowRootTemplate reports whether a template
+// declares a declarative shadow root: shadowrootmode is
+// an enumerated attribute, so open/closed match ASCII
+// case-insensitively (the value is already entity-decoded
+// and a duplicate attribute keeps its first value, as
+// parseTag records). Any other value declares nothing
+// and the template stays inert.
+func isShadowRootTemplate(tag htmlTag) bool {
+	mode, ok := tag.attrs["shadowrootmode"]
+	if !ok {
+		return false
+	}
+	mode = asciiLower(mode)
+	return mode == "open" || mode == "closed"
 }
 
 // isBreakoutTag reports whether a start tag in pure

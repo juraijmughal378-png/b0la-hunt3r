@@ -574,6 +574,8 @@ var (
 			`((?:www-authenticate|proxy-authenticate|authorization|set-cookie|cookie` +
 			`|verification[-_. ]?code|one[-_. ]?time[-_. ]?(?:code|password|pin)` +
 			`|backup[-_. ]?code|recovery[-_. ]?code|auth[-_. ]?code|mfa[-_. ]?code` +
+			`|passcode|access[-_. ]?code|login[-_. ]?code` +
+			`|(?:security|confirmation|sms|email|authenticator)[-_. ]?code` +
 			`|api[-_. ]?key|access[-_. ]?token|refresh[-_. ]?token|id[-_. ]?token` +
 			`|client[-_. ]?secret|private[-_. ]?key|signing[-_. ]?key` +
 			`|encryption[-_. ]?key|account[-_. ]?key|license[-_. ]?key` +
@@ -584,7 +586,7 @@ var (
 			`|passwd|pwd|credentials?|secret|token` +
 			`|otp|totp|hotp|pin|cvv|cvc|signature|sig|auth|nonce|response` +
 			`|phone|mobile|telephone|passport|cnic|ssn|iban` +
-			`)(?:(?-i:[A-Z])[A-Za-z0-9]*|[-_.][A-Za-z0-9]+|hash|value|cookie|header|field|key)*)` +
+			`)(?:s)?(?:(?-i:[A-Z])[A-Za-z0-9]*|[-_.][A-Za-z0-9]+|hash|value|cookie|header|field|key)*)` +
 			`(\\?")?(\s*[:=]\s*|\s+(?:is\s+)?)` +
 			`(\\?"[^"]*\\?"|\\?'[^']*\\?'|[^\s,;|)\]}"']+)`)
 	headerRe = regexp.MustCompile(
@@ -690,7 +692,7 @@ func scrubSecrets(s string) string {
 		"totp", "hotp", "pin", "cvv", "cvc", "signature", "sig", "auth",
 		"signing", "verification", "backup", "recovery", "license",
 		"encryption", "account", "activation", "master", "ssh",
-		"remember", "nonce", "response", "phone", "mobile",
+		"remember", "nonce", "response", "phone", "mobile", "login",
 		"telephone", "passport", "cnic", "ssn", "iban", "middleware") {
 		s = labelledRe.ReplaceAllStringFunc(s, scrubLabelledMatch)
 	}

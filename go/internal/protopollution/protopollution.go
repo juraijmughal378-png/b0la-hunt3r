@@ -320,18 +320,25 @@ func rawQuery(rawURL string) string {
 // body that opens like JSON but does not parse is left
 // alone rather than guessed at.
 func scanBody(body string, found map[string]bool) {
-	if strings.Contains(strings.ToLower(body), "content-disposition") {
-		scanMultipartFieldNames(body, found)
-		return
-	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if trimmed == "" {
 		return
 	}
+	// A JSON body is judged as JSON even when a value in
+	// it mentions content-disposition (2026-12-29): the
+	// multipart dispatch must not divert the key walk.
 	if trimmed[0] == '{' || trimmed[0] == '[' {
 		if parsed, err := jsonx.Parse([]byte(trimmed)); err == nil {
 			scanJSON(parsed, "", 0, found)
+			// Duplicate keys (2026-12-29b): the parsed
+			// walk is last-wins; the raw walk sees
+			// shadowed first branches too.
+			scanJSONRawKeys(trimmed, found)
 		}
+		return
+	}
+	if strings.Contains(strings.ToLower(body), "content-disposition") {
+		scanMultipartFieldNames(body, found)
 		return
 	}
 	scanQuery(trimmed, found)
@@ -402,6 +409,7 @@ func scanName(name string, hasValue bool, found map[string]bool) {
 	if !hasValue && trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[') {
 		if parsed, err := jsonx.Parse([]byte(trimmed)); err == nil {
 			scanJSON(parsed, "", 0, found)
+			scanJSONRawKeys(trimmed, found)
 			return
 		}
 	}

@@ -485,7 +485,8 @@ func isSensitiveNameUncached(name string) bool {
 		}
 		if part == "key" && i > 0 {
 			switch parts[i-1] {
-			case "api", "access", "private", "secret":
+			case "api", "access", "private", "secret",
+				"hmac", "aes", "pgp", "deploy", "shared":
 				return true
 			}
 		}
@@ -495,7 +496,13 @@ func isSensitiveNameUncached(name string) bool {
 	case "phpsessid", "sessid", "connectsid", "jsessionid",
 		"sessionid", "authtoken", "csrftoken", "accesstoken",
 		"refreshtoken", "apikey", "accesskey", "privatekey",
-		"secretkey":
+		"secretkey",
+		// Secret compounds with no trigger word
+		// (2026-12-29b): a master-seed / recovery-phrase
+		// collection names credential material.
+		"masterseed", "backupseed", "recoveryphrase",
+		"backupphrase", "seedwords", "hmackey", "aeskey",
+		"pgpkey", "deploykey", "presharedkey", "sharedkey":
 		return true
 	}
 	stem := glued
@@ -965,6 +972,34 @@ func floatingRefs(ex models.Exchange) []objectRef {
 	return out
 }
 
+// parentObjectHint derives a collection hint from the key
+// naming the object a bare id sits in — {"user":{"id":42}},
+// {"users":[{"id":42}]}, the GraphQL/envelope shape
+// (2026-12-29). Wrapper keys (data, items, …), metadata
+// keys and sensitive keys name no collection.
+func parentObjectHint(parentKey string) string {
+	if parentKey == "" || isSensitiveName(parentKey) {
+		return ""
+	}
+	hint := singularise(foldRouteWord(parentKey))
+	switch hint {
+	case "data", "result", "item", "record", "response",
+		"payload", "object", "entity", "node", "edge",
+		"page", "meta", "error", "detail", "value",
+		"content", "body", "info", "attribute":
+		return ""
+	}
+	if metadataHints[hint] {
+		return ""
+	}
+	for _, r := range hint {
+		if !(r >= 'a' && r <= 'z') {
+			return ""
+		}
+	}
+	return hint
+}
+
 // collectBodyIDs walks a parsed JSON value in document order and
 // appends ID-shaped values found under id/*_id keys, mirroring
 // ownership's idsFromJSON rule (string or integer values). Bare
@@ -1014,17 +1049,21 @@ func collectBodyIDsDepth(value any, collection string, out *[]objectRef, seen ma
 				// Scalar, comma list, and array spellings
 				// all name objects: {"document_id":42},
 				// {"ids":"42,43"}, {"document_id":[42,43]}.
+				hint := hintOf(key)
+				if hint == "" && isBareIDKey(key) {
+					hint = parentObjectHint(parentKey)
+				}
 				switch item := item.(type) {
 				case []any:
 					for _, elem := range item {
 						if s, ok := idString(elem); ok {
-							add(s, hintOf(key))
+							add(s, hint)
 						}
 					}
 				default:
 					if s, ok := idString(item); ok {
 						for _, part := range strings.Split(s, ",") {
-							add(strings.TrimSpace(part), hintOf(key))
+							add(strings.TrimSpace(part), hint)
 						}
 					}
 				}

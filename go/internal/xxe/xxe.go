@@ -372,6 +372,11 @@ func detectMarkers(body string) []string {
 // root element resolves nothing.
 func scanBody(body string, found map[string]bool) {
 	lower := asciiLower(body)
+	// Open-element stack, for namespace scope: a prefix
+	// means its nearest in-scope binding, so an inner
+	// wrapper rebinding it changes what an inclusion
+	// element is (2026-12-29b).
+	var frames []nsFrame
 	i := 0
 	for i < len(body) {
 		lt := strings.IndexByte(body[i:], '<')
@@ -416,8 +421,26 @@ func scanBody(body string, found map[string]bool) {
 			// quoted inside an attribute value is inert.
 			if i+1 < len(body) && (isNameStart(body[i+1]) || body[i+1] == '/') {
 				next := skipTag(body, i)
-				if body[i+1] != '/' && isExternalInclude(body, body[i:next]) {
-					found[MarkerXMLExternalInclude] = true
+				tag := body[i:next]
+				if body[i+1] == '/' {
+					// Close the matching open element and
+					// anything left open inside it; its
+					// bindings leave scope with it.
+					name := tagName(tag)
+					for j := len(frames) - 1; j >= 0; j-- {
+						if frames[j].name == name {
+							frames = frames[:j]
+							break
+						}
+					}
+				} else {
+					own := tagNamespaces(tag)
+					if isExternalInclude(tag, own, frames) {
+						found[MarkerXMLExternalInclude] = true
+					}
+					if !strings.HasSuffix(strings.TrimSpace(tag), "/>") {
+						frames = append(frames, nsFrame{tagName(tag), own})
+					}
 				}
 				i = next
 			} else {

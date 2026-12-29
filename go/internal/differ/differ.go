@@ -157,7 +157,7 @@ var (
 	// covers protocol-relative //user:pass@host URLs.
 	userinfoRe    = regexp.MustCompile(`://[^\s/]*@`)
 	userinfoRelRe = regexp.MustCompile(`(^|[\s"'(=\[])//[^\s/]*@`)
-	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|mfa[_-]?code|verification[_-]?code|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|client[_-]?assertion|saml[_-]?response|magic[_-]?link|passcode|pass|mnemonic|assertion|pin|authorization|auth[_-]?header|auth[_-]?value|session[_-]?cookie|cf[_-]?clearance|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp[_-]?code|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|mfa[_-]?code|verification[_-]?code|confirmation[_-]?code|gpg[_-]?key|wallet[_-]?seed|private[_-]?seed|security[_-]?answer|key[_-]?material|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|client[_-]?assertion|saml[_-]?response|magic[_-]?link|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|reset[_-]?code|two[_-]?factor[_-]?code|private[_-]?exponent|mnemonic[_-]?phrase|pin[_-]?code|set[_-]?cookie|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|passcode|pass|mnemonic|assertion|pin|authorization|auth[_-]?header|auth[_-]?value|session[_-]?cookie|cf[_-]?clearance|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp[_-]?code|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)[0-9]*["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
 
 	// Authorization schemes beyond Bearer/Basic (Token, ApiKey,
 	// Digest, Hawk, AWS SigV4): mask scheme + first credential
@@ -187,13 +187,13 @@ var (
 	// form covers a value split by a canary marker (the segment
 	// before the marker has no closing quote) and truncated tags.
 	htmlNameValueRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])`)
 	htmlValueNameRe = regexp.MustCompile(
-		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'])`)
+		`(?i)(\b(?:value|content)\s*=\s*)(["'])([^"']*)(["'])((?:\s[^>]*)?\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'])`)
 	htmlNameValueUnquotedRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
+		`(?i)(\bname\s*=\s*[^\s>"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^\s>"']*[^>]*?\b(?:value|content)\s*=\s*)([^\s>"']+)`)
 	htmlNameValueOpenRe = regexp.MustCompile(
-		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
+		`(?i)(\bname\s*=\s*["'][^"']*(?:csrf|xsrf|token|password|passwd|passphrase|passcode|pin|secret|session|nonce|viewstate|eventvalidation|authenticity|recaptcha|turnstile|otp|code[_-]?verifier|device[_-]?code|user[_-]?code|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|recovery[_-]?code|backup[_-]?code|seed[_-]?phrase|mnemonic|assertion|magic[_-]?link|saml[_-]?response|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|cf[_-]?clearance|db[_-]?pass|user[_-]?pass|login[_-]?pass)[^"']*["'][^>]*?\b(?:value|content)\s*=\s*["'])[^"']*$`)
 	// Wave 3B: an HTML password input is a credential field
 	// whatever its name= says (field1, q, …). Quoted and
 	// unquoted, type/value in either order, plus the
@@ -214,7 +214,7 @@ var (
 	// Leaf text or CDATA only; the closing name is checked
 	// against the opening name in maskXMLSecretElements.
 	xmlSecretElementRe = regexp.MustCompile(
-		`(?is)<((?:[a-z0-9_.-]+:)?(?:password|passwd|passcode|pin|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|token|session|csrf|nonce|otp|totp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|mnemonic|assertion|saml[_-]?response|magic[_-]?link|authorization|credentials?|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|auth|pass|cf[_-]?clearance|session[_-]?cookie|otp[_-]?code))(\s[^>]*)?>(<!\[CDATA\[.*?\]\]>|[^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
+		`(?is)<((?:[a-z0-9_.-]+:)?(?:password|passwd|passcode|pin|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|token|session|csrf|nonce|otp|totp|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|mnemonic|assertion|saml[_-]?response|magic[_-]?link|authorization|credentials?|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|basic[_-]?auth|auth|pass|cf[_-]?clearance|session[_-]?cookie|otp[_-]?code|confirmation[_-]?code|gpg[_-]?key|wallet[_-]?seed|private[_-]?seed|security[_-]?answer|key[_-]?material|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|reset[_-]?code|two[_-]?factor[_-]?code|private[_-]?exponent|mnemonic[_-]?phrase|pin[_-]?code|set[_-]?cookie|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string)[0-9]*)(\s[^>]*)?>(<!\[CDATA\[.*?\]\]>|[^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
 	// Wave 3B: PEM private-key blocks, whole or truncated
 	// (no END line — a cut-off key is still key material).
 	// Wave 13A: the PGP spelling carries a BLOCK suffix.
@@ -662,6 +662,12 @@ func isIDKey(key string) bool { return isIDSnake(snakeKey(key)) }
 // mere identifier, so they are masked as a secret despite any
 // _id suffix. token_id / api_key_id stay identifiers.
 func isSessionCredentialSnake(snake string) bool {
+	// A digit suffix names the same credential
+	// (session_id2, 2026-12-29).
+	if trimmed := stripDigitSuffix(snake); trimmed != snake &&
+		isSessionCredentialSnake(trimmed) {
+		return true
+	}
 	if compactHasSuffix(snake, "sessionid") ||
 		compactEquals(snake, "phpsessid") ||
 		compactEquals(snake, "connectsid") {
@@ -765,6 +771,19 @@ func isContentShapeSnake(snake string) bool {
 	return false
 }
 
+// stripDigitSuffix removes a trailing digit run (and a
+// separator left dangling by it): password1 and
+// api_key_2 name the same secret as password / api_key
+// (2026-12-29, matching exposure/fieldvis).
+func stripDigitSuffix(snake string) string {
+	trimmed := strings.TrimRight(snake, "0123456789")
+	trimmed = strings.TrimRight(trimmed, "_")
+	if trimmed == "" {
+		return snake
+	}
+	return trimmed
+}
+
 // isSecretSnake reports whether a field name marks a secret
 // value. Conservative segment matching: secret_question,
 // token_type, password_hint and secretary are not secrets.
@@ -780,6 +799,10 @@ func isSecretSnake(snake string) bool {
 	// (secret_key itself ends in "key", never a metadata word).
 	if isMetadataSnake(snake) {
 		return false
+	}
+	if trimmed := stripDigitSuffix(snake); trimmed != snake &&
+		isSecretSnake(trimmed) {
+		return true
 	}
 	// Captcha widget response tokens rotate per solve and
 	// are credential-shaped (2026-12-25).
@@ -821,7 +844,22 @@ func isSecretSnake(snake string) bool {
 			"product_key", "shared_key", "webhook_key",
 			"basic_auth", "proxy_auth", "digest_auth",
 			"bearer_auth", "auth_header", "auth_value",
-			"session_cookie", "otp_code", "cf_clearance":
+			"session_cookie", "otp_code", "cf_clearance",
+			"confirmation_code", "gpg_key", "wallet_seed",
+			"private_seed", "security_answer", "key_material",
+			// Secret compounds with no trigger word
+			// (2026-12-29b).
+			"recovery_phrase", "backup_phrase", "master_seed",
+			"backup_seed", "seed_words", "hmac_key", "aes_key",
+			"pgp_key", "deploy_key",
+			// 2026-12-29c kin.
+			"reset_code", "factor_code", "private_exponent",
+			"mnemonic_phrase", "pin_code", "set_cookie",
+			// 2026-12-29d code/key compounds.
+			"access_code", "activation_code", "unlock_code",
+			"invite_code", "pairing_code", "totp_code",
+			"authenticator_code", "derived_key", "root_key",
+			"backup_key", "vault_key", "connection_string":
 			return true
 		}
 		start = next
@@ -852,6 +890,17 @@ func isSecretSnake(snake string) bool {
 		"sharedkey", "webhookkey", "basicauth",
 		"proxyauth", "authheader", "authvalue",
 		"cfclearance", "awssecretaccesskey",
+		"confirmationcode", "gpgkey", "walletseed",
+		"recoveryphrase", "backupphrase", "masterseed",
+		"backupseed", "seedwords", "hmackey", "aeskey",
+		"pgpkey", "deploykey",
+		"privateseed", "securityanswer", "keymaterial",
+		"resetcode", "twofactorcode", "privateexponent",
+		"mnemonicphrase", "pincode", "setcookie",
+		"accesscode", "activationcode", "unlockcode",
+		"invitecode", "pairingcode", "totpcode",
+		"authenticatorcode", "derivedkey", "rootkey",
+		"backupkey", "vaultkey", "connectionstring",
 		"secretaccesskey", "onetimepassword",
 		"dbpass", "userpass", "loginpass", "ftppass",
 		"smtppass", "adminpass", "rootpass", "mailpass"):
@@ -1363,7 +1412,10 @@ func buildXMLSecretNameSet() map[string]bool {
 		return nil
 	}
 	rest := pat[i+len(marker):]
-	j := strings.Index(rest, `))(\s`)
+	j := strings.Index(rest, `)[0-9]*)(\s`)
+	if j < 0 {
+		j = strings.Index(rest, `))(\s`)
+	}
 	if j < 0 {
 		return nil
 	}
@@ -1444,7 +1496,15 @@ func maskXMLSecretElements(s string) string {
 				continue
 			}
 			lower, ok := foldLowerName(name, buf[:0])
-			if !ok || !xmlSecretNames[string(lower)] {
+			// A digit-suffixed element name
+			// (<password1>) is the same secret element
+			// (2026-12-29).
+			trimmed := lower
+			for len(trimmed) > 0 && trimmed[len(trimmed)-1] >= '0' &&
+				trimmed[len(trimmed)-1] <= '9' {
+				trimmed = trimmed[:len(trimmed)-1]
+			}
+			if !ok || !xmlSecretNames[string(trimmed)] {
 				continue
 			}
 		}

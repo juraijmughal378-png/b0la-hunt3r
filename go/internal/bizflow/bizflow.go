@@ -152,6 +152,13 @@ var flowOf = map[string][2]string{
 	"redeem": {"coupon", "money"}, "reward": {"coupon", "money"},
 	"loyalty": {"coupon", "money"}, "transfer": {"transfer", "money"},
 	"payout": {"transfer", "money"}, "withdraw": {"transfer", "money"},
+	// Money in/out and stored-value spellings, the
+	// login endpoint (credential-stuffing target) and
+	// book-now (2026-12-29).
+	"deposit": {"transfer", "money"}, "cashout": {"transfer", "money"},
+	"topup": {"transfer", "money"}, "giftcard": {"coupon", "money"},
+	"login": {"login", "identity"}, "signin": {"login", "identity"},
+	"book":  {"booking", "automation"},
 	"reset": {"password-reset", "identity"}, "forgot": {"password-reset", "identity"},
 	"register": {"registration", "identity"}, "signup": {"registration", "identity"},
 	"invite": {"registration", "identity"}, "registration": {"registration", "identity"},
@@ -182,6 +189,16 @@ var priceKeys = map[string]bool{
 	"price": true, "total": true, "amount": true,
 	"subtotal": true, "discount": true, "currency": true,
 	"cost": true, "fee": true,
+	// Client-priced label variants (2026-12-29b), exact
+	// lowered spellings only; totalPrice/unit_price stay
+	// pinned quiet.
+	"grandtotal": true, "grand_total": true,
+	"totalamount": true, "total_amount": true,
+	"amountdue": true, "amount_due": true,
+	"ordertotal": true, "finalprice": true,
+	"netamount": true, "grossamount": true,
+	"balancedue": true, "chargeamount": true,
+	"payableamount": true,
 }
 
 // mutatingMethods are the verbs under which a

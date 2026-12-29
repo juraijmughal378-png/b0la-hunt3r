@@ -127,6 +127,13 @@ var raceTokens = map[string]bool{
 	"invite": true, "referral": true, "vote": true,
 	"checkout": true, "payment": true, "purchase": true,
 	"topup": true, "spend": true, "earn": true,
+	// Cashout is withdraw/payout vocabulary (2026-12-29b).
+	"cashout": true,
+	// Plural/booking spellings (2026-12-29c).
+	"coupons": true, "vouchers": true, "rewards": true,
+	"refunds": true, "withdrawals": true, "payouts": true,
+	"transfers": true, "reservations": true, "reservation": true,
+	"bookings": true, "booking": true, "giftcards": true,
 	"points": true, "wallet": true, "limit": true,
 }
 
@@ -637,6 +644,7 @@ func canonicalAuthority(u *url.URL) (string, bool) {
 		host = decoded
 	}
 	host = foldLookalikes(strings.TrimRight(strings.ToLower(host), "."))
+	host = decodePunycodeHost(host)
 	if isLoopbackHost(host) {
 		host = "localhost"
 	} else if !strings.Contains(host, ":") {

@@ -228,7 +228,10 @@ var secretNames = buildSecretNameSet()
 func buildSecretNameSet() map[string]bool {
 	pat := secretKeyRe.String()
 	i := strings.Index(pat, "(?:")
-	j := strings.Index(pat, `)["']?`)
+	j := strings.Index(pat, `)[0-9]*["']?`)
+	if j < 0 {
+		j = strings.Index(pat, `)["']?`)
+	}
 	if i < 0 || j <= i {
 		return nil
 	}
@@ -414,13 +417,24 @@ func replaceSecretKey(s string) string {
 		if end < 0 {
 			continue
 		}
+		// A digit suffix on the name (password1=…)
+		// is part of the name run parseSecretKeyAt
+		// consumes; the candidate scans judge the
+		// digit-stripped name (2026-12-29).
+		nameEnd := end
+		for nameEnd >= 0 && s[nameEnd] >= '0' && s[nameEnd] <= '9' {
+			nameEnd--
+		}
+		if nameEnd < 0 {
+			continue
+		}
 		if secretNameTrie != nil {
 			// Reversed-trie walk (see secretNameTrie).
 			// The 27-byte and minimum-3 bounds match the
 			// substring loop below exactly.
 			node := 0
 			ascii := true
-			for p := end; p >= 0 && p > end-27; p-- {
+			for p := nameEnd; p >= 0 && p > nameEnd-27; p-- {
 				c := s[p]
 				if c >= 0x80 {
 					ascii = false
@@ -441,7 +455,7 @@ func replaceSecretKey(s string) string {
 				}
 				node = child
 				if secretNameTrie[node].terminal &&
-					end-p+1 >= 3 {
+					nameEnd-p+1 >= 3 {
 					if p > 0 && (s[p-1] == '"' ||
 						s[p-1] == '\'') {
 						starts = append(starts,
@@ -460,15 +474,15 @@ func replaceSecretKey(s string) string {
 			// duplicate starts are deduped after sort.
 		}
 		if secretNames != nil {
-			lo := end - 26
+			lo := nameEnd - 26
 			if lo < 0 {
 				lo = 0
 			}
-			for p := lo; p <= end-2; p++ {
+			for p := lo; p <= nameEnd-2; p++ {
 				if c := s[p]; c < 0x80 && !isSecretNameFirst(c) {
 					continue
 				}
-				name, ok := foldLowerName(s[p:end+1], buf[:0])
+				name, ok := foldLowerName(s[p:nameEnd+1], buf[:0])
 				// string(name) as a map key does not allocate.
 				if !ok || !secretNames[string(name)] {
 					continue

@@ -2786,6 +2786,23 @@ func foldKey(k string) string {
 // byte is present.
 func canaryVariants(body string) []string {
 	variants := []string{body}
+	// A marker split by invisible format characters or
+	// a combining mark (zero-width, soft hyphen, word
+	// joiner, braille blank) is the same leaked marker
+	// with the invisibles stripped (2026-12-29).
+	if strings.IndexFunc(body, func(r rune) bool { return r >= 0x80 }) >= 0 {
+		stripped := strings.Map(func(r rune) rune {
+			if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) ||
+				r == '\u2800' || r == '\u115f' || r == '\u1160' ||
+				r == '\u3164' || r == '\uffa0' || r == '\ufffc' {
+				return -1
+			}
+			return r
+		}, body)
+		if stripped != body {
+			variants = append(variants, stripped)
+		}
+	}
 	if strings.Contains(body, `\`) {
 		variants = append(variants, unescapeJSONEscapes(body))
 	}
@@ -2842,6 +2859,18 @@ func containsCanary(body, canary string) bool {
 		} else if strings.Contains(variant, canary) {
 			return true
 		}
+		// A case-transformed marker (a server that
+		// upper-cases the field) is the same marker;
+		// the length/entropy gate still applies to the
+		// marker itself (2026-12-29).
+		lowerVariant, lowerCanary := strings.ToLower(variant), strings.ToLower(canary)
+		if pureWord {
+			if containsCanaryToken(lowerVariant, lowerCanary) {
+				return true
+			}
+		} else if strings.Contains(lowerVariant, lowerCanary) {
+			return true
+		}
 	}
 	for _, form := range encodedCanaryForms(canary) {
 		if strings.Contains(body, form) {
@@ -2887,7 +2916,8 @@ func weakCanaryEntropy(canary string) bool {
 // an inconclusive weak-canary report, never proof.
 func containsCanarySubstring(body, canary string) bool {
 	for _, variant := range canaryVariants(body) {
-		if strings.Contains(variant, canary) {
+		if strings.Contains(variant, canary) ||
+			strings.Contains(strings.ToLower(variant), strings.ToLower(canary)) {
 			return true
 		}
 	}
@@ -3085,9 +3115,23 @@ func declaredSharedOrPublic(body string) bool {
 	if len(body) <= MaxParseBytes {
 		if v, ok := parseJSON(strings.TrimSpace(
 			strings.TrimPrefix(body, "\ufeff"))); ok {
+			// Duplicate keys: parsers disagree on first
+			// vs last, so a declaration spelling anywhere
+			// in the raw body cannot be excluded by the
+			// parsed (last-wins) value (2026-12-29b).
+			if hasDuplicateJSONKeys(body) &&
+				declaredTextScan(body) {
+				return true
+			}
 			return declaredSharedValue(v, 0)
 		}
 	}
+	return declaredTextScan(body)
+}
+
+// declaredTextScan is the whitespace-tolerant raw-text
+// declaration scan for bodies that cannot be scoped.
+func declaredTextScan(body string) bool {
 	lower := strings.ToLower(body)
 	return declaredVisibilityRe.MatchString(lower) ||
 		declaredPublicRe.MatchString(lower) ||
@@ -3096,28 +3140,47 @@ func declaredSharedOrPublic(body string) bool {
 
 var (
 	declaredVisibilityRe = regexp.MustCompile(
-		`"visibility"\s*:\s*"(?:public|organization|organisation|team|internal|members|authenticated)"`)
+		`"(?:visibility|access|audience|access_level|accesslevel|privacy)"\s*:\s*"(?:public|shared|anyone|everyone|organization|organisation|team|internal|members|authenticated|anyone_with_link|anyone-with-link|world|all|global|registered|logged_in|logged-in)"`)
 	declaredPublicRe = regexp.MustCompile(
-		`"(?:is_public|ispublic|public)"\s*:\s*true\b`)
+		`"(?:is_public|ispublic|public|is_shared|isshared|shared)"\s*:\s*(?:true\b|1(?:\.0+)?(?:e\+?0)?\b|"(?:true|yes|on|1)")`)
 	declaredSharedRe = regexp.MustCompile(
-		`"(?:shared_with|sharedwith|sharees)"\s*:\s*\[\s*[^\]\s]`)
+		`"(?:shared_with|sharedwith|sharees)"\s*:\s*(?:\[\s*[^\]\s]|"[^"]+")`)
 )
 
 // declaredFieldValue reports whether one folded field
 // declares a public/shared audience.
 func declaredFieldValue(foldedKey string, val any) bool {
 	switch foldedKey {
-	case "visibility":
+	case "visibility", "access", "audience", "sharing",
+		"accesslevel", "privacy": // 2026-12-29d field names
 		return visibilityWordDeclared(val)
-	case "ispublic", "public":
+	case "ispublic", "public", "isshared", "shared":
 		if b, isBool := val.(bool); isBool && b {
 			return true
 		}
-		if s, isStr := val.(string); isStr && foldKey(s) == "true" {
+		// Numeric/string truthy spellings declare the
+		// same audience (2026-12-29c).
+		if n, isNum := val.(json.Number); isNum {
+			// 1, 1.0, 1.00 and 1e0 are one declaration
+			// (2026-12-29d); judge the value, not spelling.
+			if f, err := n.Float64(); err == nil && f == 1 {
+				return true
+			}
+		}
+		if n, isNum := val.(float64); isNum && n == 1 {
 			return true
+		}
+		if s, isStr := val.(string); isStr {
+			switch foldKey(s) {
+			case "true", "yes", "on", "1":
+				return true
+			}
 		}
 	case "sharedwith", "sharees":
 		if arr, isArr := val.([]any); isArr && len(arr) > 0 {
+			return true
+		}
+		if str, isStr := val.(string); isStr && str != "" {
 			return true
 		}
 	}
@@ -3166,13 +3229,14 @@ func declaredPublicServedObject(body string) bool {
 	if len(body) <= MaxParseBytes {
 		if v, ok := parseJSON(strings.TrimSpace(
 			strings.TrimPrefix(body, "\ufeff"))); ok {
+			if hasDuplicateJSONKeys(body) &&
+				declaredTextScan(body) {
+				return true
+			}
 			return declaredPublicServedValue(v, 0)
 		}
 	}
-	lower := strings.ToLower(body)
-	return declaredVisibilityRe.MatchString(lower) ||
-		declaredPublicRe.MatchString(lower) ||
-		declaredSharedRe.MatchString(lower)
+	return declaredTextScan(body)
 }
 
 func declaredPublicServedValue(v any, depth int) bool {
@@ -3186,8 +3250,13 @@ func declaredPublicServedValue(v any, depth int) bool {
 			folded[foldKey(k)] = val
 		}
 		if !errorEnvelopeObject(folded) {
-			for k, val := range folded {
-				if declaredFieldValue(k, val) {
+			// Judge every original key, not the folded
+			// map: folded duplicates (is_public true
+			// beside isPublic false) must not overwrite
+			// each other nondeterministically
+			// (2026-12-29b).
+			for k, val := range t {
+				if declaredFieldValue(foldKey(k), val) {
 					return true
 				}
 			}
@@ -3236,8 +3305,12 @@ func visibilityWordDeclared(v any) bool {
 	switch t := v.(type) {
 	case string:
 		switch foldKey(t) {
-		case "public", "organization", "organisation",
-			"team", "internal", "members", "authenticated":
+		case "public", "shared", "anyone", "everyone",
+			"organization", "organisation",
+			"team", "internal", "members", "authenticated",
+			// 2026-12-29d audience spellings.
+			"anyonewithlink", "world", "all", "global",
+			"registered", "loggedin":
 			return true
 		}
 	case []any:

@@ -159,6 +159,15 @@ type key struct {
 func casePattern(s string) string {
 	var b strings.Builder
 	for _, r := range s {
+		// Combining marks and format characters carry
+		// no case and the fold drops them, so they add
+		// no pattern slot: the NFD spelling of an
+		// accented letter patterns like its NFC twin
+		// (2026-12-29c).
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) ||
+			unicode.Is(unicode.Cf, r) {
+			continue
+		}
 		switch {
 		case unicode.IsUpper(r):
 			b.WriteByte('U')
@@ -169,6 +178,16 @@ func casePattern(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// verdictFold is verdict sameness: the lookalike fold
+// plus the case pattern, so a Cyrillic twin in the same
+// case is the same verdict and a case near-miss is not.
+// Matching, dedup and the duplicate-case conflict check
+// all judge by it (2026-12-29b).
+func verdictFold(verdict string) string {
+	return proofcontract.FoldIdentityLabel(verdict) +
+		"|" + casePattern(verdict)
 }
 
 func foldKey(module, subject string) key {
@@ -577,7 +596,12 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		}
 		k := foldKey(c.Module, c.Subject)
 		if previous, ok := truthByKey[k]; ok {
-			if previous.Expected != c.Expected || previous.ExpectedVerdict != c.ExpectedVerdict {
+			// Verdict sameness is the fold, as in matching:
+			// a lookalike twin of the expected verdict is
+			// the same label, not a conflict (2026-12-29b);
+			// a case-different spelling still conflicts.
+			if previous.Expected != c.Expected ||
+				verdictFold(previous.ExpectedVerdict) != verdictFold(c.ExpectedVerdict) {
 				// Name no operator text (see above).
 				return Report{}, fmt.Errorf("conflicting ground truth")
 			}
@@ -626,8 +650,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		// fold as module+subject: a twin spelling of one
 		// verdict is that verdict, not a second signal
 		// (review 2026-12-28c).
-		sk := signalKey{k, proofcontract.FoldIdentityLabel(s.Verdict) +
-			"|" + casePattern(s.Verdict), *s.Loud}
+		sk := signalKey{k, verdictFold(s.Verdict), *s.Loud}
 		if idx, duplicate := seenSignals[sk]; duplicate {
 			report.DuplicateSignals++
 			// Canonical representative: the smallest
@@ -687,8 +710,7 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 		verdicts := make([]string, 0, len(set))
 		seen := map[string]bool{}
 		for _, o := range set {
-			folded := proofcontract.FoldIdentityLabel(o.Verdict) +
-				"|" + casePattern(o.Verdict)
+			folded := verdictFold(o.Verdict)
 			if !seen[folded] {
 				seen[folded] = true
 				verdicts = append(verdicts, o.Verdict)
@@ -708,7 +730,13 @@ func Analyze(cases []Case, signals []Signal) (Report, error) {
 				matched := false
 				verdicts := distinctVerdicts(observedSet)
 				for _, o := range observedSet {
-					if proofcontract.FoldIdentityLabel(o.Verdict) == proofcontract.FoldIdentityLabel(c.ExpectedVerdict) {
+					// Case stays significant, as in
+					// module/subject matching and verdict
+					// dedup: the fold lowercases, so the
+					// case pattern must also agree or
+					// expected "Open" silently matches
+					// observed "open" (2026-12-29).
+					if verdictFold(o.Verdict) == verdictFold(c.ExpectedVerdict) {
 						matched = true
 					}
 				}

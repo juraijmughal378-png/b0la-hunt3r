@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Sentinel refusals callers may classify with errors.Is
@@ -81,6 +82,12 @@ type Dir struct {
 // lockOpen locks d and refuses a closed Dir. The caller
 // must hold the lock for the whole operation and unlock.
 func (d *Dir) lockOpen() error {
+	if d == nil {
+		// Lane S 2026-12-29: a nil Dir (the value a
+		// failed OpenDir/CreateDir returns beside its
+		// error) panicked here instead of refusing.
+		return fmt.Errorf("safefile: directory is closed: %w", os.ErrClosed)
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -126,6 +133,9 @@ func CreateDir(path string, perm os.FileMode) (*Dir, error) {
 // Close, and any operation after Close, is an error
 // rather than an action on a reused descriptor number.
 func (d *Dir) Close() error {
+	if d == nil {
+		return os.ErrClosed
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
@@ -200,7 +210,43 @@ func (d *Dir) NamesLimit(limit int) ([]string, error) {
 // and anything carrying a separator would reintroduce
 // path resolution below the anchored directory.
 func validEntryName(name string) error {
-	if name == "" || name == "." || name == ".." ||
+	// Duplicate aliases (2026-12-29b): a name that aliases
+	// another entry or a device when the pack is extracted
+	// on Windows/NTFS — reserved device names, a trailing
+	// dot or space, an alternate-data-stream colon — and
+	// control characters are not plain names either.
+	alias := strings.HasSuffix(name, ".") ||
+		strings.HasSuffix(name, " ") ||
+		strings.Contains(name, ":")
+	for i := 0; i < len(name) && !alias; i++ {
+		alias = name[i] < 0x20 || name[i] == 0x7f
+	}
+	// Unicode aliases (2026-12-29c): bidi/zero-width format
+	// characters, combining marks (decomposed spelling) and
+	// fullwidth ASCII alias another entry when extracted.
+	for _, r := range name {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) ||
+			unicode.Is(unicode.Me, r) || r == 0x2028 || r == 0x2029 ||
+			(r >= 0xff01 && r <= 0xff5e) {
+			alias = true
+			break
+		}
+	}
+	if !alias {
+		base := name
+		if i := strings.Index(base, "."); i >= 0 {
+			base = base[:i]
+		}
+		switch strings.ToUpper(base) {
+		case "CON", "PRN", "AUX", "NUL",
+			"COM1", "COM2", "COM3", "COM4", "COM5",
+			"COM6", "COM7", "COM8", "COM9",
+			"LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+			"LPT6", "LPT7", "LPT8", "LPT9":
+			alias = true
+		}
+	}
+	if alias || name == "" || name == "." || name == ".." ||
 		strings.ContainsAny(name, "/\\\x00") {
 		// The name is never echoed (lane H 2026-12-23):
 		// entry names in a pack directory are

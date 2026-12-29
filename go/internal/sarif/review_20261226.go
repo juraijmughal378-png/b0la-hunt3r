@@ -77,18 +77,67 @@ func neutraliseClaimText(s string) string {
 				}
 			}
 		}
+		// Colon-attached form ("severity:critical") is
+		// the same assignment (review 2026-12-29).
+		if key, value, ok := strings.Cut(w, ":"); ok {
+			switch claimKeyFold(key) {
+			case "isfinding", "finding", "confirmed",
+				"isconfirmed", "reportable", "severity",
+				"authenticated", "verified":
+				lower := strings.ToLower(value)
+				for _, v := range []string{"true", "yes", "critical", "high"} {
+					if strings.HasPrefix(lower, v) {
+						words[i] = key + ":false" + value[len(v):]
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	claimKey := func(word string) bool {
+		switch claimKeyFold(word) {
+		case "isfinding", "finding", "confirmed",
+			"isconfirmed", "reportable", "severity",
+			"authenticated", "verified":
+			return true
+		}
+		return false
+	}
+	forceFalse := func(i int) {
+		lower := strings.ToLower(words[i])
+		for _, v := range []string{"true", "yes", "critical", "high"} {
+			if strings.HasPrefix(lower, v) {
+				words[i] = "false" + words[i][len(v):]
+				changed = true
+			}
+		}
 	}
 	for i := 0; i+1 < len(words); i++ {
 		key := claimKeyFold(strings.TrimSuffix(words[i], ":"))
 		if key == "severity" || key == "isfinding" ||
 			key == "finding" || key == "confirmed" {
-			lower := strings.ToLower(words[i+1])
-			for _, v := range []string{"true", "yes", "critical", "high"} {
-				if strings.HasPrefix(lower, v) {
-					words[i+1] = "false" + words[i+1][len(v):]
-					changed = true
+			forceFalse(i + 1)
+		}
+		// Spaced equals forms ("isFinding = true",
+		// "isFinding= true", "isFinding =true") are the
+		// same assignment with padding (review
+		// 2026-12-29).
+		if claimKey(words[i]) {
+			if words[i+1] == "=" && i+2 < len(words) {
+				forceFalse(i + 2)
+			} else if strings.HasPrefix(words[i+1], "=") {
+				lower := strings.ToLower(words[i+1][1:])
+				for _, v := range []string{"true", "yes", "critical", "high"} {
+					if strings.HasPrefix(lower, v) {
+						words[i+1] = "=false" + words[i+1][1+len(v):]
+						changed = true
+					}
 				}
 			}
+		}
+		if strings.HasSuffix(words[i], "=") &&
+			claimKey(strings.TrimSuffix(words[i], "=")) {
+			forceFalse(i + 1)
 		}
 	}
 	if !changed {

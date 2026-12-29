@@ -61,6 +61,14 @@ var sessionExactNames = map[string]bool{
 	"formkey":                  true,
 	"synchronizertoken":        true,
 	"onetimepasswordtoken":     true,
+	// Framework fields (2026-12-29b): JSF view state,
+	// Drupal form_build_id, Struts token.
+	"javaxfacesviewstate": true,
+	"formbuildid":         true,
+	"strutstoken":         true,
+	// Forum fields (2026-12-29c): vBulletin/Discuz.
+	"securitytoken": true,
+	"formhash":      true,
 }
 
 var nonAlnumRe = regexp.MustCompile(`[^a-z0-9]`)
@@ -243,6 +251,16 @@ func (f *foundSet) items() []foundValue {
 }
 
 func extractFromJSON(value any, found *foundSet, depth int) {
+	extractJSONValue(value, found, depth, "")
+}
+
+// extractJSONValue is extractFromJSON plus the session
+// field whose array value is being walked: an
+// array-wrapped value ({"csrf_token":["..."]}) is the
+// same session value (review 2026-12-29). Objects inside
+// the array reset the inheritance — their own keys are
+// judged, never the wrapper's name.
+func extractJSONValue(value any, found *foundSet, depth int, inherited string) {
 	switch v := value.(type) {
 	case *jsonx.Object:
 		for _, key := range v.Keys {
@@ -253,13 +271,27 @@ func extractFromJSON(value any, found *foundSet, depth int) {
 				}
 			}
 			if depth < maxLookupDepth {
-				extractFromJSON(item, found, depth+1)
+				child := ""
+				if IsSessionField(key) {
+					child = key
+				}
+				extractJSONValue(item, found, depth+1, child)
 			}
 		}
 	case []any:
-		if depth < maxLookupDepth {
-			for _, item := range v {
-				extractFromJSON(item, found, depth+1)
+		for _, item := range v {
+			if inherited != "" {
+				if text, ok := scalarToStr(item); ok && learnableValue(text) {
+					found.set(normaliseName(inherited), inherited,
+						strings.TrimSpace(text))
+				}
+			}
+			if depth < maxLookupDepth {
+				child := inherited
+				if _, isObject := item.(*jsonx.Object); isObject {
+					child = ""
+				}
+				extractJSONValue(item, found, depth+1, child)
 			}
 		}
 	}
@@ -538,6 +570,26 @@ func (s *SessionValueStore) substituteURL(rawURL string) string {
 	return parsed.String()
 }
 
+// repeatedlyQueryUnescape decodes a pair name
+// repeatedly (bounded), so a double-encoded spelling
+// is judged as the name a twice-decoding server reads.
+// "+" means space only on the first pass; a malformed
+// later pass keeps the last good decoding.
+func repeatedlyQueryUnescape(s string) string {
+	for i := 0; i < 4; i++ {
+		raw := s
+		if i == 0 {
+			raw = strings.ReplaceAll(raw, "+", " ")
+		}
+		decoded, err := url.QueryUnescape(raw)
+		if err != nil || decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
 // substitutePairs refreshes session fields in a query /
 // form string chunk by chunk. Chunks that are not
 // refreshed — flag parameters without "=", undecodable
@@ -574,8 +626,14 @@ func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
 			continue
 		}
 		var replacement string
-		if sv, ok := s.values[normaliseName(name)]; ok {
-			replacement = url.QueryEscape(name) + "=" +
+		// A double-encoded name (%2563srf_token) is the
+		// same field to a twice-decoding server, so the
+		// store lookup decodes repeatedly (review
+		// 2026-12-29); the recorded name spelling is
+		// preserved verbatim in the replacement.
+		if sv, ok := s.values[normaliseName(
+			repeatedlyQueryUnescape(chunk[:eq]))]; ok {
+			replacement = chunk[:eq] + "=" +
 				url.QueryEscape(sv.Value)
 			if replacement != chunk {
 				changed = true
@@ -640,6 +698,14 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 			item := v.Values[key]
 			keyNorm := normaliseName(key)
 			if sv, ok := s.values[keyNorm]; ok {
+				if arr, isArray := item.([]any); isArray {
+					// Array-wrapped values refresh element
+					// by element (review 2026-12-29).
+					newItem, itemChanged := s.refreshSessionArray(arr, sv.Value, depth)
+					refreshed.Values[key] = newItem
+					changed = changed || itemChanged
+					continue
+				}
 				// A null/bool/float placeholder is a stale
 				// value like any other; containers recurse.
 				switch item.(type) {
@@ -705,6 +771,55 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 	default:
 		return value, false
 	}
+}
+
+// refreshSessionArray refreshes the scalar elements of
+// an array-wrapped session value; nested arrays recurse
+// (bounded), objects refresh by their own field names.
+func (s *SessionValueStore) refreshSessionArray(arr []any, value string, depth int) (any, bool) {
+	changed := false
+	refreshed := make([]any, len(arr))
+	for i, item := range arr {
+		switch element := item.(type) {
+		case []any:
+			if depth < maxLookupDepth {
+				newItem, itemChanged := s.refreshSessionArray(element, value, depth+1)
+				refreshed[i] = newItem
+				changed = changed || itemChanged
+			} else {
+				refreshed[i] = item
+			}
+		case *jsonx.Object:
+			if depth < maxLookupDepth {
+				newItem, itemChanged := s.refreshJSON(item, depth+1)
+				refreshed[i] = newItem
+				changed = changed || itemChanged
+			} else {
+				refreshed[i] = item
+			}
+		default:
+			if current, isScalar := scalarToStr(item); isScalar {
+				if _, isNumber := item.(json.Number); isNumber &&
+					isCanonicalInt(value) {
+					refreshed[i] = json.Number(value)
+				} else {
+					refreshed[i] = value
+				}
+				if value != current {
+					changed = true
+				}
+			} else {
+				// Null/bool/float placeholders are stale
+				// values like any other.
+				refreshed[i] = value
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return arr, false
+	}
+	return refreshed, true
 }
 
 // parseQSL parses a query string or form body the way Python's

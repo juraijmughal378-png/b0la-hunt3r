@@ -54,8 +54,10 @@ package webhook
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -734,12 +736,18 @@ func requestParams(ex models.Exchange) []param {
 			out = append(out, param{name: name, value: value})
 		}
 	}
+	// A stringified JSON wrapper rides in the query too
+	// (?payload=<json>); unwrap the query/matrix fields
+	// collected so far (2026-12-29c).
+	for _, p := range append([]param(nil), out...) {
+		unwrapStringifiedJSON(p.name, p.value, 0, &out)
+	}
 	body := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
 	if body == "" {
 		return out
 	}
 	if body[0] == '{' || body[0] == '[' {
-		if parsed, err := jsonx.Parse([]byte(body)); err == nil {
+		if parsed, err := parseJSONBody(body); err == nil {
 			collectJSONParams(parsed, 0, &out)
 		} else {
 			// NDJSON / concatenated objects: judge each
@@ -749,7 +757,7 @@ func requestParams(ex models.Exchange) []param {
 				if line == "" {
 					continue
 				}
-				if parsed, err := jsonx.Parse([]byte(line)); err == nil {
+				if parsed, err := parseJSONBody(line); err == nil {
 					collectJSONParams(parsed, 0, &out)
 				}
 			}
@@ -781,17 +789,28 @@ func requestParams(ex models.Exchange) []param {
 		// multipart/form-data: each part's field name and
 		// text value. File parts are skipped — an upload's
 		// content is not a field value.
-		out = append(out, multipartParams(body)...)
+		parts := multipartParams(body)
+		out = append(out, parts...)
+		for _, p := range parts {
+			unwrapStringifiedJSON(p.name, p.value, 0, &out)
+		}
 		return out
 	}
 	// A malformed pair or a semicolon separator must not
 	// discard the whole form body: ParseQuery returns the
 	// pairs it could read alongside its error.
 	values, _ := url.ParseQuery(strings.ReplaceAll(body, ";", "&"))
+	var form []param
 	for name, vs := range values {
 		for _, v := range vs {
-			out = append(out, param{name: name, value: v})
+			form = append(form, param{name: name, value: v})
 		}
+	}
+	out = append(out, form...)
+	// payload=<json> is the classic form-encoded
+	// stringified wrapper (2026-12-29c).
+	for _, p := range form {
+		unwrapStringifiedJSON(p.name, p.value, 0, &out)
 	}
 	return out
 }
@@ -836,66 +855,211 @@ func multipartParams(body string) []param {
 	return out
 }
 
+// jsonObject is a parsed JSON object keeping every key
+// occurrence in order: a duplicate key is parameter
+// pollution (first-wins and last-wins parsers disagree
+// about which callback registers), and a map-based parse
+// silently keeps only the last value, so a metadata
+// callback shadowed by a later external duplicate was
+// invisible (2026-12-29b).
+type jsonObject struct {
+	keys   []string
+	values []any
+}
+
+// parseJSONBody decodes one JSON document into
+// jsonObject/[]any/scalar values, preserving duplicate
+// object keys. Trailing data after the first value is an
+// error, and nesting is capped so a hostile body cannot
+// drive unbounded recursion.
+func parseJSONBody(body string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	v, err := parseJSONValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("extra data after JSON value")
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("extra data after JSON value: %v", tok)
+		}
+		return nil, err
+	}
+	return v, nil
+}
+
+func parseJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > 1000 {
+		return nil, fmt.Errorf("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := &jsonObject{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("JSON object key is not a string")
+			}
+			child, err := parseJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj.keys = append(obj.keys, key)
+			obj.values = append(obj.values, child)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			child, err := parseJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, child)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	}
+	return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+}
+
+// objectFields calls fn for every key occurrence of a
+// parsed object, duplicate keys included, in order.
+func objectFields(value any, fn func(key string, child any)) bool {
+	switch v := value.(type) {
+	case *jsonObject:
+		for i, key := range v.keys {
+			fn(key, v.values[i])
+		}
+		return true
+	case *jsonx.Object:
+		for _, key := range v.Keys {
+			fn(key, v.Values[key])
+		}
+		return true
+	}
+	return false
+}
+
 func collectJSONParams(value any, depth int, out *[]param) {
 	if depth > 64 {
 		return
 	}
-	switch v := value.(type) {
-	case *jsonx.Object:
-		for _, key := range v.Keys {
-			child := v.Values[key]
-			switch c := child.(type) {
-			case string:
-				*out = append(*out, param{name: key, value: c})
-			case nil:
-				// A null signature field is no signature.
-				*out = append(*out, param{name: key})
-			case bool:
-				// "signature": false carries no signature.
-				*out = append(*out, param{name: key, present: c})
-			case []any:
-				// An array field's string elements are its
-				// values (a list of callback destinations,
-				// a list of signatures); an empty or
-				// all-empty array carries nothing.
-				present := false
-				for _, item := range c {
-					if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
-						present = true
-					} else if item != nil {
-						if b, ok := item.(bool); !ok || b {
-							present = true
-						}
-					}
+	if objectFields(value, func(key string, child any) {
+		collectJSONField(key, child, depth, out)
+		collectJSONParams(child, depth+1, out)
+	}) {
+		return
+	}
+	if arr, ok := value.([]any); ok {
+		for _, item := range arr {
+			collectJSONParams(item, depth+1, out)
+		}
+	}
+}
+
+// jsonWrapperNames are field names whose string value is
+// a stringified JSON document in real APIs — the
+// double-encoded {"payload":"{\"callback_url\":…}"}
+// shape, payload=<json> form bodies included. A JSON
+// document merely quoted under any other field (message,
+// note) is text a server stores, not a wrapper it
+// parses, and is never unwrapped (2026-12-29c).
+var jsonWrapperNames = map[string]bool{
+	"data": true, "payload": true, "variables": true,
+	"body": true, "params": true, "parameters": true,
+	"input": true, "request": true, "content": true,
+	"detail": true, "details": true, "record": true,
+	"attributes": true, "properties": true,
+}
+
+// unwrapStringifiedJSON collects the fields of a
+// stringified JSON wrapper value as parameters of their
+// own, so a callback or signature registered inside the
+// wrapper judges like a top-level field. A value that
+// does not parse as one JSON document carries nothing.
+func unwrapStringifiedJSON(name, value string, depth int, out *[]param) {
+	if depth > 64 || !jsonWrapperNames[normalise(name)] {
+		return
+	}
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed[0] != '{' && trimmed[0] != '[' {
+		return
+	}
+	if parsed, err := parseJSONBody(trimmed); err == nil {
+		collectJSONParams(parsed, depth+1, out)
+	}
+}
+
+func collectJSONField(key string, child any, depth int, out *[]param) {
+	switch c := child.(type) {
+	case string:
+		*out = append(*out, param{name: key, value: c})
+		unwrapStringifiedJSON(key, c, depth, out)
+	case nil:
+		// A null signature field is no signature.
+		*out = append(*out, param{name: key})
+	case bool:
+		// "signature": false carries no signature.
+		*out = append(*out, param{name: key, present: c})
+	case []any:
+		// An array field's string elements are its
+		// values (a list of callback destinations,
+		// a list of signatures); an empty or
+		// all-empty array carries nothing.
+		present := false
+		for _, item := range c {
+			if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
+				present = true
+			} else if item != nil {
+				if b, ok := item.(bool); !ok || b {
+					present = true
 				}
-				*out = append(*out, param{name: key, present: present})
-				collectArrayValues(key, c, depth+1, out)
-			case *jsonx.Object:
-				*out = append(*out, param{name: key, present: len(c.Keys) > 0})
-				// {"callback": {"url": "…"}} registers the
-				// same destination as callback_url.
-				if callbackParams[normalise(key)] {
+			}
+		}
+		*out = append(*out, param{name: key, present: present})
+		collectArrayValues(key, c, depth+1, out)
+	default:
+		if fields := 0; objectFields(child, func(string, any) { fields++ }) {
+			*out = append(*out, param{name: key, present: fields > 0})
+			// {"callback": {"url": "…"}} registers the
+			// same destination as callback_url.
+			if callbackParams[normalise(key)] {
+				objectFields(child, func(k string, v any) {
 					for _, inner := range []string{"url", "uri", "endpoint", "address", "href"} {
-						for _, k := range c.Keys {
-							if strings.EqualFold(k, inner) {
-								if str, ok := c.Values[k].(string); ok {
-									*out = append(*out, param{name: key, value: str})
-								}
+						if strings.EqualFold(k, inner) {
+							if str, ok := v.(string); ok {
+								*out = append(*out, param{name: key, value: str})
 							}
 						}
 					}
-				}
-			default:
-				// A non-string signature field still counts
-				// as present (present flag, empty value).
-				*out = append(*out, param{name: key, present: true})
+				})
 			}
-			collectJSONParams(child, depth+1, out)
+			return
 		}
-	case []any:
-		for _, item := range v {
-			collectJSONParams(item, depth+1, out)
-		}
+		// A non-string signature field still counts
+		// as present (present flag, empty value).
+		*out = append(*out, param{name: key, present: true})
 	}
 }
 
@@ -1323,19 +1487,26 @@ func isSignatureName(norm string) bool {
 // canonicalParamName unwraps bracket nesting:
 // data[callback_url] and callback_url[] both record as
 // callback_url. The bracket prefix is attacker-chosen
-// text and is never recorded (wave 48).
+// text and is never recorded (wave 48). An empty or
+// numeric bracket is an index into the field, not the
+// field name: callback_url[0] is callback_url, not "0"
+// (2026-12-29).
 func canonicalParamName(name string) string {
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 32; i++ {
 		open := strings.Index(name, "[")
 		if open < 0 {
 			break
 		}
-		inner := strings.TrimSuffix(name[open+1:], "]")
-		if inner == "" {
-			name = name[:open]
-			break
+		outer, rest := name[:open], name[open+1:]
+		inner, after := rest, ""
+		if close := strings.Index(rest, "]"); close >= 0 {
+			inner, after = rest[:close], rest[close+1:]
 		}
-		name = inner
+		if inner == "" || numericRe.MatchString(inner) {
+			name = outer + after
+		} else {
+			name = inner + after
+		}
 	}
 	return strings.TrimSpace(foldLookalikes(name))
 }

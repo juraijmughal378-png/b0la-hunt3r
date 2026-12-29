@@ -144,6 +144,11 @@ var sensitiveTokens = map[string]bool{
 	// 2FA and password-change surfaces are guessable
 	// like otp/mfa/reset (2026-12-28).
 	"2fa": true, "password": true,
+	// Expensive AI operations (2026-12-29c).
+	"embedding": true, "embeddings": true,
+	"transcription": true, "transcribe": true,
+	"translate": true, "translation": true,
+	"summarize": true, "summarise": true,
 }
 
 // excludedTokens mark the login surface, owned by
@@ -163,6 +168,8 @@ var bodyPhrases = []string{
 	"rate_limited", "rate limited",
 	// Sibling lockout wordings (2026-12-28 wave AN).
 	"throttled", "quota exceeded",
+	// Sibling throttle wordings (2026-12-29b).
+	"throttling", "too frequent", "rate exceeded",
 }
 
 // Entry is one rate-limit posture signal for one
@@ -541,7 +548,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if !ok {
 			continue
 		}
-		method := normalizeMethod(ex.Method)
+		method := effectiveMethod(ex, parsed)
 		identity := normalizeLabel(ex.IdentityLabel)
 		template := templateOf(parsed)
 		key := method + "\x00" + template

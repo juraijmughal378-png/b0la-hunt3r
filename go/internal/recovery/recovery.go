@@ -94,6 +94,8 @@ var recoverySegments = map[string]bool{
 	"recover-password": true, "reset_password": true,
 	"forgotpassword": true, "resetpassword": true,
 	"passwordreset": true, "accountrecovery": true,
+	// Lost/forgotten spellings (2026-12-29c).
+	"lostpassword": true, "forgottenpassword": true,
 }
 
 // safeSegments are ordinary flow-step words that may follow
@@ -121,6 +123,9 @@ var tokenParamNames = map[string]string{
 	"authtoken":        "auth_token", "confirmationtoken": "confirmation_token",
 	"passwordresettoken": "password_reset_token",
 	"verificationtoken":  "verification_token",
+	// Code/key/magic-link names (2026-12-29c).
+	"recoverycode": "recovery_code", "resetkey": "reset_key",
+	"magiclink": "magic_link", "backupcode": "backup_code",
 }
 
 var (
@@ -217,6 +222,12 @@ func isTokenShaped(segment string) bool {
 // as "path_token".
 func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams []string) {
 	raw := []string{}
+	// A token carried as a matrix parameter
+	// (/reset;token=…) is a token in the URL exactly like
+	// a query parameter (2026-12-29); its name is kept,
+	// its value never is. Other matrix parameters
+	// (jsessionid) stay stripped and unrecorded.
+	params := map[string]bool{}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		if seg == "" || seg == "." {
 			continue
@@ -228,13 +239,28 @@ func templateOf(parsed *url.URL) (endpoint string, isRecovery bool, pathParams [
 			continue
 		}
 		if i := strings.Index(seg, ";"); i >= 0 {
+			for _, pair := range strings.Split(seg[i+1:], ";") {
+				name, value, found := strings.Cut(pair, "=")
+				if !found {
+					continue
+				}
+				if decoded, err := url.QueryUnescape(name); err == nil {
+					name = decoded
+				}
+				if decoded, err := url.QueryUnescape(value); err == nil {
+					value = decoded
+				}
+				if canonical := tokenParamNames[normaliseName(name)]; canonical != "" &&
+					strings.TrimSpace(value) != "" {
+					params[canonical] = true
+				}
+			}
 			seg = seg[:i]
 		}
 		if seg != "" {
 			raw = append(raw, seg)
 		}
 	}
-	params := map[string]bool{}
 	segments := make([]string, 0, len(raw))
 	seenRecovery := false
 	for i, seg := range raw {
@@ -304,12 +330,30 @@ func queryTokenParams(parsed *url.URL) []string {
 		name, value, _ := strings.Cut(pair, "=")
 		name, _ = url.QueryUnescape(strings.ReplaceAll(name, "+", " "))
 		value, _ = url.QueryUnescape(strings.ReplaceAll(value, "+", " "))
-		if i := strings.Index(name, "["); i >= 0 {
-			name = name[:i]
+		if strings.TrimSpace(value) == "" {
+			continue
 		}
-		if canonical := tokenParamNames[normaliseName(name)]; canonical != "" &&
-			strings.TrimSpace(value) != "" {
-			params[canonical] = true
+		// Bracket spellings name the same token whether
+		// it leads (token[]=) or nests under another
+		// parameter (user[reset_token]=, 2026-12-29):
+		// judge the leading name and every bracketed
+		// step, recording the canonical name only.
+		candidates := []string{name}
+		if i := strings.Index(name, "["); i >= 0 {
+			candidates[0] = name[:i]
+			for rest := name[i:]; strings.HasPrefix(rest, "["); {
+				close := strings.Index(rest, "]")
+				if close < 0 {
+					break
+				}
+				candidates = append(candidates, rest[1:close])
+				rest = rest[close+1:]
+			}
+		}
+		for _, candidate := range candidates {
+			if canonical := tokenParamNames[normaliseName(candidate)]; canonical != "" {
+				params[canonical] = true
+			}
 		}
 	}
 	return sortedKeys(params)
@@ -380,6 +424,9 @@ func responseTokenFields(body string) []string {
 		}
 	}
 	walk(parsed, 10)
+	// Duplicate keys (2026-12-29b): shadowed first
+	// branches the last-wins parsed walk cannot see.
+	scanResponseTokenDuplicates(body, fields)
 	return sortedKeys(fields)
 }
 

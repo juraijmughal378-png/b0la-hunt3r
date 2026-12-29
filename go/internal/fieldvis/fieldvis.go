@@ -107,6 +107,39 @@ var sensitiveTokens = map[string]bool{
 	// cookie credential carrier (review 2026-12-28).
 	"superuser": true, "permission": true, "staff": true,
 	"cookie": true,
+	// Credential-code compounds and key-material names
+	// (2026-12-29, matching exposure/differ); bare
+	// "code"/"key"/"seed" stay quiet.
+	"encryptionkey": true, "signingkey": true,
+	"sshkey": true, "masterkey": true, "gpgkey": true,
+	"walletseed": true, "keymaterial": true,
+	"verificationcode": true, "confirmationcode": true,
+	"authcode": true, "recoverycode": true,
+	"backupcode": true, "onetimecode": true,
+	"resetcode": true, "securityanswer": true,
+	"bearer": true,
+	// Secret compounds with no trigger word and the
+	// *_key family exposure/differ treat as secrets
+	// (2026-12-29b); bare "seed"/"phrase"/"key" stay quiet.
+	"recoveryphrase": true, "backupphrase": true,
+	"masterseed": true, "backupseed": true,
+	"seedwords": true, "hmackey": true, "aeskey": true,
+	"pgpkey": true, "deploykey": true,
+	"presharedkey": true, "sharedkey": true,
+	"accountkey": true, "clientkey": true,
+	"authkey": true, "recoverykey": true,
+	"decryptionkey": true, "licensekey": true,
+	"webhookkey": true, "appkey": true,
+	"consumerkey": true, "activationkey": true,
+	// 2026-12-29d: access/activation/unlock/invite/
+	// pairing/totp/authenticator codes, derived/root/
+	// backup/vault keys and connection strings.
+	"accesscode": true, "activationcode": true,
+	"unlockcode": true, "invitecode": true,
+	"pairingcode": true, "totpcode": true,
+	"authenticatorcode": true, "derivedkey": true,
+	"rootkey": true, "backupkey": true, "vaultkey": true,
+	"connectionstring": true,
 }
 
 func isIDShaped(segment string) bool {
@@ -429,7 +462,7 @@ func leetFold(s string) string {
 // maxSensitiveTokenLen bounds the concatenation window
 // ("authorization" is the longest sensitive token), so a
 // huge name stays linear work.
-const maxSensitiveTokenLen = 13
+const maxSensitiveTokenLen = 17 // "authenticatorcode" (2026-12-29d)
 
 // isSensitiveName reports whether a field name's tokens
 // mark it sensitive. A sensitive word split into pieces

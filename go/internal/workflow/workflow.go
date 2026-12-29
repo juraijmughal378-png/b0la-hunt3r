@@ -997,12 +997,65 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 		}
 		parts = append(parts, rendered.String())
 	}
+	// Ancestor scope in the query (?tenant=acme) is the
+	// same object-space scope as the path spellings:
+	// ignoring it merged two tenants' same-numbered
+	// objects into a fabricated cross (2026-12-29). The
+	// query still names neither the object nor the
+	// transition, and session-shaped names never scope
+	// (addScope/scopeBaseName judge that). A semicolon
+	// separator must not discard the pair.
+	if parsed.RawQuery != "" {
+		values, _ := url.ParseQuery(
+			strings.ReplaceAll(parsed.RawQuery, ";", "&"))
+		names := make([]string, 0, len(values))
+		for name := range values {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			for _, value := range values[name] {
+				addScope(name, value)
+			}
+		}
+	}
 	// Scope prefixes the object key only when an
 	// object exists: scope alone is not an object two
-	// identities can cross on.
+	// identities can cross on. The same scope spelled
+	// twice (path and query) is one scope, so duplicates
+	// fold before joining — but only within one scope
+	// name, keeping encounter order: a duplicated name
+	// (?tenant=acme&tenant=globex) resolves by order at
+	// every parser (first- or last-wins), so the opposite
+	// order names the opposite tenant under either rule
+	// and sorting the values into a set merged the two
+	// into a fabricated cross (2026-12-29c). Distinct
+	// scope names still order canonically, so their
+	// query order is not semantic.
 	if len(objectKeys) > 0 && len(scopeKeys) > 0 {
-		sort.Strings(scopeKeys)
-		objectKeys = append(scopeKeys, objectKeys...)
+		byBase := map[string][]string{}
+		bases := []string{}
+		for _, scope := range scopeKeys {
+			base, _, _ := strings.Cut(scope, "=")
+			if _, ok := byBase[base]; !ok {
+				bases = append(bases, base)
+			}
+			duplicate := false
+			for _, seen := range byBase[base] {
+				if seen == scope {
+					duplicate = true
+				}
+			}
+			if !duplicate {
+				byBase[base] = append(byBase[base], scope)
+			}
+		}
+		sort.Strings(bases)
+		ordered := []string{}
+		for _, base := range bases {
+			ordered = append(ordered, byBase[base]...)
+		}
+		objectKeys = append(ordered, objectKeys...)
 	}
 	return "/" + strings.Join(parts, "/"), transition, strings.Join(objectKeys, "/"), host, hostKey
 }
@@ -1016,8 +1069,42 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 // workspaceId, org-id) name the same scope as the bare
 // name (2026-12-28): a slug value under tenant_id= is
 // ancestor scope exactly like tenant=, and the two
-// spellings of one tenant are one scope.
+// spellings of one tenant are one scope. A nested-wrapper
+// spelling (data[tenant], filter[tenant_id], data.tenant
+// — the nested params hash framework parsers build) names
+// the same scope by its innermost field, so the wrapper
+// segments unwrap before judging (2026-12-29b); a trailing
+// bare id segment (tenant[id]) is the scope's own id.
 func scopeBaseName(name string) (string, bool) {
+	if i := strings.Index(name, "["); i >= 0 {
+		parts := []string{name[:i]}
+		for rest := name[i:]; strings.HasPrefix(rest, "["); {
+			close := strings.Index(rest, "]")
+			if close < 0 {
+				break
+			}
+			parts = append(parts, rest[1:close])
+			rest = rest[close+1:]
+		}
+		for len(parts) > 1 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		if len(parts) > 1 &&
+			(parts[len(parts)-1] == "id" || parts[len(parts)-1] == "uuid") {
+			parts = parts[:len(parts)-1]
+		}
+		name = parts[len(parts)-1]
+	} else if strings.Contains(name, ".") {
+		parts := strings.Split(name, ".")
+		for len(parts) > 1 && parts[len(parts)-1] == "" {
+			parts = parts[:len(parts)-1]
+		}
+		if len(parts) > 1 &&
+			(parts[len(parts)-1] == "id" || parts[len(parts)-1] == "uuid") {
+			parts = parts[:len(parts)-1]
+		}
+		name = parts[len(parts)-1]
+	}
 	normalised := strings.ToLower(
 		strings.NewReplacer("-", "", "_", "").Replace(name))
 	normalised = strings.TrimSuffix(normalised, "id")

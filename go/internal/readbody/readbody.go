@@ -463,6 +463,11 @@ var destructiveBodyKeys = map[string]bool{
 	// Wave-7 review: planlint destructive set parity.
 	"promote": true, "impersonate": true, "ban": true,
 	"suspend": true,
+	// Money/membership verbs (2026-12-29b).
+	"withdraw": true, "redeem": true, "checkout": true,
+	"subscribe": true, "unsubscribe": true,
+	// Dispatch verbs as keys (2026-12-29c).
+	"send": true, "invite": true, "notify": true,
 }
 
 var destructiveActionValues = map[string]bool{
@@ -494,6 +499,13 @@ var destructiveActionValues = map[string]bool{
 	"unlock": true, "follow": true, "unfollow": true,
 	"like": true, "unlike": true, "vote": true,
 	"pay": true, "promote": true, "impersonate": true,
+	// Money/membership action verbs (2026-12-29b);
+	// claim/reserve are values only, so claimStatus
+	// stays an ordinary filter key.
+	"withdraw": true, "redeem": true, "checkout": true,
+	"notify": true, "message": true,
+	"claim": true, "reserve": true,
+	"subscribe": true, "unsubscribe": true,
 }
 
 // IsSafeReadBody reports whether body may ride a read
@@ -850,20 +862,14 @@ func keyWords(s string) []string {
 		}
 		s = decoded
 	}
-	var words []string
-	var cur []rune
-	prevLower := false
-	flush := func() {
-		if len(cur) > 0 {
-			words = append(words, strings.ToLower(string(cur)))
-			cur = nil
-		}
-	}
+	// Fold/drop first, keeping separators as 0, so the
+	// boundary pass below sees the judged spelling.
+	var folded []rune
 	for _, r := range s {
-		if folded, ok := foldExtraLetter(r); ok {
-			r = folded
-		} else if folded, ok := homoglyphLetters[r]; ok {
-			r = folded
+		if f, ok := foldExtraLetter(r); ok {
+			r = f
+		} else if f, ok := homoglyphLetters[r]; ok {
+			r = f
 		}
 		switch {
 		case r >= 0xff01 && r <= 0xff5e:
@@ -876,15 +882,40 @@ func keyWords(s string) []string {
 			continue // zero-width / format: joins the word
 		}
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			flush()
-			prevLower = false
+			folded = append(folded, 0)
 			continue
 		}
-		if prevLower && unicode.IsUpper(r) {
+		folded = append(folded, r)
+	}
+	var words []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			words = append(words, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range folded {
+		if r == 0 {
 			flush()
+			continue
+		}
+		if len(cur) > 0 {
+			prev := cur[len(cur)-1]
+			// lower->upper hump (deleteUser), and the
+			// acronym boundary (lane S 2026-12-29): an
+			// all-caps run followed by a Pascal tail
+			// splits before its last capital, so
+			// DELETEUser / HTTPDelete tokenise to
+			// delete+user / http+delete instead of one
+			// unrecognised word.
+			acronym := unicode.IsUpper(prev) && unicode.IsUpper(r) &&
+				i+1 < len(folded) && unicode.IsLower(folded[i+1])
+			if (unicode.IsLower(prev) && unicode.IsUpper(r)) || acronym {
+				flush()
+			}
 		}
 		cur = append(cur, r)
-		prevLower = unicode.IsLower(r)
 	}
 	flush()
 	return words

@@ -176,6 +176,20 @@ var sensitiveNames = map[string]bool{
 	"privatetoken": true, "apisecret": true, "xauthtoken": true,
 	"sessioncookie": true, "bearertoken": true, "secrettoken": true,
 	"authcode": true,
+	// Classic session-id carriers (review 2026-12-29):
+	// the Java/PHP/ASP.NET spellings ride in URLs as
+	// matrix or query parameters.
+	"jsessionid": true, "phpsessid": true,
+	"aspnetsessionid": true,
+	// Code vocabulary (2026-12-29b): passcode and the
+	// labelled one-time-code names are credentials.
+	"passcode": true, "securitycode": true,
+	"confirmationcode": true, "smscode": true,
+	"emailcode": true, "authenticatorcode": true,
+	// Recovery/seed names (2026-12-29c).
+	"backupcode": true, "recoverycode": true,
+	"seedphrase": true, "mnemonic": true,
+	"magiclink": true, "resetkey": true,
 }
 
 func normalise(name string) string {
@@ -386,6 +400,20 @@ func repeatedlyQueryUnescape(s string) string {
 			return s
 		}
 		if decoded == s {
+			return s
+		}
+		s = decoded
+	}
+	return s
+}
+
+// repeatedlyPathUnescape is repeatedlyQueryUnescape
+// for path segments: bounded repeated percent-decoding,
+// with "+" kept literal as path semantics require.
+func repeatedlyPathUnescape(s string) string {
+	for i := 0; i < 4; i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
 			return s
 		}
 		s = decoded
@@ -763,7 +791,10 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 				name := repeatedlyQueryUnescape(rawName)
 				v := repeatedlyQueryUnescape(rawValue)
 				n := normalise(name)
-				if (n == "idempotencykey" || n == "idempotency") &&
+				// Only the query reaches the server: a
+				// fragment-only idempotency key protects
+				// nothing (review 2026-12-29).
+				if isQuery && (n == "idempotencykey" || n == "idempotency") &&
 					strings.TrimSpace(v) != "" {
 					idem = true
 				}
@@ -792,6 +823,29 @@ func Analyze(exchanges []models.Exchange, allowed []string) []Entry {
 			fragment = fragment[i+1:]
 		}
 		scanPairs(fragment, "#", false)
+		// Matrix parameters ride in the path
+		// (/items;token=...): the same logged-URL
+		// exposure as the query, so the same verdict
+		// (review 2026-12-29). Path decoding only —
+		// "+" is a literal plus in a path segment.
+		for _, segment := range strings.Split(u.Path, "/") {
+			_, matrix, found := strings.Cut(segment, ";")
+			if !found {
+				continue
+			}
+			for _, pair := range strings.Split(matrix, ";") {
+				rawName, rawValue, hasValue := strings.Cut(pair, "=")
+				if !hasValue {
+					continue
+				}
+				name := repeatedlyPathUnescape(rawName)
+				v := repeatedlyPathUnescape(rawValue)
+				if v != "" && isSensitive(name) {
+					add(VerdictSecretInURL, subject+" ;"+displayParam(name), identity, host)
+					noteSecret(v, host, identity)
+				}
+			}
+		}
 		secrets, bodyIdem, bodyOverride := bodyScan(ex.RequestBody)
 		if bodyIdem {
 			idem = true

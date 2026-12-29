@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/differ"
 )
@@ -234,7 +235,11 @@ func Validate(pairs []Pair) error {
 	}
 	seenPairs := map[pairKey]string{}
 	for _, pair := range pairs {
-		id := strings.TrimSpace(pair.ID)
+		// IDs compare folded (lane AP 2026-12-29): case
+		// variants and NFC/NFD spellings render as one
+		// scorecard identity, so they duplicate like
+		// exact repeats.
+		id := foldPairID(strings.TrimSpace(pair.ID))
 		lo, hi := pair.A, pair.B
 		if hi < lo {
 			lo, hi = hi, lo
@@ -243,6 +248,13 @@ func Validate(pairs []Pair) error {
 		switch {
 		case id == "":
 			return fmt.Errorf("differcorpus: pair with empty ID")
+		case !utf8.ValidString(pair.ID) ||
+			strings.ContainsRune(pair.ID, '\uFFFD'):
+			// Invalid UTF-8 collapses to U+FFFD in every
+			// rendering; an ID carrying it (or the
+			// replacement character itself) is an encoding
+			// artefact, not an identity.
+			return fmt.Errorf("differcorpus: pair ID %q is not valid UTF-8 text", pair.ID)
 		case seen[id]:
 			return fmt.Errorf("differcorpus: duplicate pair ID %q", pair.ID)
 		case strings.ContainsFunc(pair.ID, reportUnsafe):
@@ -271,6 +283,35 @@ func Validate(pairs []Pair) error {
 		seenPairs[key] = pair.ID
 	}
 	return nil
+}
+
+// foldPairID folds an ID to the identity a scorecard
+// reader sees: lower-cased, combining marks dropped,
+// and precomposed Latin letters decomposed to the base
+// letters their NFD spelling folds to, so "josé" and
+// "jose\u0301" are one ID (lane AP 2026-12-29).
+func foldPairID(id string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(id) {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			continue
+		}
+		if base, ok := latinBase[r]; ok {
+			b.WriteString(base)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+var latinBase = map[rune]string{
+	'à': "a", 'á': "a", 'â': "a", 'ã': "a", 'ä': "a", 'å': "a",
+	'æ': "ae", 'ç': "c", 'è': "e", 'é': "e", 'ê': "e", 'ë': "e",
+	'ì': "i", 'í': "i", 'î': "i", 'ï': "i", 'ð': "d", 'ñ': "n",
+	'ò': "o", 'ó': "o", 'ô': "o", 'õ': "o", 'ö': "o", 'ø': "o",
+	'œ': "oe", 'ù': "u", 'ú': "u", 'û': "u", 'ü': "u",
+	'ý': "y", 'þ': "th", 'ÿ': "y", 'ß': "ss", 'ł': "l", 'đ': "d",
 }
 
 // reportUnsafe reports whether r can forge or reorder
@@ -323,7 +364,21 @@ func (r Report) Summary() string {
 		fmt.Fprintf(&out, "  %-4s %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
 			oneLine(string(score.Profile)), p, t, a, fe, fd)
 	}
+	// The FAIL lines obey the same clamped headline
+	// (2026-12-29): at most Total-Passed of them, and
+	// only entries that actually failed (expected and
+	// actual disagree). A hand-built Failures list must
+	// not print failures the headline just clamped
+	// away, or a "FAIL" whose sides agree.
+	failLines := total - passed
 	for _, failure := range r.Failures {
+		if failLines == 0 {
+			break
+		}
+		if failure.ExpectedEqual == failure.ActualEqual {
+			continue
+		}
+		failLines--
 		fmt.Fprintf(&out, "  FAIL %s (%s, %s): expected equal=%v, got equal=%v\n",
 			oneLine(failure.PairID), oneLine(string(failure.Profile)),
 			oneLine(failure.Kind),

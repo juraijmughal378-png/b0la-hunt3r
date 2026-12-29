@@ -91,6 +91,21 @@ var privilegedSegments = map[string]bool{
 	"backoffice": true,
 	"superuser":  true,
 	"root":       true,
+	// Privileged-function vocabulary beyond the
+	// original list (2026-12-29); near-miss spellings
+	// (administrator, admin-panel) stay quiet, pinned.
+	"sysadmin":   true,
+	"superadmin": true,
+	"staff":      true,
+	"moderator":  true,
+	"privileged": true,
+	// Credential-store and impersonation routes
+	// (2026-12-29b); near-miss spellings stay quiet.
+	"vault":       true,
+	"credentials": true,
+	"secrets":     true,
+	"impersonate": true,
+	"sudo":        true,
 }
 
 func isIDShaped(segment string) bool {

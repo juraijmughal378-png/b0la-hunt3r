@@ -84,7 +84,7 @@ func foldControls(s string) string {
 			(r >= 0xe0100 && r <= 0xe01ef) ||
 			r == 0x115f || r == 0x1160 ||
 			r == 0x17b4 || r == 0x17b5 || r == 0xffa0 ||
-			r == 0x3164 || r == 0x034f || r == 0xfffc ||
+			r == 0x3164 || r == 0x034f || r == 0xfffc || r == 0x2800 ||
 			r == utf8.RuneError {
 			r = ' '
 		}

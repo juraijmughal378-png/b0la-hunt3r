@@ -91,6 +91,19 @@ var authSegments = map[string]bool{
 	"authorize": true, "authorization": true,
 	"revoke": true, "introspection": true,
 	"userinfo": true, "jwks": true, "openid": true,
+	// Review 2026-12-29: the plain authentication
+	// spellings drafted write checks on the auth
+	// endpoint itself.
+	"authenticate": true, "authentication": true,
+	"logon": true, "logoff": true, "signout": true,
+	// Auth-surface vocabulary (2026-12-29b).
+	"recovery": true, "passwordless": true,
+	"passkeys": true, "credential": true,
+	"credentials": true, "activation": true,
+	// Biometric/FIDO surface (2026-12-29c).
+	"biometric": true, "biometrics": true,
+	"fido": true, "fido2": true, "faceid": true,
+	"touchid": true, "yubikey": true,
 }
 
 // Draft builds draft checks from the owner's recorded
@@ -467,6 +480,8 @@ var sensitiveQueryWords = map[string]bool{
 	// plans (query, matrix and QUERY-body forms).
 	"refresh": true, "hmac": true, "hash": true,
 	"digest": true, "nonce": true, "mac": true,
+	// Wallet seed material (2026-12-29c).
+	"seedphrase": true, "mnemonic": true,
 }
 
 func sensitiveParam(name string) bool {

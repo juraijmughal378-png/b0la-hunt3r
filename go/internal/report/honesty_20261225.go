@@ -110,10 +110,42 @@ func neutraliseClaims(s string) string {
 				changed = true
 			}
 		}
+		// Colon-attached form ("severity:critical") is
+		// the same assignment (review 2026-12-29).
+		if key, value, ok := strings.Cut(w, ":"); ok && claimKey(key) {
+			if v, yes := claimValue(value); yes {
+				words[i] = key + ":false" + value[len(v):]
+				changed = true
+			}
+		}
 	}
 	for i := 0; i+1 < len(words); i++ {
 		if strings.HasSuffix(words[i], ":") &&
 			claimKey(strings.TrimSuffix(words[i], ":")) {
+			if v, yes := claimValue(words[i+1]); yes {
+				words[i+1] = "false" + words[i+1][len(v):]
+				changed = true
+			}
+		}
+		// Spaced equals forms ("isFinding = true",
+		// "isFinding= true", "isFinding =true") are the
+		// same assignment with padding (review
+		// 2026-12-29).
+		if claimKey(words[i]) {
+			if words[i+1] == "=" && i+2 < len(words) {
+				if v, yes := claimValue(words[i+2]); yes {
+					words[i+2] = "false" + words[i+2][len(v):]
+					changed = true
+				}
+			} else if strings.HasPrefix(words[i+1], "=") {
+				if v, yes := claimValue(words[i+1][1:]); yes {
+					words[i+1] = "=false" + words[i+1][1+len(v):]
+					changed = true
+				}
+			}
+		}
+		if strings.HasSuffix(words[i], "=") &&
+			claimKey(strings.TrimSuffix(words[i], "=")) {
 			if v, yes := claimValue(words[i+1]); yes {
 				words[i+1] = "false" + words[i+1][len(v):]
 				changed = true
