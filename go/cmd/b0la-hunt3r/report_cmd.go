@@ -21,6 +21,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/planlint"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replayplan"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/telemetrybola"
 )
 
 // Offline operator tools for the proof core: lint a
@@ -370,7 +371,7 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	values := map[string]string{}
 	includeTaxonomy := false
 	var packPaths []string
@@ -382,7 +383,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -460,6 +461,19 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		in.CoverageTrend = trend
+	}
+	if values["--telemetry"] != "" {
+		raw, err := os.ReadFile(values["--telemetry"])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read telemetry input: %s\n", errNoEcho(err, values["--telemetry"]))
+			return 2
+		}
+		tel, err := telemetrySummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.Telemetry = tel
 	}
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
@@ -646,6 +660,34 @@ func coverageTrendSummaryFromJSON(raw []byte) (*clientreport.CoverageTrendSummar
 		sum.FlapLines = append(sum.FlapLines, fmt.Sprintf(
 			"[%s] %s %s owner=%s accessed-as=%s states=%s",
 			kind, h.Method, h.Path, h.Owner, h.AccessedAs, strings.Join(h.States, " -> ")))
+	}
+	return sum, nil
+}
+
+// telemetrySummaryFromJSON converts telemetry-bola
+// --json after strict ParseReport recount.
+func telemetrySummaryFromJSON(raw []byte) (*clientreport.TelemetrySummary, error) {
+	rep, err := telemetrybola.ParseReport(raw)
+	if err != nil {
+		return nil, fmt.Errorf("telemetry input refused: %w", err)
+	}
+	sum := &clientreport.TelemetrySummary{
+		Total: rep.Total, Violations: rep.Violations, ReadViolations: rep.ReadViolations,
+		StateChanging: rep.StateChanging, ExpectedOwn: rep.ExpectedOwn, ExpectedShared: rep.ExpectedShared,
+		Public: rep.Public, Refused: rep.Refused, Inconclusive: rep.Inconclusive,
+		DistinctReaders: rep.DistinctReaders, DistinctOwners: rep.DistinctOwners,
+		GateTripped: rep.Gate.Tripped, GateReasons: rep.Gate.Reasons,
+	}
+	for _, e := range rep.Enumeration {
+		if e.Flagged {
+			sum.EnumFlagged++
+		}
+	}
+	for _, r := range rep.Rows {
+		if r.Verdict == "violation" && len(sum.ViolationLines) < 50 {
+			sum.ViolationLines = append(sum.ViolationLines, fmt.Sprintf("#%d %s %s object %s reader %s owner %s status %d state_changing=%v",
+				r.Index, r.Method, r.Path, r.ObjectID, r.Reader, r.Owner, r.Status, r.StateChanging))
+		}
 	}
 	return sum, nil
 }

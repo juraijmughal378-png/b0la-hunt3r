@@ -94,12 +94,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"13\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"14\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 12 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 13 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -351,5 +351,16 @@ func TestMenu12PermTrend(t *testing.T) {
 	}
 	if !strings.Contains(out, "[12] Permutation trend (perm-trend)") || !strings.Contains(out, "permutation coverage trend") {
 		t.Fatalf("[12] output:\n%s", out)
+	}
+}
+
+// [13] routes to telemetry-bola (CLI 203).
+func TestMenu13TelemetryBola(t *testing.T) {
+	code, out, errOut := runMenu("13\n../../../examples/telemetry-bola.json\n")
+	if code != 0 {
+		t.Fatalf("[13] exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	if !strings.Contains(out, "[13] Telemetry BOLA join (telemetry-bola)") || !strings.Contains(out, "passive telemetry BOLA join") {
+		t.Fatalf("[13] output:\n%s", out)
 	}
 }

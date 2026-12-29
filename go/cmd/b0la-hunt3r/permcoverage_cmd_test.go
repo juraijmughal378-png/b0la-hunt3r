@@ -43,7 +43,7 @@ func TestPermCoverageJSONAndComplete(t *testing.T) {
 	dir := t.TempDir()
 	plan := filepath.Join(dir, "plan.json")
 	exec := filepath.Join(dir, "executed.json")
-	if err := os.WriteFile(plan, []byte(`{"notice":"x","rows":[{"id":"r1","method":"GET","path":"/api/notes/{id}","owner":"alice","accessed_as":"bob","relation":"equal_privilege","expectation":"deny","class":"read","object_refs":[],"authz_matrix_kind":"read","priority":10,"tier":"P3"}],"untestable":[],"unknown_privilege":[],"skipped":[],"summary":{"operations":1,"testable_operations":1,"untestable_operations":0,"duplicate_routes":0,"invalid_operations":0,"identities":2,"unknown_privilege_identities":0,"rows":1,"baseline_self_pairs":2,"skipped_pairs":0,"orphan_object_refs":0,"by_class":{"read":1},"by_relation":{},"by_tier":{}}}`), 0o600); err != nil {
+	if err := os.WriteFile(plan, []byte(`{"notice":"x","rows":[{"id":"r1","method":"GET","path":"/api/notes/{id}","owner":"alice","accessed_as":"bob","relation":"equal_privilege","expectation":"expected_denied","class":"read","object_refs":[],"authz_matrix_kind":"read","priority":10,"tier":"P3"}],"untestable":[],"unknown_privilege":[],"skipped":[],"summary":{"operations":1,"testable_operations":1,"untestable_operations":0,"duplicate_routes":0,"invalid_operations":0,"identities":2,"unknown_privilege_identities":0,"rows":1,"baseline_self_pairs":2,"skipped_pairs":0,"orphan_object_refs":0,"by_class":{"read":1},"by_relation":{},"by_tier":{}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(exec, []byte(`[{"row_id":"r1","verdict":"NOT_CONFIRMED"}]`), 0o600); err != nil {
