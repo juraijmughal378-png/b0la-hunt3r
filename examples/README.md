@@ -632,3 +632,9 @@ alice's thing 42 content).
   (confirmed -> not_confirmed -> confirmed). Offline
   accounting; no traffic, no finding.
   `b0la-hunt3r perm-trend examples/perm-trend-1.json examples/perm-trend-2.json examples/perm-trend-3.json`
+- `telemetry-bola.json` — the `telemetry-bola`
+  subcommand (CLI 203, 2026-12-29) passive join:
+  access + auth + ownership records, 2 violation
+  rows (1 read, 1 state-changing DELETE), shared and
+  public guards, 1 refused. Run:
+  `b0la-hunt3r telemetry-bola examples/telemetry-bola.json`

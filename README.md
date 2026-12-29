@@ -8,8 +8,8 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go"/>
-  <img src="https://img.shields.io/badge/tests-10%2C238-brightgreen?style=for-the-badge" alt="Tests"/>
-  <img src="https://img.shields.io/badge/CLI-202_commands-FF3860?style=for-the-badge" alt="CLI"/>
+  <img src="https://img.shields.io/badge/tests-10%2C926-brightgreen?style=for-the-badge" alt="Tests"/>
+  <img src="https://img.shields.io/badge/CLI-203_commands-FF3860?style=for-the-badge" alt="CLI"/>
   <img src="https://img.shields.io/badge/license-MIT-D4AF37?style=for-the-badge" alt="MIT"/>
 </p>
 
@@ -67,7 +67,7 @@ flowchart LR
 
 ## 🧰 Inside
 
-202 CLI commands · 219 internal packages · 10,238 Go tests · permutation planner + coverage accounting + coverage-diff regression gate + coverage-trend flapping detection · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (184 tests)
+203 CLI commands · 220 internal packages · 10,926 Go tests · permutation planner + coverage accounting + coverage-diff regression gate + coverage-trend flapping detection + passive telemetry BOLA join · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (184 tests)
 
 ## 🗓️ The build
 

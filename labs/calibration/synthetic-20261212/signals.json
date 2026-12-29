@@ -170,6 +170,12 @@
       "loud": true
     },
     {
+      "module": "paramtype",
+      "verdict": "paramtype_operator_object",
+      "subject": "POST /quay/api/auth password",
+      "loud": true
+    },
+    {
       "module": "pathnorm",
       "verdict": "pathnorm_variant_served_canonical_refused",
       "subject": "GET /quay/api/harbour-master/berths",
@@ -256,7 +262,31 @@
     {
       "module": "bizflow",
       "verdict": "bizflow_sensitive_flow",
+      "subject": "GET login /quay/account/login @localhost:4200",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "GET login /quay/login @localhost:4200",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
       "subject": "GET password-reset /quay/reset @localhost:4200",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST login /quay/api/login @localhost:4200",
+      "loud": false
+    },
+    {
+      "module": "bizflow",
+      "verdict": "bizflow_sensitive_flow",
+      "subject": "POST login /quay/login @localhost:4200",
       "loud": false
     },
     {

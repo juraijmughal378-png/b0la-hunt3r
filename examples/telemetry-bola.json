@@ -1,0 +1,19 @@
+{
+  "auth": [
+    {"session": "s-alice", "principal": "alice"},
+    {"session": "s-bob", "principal": "bob"}
+  ],
+  "ownership": [
+    {"object_id": "101", "owner": "alice"},
+    {"object_id": "102", "owner": "alice", "visibility": "shared", "shared_with": ["bob"]},
+    {"object_id": "103", "owner": "alice", "visibility": "public"}
+  ],
+  "access": [
+    {"session": "s-alice", "object_id": "101", "method": "GET", "path": "/orders/101", "status": 200},
+    {"session": "s-bob", "object_id": "101", "method": "GET", "path": "/orders/101", "status": 200},
+    {"session": "s-bob", "object_id": "101", "method": "DELETE", "path": "/orders/101", "status": 204},
+    {"session": "s-bob", "object_id": "102", "method": "GET", "path": "/orders/102", "status": 200},
+    {"session": "s-bob", "object_id": "103", "method": "GET", "path": "/orders/103", "status": 200},
+    {"session": "s-bob", "object_id": "101", "method": "GET", "path": "/orders/101", "status": 403}
+  ]
+}

@@ -732,3 +732,17 @@ was touched today; unit/lab proof only.
   strict ParseTrend recount, client-report
   `--coverage-trend` MD+HTML. Offline accounting only;
   order/authenticity not verified, absent is not fixed.
+
+- **`telemetry-bola` (CLI 203, `internal/telemetrybola`,
+  menu [13], 2026-12-29)**: passive join of access +
+  authentication + ownership records into reader/object/
+  owner/status tuples; successful cross-principal access
+  to a private object is a violation label, shared/public/
+  admin guards, unknown rows inconclusive, state-changing
+  violations counted separately, numeric-id sequentiality
+  flags enumeration, CI gates, strict ParseReport recount,
+  client-report `--telemetry` MD+HTML. Offline only;
+  records operator-supplied, authenticity not verified, a
+  label is not an evidence pack, absence is not proof of
+  authorisation. Week 4 (Oracle) closes with this;
+  Week 5 (false-positive killers) starts 2026-12-30.

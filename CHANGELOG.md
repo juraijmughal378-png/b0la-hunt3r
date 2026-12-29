@@ -1,5 +1,51 @@
 # Changelog
 
+## 2026-12-29 (Week 4 Oracle day 7, local-only) — passive telemetry join, adversarial waves
+
+- **telemetry-bola (CLI 203)**: passive join of access +
+  authentication + ownership records into reader/object/
+  owner/status tuples; successful cross-principal access
+  to a private object is a violation label, shared/public/
+  admin guards, unknown rows inconclusive, state-changing
+  violations counted separately (research arXiv:2605.25865
+  action-level 41.7%; SSRN passive BOLA join, shared-owner
+  guard), numeric-id sequentiality flags enumeration, CI
+  gates (`--fail-on-violation`, `--fail-on-state-changing`,
+  `--fail-on-enumeration`, `--max-violations`), strict
+  ParseReport recount, menu [13], client-report
+  `--telemetry` MD+HTML. Offline; records operator-supplied,
+  authenticity not verified, a label is not an evidence
+  pack, absence is not proof of authorisation. Example:
+  6 rows, 2 violations (1 read, 1 DELETE), 1 refused.
+- **Adversarial waves** (failing test first, minimal fix,
+  positive controls) across the oracle/proof core
+  (identity folding NFC/NFD/ZWSP/fullwidth, parser-ambiguous
+  duplicate-key JSON downgrades, no DELETE on ambiguous
+  sharing), replay/crawl/recorder/massassign (method-tunnel
+  carrier spellings, double-encoded and encoded-separator
+  carriers, redirect hops into writes), GraphQL/enumeration/
+  taxonomy/negtest, client-report/report-lint/Autorize/ML
+  (overflow, duplicate lines, secret labels, ratio recount),
+  permplan/perm-coverage/perm-diff/perm-trend (identity
+  folding, relation/expectation, gate recount), signals/
+  differ/soft200/exposure (secret-label families), and the
+  guard/inventory packages (alias chains, Reflect.get,
+  named frames, string-eval, HTML insertion modes, srcdoc,
+  duplicate keys/attrs, encoding layers, host folding).
+  Signals calibration snapshot regenerated for the new
+  paramtype/bizflow signals; mlrank duplicate-view refusal
+  scoped to the same object URL.
+- **Counts**: 10,926 Go tests, 199 fuzz, 125 benchmarks,
+  CLI 203, 220 internal packages, menu [1]-[13]. Full
+  suite: 219 packages ok; cmd failures found by the suite
+  fixed and cmd re-verified; signals
+  `TestCollectLargeInputStress` over its 30s wall-clock
+  bound on this machine (48.9s; verified pre-existing by
+  revert-check in lane BK) — timing bound only, no
+  functional failure. Gaps unchanged: real DVGA (needs
+  approval), real Autorize benchmark, first client.
+  Week 4 (Oracle) closes; Week 5 starts 2026-12-30.
+
 ## 2026-12-28 (Week 4 Oracle day 6, local-only) — coverage trend, adversarial waves
 
 - **perm-trend (CLI 202)**: 3-52 perm-coverage snapshots

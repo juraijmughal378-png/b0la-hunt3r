@@ -1579,6 +1579,27 @@ coverage 11.11% -> 16.67% -> 11.11%, `flapping rows: 1`
 input errors exit 2. Order/authenticity not verified;
 absent is not fixed. See `docs/perm-trend.md`.
 
+## 33. Passive telemetry join: `telemetry-bola` (2026-12-29)
+
+Join access + authentication + ownership records; a
+successful cross-principal access to a private object is
+a violation label, shared/public/admin are guards,
+unknown rows are inconclusive, state-changing violations
+count separately, numeric-id sequentiality flags
+enumeration.
+
+```text
+/tmp/b0la-hunt3r telemetry-bola examples/telemetry-bola.json
+/tmp/b0la-hunt3r telemetry-bola --fail-on-violation examples/telemetry-bola.json; echo $?
+```
+
+Expected for the bundled sample (verified 2026-12-29):
+6 access rows, `violations: 2` (1 read, 1 state-changing
+DELETE), plain exit 0, `--fail-on-violation` exit 1,
+input errors exit 2. Records are operator-supplied and
+authenticity is not verified; a label is not an evidence
+pack. See `docs/telemetry-bola.md`.
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.
