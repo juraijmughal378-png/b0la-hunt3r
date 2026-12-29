@@ -308,6 +308,9 @@ var (
 	reflectApplyRe     = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*apply\s*\(\s*\(?\s*` + qualifier + `navigator\s*\)?\s*\.\s*credentials\s*\.\s*(get|store)\s*\)?\s*,`)
 	reflectGetMethodRe = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*` + qualifier + `navigator\s*\)?\s*\.\s*credentials\s*,\s*` + literalExpr + `\s*\)\s*(?:\.\s*(call|apply|bind))?\s*\(`)
 	reflectGetCredsRe  = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*` + qualifier + `navigator\s*,\s*` + literalExpr + `\s*\)\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
+	// Reflect.get(window, "navigator") names the same
+	// navigator object (2026-12-29c).
+	reflectGetNavRe = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*(?:window|globalThis|self)\s*,\s*` + literalExpr + `\s*\)\s*\.\s*credentials\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
 	reflectConstructRe = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*construct\s*\(\s*\(?\s*` + qualifier + `(PasswordCredential|FederatedCredential)\s*\)?\s*,`)
 
 	credAliasDeclRe   = regexp.MustCompile(`(?:^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*` + qualifier + `navigator\s*\)?\s*\.\s*credentials`)
@@ -418,11 +421,12 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 	for _, m := range credentialsCallRe.FindAllStringSubmatchIndex(code, -1) {
 		handleCall(code[m[2]:m[3]], m[0], m[1], modeOf(m, 4))
 	}
-	var reflectApplyMatches, reflectGetMethodMatches, reflectGetCredsMatches [][]int
+	var reflectApplyMatches, reflectGetMethodMatches, reflectGetCredsMatches, reflectGetNavMatches [][]int
 	if strings.Contains(code, "Reflect") {
 		reflectApplyMatches = reflectApplyRe.FindAllStringSubmatchIndex(code, -1)
 		reflectGetMethodMatches = reflectGetMethodRe.FindAllStringSubmatchIndex(code, -1)
 		reflectGetCredsMatches = reflectGetCredsRe.FindAllStringSubmatchIndex(code, -1)
+		reflectGetNavMatches = reflectGetNavRe.FindAllStringSubmatchIndex(code, -1)
 	}
 	for _, m := range reflectApplyMatches {
 		paren := strings.Index(code[m[0]:m[1]], "apply")
@@ -442,9 +446,18 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		}
 		handleCall(code[m[4]:m[5]], m[0], m[1], modeOf(m, 6))
 	}
+	for _, m := range reflectGetNavMatches {
+		if literalExprValue(code[m[2]:m[3]], literals) != "navigator" {
+			continue
+		}
+		handleCall(code[m[4]:m[5]], m[0], m[1], modeOf(m, 6))
+	}
+	// Parenthesised alias calls keep their receiver
+	// (2026-12-29): (c.get)(), (g.call)(...) and
+	// new (P)() count like the plain spellings.
 	for _, alias := range aliases.creds {
 		useRe := regexp.MustCompile(`(?:^|[^\w$.])` + regexp.QuoteMeta(alias.name) +
-			`\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
+			`\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*(?:\s*\))*\s*\(`)
 		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 			if m[0] < alias.declEnd || aliasInvalidated(code, alias.name, alias.declEnd, m[0]) {
 				continue
@@ -454,7 +467,7 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 	}
 	for _, alias := range aliases.methods {
 		useRe := regexp.MustCompile(`(?:^|[^\w$.])` + regexp.QuoteMeta(alias.name) +
-			`(?:\s*\.\s*(call|apply|bind))?\s*\(`)
+			`(?:\s*\.\s*(call|apply|bind))?\s*(?:\s*\))*\s*\(`)
 		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 			if m[0] < alias.declEnd || aliasInvalidated(code, alias.name, alias.declEnd, m[0]) {
 				continue
@@ -503,7 +516,7 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		emitConstruct(code[m[2]:m[3]], inner)
 	}
 	for _, alias := range aliases.ctorList {
-		useRe := regexp.MustCompile(`(?:^|[^\w$.])new\s+` + regexp.QuoteMeta(alias.name) + `\s*(\()?`)
+		useRe := regexp.MustCompile(`(?:^|[^\w$.])new\s*\(?\s*` + regexp.QuoteMeta(alias.name) + `\s*(?:\s*\))?\s*(\()?`)
 		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 			if m[0] < alias.declEnd || insideCall(m[0]) ||
 				aliasInvalidated(code, alias.name, alias.declEnd, m[0]) {
@@ -809,7 +822,7 @@ func scanStore(args string, literals []string, page *url.URL,
 		return
 	}
 	for alias, name := range ctorAliases {
-		useRe := regexp.MustCompile(`(?:^|[^\w$.])new\s+` + regexp.QuoteMeta(alias) + `\s*(\(|[^\w$.])`)
+		useRe := regexp.MustCompile(`(?:^|[^\w$.])new\s*\(?\s*` + regexp.QuoteMeta(alias) + `\s*(?:\s*\))?\s*(\(|[^\w$.])`)
 		if useRe.MatchString(args) {
 			classify(name)
 			return

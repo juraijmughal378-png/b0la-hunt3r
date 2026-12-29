@@ -325,14 +325,34 @@ func resolveRef(page *url.URL, raw string) (*url.URL, error) {
 	return page.ResolveReference(ref), nil
 }
 
+// foldHostSpelling folds the host spellings browsers
+// IDNA-map before resolving (2026-12-29): the unicode
+// label separators U+3002, U+FF0E and U+FF61 read as '.',
+// and fullwidth ASCII reads as ASCII, so
+// app。example。test and ａｐｐ.example.test are the
+// app.example.test origin.
+func foldHostSpelling(host string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\u3002', '\uff61':
+			return '.'
+		}
+		if r >= '\uff01' && r <= '\uff5e' {
+			return r - 0xfee0
+		}
+		return r
+	}, host)
+}
+
 // canonicalHost folds host spellings browsers treat as one
-// host: case, percent-encoding, inet_aton IPv4 forms and
-// IPv6 spellings. localhost is not folded to 127.0.0.1 —
+// host: case, percent-encoding, unicode label separators
+// and fullwidth letters, inet_aton IPv4 forms and IPv6
+// spellings. localhost is not folded to 127.0.0.1 —
 // they are different origins.
 func canonicalHost(host string) string {
-	host = strings.ToLower(strings.Trim(host, "[]"))
+	host = foldHostSpelling(strings.ToLower(strings.Trim(host, "[]")))
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = decoded
+		host = foldHostSpelling(decoded)
 	}
 	host = decodePunycodeHosts(host)
 	if ip := net.ParseIP(host); ip != nil {
@@ -397,10 +417,11 @@ func atonIPv4(host string) (net.IP, bool) {
 // *.localhost (trailing dot included), any loopback IP,
 // and inet_aton spellings of 127/8.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	host = foldHostSpelling(strings.ToLower(strings.Trim(host, "[]")))
 	if decoded, err := url.PathUnescape(host); err == nil {
-		host = decoded
+		host = foldHostSpelling(decoded)
 	}
+	host = strings.TrimSuffix(host, ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}

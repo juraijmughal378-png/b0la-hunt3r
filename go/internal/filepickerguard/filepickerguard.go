@@ -153,22 +153,32 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
-	// The optional .call/.apply tail: these are ordinary
-	// function objects, so name.call(window) invokes the
-	// picker exactly as name() does (2026-12-28 review).
+	// The optional .call/.apply tail and the
+	// immediately-invoked .bind tail: these are ordinary
+	// function objects, so name.call(window) and
+	// name.bind(window)() invoke the picker exactly as
+	// name() does (2026-12-28 review; bind 2026-12-29).
+	// A bind that is never invoked stays a bare
+	// reference and does not match.
 	pickerRe = regexp.MustCompile(
-		`((?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
-	createWritableRe = regexp.MustCompile(`\.\s*createWritable\s*(?:\.\s*(?:call|apply)\s*)?\(`)
-	fsHandleRe       = regexp.MustCompile(`\.\s*getAsFileSystemHandle\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+		`((?:(?:frames\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*|(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`)
+	createWritableRe = regexp.MustCompile(`\.\s*createWritable(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`)
+	fsHandleRe       = regexp.MustCompile(`\.\s*getAsFileSystemHandle(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`)
 	pickerFeatureRe  = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s+in\\s*\\(?\\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\\s*\\[\\s*[0-9]+\\s*\\])*)")
 	// pickerAliasRe tracks `const save = window.showSaveFilePicker`
 	// so a later `save()` still inventories.
 	pickerAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\b`)
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*((?:(?:frames\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*|(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)\s*\.\s*)*)(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\b`)
 	pickerDestructureRe = regexp.MustCompile(
-		`\{\s*(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)`)
+		`\{\s*(showSaveFilePicker|showDirectoryPicker|showOpenFilePicker)\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:,[^}]*)?\}\s*=\s*(?:frames\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*|(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*)`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	// boundAliasRestRe is the tail of a bound-alias
+	// definition: const save = window.showSaveFilePicker
+	// .bind(window); — the alias holds the picker, so a
+	// later save() counts, while the definition alone
+	// emits nothing.
+	boundAliasRestRe = regexp.MustCompile(`^\.\s*bind\s*\([^()]*\)\s*(?:[;,)\]}]|$)`)
 )
 
 var pickerNames = []string{
@@ -203,6 +213,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code = h29bNormalizeReflectGet(code, literals)
 		// A locally declared picker shadows that global:
 		// only its global-qualified shape counts.
 		shadowed := map[string]bool{}
@@ -231,7 +242,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if alias == picker || !boundaryBefore(code, m[2]) || shadowed[picker] && m[4] == m[5] {
 				continue
 			}
-			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") {
+			if rest := strings.TrimSpace(code[m[1]:]); strings.HasPrefix(rest, ".") &&
+				!boundAliasRestRe.MatchString(rest) {
 				continue
 			}
 			aliasDefs[alias] = append(aliasDefs[alias], aliasDef{picker, m[1]})
@@ -249,7 +261,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		for alias, defs := range aliasDefs {
 			useRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
-				`\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+				`(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`)
 			for _, m := range useRe.FindAllStringIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) {
 					continue
@@ -587,7 +599,7 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		if realAssign != nil {
 			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
 				rest := strings.TrimSpace(code[m[0]+loc[1]:])
-				if !strings.HasPrefix(rest, ".") {
+				if !strings.HasPrefix(rest, ".") || boundAliasRestRe.MatchString(rest) {
 					continue
 				}
 			}

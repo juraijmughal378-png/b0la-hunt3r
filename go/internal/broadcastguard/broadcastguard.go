@@ -182,7 +182,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
+		_ = literals
 		if !strings.Contains(code, "BroadcastChannel") &&
 			!strings.Contains(code, "Reflect") {
 			continue

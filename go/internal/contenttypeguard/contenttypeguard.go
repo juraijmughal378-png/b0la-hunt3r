@@ -767,6 +767,9 @@ root:
 	if name == "svg" {
 		return "svg", true
 	}
+	if name == "math" && h29bMathAnnotationHTML(s) {
+		return "html", true
+	}
 	if htmlTags[name] {
 		return "html", true
 	}
@@ -901,6 +904,11 @@ var htmlTags = map[string]bool{
 	"var": true, "dfn": true, "bdo": true, "bdi": true,
 	"ruby": true, "rt": true, "rp": true, "hgroup": true,
 	"portal": true,
+	// <image> is rewritten to <img> by the HTML parser,
+	// so <image onerror> is a live HTML fragment;
+	// <noembed>/<noframes> are <noscript>'s legacy
+	// siblings (hardening 2026-12-29).
+	"image": true, "noembed": true, "noframes": true,
 }
 
 // jsonClosesEarly reports whether the opening bracket

@@ -197,6 +197,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
 		for _, m := range getGamepadsRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emit(VerdictGetGamepads, "getGamepads")

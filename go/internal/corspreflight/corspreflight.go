@@ -316,17 +316,30 @@ func originReflected(parsed *url.URL, ex models.Exchange) bool {
 	body = decodeNumericEntities(body)
 	body = decodePercentEscapes(body)
 	lowerBody := strings.ToLower(body)
-	for _, value := range originValues(parsed, ex.RequestBody) {
-		value = strings.TrimSpace(value)
-		if !meaningfulOrigin(value) {
-			continue
+	for _, rawValue := range originValues(parsed, ex.RequestBody) {
+		// An origin value that arrives percent-encoded
+		// (once in a body, twice in the query) and is
+		// reflected decoded is the same reflection
+		// (2026-12-29 lane AF second pass).
+		candidates := []string{strings.TrimSpace(rawValue)}
+		for i := 0; i < 2; i++ {
+			decoded := decodePercentEscapes(candidates[len(candidates)-1])
+			if decoded == candidates[len(candidates)-1] {
+				break
+			}
+			candidates = append(candidates, decoded)
 		}
-		// The same origin echoed with a trailing slash
-		// dropped, host case folded, or percent-encoded
-		// for transport is still the value reflected.
-		for _, variant := range reflectionVariants(value) {
-			if reflectedWithBoundary(lowerBody, strings.ToLower(variant)) {
-				return true
+		for _, value := range candidates {
+			if !meaningfulOrigin(value) {
+				continue
+			}
+			// The same origin echoed with a trailing slash
+			// dropped, host case folded, or percent-encoded
+			// for transport is still the value reflected.
+			for _, variant := range reflectionVariants(value) {
+				if reflectedWithBoundary(lowerBody, strings.ToLower(variant)) {
+					return true
+				}
 			}
 		}
 	}
@@ -1358,6 +1371,17 @@ func displayEndpoint(endpoint string) string {
 func reflectionVariants(value string) []string {
 	seen := map[string]bool{value: true}
 	variants := []string{value}
+	// The scheme-relative echo of an absolute origin
+	// (https://evil.example sent, //evil.example echoed)
+	// is the same reflection with the scheme dropped
+	// (2026-12-29 lane K).
+	if i := strings.Index(value, "://"); i > 0 {
+		rel := "//" + value[i+3:]
+		if !seen[rel] {
+			seen[rel] = true
+			variants = append(variants, rel)
+		}
+	}
 	for i := 0; i < len(variants); i++ {
 		for _, next := range []string{
 			strings.TrimRight(variants[i], "/"),
@@ -1421,6 +1445,11 @@ func foldOriginAuthority(value string) string {
 			host, port = hostport[:j], candidate
 		}
 	}
+	// Ideographic/fullwidth/halfwidth dots are label
+	// separators under UTS46 (2026-12-29 lane AX third
+	// pass), so the folded authority spells plain dots.
+	host = strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").
+		Replace(host)
 	host = strings.TrimRight(host, ".")
 	if port != "" {
 		n, err := strconv.Atoi(port)

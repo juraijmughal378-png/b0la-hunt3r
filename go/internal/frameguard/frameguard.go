@@ -73,7 +73,7 @@ const maxBodyScan = 256 * 1024
 var (
 	// Quote-aware tag span: a '>' inside a quoted value
 	// does not end the tag (hardening 2026-12-16).
-	frameTagRe = regexp.MustCompile(`(?is)<(?:iframe|base)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+	frameTagRe = regexp.MustCompile(`(?is)<(?:iframe|base)(?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?>`)
 )
 
 // Entry is one aggregated frameguard signal.
@@ -255,7 +255,24 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			if _, hasSrcdoc := attrs["srcdoc"]; hasSrcdoc {
-				continue // srcdoc takes precedence over src
+				// srcdoc takes precedence over src, and the
+				// srcdoc document inherits the page origin:
+				// allow-scripts + allow-same-origin there is
+				// the self-defeating combo (the framed script
+				// can remove its own sandbox), so it is loud
+				// even though a plain srcdoc frame frames no
+				// foreign origin (review 2026-12-29).
+				if sandboxValue, ok := attrs["sandbox"]; ok {
+					tokens := map[string]bool{}
+					for _, tok := range asciiFields(strings.ToLower(sandboxValue)) {
+						tokens[tok] = true
+					}
+					if tokens["allow-scripts"] && tokens["allow-same-origin"] {
+						add(ex, template, VerdictSandboxEscapeCombo, true,
+							displayHost(canonicalHost(page.Hostname())))
+					}
+				}
+				continue
 			}
 			src, ok := attrs["src"]
 			if !ok || strings.TrimSpace(src) == "" {
@@ -659,6 +676,14 @@ func scanTag(lower string, i, to int) (string, bool, int, bool) {
 	for k < to && (lower[k] >= 'a' && lower[k] <= 'z' ||
 		lower[k] >= '0' && lower[k] <= '9' || lower[k] == '-') {
 		k++
+	}
+	// The tag name runs to whitespace, "/" or ">":
+	// <iframe:foo> is an unknown element, not a frame
+	// (review 2026-12-29c).
+	if start < k {
+		for k < to && !tagBoundary(lower, k, to) && lower[k] != 0 {
+			k++
+		}
 	}
 	if start == k {
 		return "", false, 0, false

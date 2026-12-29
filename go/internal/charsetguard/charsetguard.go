@@ -48,6 +48,7 @@ package charsetguard
 
 import (
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -185,7 +186,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !isHTMLBody(body) {
+		// A captured HTML content type is itself the
+		// evidence this is an HTML response: gating on
+		// body shape first skipped a declared
+		// text/html; charset=utf-7 whose body was a
+		// <body>/<header> fragment or plain text, which
+		// the browser still decodes in that charset
+		// (hardening 2026-12-29). Body shape decides
+		// only when no HTML type was captured.
+		if !isHTMLBody(body) && !hasHTMLContentType(ex) {
 			continue
 		}
 		page, err := url.Parse(ex.URL)
@@ -282,7 +291,13 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				mt != "application/xhtml+xml" {
 				continue // this duplicate is not HTML to judge
 			}
-			judge(charsetParam(ct), true)
+			if charsets := charsetParams(ct); len(charsets) > 0 {
+				for _, cs := range charsets {
+					judge(cs, true)
+				}
+			} else {
+				judge("", true)
+			}
 		}
 	}
 
@@ -336,6 +351,18 @@ func isHTMLBody(body string) bool {
 	return htmlEvidenceRe.MatchString(head)
 }
 
+// hasHTMLContentType reports whether any captured
+// Content-Type duplicate declares an HTML media type.
+func hasHTMLContentType(ex models.Exchange) bool {
+	for _, ct := range models.HeaderValues(ex.ResponseHeaders, "content-type") {
+		if mt := mediaTypeOf(ct); mt == "text/html" ||
+			mt == "application/xhtml+xml" {
+			return true
+		}
+	}
+	return false
+}
+
 func mediaTypeOf(contentType string) string {
 	mt, _, _ := strings.Cut(contentType, ";")
 	// BOM/zero-width padding is not part of the type
@@ -347,14 +374,26 @@ func mediaTypeOf(contentType string) string {
 // charsetParam extracts the charset parameter value from
 // a content type, or "".
 func charsetParam(contentType string) string {
+	if all := charsetParams(contentType); len(all) > 0 {
+		return all[0]
+	}
+	return ""
+}
+
+// charsetParams extracts every charset parameter value
+// (2026-12-29c): a duplicate charset parameter is
+// judged like a duplicate Content-Type record, since
+// which duplicate a stack reads is stack-dependent.
+func charsetParams(contentType string) []string {
 	_, params, _ := strings.Cut(contentType, ";")
+	var out []string
 	for _, p := range splitParams(params) {
 		name, value, ok := strings.Cut(p, "=")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "charset") {
-			return strings.Trim(strings.TrimSpace(value), `"`)
+			out = append(out, strings.Trim(strings.TrimSpace(value), `"`))
 		}
 	}
-	return ""
+	return out
 }
 
 // splitParams splits a parameter list on semicolons
@@ -591,7 +630,11 @@ func parseTagAttrs(s string, i int) (map[string]string, int) {
 		}
 		if name != "" {
 			if _, dup := attrs[name]; !dup {
-				attrs[name] = value
+				// Attribute values are entity-decoded
+				// by the HTML parser, so
+				// charset="utf&#45;7" declares utf-7
+				// (2026-12-29b).
+				attrs[name] = html.UnescapeString(value)
 			}
 		}
 	}
@@ -650,7 +693,8 @@ func charsetCategory(cs string) string {
 		n == "x-user-defined" || n == "csunicode11utf7" ||
 		// Review 2026-12-28: labels the Encoding
 		// Standard maps to the replacement encoding.
-		n == "replacement" || n == "iso-2022-cn" ||
+		n == "replacement" || n == "csiso2022kr" ||
+		n == "iso-2022-cn" ||
 		n == "iso-2022-cn-ext" || n == "hz-gb-2312" ||
 		n == "unicode-1-1-utf-7" || n == "unicode-2-0-utf-7" ||
 		n == "x-unicode-2-0-utf-7":

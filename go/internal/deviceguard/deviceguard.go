@@ -334,7 +334,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
+		_ = literals
 		scanCode(code, emit)
 	}
 }

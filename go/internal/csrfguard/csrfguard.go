@@ -552,7 +552,25 @@ func requestDefences(headers []models.HeaderRecord) []string {
 // https://api%2eexample.test outright, which used to
 // collapse the template to "/" (wave35).
 func parseURL(rawURL string) (*url.URL, error) {
-	return url.Parse(decodePercentHost(strings.ReplaceAll(rawURL, `\`, "/")))
+	raw := strings.ReplaceAll(rawURL, `\`, "/")
+	// Browsers read a special-scheme URL with missing or
+	// extra slashes as scheme://host: https:host/path,
+	// https:/host/path and https:///host/path are one
+	// URL. Left as spelled, the slashless form collapsed
+	// to template "/" with an empty host and SameSite
+	// posture pooled across origins (2026-12-29).
+	lower := strings.ToLower(raw)
+	for _, scheme := range []string{"https", "http"} {
+		if !strings.HasPrefix(lower, scheme+":") {
+			continue
+		}
+		rest := strings.TrimLeft(raw[len(scheme)+1:], "/")
+		if rest != "" && rest[0] != '?' && rest[0] != '#' {
+			raw = raw[:len(scheme)+1] + "//" + rest
+		}
+		break
+	}
+	return url.Parse(decodePercentHost(raw))
 }
 
 // decodePercentHost percent-decodes plain host
@@ -715,7 +733,7 @@ func isLowRiskPath(template, rawURL string) bool {
 			strings.ReplaceAll(parsed.RawQuery, ";", "&")); query != nil {
 			for name, vals := range query {
 				switch strings.ToLower(name) {
-				case "action", "op", "operation", "do":
+				case "action", "op", "operation", "do", "cmd", "command":
 				default:
 					continue
 				}
@@ -724,6 +742,29 @@ func isLowRiskPath(template, rawURL string) bool {
 						if isDangerousToken(tok) {
 							return false
 						}
+					}
+				}
+			}
+		}
+		// A dangerous action in a matrix parameter
+		// (;action=delete-user) defeats the low-risk
+		// reading too: matrix parameters are dropped
+		// from the template, so without this scan the
+		// action was invisible here (lane AP
+		// 2026-12-29). Duplicate matrix keys are all
+		// judged, like duplicate query keys.
+		for _, seg := range strings.Split(parsed.Path, "/") {
+			parts := strings.Split(seg, ";")
+			for _, param := range parts[1:] {
+				name, value, _ := strings.Cut(param, "=")
+				switch strings.ToLower(strings.TrimSpace(name)) {
+				case "action", "op", "operation", "do", "cmd", "command":
+				default:
+					continue
+				}
+				for _, tok := range pathTokens(value) {
+					if isDangerousToken(tok) {
+						return false
 					}
 				}
 			}
@@ -818,6 +859,11 @@ func isDangerousToken(tok string) bool {
 		"cancel", "close", "reject", "suspend", "terminate",
 		"lock", "unlock", "unlink", "change", "modify":
 		return true
+	}
+	for _, word := range []string{"wipe", "purge", "erase"} {
+		if strings.HasPrefix(tok, word) {
+			return true
+		}
 	}
 	for _, word := range []string{
 		"transfer", "delete", "withdraw", "payment",

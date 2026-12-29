@@ -99,8 +99,31 @@ func aliasKind(stem string) (string, bool) {
 		return KindOpenAPI, true
 	case "graph_iql", "graph-iql":
 		return KindGraphiQL, true
-	case "swagger_ui":
+	case "swagger_ui", "swaggerui":
+		// swaggerui is the camelCase mount (swaggerUi /
+		// swaggerUI) lowercased, like apiDocs -> apidocs
+		// (2026-12-29).
 		return KindSwagger, true
+	// Docs/diagnostics vocabulary (2026-12-29 second
+	// pass): ReDoc and Springfox's swagger-resources are
+	// API documentation, Spring's configprops/loggers/
+	// mappings are actuator disclosure under their own
+	// names, and Jolokia is a JMX diagnostics bridge.
+	case "redoc":
+		return KindAPIDocs, true
+	case "swagger-resources":
+		return KindSwagger, true
+	case "configprops", "loggers", "mappings":
+		return KindActuator, true
+	// The remaining actuator disclosure endpoints and
+	// its prometheus metrics mount (2026-12-29 third
+	// pass).
+	case "httptrace", "auditevents", "scheduledtasks":
+		return KindActuator, true
+	case "prometheus":
+		return KindMetrics, true
+	case "jolokia":
+		return KindDiagnostics, true
 	}
 	return "", false
 }

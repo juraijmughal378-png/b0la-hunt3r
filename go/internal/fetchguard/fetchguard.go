@@ -208,18 +208,26 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // fetchMatch is one fetch call shape: a bare fetch, a
 // qualified window/globalThis/self fetch, or the
 // bracketed window['fetch'] spelling (placeholderStart
-// >= 0, spanning the placeholder index digits).
+// >= 0, spanning the placeholder index digits). A
+// bracketed name built from concatenated or
+// parenthesised literals (window['fet'+'ch']) instead
+// sets bracketExpr, spanning the whole literal
+// expression between the brackets.
 type fetchMatch struct {
 	start, end                       int
 	qualifier                        string
 	placeholderStart, placeholderEnd int
+	bracketExpr                      bool
+	bracketStart, bracketEnd         int
 }
 
 // The fetch patterns are parsed manually at candidate
 // starts (occurrences of fetch/window/globalThis/self)
 // instead of running a regexp NFA over every byte of a
-// 256KiB body. The parsers accept exactly the shapes
-// the original patterns did:
+// 256KiB body. The parsers accept the shapes the
+// original patterns did, plus a bracketed name built
+// from concatenated/parenthesised literals
+// (window['fet'+'ch'], 2026-12-29):
 //
 //	(?:(window|globalThis|self)\s*(?:(?:\?\.\s*|\.\s*)fetch|
 //	  (?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\])|fetch)\s*(?:\?\.)?\s*\(
@@ -292,11 +300,12 @@ func matchFetch(code string, start int) (fetchMatch, bool) {
 		case strings.HasPrefix(code[i:], "?."):
 			j := skipRegexSpace(code, i+2)
 			if j < len(code) && code[j] == '[' {
-				end, ps, pe, ok := matchBracketPlaceholder(code, j)
+				end, ps, pe, expr, bs, be, ok := matchBracketPlaceholder(code, j)
 				if !ok {
 					return m, false
 				}
-				m.placeholderStart, m.placeholderEnd, i = ps, pe, end
+				m.placeholderStart, m.placeholderEnd = ps, pe
+				m.bracketExpr, m.bracketStart, m.bracketEnd, i = expr, bs, be, end
 			} else if strings.HasPrefix(code[j:], "fetch") {
 				i = j + len("fetch")
 			} else {
@@ -309,11 +318,12 @@ func matchFetch(code string, start int) (fetchMatch, bool) {
 			}
 			i = j + len("fetch")
 		case i < len(code) && code[i] == '[':
-			end, ps, pe, ok := matchBracketPlaceholder(code, i)
+			end, ps, pe, expr, bs, be, ok := matchBracketPlaceholder(code, i)
 			if !ok {
 				return m, false
 			}
-			m.placeholderStart, m.placeholderEnd, i = ps, pe, end
+			m.placeholderStart, m.placeholderEnd = ps, pe
+			m.bracketExpr, m.bracketStart, m.bracketEnd, i = expr, bs, be, end
 		default:
 			return m, false
 		}
@@ -329,27 +339,72 @@ func matchFetch(code string, start int) (fetchMatch, bool) {
 	return m, true
 }
 
-// matchBracketPlaceholder parses
-// \[\s*\x01([0-9]+)\x02\s*\] at i.
-func matchBracketPlaceholder(code string, i int) (end, digitsStart, digitsEnd int, ok bool) {
-	j := skipRegexSpace(code, i+1)
-	if j >= len(code) || code[j] != '\x01' {
-		return 0, 0, 0, false
+// matchBracketPlaceholder parses a bracketed literal
+// member name at i: \[\s*\x01([0-9]+)\x02\s*\], or a
+// concatenation/parenthesisation of such literals
+// (window['fet'+'ch'], window[('fetch')]). A single
+// plain literal reports its placeholder digits span; a
+// compound expression reports expr with the expression
+// span for literalExpr to evaluate. Anything glued to
+// a dynamic part fails.
+func matchBracketPlaceholder(code string, i int) (end, digitsStart, digitsEnd int, expr bool, exprStart, exprEnd int, ok bool) {
+	j := skipSpace(code, i+1)
+	exprStart = j
+	operands, depth := 0, 0
+	compound := false
+	expectOperand := true
+	lastEnd := j
+	for j < len(code) {
+		j = skipSpace(code, j)
+		if j >= len(code) {
+			break
+		}
+		if expectOperand {
+			switch {
+			case code[j] == '(':
+				depth++
+				compound = true
+				j++
+			case code[j] == '\x01':
+				ds := j + 1
+				k := ds
+				for k < len(code) && code[k] >= '0' && code[k] <= '9' {
+					k++
+				}
+				if k == ds || k >= len(code) || code[k] != '\x02' {
+					return 0, 0, 0, false, 0, 0, false
+				}
+				if operands == 0 {
+					digitsStart, digitsEnd = ds, k
+				}
+				operands++
+				j = k + 1
+				lastEnd = j
+				expectOperand = false
+			default:
+				return 0, 0, 0, false, 0, 0, false
+			}
+			continue
+		}
+		switch {
+		case code[j] == '+':
+			compound = true
+			j++
+			expectOperand = true
+		case code[j] == ')' && depth > 0:
+			depth--
+			j++
+			lastEnd = j
+		case code[j] == ']' && depth == 0:
+			if !compound {
+				return j + 1, digitsStart, digitsEnd, false, 0, 0, true
+			}
+			return j + 1, -1, -1, true, exprStart, lastEnd, true
+		default:
+			return 0, 0, 0, false, 0, 0, false
+		}
 	}
-	digitsStart = j + 1
-	j = digitsStart
-	for j < len(code) && code[j] >= '0' && code[j] <= '9' {
-		j++
-	}
-	if j == digitsStart || j >= len(code) || code[j] != '\x02' {
-		return 0, 0, 0, false
-	}
-	digitsEnd = j
-	j = skipRegexSpace(code, j+1)
-	if j >= len(code) || code[j] != ']' {
-		return 0, 0, 0, false
-	}
-	return j + 1, digitsStart, digitsEnd, true
+	return 0, 0, 0, false, 0, 0, false
 }
 
 func forEachFetchCallMatch(code string, fn func(start, end int)) {
@@ -389,10 +444,15 @@ func matchFetchCall(code string, start int) (int, bool) {
 // scan inventories one body over lexed code. add records
 // one hit.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	// Review 2026-12-29c rewrite first: a fetch assembled
+	// by Reflect.get/eval string concatenation may carry
+	// no "fet" substring until it is canonicalised.
+	body = rewrite20261229c(body)
 	if !strings.Contains(body, "fet") && !strings.Contains(body, `\u`) {
 		return // keyword prefilter: no fetch spelling possible
 	}
 	code, literals := lexJS(body)
+	code = normalizeParenFetch29b(rewriteGlobalAliasChain29b(code))
 	shadowed := shadowedNames(code)
 	pageOrigin := originHost(page)
 	record := func(literal string, options map[string]optValue) {
@@ -452,7 +512,12 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if prev := prevNonSpace(code, m.start); prev == '.' {
 			return
 		}
-		if m.placeholderStart >= 0 {
+		if m.bracketExpr {
+			name, next, ok := literalExpr(code, m.bracketStart, literals)
+			if !ok || next != m.bracketEnd || name != "fetch" {
+				return
+			}
+		} else if m.placeholderStart >= 0 {
 			if name, ok := placeholderValue(code, m.placeholderStart, m.placeholderEnd, literals); !ok || name != "fetch" {
 				return
 			}

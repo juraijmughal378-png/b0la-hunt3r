@@ -25,6 +25,13 @@ func unwrapConstructorArg(code string, pos int,
 		return "", nil, false
 	}
 	i = skipSpace(code, i)
+	// Review 2026-12-29: a parenthesised constructor
+	// name, new (URL)(...) / new (window.URL)(...).
+	parens := 0
+	for i < len(code) && code[i] == '(' {
+		parens++
+		i = skipSpace(code, i+1)
+	}
 	for _, qualifier := range []string{"window", "globalThis", "self"} {
 		if strings.HasPrefix(code[i:], qualifier) {
 			j := skipSpace(code, i+len(qualifier))
@@ -42,11 +49,24 @@ func unwrapConstructorArg(code string, pos int,
 		return "", nil, false
 	}
 	i = skipSpace(code, i)
+	for parens > 0 && i < len(code) && code[i] == ')' {
+		parens--
+		i = skipSpace(code, i+1)
+	}
+	if parens != 0 {
+		return "", nil, false
+	}
 	if i >= len(code) || code[i] != '(' {
 		return "", nil, false
 	}
 	window := callWindow(code, i)
 	literal, ok := literalArg(window, 0, literals)
+	if !ok && name == "URL" {
+		// Review 2026-12-29: a nested URL object as
+		// the input, new URL(new URL(<literal>)),
+		// coerces to its href.
+		literal, _, ok = unwrapConstructorArg(window, 0, literals, "URL")
+	}
 	if !ok {
 		return "", nil, false
 	}
@@ -66,6 +86,12 @@ func unwrapConstructorArg(code string, pos int,
 			return literal, nil, true
 		}
 		base, ok := literalArg(args[1], 0, literals)
+		if !ok {
+			// Review 2026-12-29: the base may itself
+			// be a URL object, new URL("/s",
+			// new URL("https://host")).
+			base, _, ok = unwrapConstructorArg(args[1], 0, literals, "URL")
+		}
 		if !ok {
 			return "", nil, false
 		}

@@ -62,10 +62,12 @@ const (
 // maxBodyScan bounds the HTML scanned per response.
 const maxBodyScan = 256 * 1024
 
+// Tag names end at whitespace, "/" or ">": <input:foo>
+// is an unknown element, not a field (review 2026-12-29c).
 var (
-	formOpenRe  = regexp.MustCompile(`(?is)<form\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
+	formOpenRe  = regexp.MustCompile(`(?is)<form((?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?)>`)
 	formCloseRe = regexp.MustCompile(`(?is)</form\s*>`)
-	inputRe     = regexp.MustCompile(`(?is)<input\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+	inputRe     = regexp.MustCompile(`(?is)<input(?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?>`)
 )
 
 // Entry is one aggregated autocompleteguard signal.
@@ -539,37 +541,89 @@ func attrValue(tag, name string) (string, bool) {
 	return v, ok
 }
 
-// attrRe matches one attribute: exact name, then a
-// double-quoted, single-quoted or unquoted value, or no
-// value at all. Anchoring to start/whitespace/solidus and
-// consuming quoted values whole keeps attribute lookalikes
-// inside a quoted title inert (hardening 2026-12-16).
-var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
-
 // parseAttrs returns a tag's attributes, first occurrence
 // winning as in HTML parsing, values entity-decoded as
 // browsers decode them before use. Presence of a bare
-// attribute is recorded with an empty value.
+// attribute is recorded with an empty value. Quoted
+// values are consumed whole, so attribute lookalikes
+// inside a quoted title stay inert (hardening
+// 2026-12-16), and an attribute glued to the previous
+// quoted value with no separating space is recovered
+// the way browsers recover it (review 2026-12-29b).
 func parseAttrs(tag string) map[string]string {
 	attrs := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := attrs[name]; dup {
+	i := 0
+	if i < len(tag) && tag[i] == '<' {
+		// Skip "<name" (or "</name").
+		i++
+		if i < len(tag) && tag[i] == '/' {
+			i++
+		}
+		for i < len(tag) && !isAttrSpace(tag[i]) && tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+	}
+	for i < len(tag) {
+		for i < len(tag) && (isAttrSpace(tag[i]) || tag[i] == '/') {
+			i++
+		}
+		if i >= len(tag) || tag[i] == '>' {
+			break
+		}
+		if !(tag[i] >= 'a' && tag[i] <= 'z' || tag[i] >= 'A' && tag[i] <= 'Z') {
+			i++ // stray byte: always progress
 			continue
 		}
-		value := m[2]
-		if value == "" {
-			value = m[3]
+		start := i
+		for i < len(tag) && (tag[i] >= 'a' && tag[i] <= 'z' ||
+			tag[i] >= 'A' && tag[i] <= 'Z' ||
+			tag[i] >= '0' && tag[i] <= '9' ||
+			tag[i] == ':' || tag[i] == '_' || tag[i] == '-') {
+			i++
 		}
-		if value == "" {
-			value = m[4]
+		name := strings.ToLower(tag[start:i])
+		for i < len(tag) && isAttrSpace(tag[i]) {
+			i++
 		}
-		attrs[name] = html.UnescapeString(value)
+		value := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && isAttrSpace(tag[i]) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				quote := tag[i]
+				i++
+				vstart := i
+				for i < len(tag) && tag[i] != quote {
+					i++
+				}
+				value = tag[vstart:i]
+				if i < len(tag) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(tag) && !isAttrSpace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = tag[vstart:i]
+			}
+		}
+		if _, dup := attrs[name]; !dup {
+			attrs[name] = html.UnescapeString(value)
+		}
 	}
 	return attrs
 }
 
-var nonExecutableOpenRe = regexp.MustCompile(`(?is)<(script|style|textarea|title|xmp|iframe|noembed|noframes|template|plaintext)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+func isAttrSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// noscript is raw text when scripting is enabled
+// (review 2026-12-29), as in the sibling guards.
+var nonExecutableOpenRe = regexp.MustCompile(`(?is)<(script|style|textarea|title|xmp|iframe|noembed|noframes|noscript|template|plaintext)(?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?>`)
 
 // stripNonExecutable removes element content a browser does
 // not parse as document markup: script/style/textarea/title
@@ -703,7 +757,7 @@ type disabledFieldset struct {
 	legendStart, legendEnd int
 }
 
-var fieldsetLegendRe = regexp.MustCompile(`(?is)<(/?)(fieldset|legend)\b((?:[^>"']|"[^"]*"|'[^']*')*)>`)
+var fieldsetLegendRe = regexp.MustCompile(`(?is)<(/?)(fieldset|legend)((?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?)>`)
 
 // disabledFieldsetSpans scans fieldset/legend nesting.
 // A legend counts as the exempt first legend when it

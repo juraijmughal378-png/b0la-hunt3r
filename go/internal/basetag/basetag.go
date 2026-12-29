@@ -168,7 +168,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if normalizeRef(href) == "" {
 			continue // first href wins, even empty
 		}
-		_, cross, downgrade, ok := classify(page, href)
+		resolved, cross, downgrade, ok := classify(page, href)
 		if !ok {
 			continue // first href wins in browsers, even unusable
 		}
@@ -183,6 +183,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			kind = "http"
 		}
 		shape := "base:" + kind
+		if resolved != nil && resolved.User != nil {
+			// Relative references inherit the base
+			// URL's credentials (2026-12-29); record
+			// the category, never the value.
+			shape += ":credentials"
+		}
 		loud := false
 		if cross {
 			add(ex, template, VerdictCrossOriginBase, true, shape)
@@ -491,6 +497,10 @@ func firstBaseHref(body string) (string, bool) {
 	// the parser is in "in select" insertion mode,
 	// where a <base> token is ignored outright.
 	inSelect := false
+	// "In frameset" mode (2026-12-29b) likewise ignores
+	// a base token, as does content after a frameset.
+	framesetDepth := 0
+	framesetDone := false
 	inForeign := func() bool {
 		for i := len(stack) - 1; i >= 0; i-- {
 			if stack[i].integration {
@@ -541,6 +551,12 @@ func firstBaseHref(body string) (string, bool) {
 			i = skipTagRest(body, j)
 			if name == "select" && !inForeign() {
 				inSelect = false
+			}
+			if name == "frameset" && !inForeign() && framesetDepth > 0 {
+				framesetDepth--
+				if framesetDepth == 0 {
+					framesetDone = true
+				}
 			}
 			for k := len(stack) - 1; k >= 0; k-- {
 				if stack[k].name == name {
@@ -593,18 +609,22 @@ func firstBaseHref(body string) (string, bool) {
 			}
 		}
 		if inSelect && (name == "input" || name == "keygen" ||
-			name == "textarea") {
+			name == "textarea" || name == "table") {
 			inSelect = false // these pop the select element
 		}
 		switch {
-		case name == "plaintext" && !inSelect:
+		case name == "plaintext" && !inSelect &&
+			framesetDepth == 0 && !framesetDone:
 			return "", false // the rest is text
-		case name == "select":
+		case name == "select" && framesetDepth == 0 && !framesetDone:
 			// A nested <select> start tag is treated
 			// as its end tag in "in select" mode.
 			inSelect = !inSelect
+		case name == "frameset" && !inSelect && !framesetDone:
+			framesetDepth++
 		case name == "base":
-			if href, present := attrs["href"]; present && !inSelect {
+			if href, present := attrs["href"]; present && !inSelect &&
+				framesetDepth == 0 && !framesetDone {
 				return href, true
 			}
 			// target-only base does not re-root; keep looking

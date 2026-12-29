@@ -48,11 +48,37 @@ func scanTags(body string, fn func(htmlTag)) {
 	// left the inner context open and swallowed the
 	// real meta after it (wave15).
 	var inert []string
+	// "In select" / "in frameset" insertion modes
+	// (2026-12-29b): most start tags there are ignored
+	// tokens — no element is created — so a meta
+	// spelled inside delivers nothing. Script and
+	// template are still processed in select;
+	// script/noframes/frame in frameset.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
+	// foreign reports the current context is foreign
+	// content: the nearest context frame decides, so an
+	// integration point (foreignObject, desc, title,
+	// annotation-xml, MathML text points) inside svg/math
+	// is HTML content again (2026-12-29).
 	foreign := func() bool {
-		for _, n := range inert {
-			if n == "svg" || n == "math" {
+		for d := len(inert) - 1; d >= 0; d-- {
+			switch {
+			case strings.HasPrefix(inert[d], "integration:"):
+				return false
+			case inert[d] == "svg" || inert[d] == "math":
 				return true
 			}
+		}
+		return false
+	}
+	inertContext := func() bool {
+		for d := len(inert) - 1; d >= 0; d-- {
+			if strings.HasPrefix(inert[d], "integration:") {
+				return false
+			}
+			return true
 		}
 		return false
 	}
@@ -110,10 +136,26 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		i = end
 		if closing {
+			if !inertContext() {
+				switch name {
+				case "select":
+					inSelect = false
+				case "frameset":
+					if framesetDepth > 0 {
+						framesetDepth--
+						if framesetDepth == 0 {
+							framesetDone = true
+						}
+					}
+				}
+			}
 			switch name {
-			case "template", "svg", "math":
+			case "template", "svg", "math",
+				"foreignobject", "desc", "title",
+				"annotation-xml", "mi", "mo", "mn", "ms", "mtext":
 				for d := len(inert) - 1; d >= 0; d-- {
-					if inert[d] == name {
+					if inert[d] == name ||
+						inert[d] == "integration:"+name {
 						inert = inert[:d]
 						break
 					}
@@ -122,7 +164,24 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		if name == "plaintext" && !foreign() {
+			if inSelect || framesetDepth > 0 || framesetDone {
+				continue // ignored token there
+			}
 			return
+		}
+		// In select/frameset only script (and textarea,
+		// which pops the select; noframes in frameset)
+		// opens raw text; other raw-text spellings are
+		// ignored tokens whose content stays in the
+		// select/frameset context.
+		if (inSelect || framesetDepth > 0 || framesetDone) &&
+			!inertContext() && rawTextElements[name] &&
+			name != "script" && !(inSelect && name == "textarea") &&
+			!(framesetDepth > 0 && name == "noframes") {
+			continue
+		}
+		if inSelect && name == "textarea" && !inertContext() {
+			inSelect = false // textarea pops the select
 		}
 		// Script content is script-data even in foreign
 		// content (unless self-closed there, where the
@@ -143,7 +202,32 @@ func scanTags(body string, fn func(htmlTag)) {
 			i = close + gt + 1
 			continue
 		}
-		if len(inert) > 0 {
+		if foreign() {
+			switch {
+			case isBreakoutElement(name, attrs):
+				// A breakout element pops foreign
+				// content (2026-12-29): it and what
+				// follows are HTML again, unless a
+				// template below still holds them.
+				for d := len(inert) - 1; d >= 0; d-- {
+					if inert[d] == "svg" || inert[d] == "math" {
+						inert = inert[:d]
+						break
+					}
+				}
+			case isIntegrationPoint(name, attrs, inert):
+				if !selfClosing {
+					inert = append(inert, "integration:"+name)
+				}
+				continue
+			default:
+				if (name == "svg" || name == "math") && !selfClosing {
+					inert = append(inert, name)
+				}
+				continue
+			}
+		}
+		if inertContext() {
 			switch name {
 			case "template":
 				// A template in foreign content is a
@@ -160,6 +244,26 @@ func scanTags(body string, fn func(htmlTag)) {
 			}
 			continue
 		}
+		if inSelect {
+			switch name {
+			case "template":
+				inert = append(inert, name)
+			case "select":
+				inSelect = false // nested select is an end tag
+			case "input", "keygen", "table":
+				inSelect = false // these pop the select (2026-12-29c)
+			}
+			continue
+		}
+		if framesetDepth > 0 || framesetDone {
+			if name == "frameset" && framesetDepth > 0 {
+				framesetDepth++
+			}
+			if name == "template" && framesetDone {
+				inert = append(inert, name)
+			}
+			continue
+		}
 		switch name {
 		case "template":
 			inert = append(inert, name)
@@ -169,9 +273,67 @@ func scanTags(body string, fn func(htmlTag)) {
 				inert = append(inert, name)
 			}
 			continue
+		case "select":
+			inSelect = true
+		case "frameset":
+			framesetDepth = 1
 		}
 		fn(htmlTag{name: name, attrs: attrs})
 	}
+}
+
+// breakoutElements pop foreign content in the HTML tree
+// builder; <font> only with a color/face/size attribute.
+// Meta is deliberately not listed: a meta directly in
+// foreign content stays inert here (wave 40), while one
+// after a breakout element is a real HTML meta.
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+func isBreakoutElement(name string, attrs map[string]string) bool {
+	if name == "font" {
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		return color || face || size
+	}
+	return breakoutElements[name]
+}
+
+// isIntegrationPoint reports name opens HTML content
+// inside the nearest foreign root on the inert stack.
+func isIntegrationPoint(name string, attrs map[string]string, inert []string) bool {
+	root := ""
+	for d := len(inert) - 1; d >= 0; d-- {
+		if inert[d] == "svg" || inert[d] == "math" {
+			root = inert[d]
+			break
+		}
+	}
+	switch root {
+	case "svg":
+		return name == "foreignobject" || name == "desc" || name == "title"
+	case "math":
+		switch name {
+		case "mi", "mo", "mn", "ms", "mtext":
+			return true
+		case "annotation-xml":
+			enc := strings.ToLower(strings.TrimSpace(attrs["encoding"]))
+			return enc == "text/html" || enc == "application/xhtml+xml"
+		}
+	}
+	return false
 }
 
 // rawTextClose finds a real </name close tag (name

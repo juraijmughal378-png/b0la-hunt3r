@@ -238,6 +238,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
 		code = reviewShadowNavigator(code)
 		for _, m := range batteryDirectRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {

@@ -167,8 +167,8 @@ func TestCoverageCORSHintHostsDirect(t *testing.T) {
 		`<link rel="preconnect" href="data:text/plain,x" crossorigin>`
 	hosts := corsHintHosts(pageURL, body)
 	want := map[string]bool{
-		"fonts.example.test": true,
-		"multi.example.test": true,
+		"https|fonts.example.test": true,
+		"https|multi.example.test": true,
 	}
 	if !reflect.DeepEqual(hosts, want) {
 		t.Fatalf("hosts = %v, want %v", hosts, want)

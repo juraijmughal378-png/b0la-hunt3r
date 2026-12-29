@@ -206,23 +206,30 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(asciiLower(body), "<form") {
+		lowerBody := asciiLower(body)
+		if !strings.Contains(lowerBody, "<form") &&
+			!strings.Contains(lowerBody, "srcdoc") {
 			continue
 		}
 		template := templateOf(ex.URL)
 		forms, baseHref := collectForms(body)
 		for _, form := range forms {
 			method := formMethod(form.attrs["method"])
-			if method == "dialog" {
-				continue // dialog forms do not submit
-			}
 			class := fieldClassOf(form.fields)
 			// The form's own submission, plus one per enabled
 			// submit control carrying formaction/formmethod
 			// overrides (hardening 2026-12-16): a safe form
 			// with a formaction to http is not a safe form.
+			// A dialog form does not submit itself, but a
+			// submit control whose formmethod replaces
+			// dialog submits for real, so only the form's
+			// own submission is dropped (hardening
+			// 2026-12-29).
 			type submission struct{ method, action string }
-			subs := []submission{{method, form.attrs["action"]}}
+			subs := []submission{}
+			if method != "dialog" {
+				subs = append(subs, submission{method, form.attrs["action"]})
+			}
 			for _, cattrs := range form.overrides {
 				sub := submission{method, form.attrs["action"]}
 				if action, ok := cattrs["formaction"]; ok {
@@ -236,8 +243,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				subs = append(subs, sub)
 			}
+			formBase := baseHref
+			if form.base != "" {
+				formBase = form.base
+			}
 			for _, sub := range subs {
-				judgeSubmission(ex, template, page, baseHref,
+				judgeSubmission(ex, template, page, formBase,
 					sub.method, sub.action, class, add)
 			}
 		}
@@ -283,6 +294,10 @@ type formInfo struct {
 	attrs     map[string]string
 	fields    []map[string]string
 	overrides []map[string]string
+	// base is the <base href> of the srcdoc document
+	// this form lives in (2026-12-29c), "" for a
+	// top-level form or a srcdoc form with no own base.
+	base string
 }
 
 // collectForms scans real elements only (comments, raw
@@ -295,6 +310,14 @@ type formInfo struct {
 // excepted), and the first <base href> is returned for
 // action resolution.
 func collectForms(body string) ([]*formInfo, string) {
+	return collectFormsDepth(body, 0)
+}
+
+// collectFormsDepth also collects forms from iframe
+// srcdoc documents (2026-12-29b): a srcdoc frame is a
+// real document whose forms submit, entity-decoded by
+// the attribute parser. Nesting is depth-capped.
+func collectFormsDepth(body string, depth int) ([]*formInfo, string) {
 	var forms []*formInfo
 	var open *formInfo
 	baseHref := ""
@@ -335,6 +358,16 @@ func collectForms(body string) ([]*formInfo, string) {
 			return
 		}
 		switch tag.name {
+		case "iframe":
+			if srcdoc, ok := tag.attrs["srcdoc"]; ok && depth < 3 {
+				subForms, subBase := collectFormsDepth(srcdoc, depth+1)
+				for _, f := range subForms {
+					if f.base == "" {
+						f.base = subBase
+					}
+				}
+				forms = append(forms, subForms...)
+			}
 		case "base":
 			if !baseSeen {
 				if href, ok := tag.attrs["href"]; ok {

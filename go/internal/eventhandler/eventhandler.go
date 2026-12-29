@@ -128,7 +128,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		// Keyword prefilter: a handler attribute name
 		// always contains "on".
-		if !strings.Contains(strings.ToLower(body), "on") {
+		if !strings.Contains(lowerASCII(body), "on") {
 			continue
 		}
 		page, err := parsePage(ex.URL)
@@ -184,7 +184,7 @@ type handler struct {
 // inert element's or script element's own handler is
 // real and counts.
 func scanHandlers(body string) []handler {
-	lower := strings.ToLower(body)
+	lower := lowerASCII(body)
 	var out []handler
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -193,11 +193,11 @@ func scanHandlers(body string) []handler {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i = end
 			continue
 		}
 		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
@@ -209,7 +209,7 @@ func scanHandlers(body string) []handler {
 			continue
 		}
 		if i+2 < len(body) && body[i+1] == '/' &&
-			!isASCIIAlnum(body[i+2]) && body[i+2] != '>' {
+			!isASCIIAlpha(body[i+2]) && body[i+2] != '>' {
 			end := strings.IndexByte(body[i:], '>')
 			if end < 0 {
 				break
@@ -222,13 +222,11 @@ func scanHandlers(body string) []handler {
 			k++
 		}
 		start := k
-		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
-			k++
-		}
-		if start == k {
-			i++
+		if k >= len(body) || !isASCIIAlpha(body[k]) {
+			i++ // tag open needs an ASCII letter
 			continue
 		}
+		k = scanTagName(body, k)
 		name := lower[start:k]
 		end := tagEnd(body, k)
 		if end >= len(body) {
@@ -278,23 +276,137 @@ func scanHandlers(body string) []handler {
 	return out
 }
 
+// commentEnd returns the index just past the HTML
+// comment starting at body[i] (a "<!--"), or -1 when it
+// is unterminated. Browsers also close a comment
+// abruptly at <!--> and <!--->, and at the incorrect
+// --!> close; markup after any of those is real markup
+// (review 2026-12-29).
+func commentEnd(body string, i int) int {
+	rest := body[i+4:]
+	if strings.HasPrefix(rest, ">") {
+		return i + 5
+	}
+	if strings.HasPrefix(rest, "->") {
+		return i + 6
+	}
+	end := strings.Index(rest, "-->")
+	if bang := strings.Index(rest, "--!>"); bang >= 0 &&
+		(end < 0 || bang < end) {
+		return i + 4 + bang + 4
+	}
+	if end < 0 {
+		return -1
+	}
+	return i + 4 + end + 3
+}
+
 // tagEnd returns the index of the > ending a tag whose
-// attribute text starts at k, quote-aware.
+// attribute text starts at k, following the HTML
+// attribute states: only a quote in before-value
+// position opens a quoted value, so a quote inside an
+// unquoted value (title=it's) or an attribute name is
+// data and cannot swallow the rest of the tag (lane BH
+// 2026-12-29).
 func tagEnd(body string, k int) int {
-	var quote byte
-	for end := k; end < len(body); end++ {
-		c := body[end]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
+	for i := k; i < len(body); {
+		// Before attribute name.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) {
+			break
+		}
+		if body[i] == '>' {
+			return i
+		}
+		if body[i] == '/' {
+			if i+1 < len(body) && body[i+1] == '>' {
+				return i + 1
 			}
-		} else if c == '"' || c == '\'' {
-			quote = c
-		} else if c == '>' {
-			return end
+			i++ // stray slash: reconsume before a name
+			continue
+		}
+		// Attribute name; a leading = is part of it.
+		if body[i] == '=' {
+			i++
+		}
+		for i < len(body) && !isHTMLSpace(body[i]) &&
+			body[i] != '/' && body[i] != '>' && body[i] != '=' {
+			i++
+		}
+		// After attribute name.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) || body[i] != '=' {
+			continue
+		}
+		i++
+		// Before attribute value.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) {
+			break
+		}
+		if body[i] == '>' {
+			return i // missing value
+		}
+		if body[i] == '"' || body[i] == '\'' {
+			q := body[i]
+			i++
+			for i < len(body) && body[i] != q {
+				i++
+			}
+			if i < len(body) {
+				i++
+			}
+			continue
+		}
+		// Unquoted value: quotes, = and / are data.
+		for i < len(body) && !isHTMLSpace(body[i]) && body[i] != '>' {
+			i++
 		}
 	}
 	return len(body)
+}
+
+// lowerASCII folds A-Z only, preserving byte length:
+// HTML tag/attribute names fold ASCII case only, and
+// strings.ToLower would rewrite a Kelvin sign (3 bytes)
+// to k (1 byte) or invalid UTF-8 to U+FFFD, shifting
+// every later index into the lowered copy (lane BH
+// 2026-12-29).
+func lowerASCII(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
+func isASCIIAlpha(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// scanTagName consumes a tag name at k: the caller has
+// checked an ASCII letter first, and the name then runs
+// until HTML whitespace, / or > — script.foo and a_foo
+// are unknown elements, not script/a (lane BH).
+func scanTagName(body string, k int) int {
+	for k < len(body) && !isHTMLSpace(body[k]) &&
+		body[k] != '/' && body[k] != '>' {
+		k++
+	}
+	return k
 }
 
 // isSelfClosing reports whether a foreign-content tag's
@@ -326,11 +438,11 @@ func skipSVG(body, lower string, i int) int {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				return len(body)
 			}
-			i += 4 + end + 3
+			i = end
 			continue
 		}
 		k := i + 1
@@ -340,13 +452,11 @@ func skipSVG(body, lower string, i int) int {
 			k++
 		}
 		start := k
-		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
-			k++
-		}
-		if start == k {
-			i++
+		if k >= len(body) || !isASCIIAlpha(body[k]) {
+			i++ // tag open needs an ASCII letter
 			continue
 		}
+		k = scanTagName(body, k)
 		name := lower[start:k]
 		end := tagEnd(body, k)
 		if end >= len(body) {
@@ -374,7 +484,12 @@ func skipSVG(body, lower string, i int) int {
 // unicode-escaped identifiers are decoded. Matching is
 // case-sensitive — JavaScript is: EVAL() and
 // DOCUMENT.WRITE() are ordinary calls, not sinks.
-const sinkQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+// Review 2026-12-29: top/parent/opener/frames are
+// window proxies too, and a qualifier chain
+// (window.top, globalThis.window) reaches the same
+// sink; boundaryBefore still keeps foo.top /
+// window.foo spellings benign.
+const sinkQualifier = `(?:(?:window|globalThis|self|top|parent|opener|frames)\s*\.\s*)*`
 
 var (
 	evalRe = regexp.MustCompile(sinkQualifier +
@@ -384,10 +499,10 @@ var (
 	docWriteRe = regexp.MustCompile(sinkQualifier +
 		`document\s*\.\s*(?:write|writeln)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	locationAssignRe = regexp.MustCompile(
-		`(?:(?:window|globalThis|self|top|parent|document)\s*\.\s*)?` +
+		`(?:(?:window|globalThis|self|top|parent|opener|frames|document)\s*\.\s*)*` +
 			`location(?:\s*\.\s*href)?\s*(\+?=)`)
 	locationCallRe = regexp.MustCompile(
-		`(?:(?:window|globalThis|self|top|parent|document)\s*\.\s*)?` +
+		`(?:(?:window|globalThis|self|top|parent|opener|frames|document)\s*\.\s*)*` +
 			`location\s*\.\s*(?:assign|replace)\s*\(`)
 	placeholderRe  = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 	functionCtorRe = regexp.MustCompile(sinkQualifier +
@@ -396,7 +511,7 @@ var (
 	// argument to a timer is compiled like eval; a
 	// function reference (no placeholder) is not.
 	timerStringRe = regexp.MustCompile(sinkQualifier +
-		`(?:setTimeout|setInterval)\s*\(\s*\x01`)
+		`(?:setTimeout|setInterval)\s*\(\s*(?:\(\s*)*\x01`)
 )
 
 // dangerousSink classifies a handler body by the first
@@ -464,12 +579,28 @@ func dangerousSink(body string) string {
 // plain literal appended with += is too.
 func dangerousTarget(rest string, literals []string, appendOp bool) bool {
 	rest = strings.TrimSpace(rest)
+	// Parentheses around the target change nothing:
+	// ('/home') is plain, ('/home'+x) is dynamic. The
+	// matching closes are consumed below before the
+	// continuation is judged (review 2026-12-29).
+	depth := 0
+	for strings.HasPrefix(rest, "(") {
+		depth++
+		rest = strings.TrimSpace(rest[1:])
+	}
 	m := placeholderRe.FindStringSubmatchIndex(rest)
 	if m == nil {
 		return true // dynamic target
 	}
 	value := literalValue(literals, rest[m[2]:m[3]])
 	after := strings.TrimSpace(rest[m[1]:])
+	for depth > 0 && strings.HasPrefix(after, ")") {
+		depth--
+		after = strings.TrimSpace(after[1:])
+	}
+	if depth > 0 {
+		return true // unclosed grouping: not a plain literal
+	}
 	if after == "" || strings.HasPrefix(after, ";") ||
 		strings.HasPrefix(after, ")") ||
 		strings.HasPrefix(after, ",") ||

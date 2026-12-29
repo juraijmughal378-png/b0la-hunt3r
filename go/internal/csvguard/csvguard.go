@@ -167,6 +167,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// alternating-NUL pattern) and a UTF-8 BOM hide
 		// the export from shape recognition the same way
 		// (wave 41 CU).
+		body = decodeUTF32(body)
 		body = decodeUTF16(body)
 		body = strings.TrimPrefix(body, "\ufeff")
 		if !isCSV(ex, page, body) {
@@ -424,6 +425,39 @@ func decodeUTF16(body string) string {
 	return b.String()
 }
 
+// decodeUTF32 decodes a UTF-32LE/BE body carrying its
+// BOM (2026-12-29c); anything else is returned
+// unchanged. It runs before decodeUTF16, whose LE BOM
+// is a prefix of the UTF-32LE BOM.
+func decodeUTF32(body string) string {
+	var littleEndian bool
+	switch {
+	case strings.HasPrefix(body, "\xff\xfe\x00\x00"):
+		littleEndian, body = true, body[4:]
+	case strings.HasPrefix(body, "\x00\x00\xfe\xff"):
+		body = body[4:]
+	default:
+		return body
+	}
+	var b strings.Builder
+	b.Grow(len(body) / 4)
+	for i := 0; i+3 < len(body); i += 4 {
+		var unit uint32
+		if littleEndian {
+			unit = uint32(body[i]) | uint32(body[i+1])<<8 |
+				uint32(body[i+2])<<16 | uint32(body[i+3])<<24
+		} else {
+			unit = uint32(body[i])<<24 | uint32(body[i+1])<<16 |
+				uint32(body[i+2])<<8 | uint32(body[i+3])
+		}
+		if unit > 0x10FFFF || unit >= 0xD800 && unit <= 0xDFFF {
+			continue
+		}
+		b.WriteRune(rune(unit))
+	}
+	return b.String()
+}
+
 // isUTF16NoBOM reports the alternating-NUL pattern of
 // UTF-16 text without a BOM: printable ASCII in one byte
 // lane, NUL in the other, for the first pairs.
@@ -512,6 +546,9 @@ func formulaCore(rest string) (string, bool) {
 		if body == "" || isParenNumber(body) {
 			return "", false
 		}
+		if ddePipe(body) {
+			return "equals", true
+		}
 		inner, signs := body, 0
 		for inner != "" && (inner[0] == '+' || inner[0] == '-' ||
 			inner[0] == '@') {
@@ -529,7 +566,7 @@ func formulaCore(rest string) (string, bool) {
 		}
 		// Review 2026-12-28b: comparison-only formulas
 		// ("=2>1", "+2<>1") carry no arithmetic operator.
-		if (isAlphaNum(body[0]) || body[0] == '(') &&
+		if (isAlphaNum(body[0]) || body[0] == '(' || refLed(body)) &&
 			(strings.ContainsAny(body, "+-*/^&(),<>=") || isLetter(body[0])) {
 			return "equals", true
 		}
@@ -543,10 +580,13 @@ func formulaCore(rest string) (string, bool) {
 			isParenNumber(body) {
 			return "", false
 		}
+		if ddePipe(body) {
+			return class, true
+		}
 		if isCellRef(body) || isSheetRef(body) || quotedRef(body) {
 			return class, true
 		}
-		if (isAlphaNum(body[0]) || body[0] == '(') &&
+		if (isAlphaNum(body[0]) || body[0] == '(' || refLed(body)) &&
 			// Review 2026-12-28: DDE pipe payloads
 			// (+cmd|'calc'!A0) carry no arithmetic
 			// operator, only the pipe.
@@ -560,7 +600,7 @@ func formulaCore(rest string) (string, bool) {
 		if isCellRef(body) || isSheetRef(body) {
 			return "at", true
 		}
-		if body != "" && isLetter(body[0]) &&
+		if body != "" && (isLetter(body[0]) || refLed(body)) &&
 			strings.ContainsAny(body, "(+-*/|") {
 			return "at", true
 		}
@@ -579,8 +619,45 @@ func formulaOperand(inner string) bool {
 	if isCellRef(inner) || isSheetRef(inner) || quotedRef(inner) {
 		return true
 	}
-	return (isAlphaNum(inner[0]) || inner[0] == '(') &&
+	return (isAlphaNum(inner[0]) || inner[0] == '(' || refLed(inner)) &&
 		strings.ContainsAny(inner, "+-*/^&(),<>=")
+}
+
+// refLed reports whether body opens with an absolute
+// ($A$1) or bracketed external ([Book1]Sheet1!A1)
+// reference, so an operator expression led by one
+// ("=$A$1+B1", "=[Book1]Sheet1!A1+B1") is recognised
+// even though '$'/'[' are not alphanumeric
+// (hardening 2026-12-29). A bare "$5" or "[draft]"
+// is not a reference and does not qualify.
+func refLed(body string) bool {
+	if body == "" {
+		return false
+	}
+	if body[0] == '$' {
+		_, ok := scanCellRef(body)
+		return ok
+	}
+	if body[0] != '[' {
+		return false
+	}
+	end := strings.IndexByte(body, ']')
+	if end < 0 {
+		return false
+	}
+	rest := body[end+1:]
+	bang := strings.IndexByte(rest, '!')
+	if bang <= 0 {
+		return false
+	}
+	for j := 0; j < bang; j++ {
+		if !isLetter(rest[j]) && !(rest[j] >= '0' && rest[j] <= '9') &&
+			rest[j] != '_' && rest[j] != '.' {
+			return false
+		}
+	}
+	_, ok := scanCellRef(rest[bang+1:])
+	return ok
 }
 
 // isParenNumber reports a parenthesised plain number
@@ -847,4 +924,22 @@ func stripControls(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// ddePipe reports the legacy DDE pipe form |expr|
+// behind a formula leader (=|5+5|, +|5+5|), which
+// spreadsheet apps evaluate as a formula
+// (2026-12-29b). A lone pipe with no closing pipe, or
+// a pipe pair around plain text, is not a formula.
+func ddePipe(body string) bool {
+	if len(body) < 4 || body[0] != '|' {
+		return false
+	}
+	end := strings.IndexByte(body[1:], '|')
+	if end <= 0 {
+		return false
+	}
+	inner := body[1 : 1+end]
+	return strings.ContainsAny(inner, "+-*/") &&
+		strings.ContainsAny(inner, "0123456789")
 }

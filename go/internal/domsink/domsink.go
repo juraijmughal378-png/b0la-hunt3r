@@ -351,8 +351,11 @@ func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 				parts = append(parts, value)
 			}
 		}
-		// srcdoc is a nested document the browser runs.
-		if depth < 2 {
+		// srcdoc is a nested document the browser runs,
+		// but only on an iframe and only when a sandbox
+		// (first duplicate attribute wins) still allows
+		// scripts (2026-12-29c).
+		if depth < 2 && tag.name == "iframe" && srcdocScriptsAllowed(tag.attrs) {
 			if srcdoc, ok := tag.attrs["srcdoc"]; ok && srcdoc != "" {
 				inner, innerURI := executableCodeDepth(srcdoc, depth+1)
 				parts = append(parts, inner)
@@ -364,6 +367,24 @@ func executableCodeDepth(body string, depth int) (code string, jsURI bool) {
 	})
 	lexed, _ := lexJS(strings.Join(parts, "\n;\n"))
 	return lexed, jsURI
+}
+
+// srcdocScriptsAllowed reports whether an iframe's
+// sandbox attribute (absent, or carrying allow-scripts)
+// lets srcdoc scripts run.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.FieldsFunc(sandbox, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	}) {
+		if strings.EqualFold(token, "allow-scripts") {
+			return true
+		}
+	}
+	return false
 }
 
 // Entry is one aggregated domsink signal.

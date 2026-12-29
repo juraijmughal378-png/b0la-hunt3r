@@ -55,6 +55,7 @@ package cookieprefix
 
 import (
 	"crypto/sha256"
+	"html"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -360,10 +361,16 @@ func rawAuthority(raw string) string {
 func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 	prefix := normalizePrefixCategory(c.Prefix)
 	switch prefix {
-	case "host-case":
-		return VerdictCaseMismatch, true, []string{"host-prefix-wrong-case"}
-	case "secure-case":
-		return VerdictCaseMismatch, true, []string{"secure-prefix-wrong-case"}
+	case "host-case", "secure-case":
+		// Wrong case earns no prefix protection; a
+		// missing Secure attribute is named too, not
+		// silently dropped (2026-12-29). Transport
+		// stays unshaped here (wave39 pin).
+		shapes := []string{strings.TrimSuffix(prefix, "-case") + "-prefix-wrong-case"}
+		if !c.Secure {
+			shapes = append(shapes, "missing-secure")
+		}
+		return VerdictCaseMismatch, true, shapes
 	case "host":
 		var broken []string
 		if insecure {
@@ -408,7 +415,31 @@ func judge(c models.CookieFlags, insecure bool) (string, bool, []string) {
 // the literal __Host- name, which is not a category —
 // still judge nothing.
 func normalizePrefixCategory(prefix string) string {
+	// Percent- or entity-encoded spellings (%68ost,
+	// &#104;ost) name the same category; one decode
+	// only, so a double-encoded spelling stays
+	// unknown (2026-12-29b).
+	prefix = html.UnescapeString(strings.TrimSpace(prefix))
+	if decoded, err := url.PathUnescape(prefix); err == nil {
+		prefix = decoded
+	}
 	prefix = strings.ToLower(strings.TrimSpace(foldLookalikes(prefix)))
+	// Combining marks ride on a base letter without
+	// changing the word, and a long s folds to s
+	// (2026-12-29c).
+	prefix = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x0300 && r <= 0x036f ||
+			r >= 0x1ab0 && r <= 0x1aff ||
+			r >= 0x1dc0 && r <= 0x1dff ||
+			r >= 0x20d0 && r <= 0x20ff ||
+			r >= 0xfe20 && r <= 0xfe2f:
+			return -1
+		case r == 'ſ':
+			return 's'
+		}
+		return r
+	}, prefix)
 	prefix = strings.Map(func(r rune) rune {
 		switch {
 		case r == '_' || r == '.' || r == ' ' || r == '\t' ||

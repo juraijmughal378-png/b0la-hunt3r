@@ -150,6 +150,19 @@ var unkeyedHeaders = []string{
 	"x-forwarded-protocol",
 	"x-forwarded-ssl",
 	"x-url",
+	// Client-IP and identity headers (2026-12-29 lane K):
+	// origins build per-user/per-region content from them
+	// while caches key on path+host only.
+	"x-custom-ip-authorization",
+	"x-real-ip",
+	"x-client-ip",
+	"true-client-ip",
+	"cf-connecting-ip",
+	"x-cluster-client-ip",
+	"fastly-client-ip",
+	"x-remote-user",
+	"x-auth-user",
+	"x-forwarded-user",
 }
 
 // privateSegments mark a path as private-looking when a
@@ -800,7 +813,7 @@ func splitDirectives(value string) []string {
 // Host names are used only for comparison and counting,
 // never recorded.
 var absoluteURLRe = regexp.MustCompile(
-	`(?i)(https?:)?//(?:[^/\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
+	`(?i)(https?:)?//(?:[^/\s"'<>]+@)?(\[[0-9a-f:.]+(?:%25[0-9a-z]+)?\]|[\p{L}\p{N}%_](?:[\p{L}\p{N}%_.\x{3002}\x{ff0e}\x{ff61}-]*[\p{L}\p{N}%_])?)(?::[0-9]+)?`)
 
 // entitySlashRe matches HTML-entity spellings of '/'
 // (&#x2f; / &#47;) that an HTML body may carry inside a
@@ -816,6 +829,19 @@ var entityColonRe = regexp.MustCompile(`(?i)&#(?:x3a|58);|&colon;`)
 // Only authority-shaped backslash sequences fold, so
 // ordinary backslash text cannot fabricate a host.
 func decodeReflectedURLText(text string) string {
+	// Percent-encoded reflections (https%3A%2F%2Fhost,
+	// and the double-encoded spelling) are the same
+	// absolute URL once a decoding client reads them
+	// (2026-12-29 lane AF second pass). A body whose
+	// percent signs are prose fails to decode and is
+	// scanned as written.
+	for i := 0; i < 2 && strings.Contains(text, "%"); i++ {
+		decoded, err := url.PathUnescape(text)
+		if err != nil || decoded == text {
+			break
+		}
+		text = decoded
+	}
 	text = strings.ReplaceAll(text, `\u005c`, `\`)
 	text = strings.ReplaceAll(text, `\u005C`, `\`)
 	text = strings.ReplaceAll(text, `\u002f`, `/`)
@@ -882,7 +908,7 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 					}
 				}
 				rawHost := text[loc[4]:loc[5]]
-				if !strings.Contains(rawHost, ".") &&
+				if !strings.ContainsAny(rawHost, ".\u3002\uff0e\uff61") &&
 					!strings.HasPrefix(rawHost, "[") &&
 					canonicalHostname(rawHost) != "localhost" {
 					continue
@@ -1269,7 +1295,7 @@ func canonicalHostname(host string) string {
 			return 'a' + (r - 'ａ')
 		case r >= 'Ａ' && r <= 'Ｚ':
 			return 'A' + (r - 'Ａ')
-		case r == '。' || r == '．':
+		case r == '。' || r == '．' || r == '｡':
 			return '.'
 		}
 		return r

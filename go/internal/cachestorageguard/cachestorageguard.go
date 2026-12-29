@@ -164,8 +164,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 // Parenthesised spellings ((caches).open, (caches.open)(…))
-// are the same call and must not evade the scan.
-var cacheMethodRe = regexp.MustCompile(globalQualifier + `caches\s*\)?\s*\.\s*(open|match)\s*\)?\s*\(`)
+// are the same call and must not evade the scan, and
+// neither may .call/.apply/.bind spellings of it
+// (2026-12-29).
+var cacheMethodRe = regexp.MustCompile(globalQualifier +
+	`caches\s*\)?\s*\.\s*(open|match)\s*\)?\s*` +
+	`(?:\.\s*(?:call|apply)\s*|\.\s*bind\s*\([^()]*\)\s*)?\(`)
 
 func contentTypeOf(headers []models.HeaderRecord) string {
 	for _, h := range headers {
@@ -204,15 +208,20 @@ func scan(body, contentType string, page *url.URL, add func(verdict string, loud
 		// Keyword prefilter: every matchable shape carries
 		// "caches" or a \u escape spelling part of it.
 		if !strings.Contains(snippet, "caches") &&
+			!strings.Contains(snippet, "cach") &&
 			!strings.Contains(snippet, `\u`) {
 			continue
 		}
-		code, _ := lexJS(snippet)
-		for _, m := range cacheMethodRe.FindAllStringSubmatchIndex(code, -1) {
-			if !boundaryBefore(code, m[0]) {
-				continue
-			}
-			method := code[m[2]:m[3]]
+		code, literals := lexJS(snippet)
+		code = h29bNormalizeReflectGet(code, literals)
+		shadowed := map[string]bool{}
+		for _, name := range []string{"caches", "window",
+			"globalThis", "self", "top", "parent", "frames",
+			"opener", "document"} {
+			shadowed[name] = h29Shadowed(code, name)
+		}
+		code = h29NormalizeFrameCaches(code, shadowed)
+		emit := func(method string) {
 			verdict := VerdictOpen
 			if method == "match" {
 				verdict = VerdictMatch
@@ -223,6 +232,21 @@ func scan(body, contentType string, page *url.URL, add func(verdict string, loud
 				add(verdict, false, "caches."+method)
 			}
 		}
+		for _, m := range cacheMethodRe.FindAllStringSubmatchIndex(code, -1) {
+			if !boundaryBefore(code, m[0]) {
+				continue
+			}
+			// A shadowed bare caches, or a shadowed
+			// qualifier, is a local object, not the
+			// global Cache Storage (2026-12-29).
+			head := h29IdentRe.FindString(
+				strings.TrimLeft(code[m[0]:m[1]], "( \t\n\r"))
+			if shadowed[head] {
+				continue
+			}
+			emit(code[m[2]:m[3]])
+		}
+		h29ScanAliases(code, shadowed, emit)
 	}
 }
 

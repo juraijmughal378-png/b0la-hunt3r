@@ -238,7 +238,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			break // first base with an href wins
 		}
-		for _, tag := range tags {
+		for _, tag := range expandSrcdocTags(tags, 0) {
+			if tag.name == "script" {
+				for _, href := range scriptAnchorHrefs(tag.content) {
+					verdict, loud, shape := classifyLinkBase(page, base, href)
+					if verdict != "" {
+						add(ex, template, verdict, loud, shape)
+					}
+				}
+				continue
+			}
 			if tag.name != "a" && tag.name != "area" {
 				continue
 			}

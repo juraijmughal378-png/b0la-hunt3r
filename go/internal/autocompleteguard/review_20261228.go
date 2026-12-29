@@ -18,7 +18,7 @@ import (
 // type=submit/image and button elements whose type is
 // absent, submit, or invalid (all submit by default).
 var submitterRe = regexp.MustCompile(
-	`(?is)<(?:input|button)\b(?:[^>"']|"[^"]*"|'[^']*')*>`)
+	`(?is)<(?:input|button)(?:[\t\n\f\r /](?:[^>"']|"[^"]*"|'[^']*')*)?>`)
 
 type getSubmitter struct {
 	start  int

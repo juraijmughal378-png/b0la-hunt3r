@@ -157,21 +157,56 @@ var eventHandlerAttrs = map[string]bool{
 	"onwheel": true,
 }
 
-// scriptClose finds the index of a real </script close tag
-// (name followed by whitespace, / or >) at or after from.
+// scriptClose finds the index of the real </script
+// close tag at or after from, honouring the script-data
+// escaped states: <!-- enters the escaped state, a
+// nested <script> the double-escaped state where
+// </script> only exits the double escape, and -->
+// returns to plain script data (lane AP 2026-12-29).
 func scriptClose(lower string, from int) int {
-	for {
-		i := strings.Index(lower[from:], "</script")
-		if i < 0 {
+	const (
+		plain = iota
+		escaped
+		doubleEscaped
+	)
+	state := plain
+	for i := from; i < len(lower); {
+		next, needle := -1, ""
+		for _, n := range []string{"<!--", "<script", "</script", "-->"} {
+			if j := strings.Index(lower[i:], n); j >= 0 &&
+				(next < 0 || i+j < next) {
+				next, needle = i+j, n
+			}
+		}
+		if next < 0 {
 			return -1
 		}
-		i += from
-		after := i + len("</script")
-		if after >= len(lower) || strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
-			return i
+		after := next + len(needle)
+		delimited := after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after]))
+		switch needle {
+		case "<!--":
+			if state == plain {
+				state = escaped
+			}
+		case "<script":
+			if state == escaped && delimited {
+				state = doubleEscaped
+			}
+		case "</script":
+			if delimited {
+				if state == doubleEscaped {
+					state = escaped
+				} else {
+					return next
+				}
+			}
+		case "-->":
+			state = plain
 		}
-		from = after
+		i = after
 	}
+	return -1
 }
 
 // parseAttrs tokenises a tag's attribute text: exact names
@@ -190,7 +225,7 @@ func parseAttrs(s string) map[string]string {
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := lowerASCII(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -221,11 +256,76 @@ func parseAttrs(s string) map[string]string {
 		}
 		if name != "" {
 			if _, dup := attrs[name]; !dup {
-				attrs[name] = html.UnescapeString(value)
+				attrs[name] = decodeAttrValue(value)
 			}
 		}
 	}
 	return attrs
+}
+
+// decodeAttrValue entity-decodes an attribute value as
+// browsers do: numeric references decode with or
+// without a semicolon, but a legacy named reference
+// without a semicolon followed by = or an alphanumeric
+// is literal text in an attribute (the historical
+// exception), so &quotx is not a quote while &quot;
+// is. html.UnescapeString has no attribute context, so
+// literal spellings are protected before it runs
+// (lane AP 2026-12-29).
+func decodeAttrValue(v string) string {
+	if !strings.Contains(v, "&") {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); {
+		if v[i] != '&' {
+			b.WriteByte(v[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(v) && isASCIIAlnum(v[j]) {
+			j++
+		}
+		run := v[i+1 : j]
+		protect := false
+		if run != "" && !(j < len(v) && v[j] == ';' && knownEntity(run)) {
+			for p := min(len(run), 10); p >= 2; p-- {
+				if !legacyEntity(run[:p]) {
+					continue
+				}
+				protect = p < len(run) || j < len(v) && v[j] == '='
+				break
+			}
+		}
+		if protect {
+			b.WriteString("&amp;")
+			b.WriteString(run)
+			i = j
+			continue
+		}
+		b.WriteByte('&')
+		i++
+	}
+	return html.UnescapeString(b.String())
+}
+
+// knownEntity reports whether &name; is a named
+// character reference; legacyEntity whether &name
+// decodes without a semicolon.
+func knownEntity(name string) bool {
+	s := "&" + name + ";"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 1
+}
+
+func legacyEntity(name string) bool {
+	// Exactness matters: &copyx! decodes its copy
+	// prefix, but copyx is not itself a legacy name.
+	s := "&" + name + "!"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 2
 }
 
 func isHTMLSpace(c byte) bool {
@@ -428,7 +528,7 @@ func scanQuoted(src string, i int) (string, int) {
 			return value.String() + "\x00", j
 		}
 		if c == '\\' && j+1 < len(src) {
-			decoded, next := decodeEscape(src, j)
+			decoded, next := decodeEscape(src, j, true)
 			value.WriteString(decoded)
 			j = next
 			continue
@@ -462,7 +562,7 @@ func scanTemplate(src string, i int, out *strings.Builder,
 			continue
 		}
 		if c == '\\' && j+1 < len(src) {
-			decoded, next := decodeEscape(src, j)
+			decoded, next := decodeEscape(src, j, false)
 			value.WriteString(decoded)
 			j = next
 			continue
@@ -499,8 +599,25 @@ func matchingBrace(src string, open int) int {
 	return len(src)
 }
 
-func decodeEscape(src string, i int) (string, int) {
+// decodeEscape decodes one escape at src[i]. Legacy
+// octal escapes (\152 is 'j') decode only in quoted
+// strings, where sloppy-mode handlers allow them;
+// template literals reject them (review 2026-12-29).
+func decodeEscape(src string, i int, allowOctal bool) (string, int) {
 	c := src[i+1]
+	if allowOctal && c >= '0' && c <= '7' {
+		maxDigits := 2
+		if c <= '3' {
+			maxDigits = 3
+		}
+		value, digits := 0, 0
+		for digits < maxDigits && i+1+digits < len(src) &&
+			src[i+1+digits] >= '0' && src[i+1+digits] <= '7' {
+			value = value*8 + int(src[i+1+digits]-'0')
+			digits++
+		}
+		return string(rune(value)), i + 1 + digits
+	}
 	switch c {
 	case 'n':
 		return "\n", i + 2

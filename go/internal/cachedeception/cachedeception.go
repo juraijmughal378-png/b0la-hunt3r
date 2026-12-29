@@ -112,6 +112,15 @@ var privateSegments = map[string]bool{
 	"account": true, "profile": true, "settings": true,
 	"me": true, "dashboard": true, "orders": true,
 	"wallet": true, "billing": true, "admin": true,
+	// Money, account-security and per-user inbox shapes
+	// of the same class (2026-12-29 lane K).
+	"invoice": true, "invoices": true,
+	"payment": true, "payments": true, "checkout": true,
+	"subscription": true, "subscriptions": true,
+	"security": true, "inbox": true,
+	"message": true, "messages": true,
+	"notification": true, "notifications": true,
+	"customer": true, "customers": true,
 }
 
 // staticSuffixes are the static-asset suffixes a cache is
@@ -143,6 +152,13 @@ var privateFieldParts = map[string]bool{
 	"accountbalance": true, "walletbalance": true,
 	"currentbalance": true, "availablebalance": true,
 	"totalbalance": true,
+	// Identity/financial field names of the same
+	// private-body class (2026-12-29 lane K).
+	"ssn": true, "iban": true, "passport": true,
+	"salary": true, "phone": true, "birth": true,
+	"card": true, "account": true,
+	"cardnumber": true, "phonenumber": true,
+	"accountnumber": true, "dateofbirth": true,
 }
 
 // Entry is one (method, endpoint template, suffix)
@@ -468,7 +484,19 @@ func parseDeceptionExchange(ex models.Exchange) (endpoint, suffix string, ok boo
 		if seg == "" {
 			continue
 		}
-		if decoded, err := url.PathUnescape(seg); err == nil {
+		// Three decoding rounds: a double-encoded suffix
+		// or private segment (/account%252ecss,
+		// /%2561ccount.css) reaches the private handler
+		// behind a decoding layer while a cache keys
+		// the encoded spelling as static
+		// (2026-12-29 lane AF second pass), and the
+		// triple-encoded spelling does the same behind
+		// one more layer (lane AX third pass).
+		for i := 0; i < 3; i++ {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil || decoded == seg {
+				break
+			}
 			seg = decoded
 		}
 		segments = append(segments, foldLookalikes(seg))

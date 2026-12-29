@@ -23,6 +23,10 @@ var (
 	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$\[])`)
 	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
 	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	// Reflect.set(el, "innerHTML", v) is the innerHTML
+	// sink spelled reflectively (2026-12-29); the
+	// property literal is the second argument.
+	reflectSetRe = regexp.MustCompile("\\bReflect\\s*\\.\\s*set\\s*\\([^,]*,\\s*\x01([0-9]+)\x02\\s*,")
 )
 
 func executableScriptType(typ string) bool {
@@ -62,6 +66,14 @@ func lexJS(src string) (string, []string) {
 			return m
 		}
 		return "." + joined
+	})
+	code = reflectSetRe.ReplaceAllStringFunc(code, func(m string) string {
+		sub := reflectSetRe.FindStringSubmatch(m)
+		switch literalValue(literals, sub[1]) {
+		case "innerHTML", "outerHTML", "srcdoc":
+			return m + " ." + literalValue(literals, sub[1]) + " = "
+		}
+		return m
 	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)

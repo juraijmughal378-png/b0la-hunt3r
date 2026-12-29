@@ -120,7 +120,8 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		if templateDepth == 0 && foreignDepth == 0 &&
 			len(hiddenStack) == 0 &&
-			(name == "a" || name == "h1" || name == "h2" || name == "h3" || name == "h4") {
+			(name == "a" || name == "h1" || name == "h2" || name == "h3" || name == "h4" ||
+				name == "h5" || name == "h6" || name == "caption") {
 			// Capture inner markup so callers can read the
 			// link/heading text (nested spans included).
 			// An unclosed element runs to the next anchor

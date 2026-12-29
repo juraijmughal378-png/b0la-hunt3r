@@ -354,6 +354,7 @@ func scanTags(body string) ([]htmlTag, []string) {
 	var scripts []string
 	lower := asciiLower(body)
 	templateDepth := 0
+	formOpen := false
 	for i := 0; i < len(body); {
 		lt := strings.IndexByte(body[i:], '<')
 		if lt < 0 {
@@ -394,6 +395,13 @@ func scanTags(body string) ([]htmlTag, []string) {
 		}
 		start := j
 		for j < len(body) && isTagNameByte(body[j]) {
+			j++
+		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <form:foo> is an unknown element, not a form
+		// (review 2026-12-29c).
+		for j < len(body) && !isHTMLSpace(body[j]) &&
+			body[j] != '/' && body[j] != '>' && body[j] != 0 {
 			j++
 		}
 		name := lower[start:j]
@@ -456,6 +464,9 @@ func scanTags(body string) ([]htmlTag, []string) {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if name == "form" && templateDepth == 0 {
+				formOpen = false
+			}
 			continue
 		}
 		if name == "plaintext" {
@@ -467,6 +478,14 @@ func scanTags(body string) ([]htmlTag, []string) {
 		}
 		if templateDepth > 0 {
 			continue
+		}
+		if name == "form" {
+			// A nested <form> start tag is ignored while
+			// a form is already open (review 2026-12-29b).
+			if formOpen {
+				continue
+			}
+			formOpen = true
 		}
 		tags = append(tags, htmlTag{name, attrs})
 		if name == "script" || rawTextElements[name] {
@@ -694,6 +713,9 @@ func isSensitive(rawURL, respBody string) bool {
 			return true
 		}
 		if tag.name == "form" && pathSensitive(tag.attrs["action"]) {
+			return true
+		}
+		if submitterFormactionSensitive(tag) {
 			return true
 		}
 	}

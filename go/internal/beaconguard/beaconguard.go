@@ -242,6 +242,7 @@ func qualifierOK(code string, pos int, shadowed bool) bool {
 
 func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	code, literals := lexJS(snippet)
+	code, literals = review29bNormalize(code, literals)
 	shadowed := navigatorShadowed(code)
 	record := func(literal string) {
 		target := targetKind(page, literal)

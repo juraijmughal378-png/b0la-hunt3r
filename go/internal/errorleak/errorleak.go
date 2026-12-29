@@ -366,8 +366,20 @@ func categoriesIn(body string) []string {
 	})
 	body = html.UnescapeString(body)
 	// JSON string escapes a client decodes: \/ is a
-	// plain slash in the rendered error text.
+	// plain slash in the rendered error text, and \"
+	// is a plain quote — the canonical spelling of a
+	// quoted shape (relation \"users\") inside a JSON
+	// error body (2026-12-29 second pass).
 	body = strings.ReplaceAll(body, `\/`, "/")
+	// A double-encoded error body escapes the quotes
+	// twice (relation \\\"users\\\"): collapse the
+	// triple-backslash spelling to the single escape
+	// first, so the plain-quote fold below judges it
+	// (2026-12-29 third pass).
+	for strings.Contains(body, `\\\"`) {
+		body = strings.ReplaceAll(body, `\\\"`, `\"`)
+	}
+	body = strings.ReplaceAll(body, `\"`, `"`)
 	// JS string escapes, form '+' spaces and base64/hex
 	// blobs decode just as trivially (2026-12-28 wave-J).
 	if decoded := decodedEncodedForms(body); decoded != "" {

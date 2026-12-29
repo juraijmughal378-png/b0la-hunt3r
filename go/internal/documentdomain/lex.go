@@ -34,6 +34,10 @@ var (
 
 // extractJS returns the executable JS snippets in a body.
 func extractJS(body string) []string {
+	return extractJSDepth(body, 0)
+}
+
+func extractJSDepth(body string, depth int) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
@@ -41,6 +45,13 @@ func extractJS(body string) []string {
 	lower := strings.ToLower(body)
 	var out []string
 	sawMarkup := false
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore most start tags; script is still
+	// processed there, and input/keygen/textarea pop
+	// the select.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -116,7 +127,38 @@ func extractJS(body string) []string {
 		sawMarkup = true
 		attrs := parseAttrs(body[k:end])
 		opening := body[i+1] != '/'
-		if opening {
+		if !opening {
+			switch name {
+			case "select":
+				inSelect = false
+			case "frameset":
+				if framesetDepth > 0 {
+					framesetDepth--
+					if framesetDepth == 0 {
+						framesetDone = true
+					}
+				}
+			}
+		}
+		suppressed := false
+		if opening && inSelect {
+			switch name {
+			case "script", "template", "input", "keygen", "textarea", "table":
+			default:
+				suppressed = true
+			}
+		}
+		if opening && (framesetDepth > 0 || framesetDone) {
+			switch name {
+			case "script", "frame", "frameset", "noframes":
+				if framesetDone && name != "script" {
+					suppressed = true
+				}
+			default:
+				suppressed = true
+			}
+		}
+		if opening && !suppressed {
 			// Only a real event-handler content
 			// attribute on an opening tag runs:
 			// onbanana= is inert data and attributes
@@ -127,6 +169,15 @@ func extractJS(body string) []string {
 				if isEventHandlerAttr(attr) {
 					out = append(out, value)
 				}
+			}
+		}
+		if opening && !suppressed && name == "iframe" && depth < 2 {
+			// srcdoc is a nested document whose scripts
+			// run unless sandboxed without allow-scripts
+			// (first duplicate attribute wins, 2026-12-29c).
+			if srcdoc, ok := attrs["srcdoc"]; ok && srcdoc != "" &&
+				srcdocScriptsAllowed(attrs) {
+				out = append(out, extractJSDepth(srcdoc, depth+1)...)
 			}
 		}
 		if name == "script" && opening {
@@ -145,13 +196,29 @@ func extractJS(body string) []string {
 					i = close + gt + 1
 				}
 			}
-			if _, hasSrc := attrs["src"]; !hasSrc && executableScriptType(attrs["type"]) {
+			if _, hasSrc := attrs["src"]; !hasSrc && !framesetDone && executableScriptType(attrs["type"]) {
 				out = append(out, content)
 			}
 			continue
 		}
 		i = end + 1
-		if opening && isInertContent(name) {
+		if opening && (!suppressed || (inSelect && name == "select")) {
+			switch {
+			case name == "select" && !inSelect:
+				inSelect = true
+			case name == "select" && inSelect:
+				inSelect = false // nested select is an end tag
+			case name == "input" || name == "keygen" || name == "textarea" || name == "table":
+				inSelect = false // these pop the select (2026-12-29c)
+			case name == "frameset" && framesetDepth == 0 && !framesetDone:
+				framesetDepth = 1
+			case name == "frameset" && framesetDepth > 0:
+				framesetDepth++
+			}
+		}
+		if opening && !suppressed && isInertContent(name) &&
+			!(inSelect && name != "template" && name != "textarea") &&
+			!((framesetDepth > 0 || framesetDone) && name != "noframes") {
 			// Raw-text, RCDATA, template and
 			// noscript (scripting enabled) content
 			// is inert text, never markup: a
@@ -166,6 +233,24 @@ func extractJS(body string) []string {
 		return []string{body}
 	}
 	return out
+}
+
+// srcdocScriptsAllowed reports whether an iframe's
+// sandbox attribute (absent, or carrying allow-scripts)
+// lets srcdoc scripts run.
+func srcdocScriptsAllowed(attrs map[string]string) bool {
+	sandbox, ok := attrs["sandbox"]
+	if !ok {
+		return true
+	}
+	for _, token := range strings.FieldsFunc(sandbox, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\f' || r == '\r'
+	}) {
+		if strings.EqualFold(token, "allow-scripts") {
+			return true
+		}
+	}
+	return false
 }
 
 // isInertContent names elements whose content a browser
@@ -293,21 +378,68 @@ var eventHandlerAttrs = map[string]bool{
 	"onwheel": true,
 }
 
-// scriptClose finds the index of a real </script close tag
-// (name followed by whitespace, / or >) at or after from.
+// scriptClose finds a script element's close under the
+// script-data escaped states (2026-12-29, speculationguard
+// 2026-12-28c parity): after <!-- a nested <script>
+// double-escapes, so the next </script> only ends the
+// double escape and the text after it is still script
+// content a browser runs; --> ends the escape, and
+// <!--> / <!---> never enter it.
 func scriptClose(lower string, from int) int {
-	for {
-		i := strings.Index(lower[from:], "</script")
-		if i < 0 {
+	escaped, doubleEscaped := false, false
+	ends := func(pos int) bool {
+		return pos >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[pos]))
+	}
+	for i := from; i < len(lower); {
+		lt := strings.IndexByte(lower[i:], '<')
+		dash := -1
+		if escaped {
+			dash = strings.Index(lower[i:], "-->")
+		}
+		if dash >= 0 && (lt < 0 || dash < lt) {
+			escaped, doubleEscaped = false, false
+			i += dash + len("-->")
+			continue
+		}
+		if lt < 0 {
 			return -1
 		}
-		i += from
-		after := i + len("</script")
-		if after >= len(lower) || strings.ContainsRune(" \t\n\f\r/>", rune(lower[after])) {
-			return i
+		pos := i + lt
+		switch {
+		case strings.HasPrefix(lower[pos:], "<!--") && !escaped:
+			rest := lower[pos+len("<!--"):]
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i = pos + len("<!-->")
+			case strings.HasPrefix(rest, "->"):
+				i = pos + len("<!--->")
+			default:
+				escaped = true
+				i = pos + len("<!--")
+			}
+		case strings.HasPrefix(lower[pos:], "</script") &&
+			ends(pos+len("</script")):
+			if doubleEscaped {
+				doubleEscaped = false
+				gt := strings.IndexByte(lower[pos:], '>')
+				if gt < 0 {
+					return -1
+				}
+				i = pos + gt + 1
+				continue
+			}
+			return pos
+		case escaped && !doubleEscaped &&
+			strings.HasPrefix(lower[pos:], "<script") &&
+			ends(pos+len("<script")):
+			doubleEscaped = true
+			i = pos + len("<script")
+		default:
+			i = pos + 1
 		}
-		from = after
 	}
+	return -1
 }
 
 func executableScriptType(typ string) bool {
@@ -334,6 +466,10 @@ func parseAttrs(s string) map[string]string {
 		}
 		if i >= len(s) {
 			break
+		}
+		if s[i] == '>' {
+			i++ // stray > in attribute text (2026-12-29c)
+			continue
 		}
 		start := i
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {

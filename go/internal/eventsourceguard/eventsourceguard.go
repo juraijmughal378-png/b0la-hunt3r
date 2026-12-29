@@ -249,6 +249,10 @@ var (
 // so skip extraction and lexing entirely.
 var scanNeedles = []string{
 	"eventsource", "window", "globalthis", "self", `\u`, "&#",
+	// Review 2026-12-29c: string-eval / Reflect.get /
+	// named-frame spellings may assemble the constructor
+	// name from concatenated pieces with no needle above.
+	"reflect", "eval", "function", "settimeout", "frames",
 }
 
 func mayContain(body string) bool {
@@ -268,8 +272,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
-		scanCode(code, literals, page, add)
+		code, literals := lexJS(rewrite20261229c(snippet))
+		scanCode(rewriteGlobalAliasChain29b(code), literals, page, add)
 	}
 }
 
@@ -351,7 +355,15 @@ func scanCode(code string, literals []jsLiteral, page *url.URL,
 		}
 		literal, ok := literalArg(parts[0], 0, literals)
 		if !ok {
-			return
+			// Review 2026-12-29: Reflect.construct(
+			// EventSource, [new URL(url), options])
+			// hides the literal the same way the
+			// direct constructor call did.
+			literal, _, ok = unwrapConstructorArg(
+				parts[0], 0, literals, "URL")
+			if !ok {
+				return
+			}
 		}
 		var options map[string]optValue
 		if len(parts) > 1 {

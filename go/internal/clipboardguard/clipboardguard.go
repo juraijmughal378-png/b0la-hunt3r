@@ -217,7 +217,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // match, so a nested call directly after '(' still
 // counts. Bracket access and optional chaining are
 // normalised by lexJS before this.
-const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
+const globalQualifier = `(?:frames\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*|(?:window|globalThis|self|top|parent|frames|opener)\s*\.\s*|frames\s*\[\s*[0-9]+\s*\]\s*\.\s*)*`
 
 // callSuffix is a direct call, a .call/.apply
 // indirection, or an immediately-invoked .bind: all
@@ -572,6 +572,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = h29bNormalizeReflectGet(code, literals)
 		scanCode(code, literals, add)
 	}
 }
@@ -1137,6 +1138,129 @@ func collectAliases(code string) aliasSets {
 			}
 		}
 	}
+	// Alias-of-alias bindings (2026-12-29): a variable
+	// bound to an existing alias — const cb2 = cb — is
+	// the same shape at its use sites. Iterate to a
+	// fixed point so chains of any depth resolve; the
+	// per-kind caps and the seen set bound the work. A
+	// right-hand side that continues into a member or
+	// call binds that member, not the alias, and is
+	// rejected exactly as in the direct bindings above.
+	if len(out.nav)+len(out.clip)+len(out.cookie)+len(out.location)+len(out.bound)+len(out.method) > 0 {
+		dependents := map[string][]string{}
+		for next := 0; next < len(code); {
+			j := strings.IndexByte(code[next:], '=')
+			if j < 0 {
+				break
+			}
+			eq := next + j
+			next = eq + 1
+			i := eq
+			for i > 0 && isRegexSpace(code[i-1]) {
+				i--
+			}
+			runEnd := i
+			for i > 0 && isIdentByte(code[i-1]) {
+				i--
+			}
+			nameStart := i
+			for nameStart < runEnd && code[nameStart] >= '0' && code[nameStart] <= '9' {
+				nameStart++
+			}
+			if nameStart >= runEnd || !boundaryBefore(code, nameStart) {
+				continue
+			}
+			rhs := skipRegexSpace(code, eq+1)
+			rhsEnd, ok := scanIdent(code, rhs)
+			if !ok || memberOrCallAfter(code, rhsEnd) {
+				continue
+			}
+			// The alias must be the whole right-hand
+			// side (or a logical fallback head): a
+			// chained assignment, comparison or arrow
+			// head binds a different value.
+			rest := code[firstNonSpace(code, rhsEnd):]
+			if rest != "" && !strings.ContainsRune(";,)]}", rune(rest[0])) &&
+				!strings.HasPrefix(rest, "||") && !strings.HasPrefix(rest, "&&") &&
+				!strings.HasPrefix(rest, "??") {
+				continue
+			}
+			name, source := code[nameStart:runEnd], code[rhs:rhsEnd]
+			// A global name on either side is the
+			// global reference itself, not an alias
+			// hop: b = navigator binds the navigator
+			// (handled above), never a method some
+			// local navigator happened to hold.
+			switch name {
+			case "navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "document", "location":
+				continue
+			}
+			switch source {
+			case "navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "document", "location":
+				continue
+			}
+			if source != name {
+				dependents[source] = append(dependents[source], name)
+			}
+		}
+		type propagation struct{ kind, name, method string }
+		var queue []propagation
+		enqueue := func(kind, name, method string) {
+			queue = append(queue, propagation{kind, name, method})
+		}
+		for _, kind := range []struct {
+			kind  string
+			names []string
+		}{
+			{"nav", out.nav}, {"clip", out.clip},
+			{"cookie", out.cookie}, {"location", out.location},
+		} {
+			for _, name := range kind.names {
+				enqueue(kind.kind, name, "")
+			}
+		}
+		for name, method := range out.bound {
+			enqueue("bound", name, method)
+		}
+		for name, method := range out.method {
+			enqueue("method", name, method)
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, name := range dependents[cur.name] {
+				switch cur.kind {
+				case "bound":
+					if _, dup := out.bound[name]; !dup && len(out.bound) < 64 {
+						out.bound[name] = cur.method
+						enqueue("bound", name, cur.method)
+					}
+				case "method":
+					if _, dup := out.method[name]; !dup && len(out.method) < 64 {
+						out.method[name] = cur.method
+						enqueue("method", name, cur.method)
+					}
+				default:
+					if seen[[2]string{cur.kind, name}] {
+						continue
+					}
+					switch cur.kind {
+					case "nav":
+						addName(&out.nav, cur.kind, name)
+					case "clip":
+						addName(&out.clip, cur.kind, name)
+					case "cookie":
+						addName(&out.cookie, cur.kind, name)
+					case "location":
+						addName(&out.location, cur.kind, name)
+					}
+					if seen[[2]string{cur.kind, name}] {
+						enqueue(cur.kind, name, "")
+					}
+				}
+			}
+		}
+	}
 	return out
 }
 
@@ -1173,6 +1297,25 @@ func parseGlobalQualifier(code string, i int) int {
 				if j < len(code) && code[j] == '.' {
 					i = skipRegexSpace(code, j+1)
 					advanced = true
+					// A named frame window
+					// (frames.myFrame.navigator) is a
+					// Window object as frames[0] is
+					// (2026-12-29b): consume the frame
+					// name segment when a member follows
+					// it and it is not the member itself.
+					if word == "frames" {
+						k := i
+						for k < len(code) && isIdentByte(code[k]) {
+							k++
+						}
+						name := code[i:k]
+						dot := skipRegexSpace(code, k)
+						if name != "" && name != "navigator" &&
+							name != "document" && name != "location" &&
+							dot < len(code) && code[dot] == '.' {
+							i = skipRegexSpace(code, dot+1)
+						}
+					}
 				}
 				break
 			}

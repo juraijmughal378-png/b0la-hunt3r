@@ -322,10 +322,20 @@ func unescapeRefName(name string) string {
 // through $refs, or nil when the operation declares no
 // request body schema.
 // isIDsName reports whether a property/key names an ID
-// array: ids, *_ids, or camelCase *Ids / Ids. Lookalikes
-// without the capital boundary (valids, userids) do not.
+// array: ids, *_ids, or camelCase *Ids / Ids, and the
+// type-named spellings (document_uuids, documentUuids,
+// guids — 2026-12-29 second pass). Lookalikes without
+// the capital boundary (valids, userids) do not.
 func isIDsName(name string) bool {
 	lowered := strings.ToLower(name)
+	if lowered == "uuid" || lowered == "uuids" ||
+		strings.HasSuffix(lowered, "_uuids") ||
+		strings.HasSuffix(name, "Uuids") || strings.HasSuffix(name, "UUIDs") ||
+		lowered == "guid" || lowered == "guids" ||
+		strings.HasSuffix(lowered, "_guids") ||
+		strings.HasSuffix(name, "Guids") || strings.HasSuffix(name, "GUIDs") {
+		return true
+	}
 	// A singular "id"/"_id" carrying an ARRAY is the same
 	// bulk shape ({"id":[1,2,3]}); the array check at the
 	// call site keeps a scalar id property out.
@@ -612,6 +622,19 @@ func idsPropertyKind(schema map[string]any, spec map[string]any, depth int) (str
 		}
 		if kind, ok := idsPropertyKind(prop, spec, depth-1); ok {
 			return kind, true
+		}
+		// An array-of-objects wrapper carries the ids
+		// array one level down ({"requests":[{"ids":[…]}]},
+		// which batchSize already counts): recurse into
+		// the items schema too (2026-12-29).
+		prop = resolveSchema(prop, spec, 5)
+		if schemaType(prop) == "array" ||
+			(schemaType(prop) == "" && prop["items"] != nil) {
+			if items, _ := prop["items"].(map[string]any); items != nil {
+				if kind, ok := idsPropertyKind(items, spec, depth-1); ok {
+					return kind, true
+				}
+			}
 		}
 	}
 	return "", false
@@ -1011,6 +1034,20 @@ func batchSize(body string) int {
 		case 'a':
 			for _, item := range node.arr {
 				walk(item, depth-1)
+			}
+		case 's':
+			// A string-encoded JSON payload carries the
+			// same ids array as the plain body
+			// (2026-12-29 third pass); the shared depth
+			// budget bounds the nesting.
+			if s, ok := node.scalar.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if len(trimmed) >= 2 && len(trimmed) <= maxBatchBodyScan &&
+					(trimmed[0] == '{' || trimmed[0] == '[') {
+					if inner, err := parseDupJSON(trimmed); err == nil {
+						walk(inner, depth-1)
+					}
+				}
 			}
 		}
 	}

@@ -384,6 +384,13 @@ func extendAliases(code string, set *aliasSet) {
 			add(&set.creds, name, "", m[1])
 		}
 	}
+	// Nested destructures in any entry position,
+	// duplicates included (2026-12-29b).
+	for _, alias := range nestedCredAliases(code) {
+		if rhsEnds(alias.declEnd) {
+			add(&set.creds, alias.name, "", alias.declEnd)
+		}
+	}
 	for _, m := range defaultDestructureRe.FindAllStringSubmatchIndex(code, -1) {
 		key, name, viaCreds := code[m[2]:m[3]], code[m[4]:m[5]], m[6] >= 0
 		if !rhsEnds(m[1]) {

@@ -153,6 +153,22 @@ func shapeOf(body string) pageShape {
 				listingTitle(innerText(tag.content)) {
 				shape.titleMarkers = append(shape.titleMarkers, "h4-index-of")
 			}
+		case "h5", "h6":
+			// …or all the way to h5/h6 (2026-12-29
+			// second pass): the heading level is theme
+			// dressing, the listing text is the signal.
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, tag.name+"-index-of")
+			}
+		case "caption":
+			// A themed listing can carry the autoindex
+			// heading as its table caption instead of a
+			// heading element (2026-12-29 third pass).
+			if !elementHidden(tag.attrs) &&
+				listingTitle(innerText(tag.content)) {
+				shape.titleMarkers = append(shape.titleMarkers, "caption-index-of")
+			}
 		case "a":
 			if href, ok := tag.attrs["href"]; ok &&
 				!elementHidden(tag.attrs) {
@@ -738,6 +754,15 @@ func normalizeMethod(method string) string {
 	fields := strings.Fields(foldDisguiseRunes(method))
 	if len(fields) == 0 {
 		return ""
+	}
+	if fields[0] == "{redacted}" {
+		return "{redacted}"
+	}
+	// Credential material recorded as a method must not
+	// print in the entry or Detail (lane L, 2026-12-29;
+	// sensitivefile parity).
+	if secretShapedLabel(fields[0]) {
+		return "{redacted}"
 	}
 	var b strings.Builder
 	for _, r := range fields[0] {

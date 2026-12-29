@@ -7,6 +7,10 @@ import "regexp"
 // shapes, and server paths outside the first-pass roots
 // (any Windows drive with a code/config extension,
 // /usr/share, /Users). Category names only are recorded.
+// Lane L (2026-12-29): DNS-resolution internal-host
+// shapes with no refused verb and no host:port pair
+// (Java UnknownHostException, Go dial lookup, psql
+// connection-to-server) join the internal-host list.
 
 var extraCategoryPatternsB = map[string][]*regexp.Regexp{
 	CategorySQLError: {
@@ -21,6 +25,9 @@ var extraCategoryPatternsB = map[string][]*regexp.Regexp{
 	CategoryInternalHost: {
 		regexp.MustCompile(`(?i)getaddrinfo ENOTFOUND [\w-]+(\.[\w-]+)*\.(internal|local|corp|lan|intranet)\b`),
 		regexp.MustCompile(`(?i)connect (ETIMEDOUT|EHOSTUNREACH|ENETUNREACH) (10\.` + octet + `\.` + octet + `\.` + octet + `|172\.(1[6-9]|2\d|3[01])\.` + octet + `\.` + octet + `|192\.168\.` + octet + `\.` + octet + `|127\.` + octet + `\.` + octet + `\.` + octet + `|localhost)(?::` + validPort + `)?\b`),
+		regexp.MustCompile(`(?i)\bunknownhostexception:?\s+[\w-]+(?:\.[\w-]+)*\.(internal|local|corp|lan|intranet|home\.arpa)\b`),
+		regexp.MustCompile(`(?i)\bdial tcp: lookup [\w-]+(?:\.[\w-]+)*\.(internal|local|corp|lan|intranet|home\.arpa)\b`),
+		regexp.MustCompile(`(?i)connection to server at "?(10\.` + octet + `\.` + octet + `\.` + octet + `|172\.(1[6-9]|2\d|3[01])\.` + octet + `\.` + octet + `|192\.168\.` + octet + `\.` + octet + `|127\.` + octet + `\.` + octet + `\.` + octet + `|localhost|[\w-]+\.(internal|local|corp|lan|intranet))\b`),
 	},
 }
 

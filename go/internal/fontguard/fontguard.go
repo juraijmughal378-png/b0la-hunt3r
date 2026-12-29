@@ -126,15 +126,19 @@ func (e Entry) Detail() string {
 // one, or "no-display" when the descriptor is absent.
 func displayCategory(block string) string {
 	// A font-display named inside a string or comment is
-	// not a descriptor.
-	m := displayRe.FindStringSubmatch(decodeCSSIdents(
-		blankCSSStrings(blankCSSComments(block))))
-	if m == nil {
+	// not a descriptor. Duplicate descriptors cascade:
+	// the last valid keyword wins and an invalid later
+	// value is dropped (lane AP 2026-12-29).
+	matches := displayRe.FindAllStringSubmatch(decodeCSSIdents(
+		blankCSSStrings(blankCSSComments(block))), -1)
+	if len(matches) == 0 {
 		return "no-display"
 	}
-	switch strings.ToLower(m[1]) {
-	case "auto", "block", "swap", "fallback", "optional":
-		return "display-" + strings.ToLower(m[1])
+	for i := len(matches) - 1; i >= 0; i-- {
+		switch strings.ToLower(matches[i][1]) {
+		case "auto", "block", "swap", "fallback", "optional":
+			return "display-" + strings.ToLower(matches[i][1])
+		}
 	}
 	return "display-other"
 }
@@ -152,15 +156,21 @@ func formatCategory(raw string) string {
 	return "other-format"
 }
 
-// corsHintHosts returns the normalised hosts (internal
-// comparison only) that the recording preconnects to
-// with a crossorigin attribute. Commented-out links and
-// title lookalikes do not count.
+// corsHintHosts returns the normalised scheme|host
+// origins (internal comparison only) that the recording
+// preconnects to with an anonymous crossorigin
+// attribute: a preconnect warms one origin in one
+// credentials mode, so an http hint does not cover an
+// https font and use-credentials does not cover the
+// anonymous font fetch (review 2026-12-29).
+// Commented-out links and title lookalikes do not count.
 func corsHintHosts(page *url.URL, body string) map[string]bool {
 	hosts := map[string]bool{}
 	for _, tag := range extractTags(body, "link") {
 		rel, ok := attrValue(tag, "rel")
-		if !ok || !hasAttr(tag, "crossorigin") {
+		crossorigin, hasCrossorigin := attrValue(tag, "crossorigin")
+		if !ok || !hasCrossorigin ||
+			strings.EqualFold(crossorigin, "use-credentials") {
 			continue
 		}
 		isPreconnect := false
@@ -178,7 +188,7 @@ func corsHintHosts(page *url.URL, body string) map[string]bool {
 		}
 		if t := classifyTarget(page, href); t.Host != "" &&
 			t.Relation != "opaque" && t.Relation != "malformed" {
-			hosts[t.Host] = true
+			hosts[t.Scheme+"|"+t.Host] = true
 		}
 	}
 	return hosts
@@ -370,14 +380,17 @@ func isCSSIdent(c byte) bool {
 }
 
 // extractCSS returns the stylesheets in a body: <style>
-// contents for HTML (commented-out styles inert), or
-// the whole body for a CSS response.
+// contents for HTML, or the whole body for a CSS
+// response. Commented-out styles, style spellings
+// inside script/raw-text/RCDATA/template/noscript
+// content, and style elements whose type is not CSS
+// are inert and never apply (review 2026-12-29).
 func extractCSS(body string) []string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	if !strings.HasPrefix(trimmed, "<") {
 		return []string{body}
 	}
-	lower := strings.ToLower(body)
+	lower := lowerASCII(body)
 	var out []string
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -386,48 +399,70 @@ func extractCSS(body string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i = end
+			continue
+		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
 			continue
 		}
 		k := i + 1
-		start := k
-		for k < len(body) && (isCSSIdent(body[k]) && body[k] != '_') {
+		opening := true
+		if k < len(body) && body[k] == '/' {
+			opening = false
 			k++
 		}
-		end := k
-		var quote byte
-		for end < len(body) {
-			c := body[end]
-			if quote != 0 {
-				if c == quote {
-					quote = 0
+		start := k
+		if k < len(body) && !isASCIIAlpha(body[k]) {
+			if !opening && body[k] != '>' {
+				// </ not followed by a letter is a bogus
+				// comment ending at the first >.
+				end := strings.IndexByte(body[i:], '>')
+				if end < 0 {
+					break
 				}
-			} else if c == '"' || c == '\'' {
-				quote = c
-			} else if c == '>' {
-				break
+				i += end + 1
+			} else {
+				i++ // tag open needs an ASCII letter
 			}
-			end++
+			continue
 		}
+		k = scanTagName(body, k)
+		end := tagEnd(body, k)
 		if end >= len(body) {
 			break
 		}
-		if start < k && lower[start:k] == "style" {
-			contentStart := end + 1
-			close := strings.Index(lower[contentStart:], "</style")
-			if close < 0 {
-				out = append(out, body[contentStart:])
-				break
-			}
-			out = append(out, body[contentStart:contentStart+close])
-			i = contentStart + close
+		name := lower[start:k]
+		tag := body[i : end+1]
+		i = end + 1
+		if !opening || start == k {
 			continue
 		}
-		i = end + 1
+		switch {
+		case name == "style":
+			contentStart := i
+			close := inertClose(lower, contentStart, "style")
+			contentEnd := len(body)
+			next := len(body)
+			if close >= 0 {
+				contentEnd = close
+				next = skipInertContent(body, lower, contentStart, "style")
+			}
+			if styleTypeIsCSS(tag) {
+				out = append(out, body[contentStart:contentEnd])
+			}
+			i = next
+		case isInertContent(name):
+			i = skipInertContent(body, lower, i, name)
+		}
 	}
 	return out
 }
@@ -541,7 +576,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parsePageURL(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -587,7 +622,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					case t.Scheme == "http" && pageHTTPS:
 						add(ex, origin, template, VerdictHTTPFont, true, shape)
 					case t.Relation == "cross-origin" &&
-						hints[t.Host]:
+						hints[t.Scheme+"|"+t.Host]:
 						add(ex, origin, template, VerdictCrossOriginFont, false, shape)
 					case t.Relation == "cross-origin":
 						add(ex, origin, template, VerdictCrossOriginNoCORSHint, false, shape)
@@ -677,7 +712,7 @@ func normalizeAuthority(raw string) string {
 }
 
 func normalizedHost(u *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := hostKey(u.Hostname())
 	if host == "" {
 		return ""
 	}
@@ -706,7 +741,7 @@ func classifyTarget(page *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(normalizeAuthority(raw))
+		ref, err := parsePageURL(normalizeAuthority(raw))
 		if err != nil || ref.Host == "" {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
@@ -715,7 +750,7 @@ func classifyTarget(page *url.URL, raw string) target {
 	}
 	// No scheme: relative to a special-scheme page, where
 	// backslashes are slashes (\\host is protocol-relative).
-	ref, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
+	ref, err := parsePageURL(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -740,8 +775,7 @@ func originRelation(page, ref *url.URL) string {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(strings.TrimSuffix(page.Hostname(), "."),
-			strings.TrimSuffix(ref.Hostname(), ".")) &&
+		hostKey(page.Hostname()) == hostKey(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -791,7 +825,7 @@ func parseTagAttrs(tag string) map[string]string {
 		for i < len(s) && !isHTMLSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
 		}
-		name := strings.ToLower(s[start:i])
+		name := lowerASCII(s[start:i])
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -822,11 +856,80 @@ func parseTagAttrs(tag string) map[string]string {
 		}
 		if name != "" {
 			if _, dup := attrs[name]; !dup {
-				attrs[name] = html.UnescapeString(value)
+				attrs[name] = decodeAttrValue(value)
 			}
 		}
 	}
 	return attrs
+}
+
+func isASCIIAlnum(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// decodeAttrValue entity-decodes an attribute value as
+// browsers do: numeric references decode with or
+// without a semicolon, but a legacy named reference
+// without a semicolon followed by = or an alphanumeric
+// is literal text in an attribute (the historical
+// exception), so &copy=2 keeps its spelling while
+// &copy; decodes. html.UnescapeString has no attribute
+// context, so literal spellings are protected before
+// it runs (lane AP 2026-12-29).
+func decodeAttrValue(v string) string {
+	if !strings.Contains(v, "&") {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); {
+		if v[i] != '&' {
+			b.WriteByte(v[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(v) && isASCIIAlnum(v[j]) {
+			j++
+		}
+		run := v[i+1 : j]
+		protect := false
+		if run != "" && !(j < len(v) && v[j] == ';' && knownEntity(run)) {
+			for p := min(len(run), 10); p >= 2; p-- {
+				if !legacyEntity(run[:p]) {
+					continue
+				}
+				protect = p < len(run) || j < len(v) && v[j] == '='
+				break
+			}
+		}
+		if protect {
+			b.WriteString("&amp;")
+			b.WriteString(run)
+			i = j
+			continue
+		}
+		b.WriteByte('&')
+		i++
+	}
+	return html.UnescapeString(b.String())
+}
+
+// knownEntity reports whether &name; is a named
+// character reference; legacyEntity whether &name
+// decodes without a semicolon.
+func knownEntity(name string) bool {
+	s := "&" + name + ";"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 1
+}
+
+func legacyEntity(name string) bool {
+	// Exactness matters: &copyx! decodes its copy
+	// prefix, but copyx is not itself a legacy name.
+	s := "&" + name + "!"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 2
 }
 
 func isHTMLSpace(c byte) bool {
@@ -837,22 +940,24 @@ func isHTMLSpace(c byte) bool {
 // quoted or unquoted. The boolean reports presence, so an
 // empty value is distinguishable from a missing attribute.
 func attrValue(tag, name string) (string, bool) {
-	value, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	value, ok := parseTagAttrs(tag)[lowerASCII(name)]
 	return value, ok
 }
 
 // hasAttr reports whether a boolean-style attribute is
 // present at all (for example crossorigin with no value).
 func hasAttr(tag, name string) bool {
-	_, ok := parseTagAttrs(tag)[strings.ToLower(name)]
+	_, ok := parseTagAttrs(tag)[lowerASCII(name)]
 	return ok
 }
 
 // extractTags returns the opening-tag texts for name in a
-// body, skipping HTML comments and honouring quoted
-// values (a > inside quotes does not end the tag).
+// body, skipping HTML comments and inert content
+// (script/raw-text/RCDATA/template/noscript spellings
+// are not tags) and honouring quoted values (a > inside
+// quotes does not end the tag). Review 2026-12-29.
 func extractTags(body, name string) []string {
-	lower := strings.ToLower(body)
+	lower := lowerASCII(body)
 	var out []string
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
@@ -861,42 +966,55 @@ func extractTags(body, name string) []string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			end := commentEnd(body, i)
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i = end
+			continue
+		}
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?') {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
 			continue
 		}
 		k := i + 1
-		start := k
-		for k < len(body) && (body[k] >= 'a' && body[k] <= 'z' ||
-			body[k] >= 'A' && body[k] <= 'Z' ||
-			body[k] >= '0' && body[k] <= '9' || body[k] == '-') {
+		opening := true
+		if k < len(body) && body[k] == '/' {
+			opening = false
 			k++
 		}
-		end := k
-		var quote byte
-		for end < len(body) {
-			c := body[end]
-			if quote != 0 {
-				if c == quote {
-					quote = 0
+		start := k
+		if k < len(body) && !isASCIIAlpha(body[k]) {
+			if !opening && body[k] != '>' {
+				end := strings.IndexByte(body[i:], '>')
+				if end < 0 {
+					break
 				}
-			} else if c == '"' || c == '\'' {
-				quote = c
-			} else if c == '>' {
-				break
+				i += end + 1
+			} else {
+				i++ // tag open needs an ASCII letter
 			}
-			end++
+			continue
 		}
+		k = scanTagName(body, k)
+		end := tagEnd(body, k)
 		if end >= len(body) {
 			break
 		}
-		if start < k && lower[start:k] == name {
+		tagName := lower[start:k]
+		if opening && start < k && tagName == name {
 			out = append(out, body[i:end+1])
 		}
 		i = end + 1
+		if opening && start < k && tagName != name &&
+			(tagName == "style" || tagName == "script" ||
+				isInertContent(tagName)) {
+			i = skipInertContent(body, lower, i, tagName)
+		}
 	}
 	return out
 }
@@ -904,7 +1022,7 @@ func extractTags(body, name string) []string {
 // templateOf collapses ID-like path segments so the same
 // page groups together; matrix parameters are dropped.
 func templateOf(raw string) string {
-	u, err := url.Parse(raw)
+	u, err := parsePageURL(raw)
 	if err != nil || u.Path == "" {
 		return "/"
 	}

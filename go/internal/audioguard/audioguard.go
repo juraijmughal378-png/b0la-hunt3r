@@ -195,7 +195,7 @@ var (
 	aliasAssignRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\?\?|\|\||&&)?=`)
 	aliasUseRe = regexp.MustCompile(
-		`(?:new\s*(?:\(\s*)*|Reflect\s*\.\s*construct\s*(?:\?\.)?\s*\(\s*(?:\(\s*)*)` +
+		`(?:new\s*(?:\(\s*)*|(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*Reflect\s*\.\s*construct\s*(?:\?\.)?\s*\(\s*(?:\(\s*)*)` +
 			`([A-Za-z_$][A-Za-z0-9_$]*)`)
 	aliasRHSRe = regexp.MustCompile(`^\s*(?:\(\s*)*` + ctorQualifier +
 		`((?:webkit)?AudioContext|OfflineAudioContext)\s*(?:\)\s*)*\s*(?:[;,\])|&?:]|$)`)
@@ -265,7 +265,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, literals := lexJS(snippet)
+		code, literals = review29bNormalize(code, literals)
+		_ = literals
 		shadowCache := map[string]bool{}
 		shadowed := func(name string) bool {
 			if v, ok := shadowCache[name]; ok {
@@ -291,7 +293,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					continue
 				}
 				if strings.Contains(code[m[0]:m[1]], "Reflect") &&
-					shadowed("Reflect") {
+					(shadowed("Reflect") ||
+						shadowedQualifierPrefix(code[m[0]:m[1]], shadowed)) {
 					continue
 				}
 				emit(p.verdict, p.shape)
@@ -357,6 +360,9 @@ func scanAliases(code string, shadowed func(string) bool, emit func(verdict, sha
 	}
 	for _, m := range aliasUseRe.FindAllStringSubmatchIndex(code, -1) {
 		if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {
+			continue
+		}
+		if shadowedQualifierPrefix(code[m[0]:m[1]], shadowed) {
 			continue
 		}
 		switch name := code[m[2]:m[3]]; name {
@@ -432,16 +438,38 @@ func scanAliases(code string, shadowed func(string) bool, emit func(verdict, sha
 	}
 }
 
+// shadowedQualifierPrefix reports whether the qualifier
+// chain before Reflect in match spells a locally bound
+// window/frame name (const top = {...};
+// top.Reflect.construct(...) is somebody else's Reflect).
+func shadowedQualifierPrefix(match string, shadowed func(string) bool) bool {
+	i := strings.Index(match, "Reflect")
+	if i < 0 {
+		return false
+	}
+	prefix := match[:i]
+	for _, name := range []string{
+		"window", "globalThis", "self", "top", "parent", "frames", "opener",
+	} {
+		if (strings.Contains(prefix, name+".") ||
+			strings.Contains(prefix, name+"[")) && shadowed(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // isCompareOrArrow reports whether the = ending at i
 // is really ==, === or =>, not an assignment.
 func isCompareOrArrow(code string, i int) bool {
 	return i < len(code) && (code[i] == '=' || code[i] == '>')
 }
 
-// globalQualifier is an optional global-object qualifier
-// (window., globalThis. or self.); bracket access is
+// globalQualifier is an optional global/frame-object
+// qualifier chain (window., top., frames[0]., ...,
+// 2026-12-29); bracket access is
 // normalised to dot form by lexJS before matching.
-const globalQualifier = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+const globalQualifier = `(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)*`
 
 // boundaryBefore reports whether a match at i is not glued
 // to a preceding identifier character or dot, so lookalike
