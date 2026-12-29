@@ -108,11 +108,20 @@ var pageSizeParams = map[string]bool{
 	"max_items": true, "maxitems": true,
 	"num_results": true, "numresults": true,
 	"results_per_page": true, "resultsperpage": true,
+	// OData/LoopBack $-prefixed spellings, as apicost
+	// already judges them (2026-12-29): $top/$limit size
+	// a page exactly as top/limit do.
+	"$top": true, "$limit": true,
 }
 
 // offsetParams control where paging starts.
 var offsetParams = map[string]bool{
 	"offset": true, "skip": true,
+	"$skip": true, // OData spelling of skip (2026-12-29)
+	// Solr start (beside rows) and Elasticsearch from
+	// (beside size) spell the same offset
+	// (2026-12-29 second pass).
+	"start": true, "from": true,
 }
 
 // pageParams control which page is returned.
@@ -297,27 +306,28 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// (2026-12-28).
 		sentinelParam := ""
 		for key, values := range q {
-			if !pageSizeParams[foldParamKey(key)] {
+			if !pageSizeParams[pagingParamName(key)] {
 				continue
 			}
 			for _, v := range values {
 				if strings.TrimSpace(v) == "-1" &&
-					(sentinelParam == "" || foldParamKey(key) < sentinelParam) {
-					sentinelParam = foldParamKey(key)
+					(sentinelParam == "" || pagingParamName(key) < sentinelParam) {
+					sentinelParam = pagingParamName(key)
 				}
 			}
 		}
 		hasPaging := pageSize > 0 || sentinelParam != "" ||
 			offset >= 0 || page >= 0
 		for key, values := range q {
-			switch foldParamKey(key) {
+			switch pagingParamName(key) {
 			case "cursor", "after", "before", "next_cursor", "nextcursor", "starting_after", "ending_before",
 				// Google-style cursor tokens and the
 				// reverse cursor apicost already knows
 				// (2026-12-28).
 				"page_token", "pagetoken", "next_token", "nexttoken",
 				"continuation_token", "continuationtoken",
-				"prev_cursor", "prevcursor":
+				"prev_cursor", "prevcursor",
+				"$skiptoken": // OData cursor token (2026-12-29)
 				// An empty/whitespace cursor is a client
 				// placeholder, not paging (wave 58).
 				for _, v := range values {
@@ -556,6 +566,34 @@ func foldParamKey(key string) string {
 	return strings.ToLower(key)
 }
 
+// pagingParamName is foldParamKey plus the LoopBack
+// filter wrapper: filter[limit] / filter[skip] name the
+// same paging parameter as the plain spelling, exactly
+// as searchfilter already judges filter[order]
+// (2026-12-29 third pass). A paging word nested under an
+// ordinary object (user[limit]) is not paging — and
+// page[size] stays a quiet lookalike per the wave58 pin
+// — and the nested form must be exact: filter[limit][x]
+// is an object, not a limit.
+func pagingParamName(key string) string {
+	folded := foldParamKey(key)
+	var wrapper, inner string
+	if i := strings.Index(folded, "["); i > 0 && strings.HasSuffix(folded, "]") {
+		wrapper, inner = folded[:i], folded[i+1:len(folded)-1]
+	} else if i := strings.Index(folded, "."); i > 0 {
+		wrapper, inner = folded[:i], folded[i+1:]
+	} else {
+		return folded
+	}
+	if wrapper != "filter" {
+		return folded
+	}
+	if inner == "" || strings.ContainsAny(inner, "[].") {
+		return folded
+	}
+	return inner
+}
+
 // canonicalOrigin scopes grouping to one host: scheme/
 // host case, trailing dots, punycode/unicode and
 // inet_aton loopback spellings fold; homograph hosts do
@@ -625,7 +663,7 @@ func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if !names[foldParamKey(key)] {
+		if !names[pagingParamName(key)] {
 			continue
 		}
 		for _, raw := range q[key] {
@@ -646,7 +684,7 @@ func largestIntParam(q url.Values, names map[string]bool) (int, string) {
 			// Canonical lowercase name; equal values keep
 			// the smallest name so the result does not
 			// depend on spelling or order (wave 58).
-			if name := foldParamKey(key); n > best ||
+			if name := pagingParamName(key); n > best ||
 				(n == best && bestName != "" && name < bestName) {
 				best, bestName = n, name
 			}

@@ -277,6 +277,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = h29bNormalizeReflectGet(code, literals)
 		s.scanCode(code, literals)
 	}
 }
@@ -354,8 +355,8 @@ var (
 	arrayDestrRe  = regexp.MustCompile(`\[\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\]\s*=\s*\[\s*(` + pathPat + `)\s*\]`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 	declShadowRe  = regexp.MustCompile(`\b(?:const|let|var|class|function)\s+` +
-		`(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|Reflect|Object|Storage|String)\b`)
-	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|Reflect|Object|Storage|String)\s*=`)
+		`(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|document|Reflect|Object|Storage|String)\b`)
+	commaShadowRe = regexp.MustCompile(`,\s*(localStorage|sessionStorage|window|globalThis|self|top|parent|frames|opener|document|Reflect|Object|Storage|String)\s*=`)
 	funcParamsRe  = regexp.MustCompile(`\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\(([^)]*)\)|` +
 		`\bfunction\s*\(([^)]*)\)`)
 	arrowParamsRe = regexp.MustCompile(`\(([^()]*)\)\s*=>`)
@@ -642,6 +643,9 @@ func (s *scanner) collectShadows(code string) {
 	for _, m := range commaShadowRe.FindAllStringSubmatch(code, -1) {
 		s.shadowed[m[1]] = true
 	}
+	for _, name := range importShadowNames(code) {
+		s.shadowed[name] = true
+	}
 	for _, re := range []*regexp.Regexp{funcParamsRe, arrowParamsRe} {
 		for _, m := range re.FindAllStringSubmatch(code, -1) {
 			params := m[1]
@@ -687,6 +691,7 @@ func (s *scanner) collectShadows(code string) {
 
 func isShadowName(name string) bool {
 	return name == "localStorage" || name == "sessionStorage" ||
+		name == "document" ||
 		name == "Reflect" || name == "Object" || name == "Storage" ||
 		name == "String" || isQualifier(name)
 }
@@ -767,11 +772,45 @@ func (s *scanner) resolveReceiver(path string) string {
 
 // isGlobalPath reports whether a path denotes the global
 // object: an unshadowed qualifier, a tracked global
-// alias, or window.window-style chains of those.
+// alias, window.window-style chains of those, or
+// document.defaultView (the Window object) reached
+// through an unshadowed document or a global path
+// (2026-12-29).
 func (s *scanner) isGlobalPath(path string) bool {
 	for {
+		if path == "document.defaultView" {
+			return !s.shadowed["document"] && !s.knownOther["document"]
+		}
+		if strings.HasSuffix(path, ".document.defaultView") {
+			head := strings.TrimSuffix(path, ".document.defaultView")
+			if head != "" && s.isGlobalPath(head) {
+				return true
+			}
+			return false
+		}
 		if s.globalAlias[path] {
 			return true
+		}
+		// A named frame window (frames.myFrame,
+		// window.frames.myFrame) is a Window object
+		// exactly as frames[0] is (2026-12-29b); the
+		// frame name is a single identifier segment
+		// after a frames segment on a global path.
+		if i := strings.LastIndex(path, ".frames."); i >= 0 {
+			name := path[i+len(".frames."):]
+			if name != "" && !strings.Contains(name, ".") &&
+				!isStoreName(name) && !isQualifier(name) &&
+				name != "document" && s.isGlobalPath(path[:i]) {
+				return true
+			}
+		}
+		if strings.HasPrefix(path, "frames.") {
+			name := path[len("frames."):]
+			if name != "" && !strings.Contains(name, ".") &&
+				!isStoreName(name) && !isQualifier(name) &&
+				name != "document" {
+				return !s.shadowed["frames"] && !s.knownOther["frames"]
+			}
 		}
 		path = review28bStripFrameIndex(path)
 		if s.globalAlias[path] {

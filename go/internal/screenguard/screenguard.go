@@ -215,7 +215,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJSStringEvalC(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		// A locally declared document shadows the global:
 		// only global-qualified document shapes count, and
 		// bare addEventListener/onfullscreenchange (window)

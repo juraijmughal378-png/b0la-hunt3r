@@ -585,18 +585,41 @@ func sessionIDParams(rawURL string) []string {
 		return nil
 	}
 	found := map[string]bool{}
-	for _, pair := range strings.FieldsFunc(parsed.RawQuery, func(r rune) bool {
-		return r == '&' || r == ';'
-	}) {
-		name, value, _ := strings.Cut(pair, "=")
-		if decoded, err := url.QueryUnescape(name); err == nil {
-			name = decoded
-		}
-		if value != "" {
-			if carrier, ok := sessionParamName(name); ok {
-				found[carrier] = true
+	scanQuery := func(query string, decodePairs bool) {
+		for _, pair := range strings.FieldsFunc(query, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, hasEq := strings.Cut(pair, "=")
+			if !hasEq && decodePairs {
+				// An encoded equals (?jsessionid%3D…) is
+				// the same carrier to a stack that decodes
+				// before splitting (2026-12-29b); a
+				// double-encoded one still has no "=".
+				if decoded, err := url.QueryUnescape(pair); err == nil {
+					name, value, _ = strings.Cut(decoded, "=")
+				}
+			} else if hasEq && decodePairs {
+				if decoded, err := url.QueryUnescape(name); err == nil {
+					name = decoded
+				}
+			}
+			if value != "" {
+				if carrier, ok := sessionParamName(name); ok {
+					found[carrier] = true
+				}
 			}
 		}
+	}
+	scanQuery(parsed.RawQuery, true)
+	// An encoded separator (?theme=dark%26jsessionid=…)
+	// glues the carrier behind the same
+	// decode-before-splitting stack (2026-12-29c); one
+	// decode only, so a double-encoded separator stays
+	// glued and quiet, and the decoded scan does not
+	// decode pairs a second time.
+	if decoded, err := url.QueryUnescape(parsed.RawQuery); err == nil &&
+		decoded != parsed.RawQuery {
+		scanQuery(decoded, false)
 	}
 	for _, seg := range strings.Split(parsed.Path, "/") {
 		for _, matrix := range strings.Split(seg, ";")[1:] {
@@ -630,7 +653,10 @@ func isSessionIDName(name string) bool {
 		// CodeIgniter ci_session, Rack rack.session,
 		// Koa koa:sess, Sails sails.sid, CakePHP CAKEPHP.
 		"cisession", "racksession", "koasess", "sailssid",
-		"cakephp", "sessionkey":
+		"cakephp", "sessionkey",
+		// 2026-12-29: session_token / auth_session /
+		// sess name the same URL session carrier.
+		"sessiontoken", "authsession", "sess":
 		return true
 	}
 	// Classic ASP appends a random suffix to the name:

@@ -94,9 +94,12 @@ var (
 	// check — does not quiet a listener.
 	originCompareRe  = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\.origin\s*(?:===|!==|==|!=)`)
 	originReversedRe = regexp.MustCompile(`(?:===|!==|==|!=)\s*([A-Za-z_$][A-Za-z0-9_$]*)\.origin\b`)
-	originMethodRe   = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\.origin\s*\.\s*(?:includes|startsWith|endsWith|match)\s*\(`)
-	originMemberRe   = regexp.MustCompile(`\.\s*(?:has|includes)\s*\([^()]*?([A-Za-z_$][A-Za-z0-9_$]*)\.origin\b`)
-	originSwitchRe   = regexp.MustCompile(`\bswitch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\.origin\s*\)`)
+	// Substring methods on event.origin (includes /
+	// startsWith / endsWith / match) are NOT an origin
+	// check (2026-12-29): an attacker origin can carry
+	// the trusted string as a prefix, suffix or label.
+	originMemberRe = regexp.MustCompile(`\.\s*(?:has|includes)\s*\([^()]*?([A-Za-z_$][A-Za-z0-9_$]*)\.origin\b`)
+	originSwitchRe = regexp.MustCompile(`\bswitch\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\.origin\s*\)`)
 )
 
 type Entry struct {
@@ -567,7 +570,7 @@ func precedingWord(code string, i int) string {
 func hasOriginCheck(code string) bool {
 	if strings.Contains(code, ".origin") {
 		for _, re := range []*regexp.Regexp{
-			originCompareRe, originReversedRe, originMethodRe,
+			originCompareRe, originReversedRe,
 			originMemberRe, originSwitchRe,
 		} {
 			// Iterate matches with early exit: a body

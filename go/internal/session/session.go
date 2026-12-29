@@ -461,10 +461,21 @@ func (f LoginFlow) Validate() error {
 		if len(name) > 128 || !isToken(name) {
 			return &LoginError{Label: f.Label, Reason: "login flow cookie name is not a valid cookie name"}
 		}
-		if seenCookies[name] {
+		// Case-variant duplicates (Session / session)
+		// are the same cookie in case-insensitive
+		// stacks (2026-12-29b), and a percent-encoded
+		// spelling (%73ession) is the same cookie in
+		// stacks that decode names before matching
+		// (2026-12-29c; one decode only).
+		folded := name
+		if decoded, err := url.PathUnescape(name); err == nil {
+			folded = decoded
+		}
+		folded = strings.ToLower(folded)
+		if seenCookies[folded] {
 			return &LoginError{Label: f.Label, Reason: "login flow lists a cookie name twice"}
 		}
-		seenCookies[name] = true
+		seenCookies[folded] = true
 	}
 	return nil
 }
@@ -496,6 +507,12 @@ func credentialQueryParam(key string) bool {
 		// itself, not a hint about one.
 		"pwd", "passcode", "passphrase", "bearer",
 		"authorization", "cookie", "assertion", "refresh",
+		// Compound one-time-code / SAML carriers
+		// (2026-12-29): mfa_code, verification_code,
+		// security_code and the SAML message
+		// parameters carry the credential itself.
+		"mfacode", "verificationcode", "securitycode",
+		"samlresponse", "samlrequest",
 	} {
 		if strings.Contains(name, word) {
 			return true
@@ -512,7 +529,7 @@ func credentialQueryParam(key string) bool {
 	switch name {
 	case "auth", "code", "key", "sig", "jwt",
 		"sid", "pass", "pw", "pin", "pincode", "mfa",
-		"hmac", "phpsessid", "connectsid":
+		"hmac", "phpsessid", "connectsid", "2fa":
 		return true
 	}
 	return false

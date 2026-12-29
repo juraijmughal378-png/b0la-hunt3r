@@ -88,11 +88,12 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
+	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6})(?:\.(\d{1,6}))?)?(?:[-_.]?(alpha|beta|preview|rc)[-_.]?(\d{1,6}))?$`)
 	// canonicalVersionRe matches only the canonical
-	// spelling canonicalVariant emits (vN[.minor[.patch]]),
-	// for ranking; the loose spellings above never reach it.
-	canonicalVersionRe = regexp.MustCompile(`^v(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
+	// spelling canonicalVariant emits (vN[.minor[.patch]]
+	// or a stage form vNbetaM), for ranking; the loose
+	// spellings above never reach it.
+	canonicalVersionRe = regexp.MustCompile(`^v(\d{1,6})(?:\.(\d{1,6})(?:\.(\d{1,6}))?)?(?:(alpha|beta|preview|rc)(\d{1,6}))?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -408,7 +409,23 @@ func versionRank(variant string) int {
 	// Each component is at most 999999, so the weights
 	// keep major > minor > patch without overflowing a
 	// 64-bit int (999999 * 10^12 < 2^63).
-	return 1000 + major*1000000000000 + minor*1000000 + patch
+	rank := 1000 + major*1000000000000 + minor*1000000 + patch
+	if m[4] != "" {
+		// A stage variant ranks below its release
+		// (alpha < beta < preview < rc < release),
+		// inside the minor weight so v1rc1 < v1 <
+		// v1.1; the stage number is capped for rank
+		// purposes only.
+		stageRank := map[string]int{
+			"alpha": 0, "beta": 1, "preview": 2, "rc": 3,
+		}[m[4]]
+		stageNum := atoi(m[5])
+		if stageNum > 9999 {
+			stageNum = 9999
+		}
+		rank += (stageRank-4)*100000 + stageNum
+	}
+	return rank
 }
 
 func atoi(s string) int {
@@ -652,6 +669,34 @@ func canonicalVariant(segment string) (string, bool) {
 	major := strings.TrimLeft(m[1], "0")
 	if major == "" {
 		major = "0"
+	}
+	if m[4] != "" {
+		// Stage-suffixed form (v1beta1, v1rc1, and the
+		// hyphenated semver spellings v1-rc1 /
+		// v1.0.0-rc.1 — 2026-12-29 third pass): the
+		// stage digit is required by the pattern, so
+		// v2beta stays a route word. Trailing zero
+		// components are spelling: v1.0.0-rc.1 and
+		// v1rc1 are one variant.
+		stage := strings.TrimLeft(m[5], "0")
+		if stage == "" {
+			stage = "0"
+		}
+		parts := []string{major}
+		for _, part := range m[2:4] {
+			if part == "" {
+				continue
+			}
+			trimmed := strings.TrimLeft(part, "0")
+			if trimmed == "" {
+				trimmed = "0"
+			}
+			parts = append(parts, trimmed)
+		}
+		for len(parts) > 1 && parts[len(parts)-1] == "0" {
+			parts = parts[:len(parts)-1]
+		}
+		return "v" + strings.Join(parts, ".") + m[4] + stage, true
 	}
 	minor := strings.TrimLeft(m[2], "0")
 	patch := strings.TrimLeft(m[3], "0")
@@ -947,6 +992,10 @@ var sharedSuffixes = []string{
 	"surge.sh", "glitch.me", "replit.dev", "repl.co",
 	"deno.dev", "supabase.co", "ngrok.io", "ngrok.app",
 	"trycloudflare.com", "githubusercontent.com",
+	// One shop per subdomain (<shop>.myshopify.com):
+	// pooling shops fabricated an old/new pair across
+	// unrelated stores (2026-12-29).
+	"myshopify.com",
 }
 
 // registrableDomain approximates the registrable domain
@@ -978,6 +1027,15 @@ func registrableDomain(host string) string {
 		if label == "execute-api" && i >= 1 &&
 			(strings.HasSuffix(hostname, ".amazonaws.com") ||
 				strings.HasSuffix(hostname, ".amazonaws.com.cn")) {
+			return hostname
+		}
+		// Lambda function URLs are likewise tenant-per-host
+		// with a region label inside the suffix
+		// (<id>.lambda-url.<region>.on.aws): pooling them
+		// under on.aws fabricated an old/new pair across
+		// unrelated functions (2026-12-29).
+		if label == "lambda-url" && i >= 1 &&
+			strings.HasSuffix(hostname, ".on.aws") {
 			return hostname
 		}
 	}

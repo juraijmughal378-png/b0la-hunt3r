@@ -600,7 +600,8 @@ func namedKind(parent, grandparent, base string) (string, bool) {
 	case base == ".env" || strings.HasPrefix(base, ".env.") || base == ".envrc":
 		return KindDotEnv, true
 	case base == "backup.sql" || base == "dump.sql" || base == "db.sql" ||
-		base == "database.sql" || base == "mysqldump.sql":
+		base == "database.sql" || base == "mysqldump.sql" ||
+		strings.HasSuffix(base, ".sqlite") || strings.HasSuffix(base, ".sqlite3"):
 		return KindSQLDump, true
 	case base == "wp-config.php" || base == "config.php":
 		return KindPHPConfig, true
@@ -611,10 +612,29 @@ func namedKind(parent, grandparent, base string) (string, bool) {
 		base == ".netrc" || base == ".credentials" ||
 		base == "database.yml" || base == "database.yaml" ||
 		base == "secrets.yml" || base == "secrets.yaml" ||
-		strings.HasSuffix(base, ".tfstate"):
+		// Credential stores by their canonical names
+		// (2026-12-29 second pass): a KeePass database,
+		// a Vault token file, a GCP service-account key.
+		strings.HasSuffix(base, ".kdbx") ||
+		base == ".vault-token" ||
+		base == "service-account.json" ||
+		base == "service_account.json" ||
+		// More canonical credential stores (2026-12-29
+		// third pass): a bare kubeconfig, a Bitcoin
+		// wallet.dat, an OpenVPN profile with inline
+		// keys, Composer's auth.json.
+		base == "kubeconfig" ||
+		base == "wallet.dat" ||
+		strings.HasSuffix(base, ".ovpn") ||
+		base == "auth.json" ||
+		strings.HasSuffix(base, ".tfstate") ||
+		strings.HasSuffix(base, ".tfvars") || strings.HasSuffix(base, ".tfvars.json"):
 		return KindCredentials, true
 	case strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".pem") ||
 		strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") ||
+		strings.HasSuffix(base, ".ppk") || strings.HasSuffix(base, ".jks") ||
+		strings.HasSuffix(base, ".keytab") ||
+		strings.HasSuffix(base, ".keystore") ||
 		base == "id_rsa" || base == "id_ed25519" ||
 		base == "id_ecdsa" || base == "id_dsa" ||
 		base == "id_ed25519_sk" || base == "id_ecdsa_sk":

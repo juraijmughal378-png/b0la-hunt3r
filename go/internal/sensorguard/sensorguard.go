@@ -197,7 +197,7 @@ var scanNeedles = []string{
 	"accelerometer", "gyroscope", "ambientlight",
 	"magnetometer", "sensor", "window", "globalthis",
 	"self", `\u`, "&#", "javascript", "srcdoc",
-	"eval", "function", "settimeout", "setinterval",
+	"eval", "function", "settimeout", "setinterval", "import",
 }
 
 func mayContain(body string) bool {
@@ -261,7 +261,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJSStringEvalC(snippet)
+		code, _ := lexJSStringEvalE(snippet)
 		for _, p := range ctorPatterns {
 			for _, m := range p.re.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfter(code, m[1]) {

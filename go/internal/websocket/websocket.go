@@ -933,6 +933,88 @@ var homoglyphs = map[rune]rune{
 	'κ': 'k', 'ι': 'i', 'ν': 'v', 'ω': 'w',
 }
 
+// precomposedAccents folds a precomposed accented letter
+// to its base letter. Only letters whose canonical
+// decomposition is base + combining mark are listed:
+// the combining mark already drops in foldExtraLetter,
+// so without this the decomposed spelling of a name or
+// path grouped as the base while the precomposed (NFC)
+// spelling stayed a second identity/endpoint — one
+// person read as cross-identity, one endpoint split in
+// two (2026-12-29). Letters with no canonical
+// decomposition (æ, ø, ß, đ, ł, œ) are distinct letters,
+// not accents, and are deliberately absent.
+var precomposedAccents = map[rune]rune{
+	'Ā': 'A', 'ā': 'a', 'Ă': 'A', 'ă': 'a', 'Ą': 'A', 'ą': 'a',
+	'Ć': 'C', 'ć': 'c', 'Ĉ': 'C', 'ĉ': 'c', 'Ċ': 'C', 'ċ': 'c',
+	'Č': 'C', 'č': 'c', 'Ď': 'D', 'ď': 'd',
+	'Ē': 'E', 'ē': 'e', 'Ĕ': 'E', 'ĕ': 'e', 'Ė': 'E', 'ė': 'e',
+	'Ę': 'E', 'ę': 'e', 'Ě': 'E', 'ě': 'e',
+	'Ĝ': 'G', 'ĝ': 'g', 'Ğ': 'G', 'ğ': 'g', 'Ġ': 'G', 'ġ': 'g',
+	'Ģ': 'G', 'ģ': 'g', 'Ĥ': 'H', 'ĥ': 'h',
+	'Ĩ': 'I', 'ĩ': 'i', 'Ī': 'I', 'ī': 'i', 'Ĭ': 'I', 'ĭ': 'i',
+	'Į': 'I', 'į': 'i', 'İ': 'i',
+	'Ĵ': 'J', 'ĵ': 'j', 'Ķ': 'K', 'ķ': 'k',
+	'Ĺ': 'L', 'ĺ': 'l', 'Ļ': 'L', 'ļ': 'l', 'Ľ': 'L', 'ľ': 'l',
+	'Ń': 'N', 'ń': 'n', 'Ņ': 'N', 'ņ': 'n', 'Ň': 'N', 'ň': 'n',
+	'Ō': 'O', 'ō': 'o', 'Ŏ': 'O', 'ŏ': 'o', 'Ő': 'O', 'ő': 'o',
+	'Ŕ': 'R', 'ŕ': 'r', 'Ŗ': 'R', 'ŗ': 'r', 'Ř': 'R', 'ř': 'r',
+	'Ś': 'S', 'ś': 's', 'Ŝ': 'S', 'ŝ': 's', 'Ş': 'S', 'ş': 's',
+	'Š': 'S', 'š': 's', 'Ţ': 'T', 'ţ': 't', 'Ť': 'T', 'ť': 't',
+	'Ũ': 'U', 'ũ': 'u', 'Ū': 'U', 'ū': 'u', 'Ŭ': 'U', 'ŭ': 'u',
+	'Ů': 'U', 'ů': 'u', 'Ű': 'U', 'ű': 'u', 'Ų': 'U', 'ų': 'u',
+	'Ŵ': 'W', 'ŵ': 'w', 'Ŷ': 'Y', 'ŷ': 'y', 'Ÿ': 'Y',
+	'Ź': 'Z', 'ź': 'z', 'Ż': 'Z', 'ż': 'z', 'Ž': 'Z', 'ž': 'z',
+	// Greek tonos/dialytika and Cyrillic breve/diaeresis.
+	'Ά': 'Α', 'Έ': 'Ε', 'Ή': 'Η', 'Ί': 'Ι', 'Ό': 'Ο', 'Ύ': 'Υ',
+	'Ώ': 'Ω', 'Ϊ': 'Ι', 'Ϋ': 'Υ',
+	'ά': 'α', 'έ': 'ε', 'ή': 'η', 'ί': 'ι', 'ό': 'ο', 'ύ': 'υ',
+	'ώ': 'ω', 'ϊ': 'ι', 'ϋ': 'υ', 'ΐ': 'ι', 'ΰ': 'υ',
+	'Ѓ': 'Г', 'Ќ': 'К', 'Ї': 'І', 'Ў': 'У', 'Ё': 'Е', 'Й': 'И',
+	'ѓ': 'г', 'ќ': 'к', 'ї': 'і', 'ў': 'у', 'ё': 'е', 'й': 'и',
+}
+
+func foldPrecomposedAccent(r rune) rune {
+	switch {
+	case r >= 'À' && r <= 'Å':
+		return 'A'
+	case r == 'Ç':
+		return 'C'
+	case r >= 'È' && r <= 'Ë':
+		return 'E'
+	case r >= 'Ì' && r <= 'Ï':
+		return 'I'
+	case r == 'Ñ':
+		return 'N'
+	case r >= 'Ò' && r <= 'Ö':
+		return 'O'
+	case r >= 'Ù' && r <= 'Ü':
+		return 'U'
+	case r == 'Ý':
+		return 'Y'
+	case r >= 'à' && r <= 'å':
+		return 'a'
+	case r == 'ç':
+		return 'c'
+	case r >= 'è' && r <= 'ë':
+		return 'e'
+	case r >= 'ì' && r <= 'ï':
+		return 'i'
+	case r == 'ñ':
+		return 'n'
+	case r >= 'ò' && r <= 'ö':
+		return 'o'
+	case r >= 'ù' && r <= 'ü':
+		return 'u'
+	case r == 'ý' || r == 'ÿ':
+		return 'y'
+	}
+	if base, ok := precomposedAccents[r]; ok {
+		return base
+	}
+	return r
+}
+
 // foldLookalikes folds fullwidth, homoglyph and
 // mathematical/circled/small-cap spellings to the plain
 // form and drops format/bidi/combining characters
@@ -951,6 +1033,10 @@ func foldLookalikes(s string) string {
 		if r == '\u3000' {
 			return ' '
 		}
+		// A precomposed accent folds to its base, then
+		// through the homoglyph fold, so NFC and NFD
+		// spellings land on the identical form.
+		r = foldPrecomposedAccent(r)
 		if folded, ok := homoglyphs[r]; ok {
 			return folded
 		}

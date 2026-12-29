@@ -84,6 +84,12 @@ const (
 	// Hardening 2026-12-16: mirror/duplicate framing shapes.
 	VerdictCLObfuscatedName = "smuggleguard_cl_obfuscated_name"
 	VerdictDuplicateFraming = "smuggleguard_duplicate_framing_header"
+	// H2C upgrade (2026-12-29 lane K): an Upgrade request
+	// carrying HTTP2-Settings is the h2c-smuggling shape —
+	// a front-end that forwards the upgrade while the
+	// back-end speaks HTTP/2 on the same connection lets
+	// smuggled streams ride the victim's connection.
+	VerdictH2CUpgrade = "smuggleguard_h2c_upgrade"
 )
 
 // Entry is one aggregated smuggleguard signal.
@@ -196,6 +202,9 @@ func (e Entry) Detail() string {
 	case VerdictChunkedRequest:
 		return fmt.Sprintf("%s %s was served as a chunked (Transfer-Encoding only) request — inventoried; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
+	case VerdictH2CUpgrade:
+		return fmt.Sprintf("%s %s was served carrying an h2c upgrade shape (Upgrade with HTTP2-Settings) — a front-end that forwards the upgrade while the back-end speaks HTTP/2 on the reused connection is the h2c-smuggling primitive; %d hit(s), identities %s, statuses %v — signal only: a deliberate h2c deployment looks the same; fix: strip Upgrade/HTTP2-Settings at the edge unless h2c is intended end to end",
+			e.Method, e.Template, e.Hits, ids, e.Statuses)
 	default:
 		return fmt.Sprintf("%s %s inventoried — unjudged verdict, no claim made; %d hit(s), identities %s, statuses %v",
 			e.Method, e.Template, e.Hits, ids, e.Statuses)
@@ -271,6 +280,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, VerdictCLTEBothRefused, false, "")
 			case te && !clAny && served:
 				add(ex, template, VerdictChunkedRequest, false, "")
+			}
+			if served && canonicalHeader(ex.RequestHeaders, "upgrade") &&
+				canonicalHeader(ex.RequestHeaders, "http2-settings") {
+				add(ex, template, VerdictH2CUpgrade, true, "http2-settings")
 			}
 			if served {
 				for _, variant := range obfTE {
@@ -451,6 +464,22 @@ func variantLabel(name, canonical string, folded bool) (string, bool) {
 	underscore := strings.Replace(canonical, "-", "_", 1)
 	spaced := strings.Replace(canonical, "-", " ", 1)
 	trimmed := trimNamePadding(name)
+
+	// A percent-encoded dash (transfer%2dencoding) is
+	// read as the framing header by a layer that
+	// percent-decodes header names (2026-12-29 lane AX
+	// third pass).
+	if strings.Contains(trimmed, "%") {
+		if decoded, err := url.PathUnescape(trimmed); err == nil &&
+			decoded != trimmed {
+			if decoded == canonical {
+				return canonical + " (percent-encoded name)", true
+			}
+			if label, ok := variantLabel(decoded, canonical, folded); ok {
+				return label + " (percent-encoded name)", true
+			}
+		}
+	}
 
 	// A colon inside the recorded name is the
 	// double-colon wire shape, with or without the
@@ -748,6 +777,9 @@ func displayMethod(method string) string {
 // anything else (a hand-built entry carrying a secret)
 // redacts.
 func scrubHeaderLabel(label string) string {
+	if label == "http2-settings" {
+		return label
+	}
 	for _, canonical := range []string{
 		"content-length", "transfer-encoding",
 	} {
@@ -843,23 +875,28 @@ func decodePercentHost(raw string) string {
 	authority := rest[:end]
 	at := strings.LastIndex(authority, "@")
 	hostport := authority[at+1:]
-	decoded := ""
+	// Byte-wise rebuild: appending string(byte) would
+	// re-encode each UTF-8 byte of a non-ASCII host as
+	// its own rune, mangling ideographic-dot and IDN
+	// spellings so they never group with the plain host
+	// (2026-12-29 lane AF second pass).
+	var decoded strings.Builder
 	for j := 0; j < len(hostport); j++ {
 		if hostport[j] == '%' && j+2 < len(hostport) {
 			if n, err := strconv.ParseUint(hostport[j+1:j+3], 16, 8); err == nil &&
 				(n >= 'a' && n <= 'z' || n >= 'A' && n <= 'Z' ||
 					n >= '0' && n <= '9' || n == '-' || n == '.') {
-				decoded += string(rune(n))
+				decoded.WriteByte(byte(n))
 				j += 2
 				continue
 			}
 		}
-		decoded += string(hostport[j])
+		decoded.WriteByte(hostport[j])
 	}
-	if decoded == hostport {
+	if decoded.String() == hostport {
 		return raw
 	}
-	return raw[:i+3] + authority[:at+1] + decoded + rest[end:]
+	return raw[:i+3] + authority[:at+1] + decoded.String() + rest[end:]
 }
 
 // canonicalOrigin is the grouping origin of a recorded
@@ -888,6 +925,12 @@ func canonicalOrigin(rawURL string) string {
 	host = strings.Map(func(r rune) rune {
 		if isFormatRune(r) {
 			return -1
+		}
+		// UTS46 label separators: the ideographic full
+		// stops name the same host as the ASCII dot
+		// (2026-12-29 lane AF second pass).
+		if r == 0x3002 || r == 0xff61 {
+			return '.'
 		}
 		return foldLookalike(r)
 	}, host)

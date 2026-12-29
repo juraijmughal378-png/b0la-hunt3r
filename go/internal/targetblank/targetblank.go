@@ -145,7 +145,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			body = body[:maxBodyScan]
 		}
 		if !strings.Contains(strings.ToLower(body), "<a") &&
-			!strings.Contains(strings.ToLower(body), "<area") {
+			!strings.Contains(strings.ToLower(body), "<area") &&
+			!strings.Contains(strings.ToLower(body), "<form") {
 			continue
 		}
 		template := templateOf(ex.URL)
@@ -176,8 +177,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				baseTarget = target
 			}
 		}
-		for _, tag := range tags {
-			if tag.name != "a" && tag.name != "area" {
+		for _, tag := range append(tags, submitterTags(tags)...) {
+			if tag.name != "a" && tag.name != "area" && tag.name != "form" {
 				continue
 			}
 			target, ok := tag.attrs["target"]
@@ -188,6 +189,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			href, ok := tag.attrs["href"]
+			if tag.name == "form" {
+				// A _blank form submission opens the same
+				// new context as a _blank link (review
+				// 2026-12-29b); its action is the target URL.
+				href, ok = tag.attrs["action"]
+			}
 			if !ok {
 				continue
 			}
@@ -217,6 +224,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				relation = originRelation(page, &effective)
 			case scheme == "":
 				relation = originRelation(page, base.ResolveReference(ref))
+			}
+			if _, download := tag.attrs["download"]; download &&
+				relation == "same-origin" {
+				// A same-origin download is honoured as a
+				// download: target is ignored and no new
+				// tab/opener is created (review
+				// 2026-12-29). Cross-origin, the download
+				// attribute is ignored and the _blank
+				// navigation still happens.
+				continue
 			}
 			relClass := relClassOf(tag.attrs["rel"])
 			shape := relation + ":" + relClass
@@ -462,6 +479,9 @@ func isASCIIAlnum(c byte) bool {
 type htmlTag struct {
 	name  string
 	attrs map[string]string
+	// formIdx is the index in scanTags' output of the
+	// ancestor form element, or -1 (review 2026-12-29c).
+	formIdx int
 }
 
 // rawTextElements carry text, not markup: an anchor
@@ -482,6 +502,7 @@ func scanTags(body string) []htmlTag {
 	lower := asciiLower(body)
 	var out []htmlTag
 	templateDepth := 0
+	currentForm := -1
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -553,6 +574,9 @@ func scanTags(body string) []htmlTag {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if name == "form" && templateDepth == 0 {
+				currentForm = -1
+			}
 			i = end
 			continue
 		}
@@ -573,7 +597,13 @@ func scanTags(body string) []htmlTag {
 			templateDepth = 1
 			continue
 		}
-		out = append(out, htmlTag{name: name, attrs: attrs})
+		out = append(out, htmlTag{name: name, attrs: attrs, formIdx: currentForm})
+		if name == "form" && currentForm < 0 {
+			// A nested <form> start tag is ignored while
+			// a form is open; the first form owns the
+			// submitters inside it.
+			currentForm = len(out) - 1
+		}
 	}
 	return out
 }

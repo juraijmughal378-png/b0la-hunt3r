@@ -62,6 +62,15 @@ func extractJS(body string) []string {
 		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
 			k++
 		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <script:foo> is an unknown element, not a
+		// script (review 2026-12-29c).
+		if start < k {
+			for k < len(body) && !isHTMLSpace(body[k]) &&
+				body[k] != '/' && body[k] != '>' && body[k] != 0 {
+				k++
+			}
+		}
 		if start == k {
 			i++
 			continue
@@ -190,6 +199,14 @@ func parseAttrs(s string) map[string]string {
 			i++
 		}
 		name := strings.ToLower(s[start:i])
+		if name == "" {
+			// Stray "=" or ">" in attribute text (a
+			// quoted value ended early): skip one byte
+			// so the loop always progresses
+			// (review 2026-12-29b).
+			i++
+			continue
+		}
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}

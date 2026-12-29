@@ -36,7 +36,6 @@ import (
 	"html"
 	"net"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,7 +137,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		if !strings.Contains(strings.ToLower(body), "ping") {
+		if !strings.Contains(lowerASCII(body), "ping") {
 			continue
 		}
 		page, err := parsePage(ex.URL)
@@ -147,7 +146,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		template := templateOf(ex.URL)
 
-		for _, attrs := range linkAttrs(body) {
+		links, baseHref, hasBase := linkAttrs(body)
+		base := documentBase(page, baseHref, hasBase)
+		for _, attrs := range links {
 			ping, ok := attrs["ping"]
 			if !ok {
 				continue
@@ -155,7 +156,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			targets := asciiFields(ping)
 			origins := map[string]bool{}
 			for _, raw := range targets {
-				verdict, loud, shape, origin := classifyTarget(page, raw)
+				verdict, loud, shape, origin := classifyTargetWithBase(page, base, raw)
 				if origin != "" {
 					origins[origin] = true
 				}
@@ -197,6 +198,27 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // multi-target counting (never recorded); "" for bad
 // schemes and unparseable targets.
 func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape, origin string) {
+	return classifyTargetWithBase(page, page, raw)
+}
+
+// documentBase is the document base URL a browser
+// resolves relative ping targets against: the first
+// <base href> in tree order, itself resolved against the
+// page URL. A missing, unparseable, data: or javascript:
+// base falls back to the page URL (2026-12-29).
+func documentBase(page *url.URL, href string, present bool) *url.URL {
+	if !present {
+		return page
+	}
+	ref, err := parsePage(normalizeRef(href))
+	if err != nil || strings.EqualFold(ref.Scheme, "data") ||
+		strings.EqualFold(ref.Scheme, "javascript") {
+		return page
+	}
+	return page.ResolveReference(ref)
+}
+
+func classifyTargetWithBase(page, base *url.URL, raw string) (verdict string, loud bool, shape, origin string) {
 	ref, err := parsePage(normalizeRef(raw))
 	if err != nil {
 		return VerdictPingBadScheme, true, "target:unparseable", ""
@@ -204,7 +226,13 @@ func classifyTarget(page *url.URL, raw string) (verdict string, loud bool, shape
 	if ref.Scheme != "" && ref.Scheme != "http" && ref.Scheme != "https" {
 		return VerdictPingBadScheme, true, "target:bad-scheme", ""
 	}
-	resolved := page.ResolveReference(ref)
+	resolved := base.ResolveReference(ref)
+	if resolved.Scheme != "" && resolved.Scheme != "http" &&
+		resolved.Scheme != "https" {
+		// A relative or protocol-relative target inherits
+		// a non-http(s) base scheme (ftp:, file:, …).
+		return VerdictPingBadScheme, true, "target:bad-scheme", ""
+	}
 	// Normalised origin for multi-target counting: host
 	// case and default ports do not make a new origin.
 	origin = strings.ToLower(resolved.Scheme) + "://" +
@@ -236,45 +264,146 @@ func asciiFields(s string) []string {
 	})
 }
 
-// attrRe matches one attribute: exact name, then a
-// double-quoted, single-quoted or unquoted value, or no
-// value at all. Anchoring to start/whitespace/solidus and
-// consuming quoted values whole keeps attribute lookalikes
-// inside a quoted title inert (hardening 2026-12-16).
-var attrRe = regexp.MustCompile(`(?is)(?:^|[\s/])([a-zA-Z][a-zA-Z0-9:_-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?`)
-
-// parseAttrs returns a tag's attributes, first occurrence
-// winning as in HTML parsing, values entity-decoded as
-// browsers decode them before use. Presence of a bare
-// attribute is recorded with an empty value.
+// parseAttrs tokenises a tag's attribute text: exact
+// names (lower-cased, first duplicate wins), quoted
+// values consumed whole so a lookalike inside a title
+// value is inert, and an attribute glued to the
+// previous quoted value (href="/x"ping="…") still
+// parsed, as browsers parse it (lane AP 2026-12-29;
+// the old regex required whitespace before a name).
+// Presence of a bare attribute is recorded with an
+// empty value.
 func parseAttrs(tag string) map[string]string {
 	attrs := map[string]string{}
-	for _, m := range attrRe.FindAllStringSubmatch(tag, -1) {
-		name := strings.ToLower(m[1])
-		if _, dup := attrs[name]; dup {
-			continue
+	for i := 0; i < len(tag); {
+		for i < len(tag) && (isHTMLSpace(tag[i]) || tag[i] == '/') {
+			i++
 		}
-		value := m[2]
-		if value == "" {
-			value = m[3]
+		if i >= len(tag) || tag[i] == '>' {
+			break
 		}
-		if value == "" {
-			value = m[4]
+		start := i
+		for i < len(tag) && !isHTMLSpace(tag[i]) &&
+			tag[i] != '=' && tag[i] != '/' && tag[i] != '>' {
+			i++
 		}
-		attrs[name] = html.UnescapeString(value)
+		name := lowerASCII(tag[start:i])
+		for i < len(tag) && isHTMLSpace(tag[i]) {
+			i++
+		}
+		value := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && isHTMLSpace(tag[i]) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				q := tag[i]
+				i++
+				vstart := i
+				for i < len(tag) && tag[i] != q {
+					i++
+				}
+				value = tag[vstart:i]
+				if i < len(tag) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(tag) && !isHTMLSpace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = tag[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, dup := attrs[name]; !dup {
+				attrs[name] = decodeAttrValue(value)
+			}
+		}
 	}
 	return attrs
 }
 
+func isHTMLSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// decodeAttrValue entity-decodes an attribute value as
+// browsers do: numeric references decode with or
+// without a semicolon, but a legacy named reference
+// without a semicolon followed by = or an alphanumeric
+// is literal text in an attribute (the historical
+// exception), so &copy=2 and &notit; keep their
+// spelling while &copy; decodes. html.UnescapeString
+// has no attribute context, so literal spellings are
+// protected before it runs (lane AP 2026-12-29).
+func decodeAttrValue(v string) string {
+	if !strings.Contains(v, "&") {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); {
+		if v[i] != '&' {
+			b.WriteByte(v[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(v) && isASCIIAlnum(v[j]) {
+			j++
+		}
+		run := v[i+1 : j]
+		protect := false
+		if run != "" && !(j < len(v) && v[j] == ';' && knownEntity(run)) {
+			for p := min(len(run), 10); p >= 2; p-- {
+				if !legacyEntity(run[:p]) {
+					continue
+				}
+				protect = p < len(run) || j < len(v) && v[j] == '='
+				break
+			}
+		}
+		if protect {
+			b.WriteString("&amp;")
+			b.WriteString(run)
+			i = j
+			continue
+		}
+		b.WriteByte('&')
+		i++
+	}
+	return html.UnescapeString(b.String())
+}
+
+// knownEntity reports whether &name; is a named
+// character reference; legacyEntity whether &name
+// decodes without a semicolon.
+func knownEntity(name string) bool {
+	s := "&" + name + ";"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 1
+}
+
+func legacyEntity(name string) bool {
+	// Exactness matters: &copyx! decodes its copy
+	// prefix, but copyx is not itself a legacy name.
+	s := "&" + name + "!"
+	out := html.UnescapeString(s)
+	return out != s && len([]rune(out)) == 2
+}
+
 // linkAttrs returns the attribute maps of live <a> and
-// <area> opening tags. Markup quoted inside comments,
+// <area> opening tags, plus the href of the first live
+// <base> element that carries one (the document base).
+// Markup quoted inside comments,
 // script/style/textarea/title/template/noscript and
 // other raw-text or inert containers, or inside another
 // tag's quoted attribute value, is not a served link and
 // never inventories.
-func linkAttrs(body string) []map[string]string {
-	lower := strings.ToLower(body)
-	var out []map[string]string
+func linkAttrs(body string) (out []map[string]string, baseHref string, hasBase bool) {
+	lower := lowerASCII(body)
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -282,11 +411,45 @@ func linkAttrs(body string) []map[string]string {
 		}
 		i += j
 		if strings.HasPrefix(body[i:], "<!--") {
-			end := strings.Index(body[i+4:], "-->")
+			rest := body[i+4:]
+			// Abrupt comment closes (<!--> and <!--->)
+			// and the incorrect --!> close end the
+			// comment where browsers end it; markup
+			// after one is live (2026-12-29).
+			switch {
+			case strings.HasPrefix(rest, ">"):
+				i += 5
+				continue
+			case strings.HasPrefix(rest, "->"):
+				i += 6
+				continue
+			}
+			end, closeLen := -1, 0
+			if j := strings.Index(rest, "-->"); j >= 0 {
+				end, closeLen = j, 3
+			}
+			if j := strings.Index(rest, "--!>"); j >= 0 &&
+				(end < 0 || j < end) {
+				end, closeLen = j, 4
+			}
 			if end < 0 {
 				break
 			}
-			i += 4 + end + 3
+			i += 4 + end + closeLen
+			continue
+		}
+		// Bogus comments (<! …>, <? …>, <![CDATA[ … ]]>
+		// in HTML content, </ followed by a non-letter)
+		// end at the first >; a link spelled inside one
+		// is comment text (lane AP 2026-12-29).
+		if i+1 < len(body) && (body[i+1] == '!' || body[i+1] == '?' ||
+			body[i+1] == '/' && i+2 < len(body) &&
+				!isASCIIAlpha(body[i+2]) && body[i+2] != '>') {
+			end := strings.IndexByte(body[i:], '>')
+			if end < 0 {
+				break
+			}
+			i += end + 1
 			continue
 		}
 		k := i + 1
@@ -296,29 +459,13 @@ func linkAttrs(body string) []map[string]string {
 			k++
 		}
 		start := k
-		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
-			k++
-		}
-		if start == k {
-			i++
+		if k >= len(body) || !isASCIIAlpha(body[k]) {
+			i++ // tag open needs an ASCII letter
 			continue
 		}
+		k = scanTagName(body, k)
 		name := lower[start:k]
-		end := k
-		var quote byte
-		for end < len(body) {
-			c := body[end]
-			if quote != 0 {
-				if c == quote {
-					quote = 0
-				}
-			} else if c == '"' || c == '\'' {
-				quote = c
-			} else if c == '>' {
-				break
-			}
-			end++
-		}
+		end := tagEnd(body, k)
 		if end >= len(body) {
 			break
 		}
@@ -331,6 +478,12 @@ func linkAttrs(body string) []map[string]string {
 			out = append(out, attrs)
 			continue
 		}
+		if name == "base" && !hasBase {
+			if href, ok := attrs["href"]; ok {
+				baseHref, hasBase = href, true
+			}
+			continue
+		}
 		if name == "plaintext" {
 			break
 		}
@@ -338,7 +491,7 @@ func linkAttrs(body string) []map[string]string {
 			i = skipInertContent(body, lower, i, name)
 		}
 	}
-	return out
+	return out, baseHref, hasBase
 }
 
 var inertContainers = map[string]bool{
@@ -354,6 +507,9 @@ var inertContainers = map[string]bool{
 func skipInertContent(body, lower string, from int, name string) int {
 	if name != "template" {
 		close := elementClose(lower, from, name)
+		if name == "script" {
+			close = scriptClose(lower, from)
+		}
 		if close < 0 {
 			return len(body)
 		}
@@ -377,29 +533,13 @@ func skipInertContent(body, lower string, from int, name string) int {
 			k++
 		}
 		start := k
-		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
-			k++
-		}
-		if start == k {
-			i++
+		if k >= len(body) || !isASCIIAlpha(body[k]) {
+			i++ // tag open needs an ASCII letter
 			continue
 		}
+		k = scanTagName(body, k)
 		tag := lower[start:k]
-		end := k
-		var quote byte
-		for end < len(body) {
-			c := body[end]
-			if quote != 0 {
-				if c == quote {
-					quote = 0
-				}
-			} else if c == '"' || c == '\'' {
-				quote = c
-			} else if c == '>' {
-				break
-			}
-			end++
-		}
+		end := tagEnd(body, k)
 		if end >= len(body) {
 			return len(body)
 		}
@@ -417,6 +557,58 @@ func skipInertContent(body, lower string, from int, name string) int {
 		}
 	}
 	return len(body)
+}
+
+// scriptClose finds the index of the real </script
+// close tag at or after from, honouring the script-data
+// escaped states: <!-- enters the escaped state, a
+// nested <script> the double-escaped state where
+// </script> only exits the double escape, and -->
+// returns to plain script data (lane AP 2026-12-29).
+func scriptClose(lower string, from int) int {
+	const (
+		plain = iota
+		escaped
+		doubleEscaped
+	)
+	state := plain
+	for i := from; i < len(lower); {
+		next, needle := -1, ""
+		for _, n := range []string{"<!--", "<script", "</script", "-->"} {
+			if j := strings.Index(lower[i:], n); j >= 0 &&
+				(next < 0 || i+j < next) {
+				next, needle = i+j, n
+			}
+		}
+		if next < 0 {
+			return -1
+		}
+		after := next + len(needle)
+		delimited := after >= len(lower) ||
+			strings.ContainsRune(" \t\n\f\r/>", rune(lower[after]))
+		switch needle {
+		case "<!--":
+			if state == plain {
+				state = escaped
+			}
+		case "<script":
+			if state == escaped && delimited {
+				state = doubleEscaped
+			}
+		case "</script":
+			if delimited {
+				if state == doubleEscaped {
+					state = escaped
+				} else {
+					return next
+				}
+			}
+		case "-->":
+			state = plain
+		}
+		i = after
+	}
+	return -1
 }
 
 func elementClose(lower string, from int, name string) int {
@@ -448,7 +640,24 @@ func normalizeRef(ref string) string {
 	ref = wsStripReplacer.Replace(ref)
 	ref = strings.Trim(ref, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
 	lower := strings.ToLower(ref)
-	special := strings.HasPrefix(lower, "http:") || strings.HasPrefix(lower, "https:")
+	special := false
+	for _, scheme := range []string{"https", "http", "wss", "ws", "ftp", "file"} {
+		if !strings.HasPrefix(lower, scheme+":") {
+			continue
+		}
+		special = true
+		if scheme != "file" {
+			// Browsers read a special-scheme URL with
+			// missing or extra slashes as scheme://host:
+			// https:host/path, https:/host/path and
+			// https:///host/path are one URL (2026-12-29).
+			rest := strings.TrimLeft(ref[len(scheme)+1:], "/\\")
+			if rest != "" && rest[0] != '?' && rest[0] != '#' {
+				ref = ref[:len(scheme)+1] + "//" + rest
+			}
+		}
+		break
+	}
 	if len(ref) >= 2 && (ref[0] == '/' || ref[0] == '\\') && (ref[1] == '/' || ref[1] == '\\') {
 		special = true
 		ref = "//" + ref[2:]
@@ -727,4 +936,112 @@ func sortedStatuses(m map[int]bool) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// tagEnd returns the index of the > ending a tag whose
+// attribute text starts at k, following the HTML
+// attribute states: only a quote in before-value
+// position opens a quoted value, so a quote inside an
+// unquoted value (title=it's) or an attribute name is
+// data and cannot swallow the rest of the tag (lane BH
+// 2026-12-29).
+func tagEnd(body string, k int) int {
+	for i := k; i < len(body); {
+		// Before attribute name.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) {
+			break
+		}
+		if body[i] == '>' {
+			return i
+		}
+		if body[i] == '/' {
+			if i+1 < len(body) && body[i+1] == '>' {
+				return i + 1
+			}
+			i++ // stray slash: reconsume before a name
+			continue
+		}
+		// Attribute name; a leading = is part of it.
+		if body[i] == '=' {
+			i++
+		}
+		for i < len(body) && !isHTMLSpace(body[i]) &&
+			body[i] != '/' && body[i] != '>' && body[i] != '=' {
+			i++
+		}
+		// After attribute name.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) || body[i] != '=' {
+			continue
+		}
+		i++
+		// Before attribute value.
+		for i < len(body) && isHTMLSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) {
+			break
+		}
+		if body[i] == '>' {
+			return i // missing value
+		}
+		if body[i] == '"' || body[i] == '\'' {
+			q := body[i]
+			i++
+			for i < len(body) && body[i] != q {
+				i++
+			}
+			if i < len(body) {
+				i++
+			}
+			continue
+		}
+		// Unquoted value: quotes, = and / are data.
+		for i < len(body) && !isHTMLSpace(body[i]) && body[i] != '>' {
+			i++
+		}
+	}
+	return len(body)
+}
+
+// lowerASCII folds A-Z only, preserving byte length:
+// HTML tag/attribute names fold ASCII case only, and
+// strings.ToLower would rewrite a Kelvin sign (3 bytes)
+// to k (1 byte) or invalid UTF-8 to U+FFFD, shifting
+// every later index into the lowered copy (lane BH
+// 2026-12-29).
+func lowerASCII(s string) string {
+	b := []byte(s)
+	changed := false
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(b)
+}
+
+func isASCIIAlpha(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// scanTagName consumes a tag name at k: the caller has
+// checked an ASCII letter first, and the name then runs
+// until HTML whitespace, / or > — script.foo and a_foo
+// are unknown elements, not script/a (lane BH).
+func scanTagName(body string, k int) int {
+	for k < len(body) && !isHTMLSpace(body[k]) &&
+		body[k] != '/' && body[k] != '>' {
+		k++
+	}
+	return k
 }

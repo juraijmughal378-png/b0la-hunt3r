@@ -143,7 +143,7 @@ func (e Entry) Detail() string {
 	e.Template = scrubTemplate(e.Template)
 	switch e.Verdict {
 	case VerdictOperatorObject:
-		return fmt.Sprintf("%s %s parameter %s carried an operator object (%s) and was served — query-parser operator smuggling shape; %d hit(s), identities %s, statuses %v — signal only: the driver may ignore it; fix if confirmed: reject non-scalar values for scalar parameters and disable bracket-object parsing for auth fields",
+		return fmt.Sprintf("%s %s parameter %s carried an operator object (%s) and was served — operator smuggling shape; %d hit(s), identities %s, statuses %v — signal only: the driver may ignore it; fix if confirmed: reject non-scalar values for scalar parameters and disable bracket-object parsing for auth fields",
 			e.Method, e.Template, e.Param, fams, e.Hits, ids, e.Statuses)
 	case VerdictMultiType:
 		return fmt.Sprintf("%s %s parameter %s was served in multiple type families (%s) — type-juggling surface; %d hit(s), identities %s, statuses %v — signal only: it may be a deliberate contract; fix if not: enforce one declared type per parameter server-side",
@@ -324,7 +324,13 @@ func queryObservations(ex models.Exchange) []observation {
 				// itself (2026-12-19).
 				plain := false
 				for _, v := range vals {
-					if isEmbeddedJSON(v) {
+					if isEmbeddedJSON(v) && jsonOperatorObject(json.RawMessage(v)) {
+						// An operator object inside the embedded
+						// JSON is the smuggling shape, not a
+						// plain embedded-json sighting
+						// (2026-12-29 third pass).
+						out = append(out, observation{param: base, family: "operator"})
+					} else if isEmbeddedJSON(v) {
 						out = append(out, observation{param: base, family: "embedded-json"})
 					} else {
 						plain = true
@@ -441,7 +447,16 @@ func jsonObservations(ex models.Exchange) []observation {
 		if name == "" {
 			continue
 		}
-		out = append(out, observation{param: foldParam(name), family: jsonFamily(raw)})
+		family := jsonFamily(raw)
+		// An operator object in a JSON body
+		// ({"id":{"$ne":...}}) or a root operator key
+		// ({"$where":...}) is the same smuggling shape
+		// as id[$ne]=... in the query, not a plain
+		// json-object field (2026-12-29).
+		if operatorSubkeys[name] || jsonOperatorObject(raw) {
+			family = "operator"
+		}
+		out = append(out, observation{param: foldParam(name), family: family})
 	}
 	if _, err := dec.Token(); err != nil {
 		return nil
@@ -451,6 +466,72 @@ func jsonObservations(ex models.Exchange) []observation {
 		return nil
 	}
 	return out
+}
+
+// jsonOperatorObject reports whether a JSON field value
+// carries a NoSQL operator key: directly
+// ({"$ne":…}), nested in a wrapper object
+// ({"id":{"$ne":…}} under a filter field), or inside an
+// array element ({"id":[{"$ne":…}]}) — the same smuggling
+// shape at any of those depths (2026-12-29 second pass),
+// exactly as the query spelling id[foo][$ne]= already
+// counts nested. Every key occurrence is read (duplicate
+// keys included); only key names are judged, never
+// values, and depth is bounded.
+func jsonOperatorObject(raw json.RawMessage) bool {
+	return jsonOperatorAtDepth(raw, 4)
+}
+
+func jsonOperatorAtDepth(raw json.RawMessage, depth int) bool {
+	if depth < 0 {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	// A string-encoded JSON value carries the same
+	// operator object as the plain spelling
+	// ({"id":"{\"$ne\":…}"} — 2026-12-29 third pass);
+	// the shared depth budget bounds the nesting.
+	if s, ok := tok.(string); ok {
+		trimmed := strings.TrimSpace(s)
+		if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			return jsonOperatorAtDepth(json.RawMessage(trimmed), depth-1)
+		}
+		return false
+	}
+	switch tok {
+	case json.Delim('{'):
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return false
+			}
+			if key, ok := keyTok.(string); ok && operatorSubkeys[key] {
+				return true
+			}
+			if jsonOperatorAtDepth(value, depth-1) {
+				return true
+			}
+		}
+	case json.Delim('['):
+		for dec.More() {
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return false
+			}
+			if jsonOperatorAtDepth(value, depth-1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func jsonFamily(raw json.RawMessage) string {

@@ -78,6 +78,15 @@ func scanTags(body string, fn func(htmlTag)) {
 		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
 			k++
 		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <link:foo> is an unknown element, not a
+		// link (review 2026-12-29c).
+		if start < k {
+			for k < len(body) && !isHTMLSpace(body[k]) &&
+				body[k] != '/' && body[k] != '>' && body[k] != 0 {
+				k++
+			}
+		}
 		if start == k {
 			// <!doctype, <?pi, stray "<": bogus comment to ">".
 			if gt := strings.IndexByte(body[i:], '>'); gt >= 0 {

@@ -383,6 +383,7 @@ func scan(ex models.Exchange, body string, page *url.URL, add func(verdict strin
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = review29Normalize(code, literals)
 		scanCode(code, literals, page, add)
 	}
 }
@@ -536,6 +537,47 @@ func scanAliases(code string, shadowed map[string]bool,
 			}
 			if identRe.MatchString(target) {
 				addAlias(target, true, m[1])
+			}
+		}
+	}
+	// Alias chains (review 2026-12-29b): a copy of a
+	// tracked alias is the same binding, provided the
+	// copy is made after the source definition and
+	// before the source is rebound.
+	firstReassignOf := func(a alias) int {
+		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+			`\s*(\+\+|--|[-+*/%&|^]=|=)`)
+		for _, loc := range reassignRe.FindAllStringSubmatchIndex(code[a.def:], -1) {
+			if code[a.def+loc[2]:a.def+loc[3]] == "=" {
+				after := a.def + loc[1]
+				if after < len(code) &&
+					(code[after] == '=' || code[after] == '>') {
+					continue // comparison or arrow
+				}
+			}
+			return a.def + loc[0]
+		}
+		return -1
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, src := range aliases {
+			copyRe := regexp.MustCompile(
+				`(?:\b(?:const|let|var)\s+|[,;]\s*|\b)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` +
+					regexp.QuoteMeta(src.name) + `\s*(?:;|,|\)|\n|$)`)
+			rebound := firstReassignOf(src)
+			for _, m := range copyRe.FindAllStringSubmatchIndex(code, -1) {
+				name := code[m[2]:m[3]]
+				if name == src.name || m[0] < src.def ||
+					(m[2] > 0 && code[m[2]-1] == '.') ||
+					(rebound >= 0 && m[0] > rebound) {
+					continue
+				}
+				before := len(aliases)
+				addAlias(name, src.fn, m[1])
+				if len(aliases) > before {
+					changed = true
+				}
 			}
 		}
 	}

@@ -73,6 +73,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -81,7 +82,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -465,6 +465,78 @@ func endpointAndQuery(rawURL string) (string, []paramValue) {
 	return endpoint, params
 }
 
+// duplicateJSONObject is a JSON object preserving every
+// key copy in document order: stacks disagree on
+// first-vs-last duplicate keys, so a last-wins parse
+// hides the copy a first-wins stack reads
+// (2026-12-29 lane AF second pass).
+type duplicateJSONObject struct {
+	keys   []string
+	values []any
+}
+
+func parseDuplicateJSON(body string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	v, ok := parseDuplicateJSONValue(dec, 0)
+	if !ok {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+func parseDuplicateJSONValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 1000 {
+		return nil, false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, true
+	}
+	switch delim {
+	case '{':
+		obj := &duplicateJSONObject{}
+		for dec.More() {
+			kt, err := dec.Token()
+			key, isKey := kt.(string)
+			if err != nil || !isKey {
+				return nil, false
+			}
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj.keys = append(obj.keys, key)
+			obj.values = append(obj.values, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return obj, true
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return arr, true
+	}
+	return nil, false
+}
+
 // bodyParams returns the string fields of a request body:
 // JSON object fields at any nesting depth (array elements
 // keep their field's name), XML element/attribute fields,
@@ -491,8 +563,8 @@ func bodyParams(body string) []paramValue {
 		return nil
 	}
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		parsed, err := jsonx.Parse([]byte(trimmed))
-		if err != nil {
+		parsed, ok := parseDuplicateJSON(trimmed)
+		if !ok {
 			// Lenient fallback: raw control characters or
 			// invalid escapes make strict JSON parsers
 			// reject a body some fetchers still read.
@@ -509,9 +581,9 @@ func bodyParams(body string) []paramValue {
 				return
 			}
 			switch v := value.(type) {
-			case *jsonx.Object:
-				for _, key := range v.Keys {
-					walk(v.Values[key], key, depth-1)
+			case *duplicateJSONObject:
+				for i, key := range v.keys {
+					walk(v.values[i], key, depth-1)
 				}
 			case []any:
 				for _, item := range v {
@@ -633,10 +705,33 @@ func extractHost(value string, destination, strongHost bool) (string, bool) {
 	return "", false
 }
 
+// fixZoneID rewrites a bare-% IPv6 zone identifier
+// ([::1%lo], the form one round of query decoding leaves
+// from [::1%25lo]) to the %25 spelling url.Parse accepts,
+// so the address behind the zone is judged instead of
+// the value being dropped (2026-12-29 lane K).
+func fixZoneID(value string) string {
+	open := strings.Index(value, "[")
+	if open < 0 {
+		return value
+	}
+	rest := value[open:]
+	close := strings.Index(rest, "]")
+	if close < 0 {
+		return value
+	}
+	inside := rest[1:close]
+	i := strings.Index(inside, "%")
+	if i < 0 || strings.HasPrefix(inside[i:], "%25") {
+		return value
+	}
+	return value[:open+1+i] + "%25" + value[open+1+i+1:]
+}
+
 func extractHostOnce(value string, destination, strongHost bool) (string, bool) {
 	// Backslash spellings (http:\\host, /\host, \\host) are
 	// normalised by many fetchers; treat them as slashes.
-	normalised := strings.ReplaceAll(value, "\\", "/")
+	normalised := fixZoneID(strings.ReplaceAll(value, "\\", "/"))
 	// https:host and ////host spellings navigate to host.
 	lower := strings.ToLower(normalised)
 	for _, scheme := range []string{"https:", "http:"} {
@@ -995,6 +1090,11 @@ func sortedStatuses(set map[int]bool) []int {
 // and drops the port only when it is the scheme's default
 // (wave 41).
 func normaliseHost(scheme, host string) string {
+	// Ideographic/fullwidth/halfwidth dots are label
+	// separators under UTS46 (2026-12-29 lane AX third
+	// pass): perfReplacer1 folds them (and strips the
+	// tab/newline a browser strips) before grouping.
+	host = perfReplacer1.Replace(host)
 	host = strings.ToLower(strings.TrimSpace(host))
 	// Split a numeric port (leading zeros normalised,
 	// scheme-default dropped) so :080 and no port are

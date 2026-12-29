@@ -63,10 +63,15 @@ const globalObject = `(?:window|self|globalThis|top|parent|frames|opener)`
 // globalChain is a chain of global-object spellings
 // (review 2026-12-28b): repeated and frame qualifiers
 // (frames/opener, indexed frames) reach the same
-// navigator on a same-origin frame.
-const globalChain = globalObject + `(?:\s*\[\s*[0-9]+\s*\])*` +
-	`(?:\s*(?:\?\.)?\s*\.\s*` + globalObject +
-	`(?:\s*\[\s*[0-9]+\s*\])*)*`
+// navigator on a same-origin frame. Each link may be
+// spelled with an optional chain or a bracket literal
+// (2026-12-29: window?.top, frames?.[0], window['top']
+// were missed while window?.navigator already worked).
+const globalIndex = `(?:\s*(?:\?\.)?\s*\[\s*[0-9]+\s*\])*`
+const globalChain = globalObject + globalIndex +
+	`(?:(?:\s*(?:\?\.|\.)\s*` + globalObject +
+	`|\s*(?:\?\.)?\s*\[\s*["']` + globalObject + `["']\s*\])` +
+	globalIndex + `)*`
 
 func memberOf(name string) string {
 	return `(?:\s*(?:\?\.|\.)\s*` + name +
@@ -204,7 +209,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // scan inventories one body. add records one hit.
 func scan(rawBody string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
-	body := normalizeBracketConcat(codeView(rawBody))
+	body := rewriteGlobalAliasChain29b(normalizeBracketConcat(codeView(rewrite20261229c(rawBody))))
 	// Trigger prefilter (2026-12-21 speed): every emit
 	// path ends in a .register( call, including alias
 	// forms rewriteAliases canonicalises, so absence of
@@ -222,9 +227,17 @@ func scan(rawBody string, page *url.URL,
 	// register-shaped prefixes inside one long string
 	// cannot make the scan quadratic in the body size.
 	scanWork := 0
+	// Review 2026-12-29c: register-shaped text quoted
+	// inside a string literal is not a call; string-eval
+	// contents were already spliced back as live code by
+	// rewrite20261229c, so they are outside any literal.
+	literalSpans := c29LiteralSpans(body)
 	for _, m := range registerRe.FindAllStringIndex(body, -1) {
 		if scanWork > 2<<20 {
 			break
+		}
+		if c29InSpans(literalSpans, m[0]) {
+			continue
 		}
 		if precededByMember(body, m[0]) {
 			continue

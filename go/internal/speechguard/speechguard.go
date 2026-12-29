@@ -188,7 +188,8 @@ var (
 var scanNeedles = []string{
 	"speech", "peech", "ecognition", "ynthesis",
 	"window", "globalthis", "self", "top", "parent",
-	`\u`, "&#", "%",
+	`\u`, "&#", "%", "eval", "function",
+	"settimeout", "setinterval", "import",
 }
 
 func mayContain(body string) bool {
@@ -217,7 +218,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, _ := lexJSStringEvalE(snippet)
 		scanCode(code, emit)
 	}
 }

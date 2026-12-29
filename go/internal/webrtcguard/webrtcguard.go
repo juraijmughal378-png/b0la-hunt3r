@@ -217,8 +217,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if !snippetMayMatch(snippet) {
 			continue
 		}
-		code, literals := lexJS(snippet)
-		scanCode(code, literals, page, add)
+		code, literals := lexJS(rewrite20261229c(snippet))
+		scanCode(rewriteGlobalAliasChain29b(code), literals, page, add)
 	}
 }
 
@@ -679,15 +679,11 @@ func objectCredential(inner string, literals []string) bool {
 			}
 			continue
 		}
-		if rest, ok := strings.CutPrefix(entry, "get credential"); ok {
-			// get credential() { return <expr>; }
-			if i := strings.Index(rest, "return"); i >= 0 {
-				expr := strings.TrimSpace(rest[i+len("return"):])
-				expr = strings.TrimSuffix(expr, "}")
-				expr = strings.TrimSuffix(
-					strings.TrimSpace(expr), ";")
-				credential = credentialValue(expr, literals)
-			}
+		if expr, ok := getterCredentialReturn(entry, literals); ok {
+			// get credential() { return <expr>; } in any
+			// key spelling; no return is an empty value
+			// and still overrides an earlier entry.
+			credential = credentialValue(expr, literals)
 			continue
 		}
 		key, rest, ok := entryKey(entry, literals)
@@ -697,6 +693,51 @@ func objectCredential(inner string, literals []string) bool {
 		credential = credentialValue(rest, literals)
 	}
 	return credential
+}
+
+// getterCredentialReturn reads a credential getter entry
+// in any key spelling — bare (get credential(){...}),
+// quoted (get 'credential'(){...}) or computed
+// (get ['credential'](){...}, normalised to
+// get .credential(){...} by the lexer) — and returns its
+// return expression, or "" when it has no return. Only
+// the exact key counts: get credentialx(){...} is a
+// different member. ok is false for any other entry.
+func getterCredentialReturn(entry string, literals []string) (string, bool) {
+	rest, ok := strings.CutPrefix(entry, "get")
+	if !ok || rest == "" ||
+		(rest[0] != ' ' && rest[0] != '\t' &&
+			rest[0] != '\n' && rest[0] != '\r') {
+		return "", false
+	}
+	rest = strings.TrimSpace(rest)
+	var key string
+	if idx := placeholderIdxRe.FindStringSubmatchIndex(rest); idx != nil &&
+		idx[0] == 0 {
+		key = literalValue(literals, rest[idx[2]:idx[3]])
+		rest = rest[idx[1]:]
+	} else {
+		rest = strings.TrimPrefix(rest, ".")
+		i := 0
+		for i < len(rest) && isIdentByte(rest[i]) {
+			i++
+		}
+		if i == 0 {
+			return "", false
+		}
+		key, rest = rest[:i], rest[i:]
+	}
+	if key != "credential" ||
+		!strings.HasPrefix(strings.TrimSpace(rest), "(") {
+		return "", false
+	}
+	if i := strings.Index(rest, "return"); i >= 0 {
+		expr := strings.TrimSpace(rest[i+len("return"):])
+		expr = strings.TrimSuffix(expr, "}")
+		expr = strings.TrimSuffix(strings.TrimSpace(expr), ";")
+		return expr, true
+	}
+	return "", true
 }
 
 func credentialValue(rest string, literals []string) bool {

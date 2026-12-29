@@ -190,7 +190,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		for _, m := range registerRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue

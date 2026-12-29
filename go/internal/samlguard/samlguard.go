@@ -247,9 +247,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			assertions := counts["Assertion"]
 			signatures := counts["Signature"]
 			switch {
-			case assertions > 1 && assertions > signatures:
-				// Wrapping shape: extra assertions beyond the
-				// signed count must not hide behind a signature.
+			case assertions > 0 && assertions > signatures:
+				// Wrapping shape: assertions beyond the
+				// signed count must not hide behind a
+				// signature — and an orphan SignedInfo
+				// with no Signature element signs
+				// nothing (2026-12-29).
 				add(ex, template, VerdictUnsignedAssertionShape, true, "")
 			case signatures > 0 || counts["SignedInfo"] > 0:
 				add(ex, template, VerdictSignedAssertionShape, false, "")
@@ -387,6 +390,9 @@ func samlParamValues(page *url.URL, requestBody string) map[string][]string {
 		body = body[:maxBodyScan]
 	}
 	collect(parseParams(body, false))
+	// JSON and multipart bodies carry the same
+	// parameters (2026-12-29b).
+	collectStructuredSAML(body, out)
 	return out
 }
 

@@ -181,7 +181,8 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		if !snippetMayMatch(snippet) {
 			continue
 		}
-		code, literals := lexJS(snippet)
+		code, literals := lexJS(rewrite20261229c(snippet))
+		code = rewriteGlobalAliasChain29b(code)
 		shadowed := shadowedGlobal(code)
 		for _, re := range []*regexp.Regexp{ctorRe, reflectRe} {
 			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
@@ -207,15 +208,31 @@ const globalQualifier = `(?:(?:window|self|globalThis|top|parent)\s*\.\s*)*`
 // snippetMayMatch is the keyword prefilter: every shape
 // carries a webtransport/createbidirectionalstream
 // fragment, a \u or \x escape spelling one (the lexer
-// decodes both inside bracket-access strings), or a
-// literal concatenation that could assemble one, so
-// large benign bodies skip the lexer entirely.
+// decodes both inside bracket-access strings), an
+// identity escape or line continuation splitting one
+// ('Web\Transport', 'WebTrans\<LF>port' — both decode
+// to the plain name), or a literal concatenation that
+// could assemble one, so large benign bodies skip the
+// lexer entirely.
 func snippetMayMatch(snippet string) bool {
 	lower := strings.ToLower(snippet)
 	for _, needle := range []string{
 		"webtransport", "createbidirectionalstream", `\u`, `\x`,
 	} {
 		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	if strings.Contains(lower, `\`) {
+		// Removing line continuations and then every
+		// remaining backslash rejoins a keyword split
+		// by an identity escape; a benign backslash
+		// body still skips the lexer.
+		joined := strings.NewReplacer(
+			"\\\r\n", "", "\\\n", "", "\\\r", "", `\`, "",
+		).Replace(lower)
+		if strings.Contains(joined, "webtransport") ||
+			strings.Contains(joined, "createbidirectionalstream") {
 			return true
 		}
 	}

@@ -387,7 +387,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						if hasHref && styleTypeLoads(tag.attrs["type"]) {
 							judge(href, "style", integrity)
 						}
-					case "embed", "object":
+					case "embed", "object", "document", "frame", "iframe":
+						// Document destinations are active
+						// mixed content (2026-12-29).
 						if hasHref {
 							judge(href, "embed", false)
 						}
@@ -399,9 +401,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						} else if hasHref {
 							judge(href, "passive", false)
 						}
-					case "", "audio", "document", "font", "frame",
-						"iframe", "json", "manifest", "report",
-						"track", "video":
+					case "", "audio", "font", "json", "manifest",
+						"report", "track", "video":
 						if hasHref {
 							judge(href, "passive", false)
 						}
@@ -475,17 +476,19 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 			case "frame":
 				if src, ok := tag.attrs["src"]; ok {
-					judge(src, "passive", false)
+					judge(src, "embed", false)
 				}
 			case "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th":
 				if bg, ok := tag.attrs["background"]; ok {
 					judge(bg, "passive", false)
 				}
 			case "iframe":
-				// srcdoc takes precedence over src.
+				// srcdoc takes precedence over src. An
+				// http iframe is active mixed content
+				// (2026-12-29), not passive.
 				if _, srcdoc := tag.attrs["srcdoc"]; !srcdoc {
 					if src, ok := tag.attrs["src"]; ok {
-						judge(src, "passive", false)
+						judge(src, "embed", false)
 					}
 				}
 			case "input":
@@ -1355,6 +1358,12 @@ func scanTags(body string) []htmlTag {
 	}
 	var stack []context
 	var elemStack []string
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore link/style/img/base/meta tokens; script
+	// and template are still processed in select.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
 	parentOf := func() string {
 		if len(elemStack) == 0 {
 			return ""
@@ -1410,6 +1419,19 @@ func scanTags(body string) []htmlTag {
 			}
 			name := lower[i+2 : j]
 			i = skipTagRest(body, j)
+			if !inForeign() {
+				switch name {
+				case "select":
+					inSelect = false
+				case "frameset":
+					if framesetDepth > 0 {
+						framesetDepth--
+						if framesetDepth == 0 {
+							framesetDone = true
+						}
+					}
+				}
+			}
 			for k := len(stack) - 1; k >= 0; k-- {
 				if stack[k].name == name {
 					stack = stack[:k]
@@ -1482,6 +1504,40 @@ func scanTags(body string) []htmlTag {
 			}
 		}
 		tag.parent = parentOf()
+		if inSelect {
+			switch tag.name {
+			case "script", "template":
+			case "input", "keygen", "textarea", "table":
+				inSelect = false // table pops the select (2026-12-29c)
+			case "select":
+				inSelect = false
+				continue
+			default:
+				continue
+			}
+		} else if framesetDepth > 0 || framesetDone {
+			switch tag.name {
+			case "script":
+				if framesetDone {
+					// "After frameset" mode ignores a
+					// script token (2026-12-29c); skip
+					// its raw content so markup spelled
+					// there stays text.
+					_, after := rawTextClose(body, lower, i, tag.name)
+					i = after
+					continue
+				}
+			case "frame", "frameset", "noframes":
+				if framesetDone {
+					continue
+				}
+				if tag.name == "frameset" {
+					framesetDepth++
+				}
+			default:
+				continue
+			}
+		}
 		switch {
 		case tag.name == "plaintext":
 			return tags // the rest is text
@@ -1500,6 +1556,12 @@ func scanTags(body string) []htmlTag {
 			tags = append(tags, tag)
 			i = after
 		default:
+			if tag.name == "select" {
+				inSelect = true
+			}
+			if tag.name == "frameset" && framesetDepth == 0 {
+				framesetDepth = 1
+			}
 			// A self-closing solidus on a non-void HTML
 			// element is ignored: <picture/> stays open.
 			if !voidElements[tag.name] {

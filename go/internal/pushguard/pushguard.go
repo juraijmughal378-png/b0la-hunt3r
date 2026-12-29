@@ -199,7 +199,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJSStringEvalC(snippet)
+		code, _ := lexJSStringEvalE(snippet)
 		for _, m := range pushDirectRe.FindAllStringSubmatchIndex(code, -1) {
 			emitMethod(code[m[2]:m[3]])
 		}

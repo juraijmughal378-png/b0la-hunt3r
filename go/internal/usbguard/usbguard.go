@@ -500,7 +500,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, _ := lexJS(snippet)
+		code, _ := lexJSStringEvalE(snippet)
 		// Trigger prefilter (2026-12-21 speed): every
 		// emit path needs one of these lexed-code
 		// substrings (usb call/alias/destructure,

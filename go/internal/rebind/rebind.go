@@ -46,6 +46,7 @@ package rebind
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -122,6 +123,15 @@ var bindingNames = map[string]bool{
 	"organization": true, "tenant": true,
 	"assignedto": true, "createdby": true, "ownedby": true,
 	"managedby": true,
+	// Bare container/actor names (2026-12-29 lane K):
+	// team/group/project/account/customer/author/member
+	// rebind an object exactly like owner/parent when
+	// they carry a strong identifier.
+	"team": true, "group": true, "project": true,
+	"account": true, "customer": true, "author": true,
+	"creator": true, "member": true, "folder": true,
+	"category": true, "editor": true, "manager": true,
+	"company": true, "client": true,
 }
 
 // homoglyphs folds lookalike letters to the Latin letter
@@ -377,6 +387,78 @@ func scalarString(v any) (string, bool) {
 	return "", false
 }
 
+// duplicateJSONObject is a JSON object preserving every
+// key copy in document order: stacks disagree on
+// first-vs-last duplicate keys, so a last-wins parse
+// hides the copy a first-wins stack reads
+// (2026-12-29 lane AF second pass).
+type duplicateJSONObject struct {
+	keys   []string
+	values []any
+}
+
+func parseDuplicateJSON(body string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	v, ok := parseDuplicateJSONValue(dec, 0)
+	if !ok {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+func parseDuplicateJSONValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 1000 {
+		return nil, false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, true
+	}
+	switch delim {
+	case '{':
+		obj := &duplicateJSONObject{}
+		for dec.More() {
+			kt, err := dec.Token()
+			key, isKey := kt.(string)
+			if err != nil || !isKey {
+				return nil, false
+			}
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj.keys = append(obj.keys, key)
+			obj.values = append(obj.values, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return obj, true
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return arr, true
+	}
+	return nil, false
+}
+
 // collectFields walks parsed JSON and appends strong scalar
 // values for fields accepted by include. Arrays of references
 // are collected element by element.
@@ -386,9 +468,9 @@ func collectFields(v any, include func(string) bool, out map[string][]string) {
 
 func collectFieldsUnder(v any, parent string, include func(string) bool, out map[string][]string) {
 	switch t := v.(type) {
-	case *jsonx.Object:
-		for _, k := range t.Keys {
-			val := t.Values[k]
+	case *duplicateJSONObject:
+		for i, k := range t.keys {
+			val := t.values[i]
 			name := k
 			// {"workspace":{"id":X}} binds workspace_id; a bare
 			// id under an envelope (data/result) is the own object.
@@ -430,7 +512,7 @@ func bodyFields(body string, include func(string) bool) map[string][]string {
 	if strings.TrimSpace(body) == "" {
 		return out
 	}
-	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
+	if parsed, ok := parseDuplicateJSON(body); ok {
 		collectFields(parsed, include, out)
 		return out
 	}
@@ -874,7 +956,12 @@ func originOf(raw string) string {
 	if err != nil || parsed.Host == "" {
 		return ""
 	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	// Ideographic/fullwidth/halfwidth dots are label
+	// separators under UTS46 (2026-12-29 lane AX third
+	// pass), so they name the same origin.
+	host := strings.NewReplacer("\u3002", ".", "\uff0e", ".", "\uff61", ".").
+		Replace(parsed.Hostname())
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	scheme := strings.ToLower(parsed.Scheme)
 	port := parsed.Port()
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {

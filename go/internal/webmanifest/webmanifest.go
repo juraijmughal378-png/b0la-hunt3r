@@ -628,9 +628,21 @@ func normalizedPort(u *url.URL) string {
 
 // canonicalHost folds host spellings browsers treat as
 // one host: case, one trailing dot, percent-encoding,
-// IPv6 spelling and WHATWG IPv4 forms (127.1,
-// 0x7f000001, 0177.0.0.1, 2130706433).
+// IPv6 spelling, WHATWG IPv4 forms (127.1, 0x7f000001,
+// 0177.0.0.1, 2130706433) and the IDNA spellings
+// reviewOrigin already folds for aggregation (fullwidth
+// block, ideographic dot — review 2026-12-29).
+// Homoglyph hosts stay distinct.
 func canonicalHost(host string) string {
+	host = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0xff01 && r <= 0xff5e:
+			return r - 0xfee0
+		case r == '。' || r == '｡':
+			return '.'
+		}
+		return r
+	}, host)
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if decoded, err := url.PathUnescape(host); err == nil {
 		host = strings.ToLower(strings.TrimSuffix(decoded, "."))

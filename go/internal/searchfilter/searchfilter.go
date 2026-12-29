@@ -106,12 +106,14 @@ var searchParams = map[string]bool{
 	// (wave17B): search-term / searchQuery.
 	"search-term": true, "search-query": true,
 	"search-text": true, "searchquery": true,
+	"$search": true, // OData spelling (2026-12-29)
 }
 
 // filterParams are query parameter names that carry a
 // filter expression.
 var filterParams = map[string]bool{
 	"filter": true, "filters": true, "where": true,
+	"$filter": true, // OData spelling (2026-12-29)
 }
 
 // sortParams are query parameter names that carry a
@@ -124,6 +126,7 @@ var sortParams = map[string]bool{
 	"sort-by": true, "order-by": true,
 	"sort-field": true, "sort-fields": true,
 	"sorted-by": true,
+	"$orderby":  true, // OData spelling (2026-12-29)
 }
 
 var (
@@ -695,15 +698,71 @@ func jsonTopKeys(value string) []string {
 }
 
 // firstParam returns the first (alphabetically lowest)
-// parameter name in names that is present, or "".
+// parameter name in names that is present, or "". A sort
+// key nested inside a filter object (filter[order],
+// filter.order — the LoopBack spelling, 2026-12-29 second
+// pass) counts too: the caller still orders by a field.
 func firstParam(q url.Values, names map[string]bool) string {
 	best := ""
 	for name := range q {
-		if names[strings.ToLower(paramBase(name))] && (best == "" || name < best) {
+		matched := names[strings.ToLower(paramBase(name))]
+		if !matched && filterParams[strings.ToLower(paramBase(name))] {
+			for _, segment := range paramSegments(name) {
+				if names[strings.ToLower(segment)] {
+					matched = true
+					break
+				}
+			}
+			// The JSON spelling carries the sort key
+			// inside the encoded filter object
+			// (filter={"order":"price DESC"} —
+			// 2026-12-29 third pass).
+			if !matched {
+				for _, value := range q[name] {
+					for _, k := range jsonTopKeys(value) {
+						if names[strings.ToLower(k)] {
+							matched = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if matched && (best == "" || name < best) {
 			best = name
 		}
 	}
 	return best
+}
+
+// paramSegments returns the bracket/dot key segments after
+// a parameter's base: filter[order] and filter.order both
+// yield ["order"].
+func paramSegments(name string) []string {
+	rest := name[len(paramBase(name)):]
+	var parts []string
+	for rest != "" {
+		switch rest[0] {
+		case '[':
+			j := strings.Index(rest, "]")
+			if j < 0 {
+				return parts
+			}
+			parts = append(parts, rest[1:j])
+			rest = rest[j+1:]
+		case '.':
+			rest = rest[1:]
+			i := strings.IndexAny(rest, "[.")
+			if i < 0 {
+				i = len(rest)
+			}
+			parts = append(parts, rest[:i])
+			rest = rest[i:]
+		default:
+			return parts
+		}
+	}
+	return parts
 }
 
 // isWildcardSearch reports whether a search term is a

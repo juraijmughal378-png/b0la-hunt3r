@@ -144,7 +144,8 @@ func asCategoryValue(attrs map[string]string) string {
 	switch strings.ToLower(raw) {
 	case "script", "style", "font", "image", "fetch",
 		"document", "worker", "audio", "video", "track",
-		"embed", "object":
+		"embed", "object", "serviceworker", "sharedworker",
+		"audioworklet", "paintworklet", "xslt":
 		return strings.ToLower(raw)
 	}
 	return "other-as"
@@ -212,21 +213,22 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		var tags []htmlTag
 		scanTags(body, func(tag htmlTag) { tags = append(tags, tag) })
 		// The first <base href> retargets relative
-		// references; relation is still judged against
-		// the page origin.
+		// references after it (2026-12-29b): a link
+		// parsed before the base was fetched against
+		// the page URL. Relation is still judged
+		// against the page origin.
 		base := page
+		baseSeen := false
 		for _, tag := range tags {
-			if tag.name != "base" {
+			if tag.name == "base" {
+				if href, ok := tag.attrs["href"]; ok && !baseSeen {
+					baseSeen = true
+					if resolved, ok := resolveBaseHref(page, href); ok {
+						base = resolved
+					}
+				}
 				continue
 			}
-			if href, ok := tag.attrs["href"]; ok {
-				if resolved, ok := resolveBaseHref(page, href); ok {
-					base = resolved
-				}
-				break // first base with href wins, even empty
-			}
-		}
-		for _, tag := range tags {
 			if tag.name != "link" {
 				continue
 			}
@@ -280,7 +282,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 						// 2026-12-28b: plaintext fetch/document/
 						// embed/object preload substitution.
 						as == "fetch" || as == "document" ||
-						as == "embed" || as == "object"
+						as == "embed" || as == "object" ||
+						// 2026-12-29: worker/worklet/xslt
+						// destinations fetch executable code.
+						as == "serviceworker" || as == "sharedworker" ||
+						as == "audioworklet" || as == "paintworklet" ||
+						as == "xslt"
 					switch {
 					case t.Scheme == "http" && codeLike && !isLoopbackHost(t.Host):
 						add(ex, template, VerdictHTTPCodePreload, true, shape)

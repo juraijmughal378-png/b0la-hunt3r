@@ -183,7 +183,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJSStringEvalC(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		for _, re := range []*regexp.Regexp{ctorRe, reflectRe} {
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) || !boundaryAfter(code, m[1]) {

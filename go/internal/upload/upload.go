@@ -20,6 +20,9 @@
 //
 //   - multipart filename= markers in the request body
 //     (quoted, unquoted and RFC 5987 filename*= forms);
+//   - XML elements named filename, file_name, avatar or
+//     document (namespaces and CDATA included) whose text
+//     carries a file extension — the XML upload APIs;
 //   - JSON string fields named filename, file_name, avatar
 //     or document (case/underscore variants normalised)
 //     whose value carries a file extension, at any nesting
@@ -74,6 +77,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net"
 	"net/url"
 	"regexp"
@@ -494,6 +498,9 @@ func parseUploadExchange(ex models.Exchange) (*url.URL, []candidate, bool) {
 	for _, name := range formFilenames(ex.RequestBody) {
 		addName(name)
 	}
+	for _, name := range xmlFilenames(ex.RequestBody) {
+		addName(name)
+	}
 	// A filename carried in the query string
 	// (POST /upload?filename=shell.php) is the same shape.
 	if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
@@ -686,6 +693,48 @@ func jsonFilenames(body string) []string {
 	return names
 }
 
+// xmlFilenameRe matches an element open tag plus its text
+// or CDATA content: <ns:filename a="b">shell.php</...> and
+// <filename><![CDATA[shell.php]]></...>. The field name is
+// judged after the match, so only filename-shaped elements
+// count.
+var xmlFilenameRe = regexp.MustCompile(
+	`(?is)<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)((?:\s[^>]*)?)>(?:<!\[CDATA\[(.*?)\]\]>|([^<]*))`)
+
+// xmlFilenames extracts the text of filename-shaped XML
+// elements (2026-12-29): an XML upload API carries the
+// client-supplied filename as element text, the same shape
+// the JSON field extractor inventories. A value counts
+// under the same gate as JSON — it carries a file
+// extension or is traversal-shaped — so a <filename>alice
+// element is not an upload. Attribute spellings
+// (filename="...") are already read by multipartFilenames.
+func xmlFilenames(body string) []string {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(body), "\ufeff"))
+	if !strings.HasPrefix(trimmed, "<") {
+		return nil
+	}
+	var names []string
+	for _, m := range xmlFilenameRe.FindAllStringSubmatch(trimmed, -1) {
+		if !jsonFilenameFields[normaliseField(m[1])] {
+			continue
+		}
+		if strings.HasSuffix(strings.TrimSpace(m[2]), "/") {
+			continue // self-closing element carries no text
+		}
+		value := m[3]
+		if value == "" {
+			value = html.UnescapeString(m[4])
+		}
+		value = strings.TrimSpace(value)
+		if extensionOf(value) != "" || isTraversalFilename(value) {
+			names = append(names, value)
+		}
+	}
+	return names
+}
+
 // hasExecutableComponent reports the Apache handler-
 // fallback shape: an executable extension component before
 // a final component that is neither executable itself nor
@@ -698,6 +747,12 @@ func hasExecutableComponent(name string) bool {
 	base = strings.TrimRight(base, `/\. :`)
 	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
 		base = base[idx+1:]
+	}
+	// .user.ini is PHP's per-directory config file, the
+	// .htaccess/web.config class (2026-12-29b); a plain
+	// .ini name is not.
+	if strings.ToLower(base) == ".user.ini" {
+		return true
 	}
 	parts := strings.Split(strings.ToLower(base), ".")
 	if len(parts) < 3 {
@@ -1295,6 +1350,12 @@ func foldDisguised(s string) string {
 		}
 		if r == '\u3000' {
 			return ' '
+		}
+		if r == '\u3002' {
+			// Ideographic full stop: a dot spelling
+			// normalising servers fold like the
+			// fullwidth full stop (2026-12-29c).
+			return '.'
 		}
 		return r
 	}, s)

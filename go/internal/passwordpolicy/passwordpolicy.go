@@ -184,9 +184,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// attribute names match exactly (data-type is not
 		// type), quoted or unquoted, first duplicate wins.
 		type formState struct {
-			id     string
-			action string
-			text   strings.Builder
+			id         string
+			action     string
+			novalidate bool
+			text       strings.Builder
 		}
 		type inputState struct {
 			attrs    map[string]string
@@ -229,7 +230,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 			case tag.name == "form" && !tag.closing:
 				if open == nil { // nested form start is ignored, as in HTML
-					open = &formState{id: tag.attrs["id"], action: tag.attrs["action"]}
+					_, novalidate := tag.attrs["novalidate"]
+					open = &formState{id: tag.attrs["id"], action: tag.attrs["action"], novalidate: novalidate}
 					forms = append(forms, open)
 				}
 			case tag.name == "form" && tag.closing:
@@ -304,6 +306,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				minlength, hasMinlength := parseMinlength(attrs["minlength"])
 				maxlength, hasMaxlength := parseMinlength(attrs["maxlength"])
 				hasPattern := validPattern(attrs["pattern"])
+				if f.novalidate {
+					// novalidate disables native
+					// constraint validation, so the
+					// declared minlength/pattern/
+					// maxlength constrain nothing in
+					// the browser (2026-12-29c).
+					hasMinlength, hasMaxlength, hasPattern = false, false, false
+				}
 				// A pattern still allowing a sub-8 password,
 				// or a maxlength under 8, is weak however
 				// strong the rest looks (2026-12-28).
@@ -514,6 +524,9 @@ func validPattern(pattern string) bool {
 	if strings.TrimSpace(pattern) == "" {
 		return false
 	}
+	// JS unicode-escape spellings compile in the
+	// browser; judge the RE2 translation (2026-12-29b).
+	pattern = jsPatternForRE2(pattern)
 	if _, err := regexp.Compile(pattern); err == nil {
 		// A pattern matching empty and every single
 		// character (.*, [\s\S]*, .{0,}) constrains

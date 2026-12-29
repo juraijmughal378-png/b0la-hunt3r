@@ -425,6 +425,7 @@ func canonicalCapability(spelling string) string {
 // insecure page every shape is loud instead of quiet —
 // one judgement per category, shape preserved.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
+	body = normalize20261229b(body)
 	insecure := strings.EqualFold(page.Scheme, "http") &&
 		!isLoopbackHost(page.Hostname())
 	emit := func(verdict, shape string) {
@@ -435,14 +436,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	budget := maxConstructArgScan
-	for _, m := range constructRe.FindAllStringIndex(body, -1) {
+	handleConstruct := func(argsStart int) {
 		if budget <= 0 {
 			// Past the argument-inspection budget the
 			// construct still counts, unclassified.
 			emit(VerdictConstruct, "PaymentRequest:construct")
-			continue
+			return
 		}
-		argsText := callArgs(body, m[1])
+		argsText := callArgs(body, argsStart)
 		args := splitTopLevel(argsText)
 		methodData := ""
 		if len(args) > 0 {
@@ -465,6 +466,18 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			emit(VerdictConstruct, "PaymentRequest:construct")
 		}
 	}
+	for _, m := range constructRe.FindAllStringIndex(body, -1) {
+		handleConstruct(m[1])
+	}
+	// 2026-12-29: new window['Payment'+'Request'](...) is
+	// the same construction when the concatenation spells
+	// exactly PaymentRequest.
+	for _, m := range constructConcatRe29.FindAllStringSubmatchIndex(body, -1) {
+		if name, ok := concatNameValue29(body[m[2]:m[3]]); ok &&
+			name == "PaymentRequest" {
+			handleConstruct(m[1])
+		}
+	}
 	scanReflectConstructC(body, page, emit, &budget)
 	for _, m := range capabilityRe.FindAllStringSubmatch(body, -1) {
 		if name := canonicalCapability(m[1]); name != "" {
@@ -478,6 +491,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		if name := canonicalCapability(spelling); name != "" {
 			emit(VerdictCapabilityCheck, "PaymentRequest:"+name)
+		}
+	}
+	// 2026-12-29: pr['can'+'MakePayment']() spelling.
+	for _, m := range capabilityConcatRe29.FindAllStringSubmatch(body, -1) {
+		if name, ok := concatNameValue29(m[1]); ok {
+			if canonical := canonicalCapability(name); canonical != "" {
+				emit(VerdictCapabilityCheck, "PaymentRequest:"+canonical)
+			}
 		}
 	}
 }
@@ -587,6 +608,18 @@ func supportedMethodLiterals(fragment string) []string {
 			continue
 		}
 		keys = append(keys, keyMatch{m[0], m[1] - 1})
+	}
+	// 2026-12-29: computed key ['supportedMethods'] or
+	// ['supported'+'Methods']; the bracket and colon must
+	// be code, not string/comment content.
+	for _, m := range computedKeyRe29.FindAllStringSubmatchIndex(fragment, -1) {
+		if masked[m[0]] != '[' || masked[m[1]-1] != ':' {
+			continue
+		}
+		if name, ok := concatNameValue29(fragment[m[2]:m[3]]); ok &&
+			name == "supportedMethods" {
+			keys = append(keys, keyMatch{m[0], m[1] - 1})
+		}
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].start < keys[j].start })
 

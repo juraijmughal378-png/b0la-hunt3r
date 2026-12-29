@@ -219,11 +219,13 @@ var (
 		`(?:^|[^A-Za-z0-9_$.])(?:var\s+|let\s+|const\s+)?` +
 			`(` + identStartPat + identPartPat + `*)\s*=\s*\(?\s*(` + chainPat + `)\s*\)?\s*(?:[;,)\]}]|$)`)
 	// Object.assign(x, {withCredentials: true}) sets the
-	// same flag (review 2026-12-28d); the key may be a
-	// quoted literal placeholder.
-	objectAssignCredentialsRe = regexp.MustCompile(
+	// same flag (review 2026-12-28d); every source
+	// argument is copied in order and a repeated key's
+	// last value wins, so the head is matched here and
+	// the sources scanned by assignCredentialEvents.
+	objectAssignHeadRe = regexp.MustCompile(
 		`(?:(?:window|globalThis|self)\s*\.\s*)?Object\s*\.\s*assign\s*\(\s*(` +
-			chainPat + `)\s*,\s*\{[^{}]*?(?:withCredentials|(\x01[0-9]+\x02))\s*:\s*`)
+			chainPat + `)\s*,`)
 	placeholderRe = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 )
 
@@ -241,7 +243,8 @@ var httpMethods = map[string]bool{
 // literal concatenation are the same call.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJS(rewrite20261229c(snippet))
+		code = normalizeParenOpen29b(code)
 		aliases := receiverAliases(code)
 		credentialed := credentialedReceivers(code, literals, aliases)
 		record := func(receiver string, pos int, apply bool, presetMethod string) {
@@ -491,23 +494,18 @@ func credentialedReceivers(code string, literals []string, aliases map[string]st
 			op: op, valuePos: m[1],
 		})
 	}
-	for _, m := range objectAssignCredentialsRe.FindAllStringSubmatchIndex(code, -1) {
+	for _, m := range objectAssignHeadRe.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && (isIdentByte(code[m[0]-1]) || code[m[0]-1] == '.') {
 			continue
 		}
-		if m[4] >= 0 {
-			// Quoted key: only 'withCredentials' counts.
-			key := code[m[4]:m[5]]
-			idx := placeholderRe.FindStringSubmatch(key)
-			if idx == nil || literalValue(literals, idx[1]) != "withCredentials" {
-				continue
-			}
-		}
-		events = append(events, credEvent{
-			pos:      m[0],
-			receiver: resolveReceiver(code[m[2]:m[3]], aliases),
-			op:       "=", valuePos: m[1],
-		})
+		receiver := resolveReceiver(code[m[2]:m[3]], aliases)
+		assignCredentialEvents(code, literals, m[1],
+			func(pos, valuePos int) {
+				events = append(events, credEvent{
+					pos: pos, receiver: receiver,
+					op: "=", valuePos: valuePos,
+				})
+			})
 	}
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].pos < events[j].pos
@@ -531,6 +529,146 @@ func credentialedReceivers(code string, literals []string, aliases map[string]st
 		}
 	}
 	return credentialed
+}
+
+// maxAssignScan bounds one Object.assign call's source
+// scan, so deeply nested assign calls in a capped body
+// cannot rescan quadratically.
+const maxAssignScan = 8192
+
+// assignCredentialEvents walks the source arguments of
+// an Object.assign call (i is just past the comma after
+// the target) in order, reporting each top-level
+// withCredentials entry of each object-literal source —
+// a key nested inside a value object is not the
+// receiver's flag, a spread object literal copies its
+// keys, and later sources/keys override earlier ones
+// by their position. A non-literal source is skipped
+// whole: it may carry the flag, but nothing literal is
+// claimed from it.
+func assignCredentialEvents(code string, literals []string, i int,
+	emit func(pos, valuePos int)) {
+	limit := i + maxAssignScan
+	if limit > len(code) {
+		limit = len(code)
+	}
+	for i < limit {
+		i = skipSpace(code, i)
+		if i >= limit || code[i] == ')' {
+			return
+		}
+		if code[i] == '{' {
+			i = scanAssignObject(code, literals, i, limit, 0, emit)
+		} else {
+			i = skipAssignExpr(code, i, limit)
+		}
+		i = skipSpace(code, i)
+		if i < limit && code[i] == ',' {
+			i++
+			continue
+		}
+		return
+	}
+}
+
+// scanAssignObject reports the top-level withCredentials
+// entries of the object literal at i ('{'), in order,
+// and returns the index just past its matching '}'.
+func scanAssignObject(code string, literals []string, i, limit, depth int,
+	emit func(pos, valuePos int)) int {
+	i++ // past '{'
+	entryStart := true
+	for i < limit {
+		i = skipSpace(code, i)
+		if i >= limit {
+			return i
+		}
+		switch code[i] {
+		case '}':
+			return i + 1
+		case ',':
+			entryStart = true
+			i++
+			continue
+		}
+		if entryStart {
+			// A spread object literal copies its keys
+			// at this position.
+			if strings.HasPrefix(code[i:], "...") {
+				j := skipSpace(code, i+3)
+				if j < limit && code[j] == '{' && depth < 32 {
+					i = scanAssignObject(code, literals, j, limit, depth+1, emit)
+					entryStart = false
+					continue
+				}
+			}
+			if valuePos, ok := assignKeyValuePos(code, literals, i); ok {
+				emit(i, valuePos)
+			}
+			entryStart = false
+		}
+		// Skip this entry's remainder (key, colon and
+		// value) to its top-level comma or the close.
+		if next := skipAssignExpr(code, i, limit); next > i {
+			i = next
+		} else {
+			i++ // malformed entry: always progress
+		}
+	}
+	return i
+}
+
+// assignKeyValuePos reports whether an object entry at i
+// is a withCredentials key — bare, quoted (a literal
+// placeholder), or computed, which the lexer has
+// normalised to .withCredentials — and where its value
+// starts.
+func assignKeyValuePos(code string, literals []string, i int) (int, bool) {
+	j := i
+	if j < len(code) && code[j] == '.' {
+		j++ // computed key, lexed to dot form
+	}
+	if strings.HasPrefix(code[j:], "withCredentials") {
+		j += len("withCredentials")
+		if j < len(code) && isIdentByte(code[j]) {
+			return 0, false
+		}
+	} else if m := placeholderRe.FindStringSubmatch(code[j:]); m != nil &&
+		literalValue(literals, m[1]) == "withCredentials" {
+		j += len(m[0])
+	} else {
+		return 0, false
+	}
+	j = skipSpace(code, j)
+	if j >= len(code) || code[j] != ':' {
+		return 0, false // shorthand/getter: no literal value
+	}
+	return j + 1, true
+}
+
+// skipAssignExpr returns the index of the top-level ','
+// or closing bracket ending the expression at i,
+// honouring nested (), [] and {} (string literals are
+// placeholders by now, so no bracket hides in one).
+func skipAssignExpr(code string, i, limit int) int {
+	depth := 0
+	for i < limit {
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return i
 }
 
 // simpleValue reports whether the expression at i is a

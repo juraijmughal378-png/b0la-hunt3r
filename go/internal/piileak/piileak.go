@@ -259,7 +259,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if strings.TrimSpace(e.ResponseBody) == "" {
 			continue
 		}
-		v, err := jsonx.Parse([]byte(e.ResponseBody))
+		v, err := jsonx.Parse([]byte(stripXSSIPrefix(e.ResponseBody)))
 		if err != nil {
 			continue
 		}
@@ -349,6 +349,7 @@ func walk(v any, depth int, nodes *int, fn func(field, value string)) {
 		}
 	case string:
 		fn("", t)
+		walkEncodedJSON(t, depth, nodes, fn)
 	case json.Number:
 		// A card serialised as a JSON number under no
 		// field name is still a card; other numbers are
@@ -384,6 +385,7 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 	switch t := v.(type) {
 	case string:
 		fn(field, t)
+		walkEncodedJSON(t, depth, nodes, fn)
 	case *jsonx.Object, jsonx.Object, []any:
 		if field != "" && (fieldMatches(field, secretFields) || fieldMatches(field, piiFields)) {
 			// A sensitive field holding a container is
@@ -447,6 +449,7 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 			if s, ok := item.(string); ok {
 				*nodes++
 				fn(field, s)
+				walkEncodedJSON(s, depth+1, nodes, fn)
 			} else if n, ok := item.(json.Number); ok && isCardNumber(n.String()) {
 				*nodes++
 				fn(field, n.String())
@@ -455,6 +458,40 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 			}
 		}
 	}
+}
+
+// stripXSSIPrefix removes an anti-hijacking guard prefix
+// ()]}', or for(;;); / while(1);) a client strips before
+// parsing the JSON behind it (2026-12-29 third pass), and
+// surrounding whitespace. Anything else is returned as-is.
+func stripXSSIPrefix(s string) string {
+	trimmed := strings.TrimSpace(s)
+	for _, prefix := range []string{")]}',", "for(;;);", "while(1);"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return trimmed
+}
+
+// walkEncodedJSON walks a JSON object/array serialised
+// inside a string value ({"data":"{\"password\":…}"}):
+// double-encoded payloads carry the same fields as the
+// plain object, so the inner names are judged too. The
+// shared depth/node budgets bound nesting, and only a
+// value that parses as a container is walked — an ordinary
+// string that merely starts with a brace is not.
+func walkEncodedJSON(value string, depth int, nodes *int, fn func(field, value string)) {
+	trimmed := stripXSSIPrefix(value)
+	if len(trimmed) < 2 || len(trimmed) > 1<<20 ||
+		(trimmed[0] != '{' && trimmed[0] != '[') {
+		return
+	}
+	parsed, err := jsonx.Parse([]byte(trimmed))
+	if err != nil {
+		return
+	}
+	walk(parsed, depth+1, nodes, fn)
 }
 
 // foldText undoes transport/obfuscation spellings so the

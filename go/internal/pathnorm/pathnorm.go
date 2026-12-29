@@ -160,6 +160,11 @@ const (
 	// layer may read as the query/fragment boundary
 	// the edge never saw.
 	ShapeEncodedDelimiter = "encoded_delimiter"
+	// ShapeTrailingDot: a segment ending in a dot
+	// (/admin.), stripped before routing by
+	// Windows/IIS-style stacks while prefix rules see a
+	// different segment (2026-12-29 lane K).
+	ShapeTrailingDot = "trailing_dot"
 )
 
 // loudShapes are the served shapes that make a
@@ -212,7 +217,8 @@ func (e Entry) Detail() string {
 		ShapeRawBackslash, ShapeEncodedDot, ShapeDoubleEncoded,
 		ShapeMatrixParam, ShapeTrailingSlash, ShapeCaseVariant,
 		ShapeEncodedUnreserved, ShapeControlChar,
-		ShapeLookalikeChar, ShapeEncodedDelimiter} {
+		ShapeLookalikeChar, ShapeEncodedDelimiter,
+		ShapeTrailingDot} {
 		known[s] = true
 	}
 	var shapeNames, identities []string
@@ -888,6 +894,11 @@ func authorityHost(scheme, authority string) string {
 		host, port = authority[:i], authority[i+1:]
 	}
 	host = strings.TrimRight(strings.ToLower(percentDecode(host)), ".")
+	// UTS46 label separators: the ideographic full stops
+	// name the same host as the ASCII dot, so evidence
+	// scopes together (2026-12-29 lane AF second pass).
+	host = strings.NewReplacer("\u3002", ".", "\uff61", ".").Replace(host)
+	host = strings.TrimRight(host, ".")
 	host = foldLookalikes(host)
 	if port != "" {
 		n, err := strconv.Atoi(port)
@@ -1120,6 +1131,10 @@ func canonicalPath(raw string) string {
 	decoded = strings.ReplaceAll(decoded, "\xc0\xbb", ";")
 	decoded = replaceUnicodeSlashes(decoded)
 	decoded = strings.ReplaceAll(decoded, "．", ".")
+	// Ideographic/halfwidth dots fold the same way
+	// (2026-12-29 lane AX third pass).
+	decoded = strings.ReplaceAll(decoded, "\u3002", ".")
+	decoded = strings.ReplaceAll(decoded, "\uff61", ".")
 	// Lookalike spellings fold to the plain route the
 	// template already renders (ａdmin is /admin), and
 	// an encoded ?/# cuts where a decoding layer may
@@ -1134,6 +1149,13 @@ func canonicalPath(raw string) string {
 	for _, seg := range strings.Split(decoded, "/") {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
+		}
+		// Trailing dots are stripped before routing by
+		// Windows/IIS-style stacks (/admin. is /admin);
+		// an all-dots segment keeps its dot-segment
+		// reading above (2026-12-29 lane K).
+		if trimmed := strings.TrimRight(seg, "."); trimmed != "" {
+			seg = trimmed
 		}
 		switch seg {
 		case "", ".":
@@ -1309,11 +1331,18 @@ func intrinsicShapes(raw string) map[string]bool {
 		decodedSeg = strings.ReplaceAll(decodedSeg, "%c0%ae", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "%ef%bc%8e", ".")
 		decodedSeg = strings.ReplaceAll(decodedSeg, "．", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "\u3002", ".")
+		decodedSeg = strings.ReplaceAll(decodedSeg, "\uff61", ".")
 		switch decodedSeg {
 		case ".":
 			shapes[ShapeDotSegment] = true
 		case "..":
 			shapes[ShapeDotDotSegment] = true
+		default:
+			if strings.HasSuffix(decodedSeg, ".") &&
+				strings.TrimRight(decodedSeg, ".") != "" {
+				shapes[ShapeTrailingDot] = true
+			}
 		}
 	}
 	return shapes

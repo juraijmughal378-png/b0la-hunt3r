@@ -432,10 +432,30 @@ func judgePolicies(ex models.Exchange, template string,
 	return enforced, anyShape
 }
 
+// contentTypeValue reads the single recorded
+// Content-Type. Duplicate headers combine into one
+// unparseable value in a browser, so sniffing decides
+// instead of whichever header came first (2026-12-29,
+// cspguard 2026-12-28b parity).
+func contentTypeValue(ex models.Exchange) (string, bool) {
+	value, count := "", 0
+	for _, h := range ex.ResponseHeaders {
+		if h.Present && h.Value != "" &&
+			strings.ToLower(strings.TrimSpace(
+				reviewFoldString(h.Name))) == "content-type" {
+			value, count = h.Value, count+1
+		}
+	}
+	if count != 1 {
+		return "", false
+	}
+	return value, true
+}
+
 // explicitNonHTML reports whether a captured content type
 // says this body is not an HTML document.
 func explicitNonHTML(ex models.Exchange) bool {
-	ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type")
+	ct, ok := contentTypeValue(ex)
 	if !ok {
 		return false
 	}
@@ -444,7 +464,7 @@ func explicitNonHTML(ex models.Exchange) bool {
 }
 
 func isHTML(ex models.Exchange, body string) bool {
-	if ct, ok := models.HeaderValue(ex.ResponseHeaders, "content-type"); ok {
+	if ct, ok := contentTypeValue(ex); ok {
 		// The media-type essence decides: a parameter
 		// mentioning text/html, or text/htmlx, is not an
 		// HTML page (wave 40, as in cspguard).

@@ -444,10 +444,15 @@ func normalizeMethod(method string) string {
 	return strings.ToUpper(b.String())
 }
 
+// maxOverrideBodyBytes bounds the form body scanned for a
+// _method override; a larger body is not parsed for one.
+const maxOverrideBodyBytes = 65536
+
 // effectiveMethod resolves method-override tunnelling
 // (wave 5B): frameworks tunnel PUT/PATCH/DELETE through a
 // POST (or, in workflow's precedent, GET) carrier via
-// _method / method_override parameters or override headers.
+// _method / method_override parameters (query or form
+// body) or override headers.
 // The recorded carrier verb alone fabricated a shadow route
 // and left the declared operation a zombie. Only a
 // state-changing override counts; a safe or junk value
@@ -461,12 +466,9 @@ func effectiveMethod(ex models.Exchange) string {
 	stateChanging := map[string]bool{
 		"POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 	}
-	clean := perfReplacer1.
-		Replace(strings.TrimSpace(ex.URL))
-	if parsed, err := url.Parse(clean); err == nil {
-		query := parsed.Query()
-		keys := make([]string, 0, len(query))
-		for key := range query {
+	overrideFrom := func(values url.Values) (string, bool) {
+		keys := make([]string, 0, len(values))
+		for key := range values {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
@@ -475,13 +477,45 @@ func effectiveMethod(ex models.Exchange) string {
 				if strings.ToLower(key) != want {
 					continue
 				}
-				for _, value := range query[key] {
+				for _, value := range values[key] {
 					if candidate := normalizeMethod(value); stateChanging[candidate] {
-						return candidate
+						return candidate, true
 					}
 				}
 			}
 		}
+		return "", false
+	}
+	clean := perfReplacer1.
+		Replace(strings.TrimSpace(ex.URL))
+	if parsed, err := url.Parse(clean); err == nil {
+		if candidate, ok := overrideFrom(parsed.Query()); ok {
+			return candidate
+		}
+	}
+	// The canonical Rails/Laravel form carries _method in
+	// the POST body, not the query (2026-12-29). Only a
+	// form-encoded body counts: ParseQuery on a JSON body
+	// yields no _method key, and the size bound keeps a
+	// hostile body from being parsed whole.
+	if len(ex.RequestBody) <= maxOverrideBodyBytes &&
+		strings.Contains(ex.RequestBody, "=") {
+		if values, err := url.ParseQuery(ex.RequestBody); err == nil {
+			if candidate, ok := overrideFrom(values); ok {
+				return candidate
+			}
+		}
+	}
+	// A file-upload form carries the same hidden field
+	// as a multipart part, not a form pair (2026-12-29
+	// second pass). The real file part routinely pushes
+	// the body past the form bound, so the multipart
+	// marker search — a linear scan reading only the
+	// field's first value line — is not size-bound
+	// (2026-12-29 third pass).
+	if candidate, ok := multipartOverride(ex.RequestBody); ok &&
+		stateChanging[candidate] {
+		return candidate
 	}
 	for _, name := range []string{
 		"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
@@ -493,6 +527,46 @@ func effectiveMethod(ex models.Exchange) string {
 		}
 	}
 	return method
+}
+
+// multipartOverride reads a _method / method_override
+// field from a multipart form body: a Content-Disposition
+// part naming the field, a blank line, then the value on
+// its own line. Only the field name and the first value
+// line are read; file parts are never inspected.
+func multipartOverride(body string) (string, bool) {
+	if !strings.Contains(body, "Content-Disposition:") {
+		return "", false
+	}
+	for _, field := range []string{"_method", "method_override"} {
+		for _, marker := range []string{
+			`name="` + field + `"`, "name='" + field + "'",
+			"name=" + field + ";", "name=" + field + "\r",
+			"name=" + field + "\n",
+		} {
+			i := strings.Index(body, marker)
+			if i < 0 {
+				continue
+			}
+			rest := body[i+len(marker):]
+			blank := strings.Index(rest, "\r\n\r\n")
+			skip := 4
+			if j := strings.Index(rest, "\n\n"); j >= 0 && (blank < 0 || j < blank) {
+				blank, skip = j, 2
+			}
+			if blank < 0 {
+				continue
+			}
+			value := rest[blank+skip:]
+			if j := strings.IndexAny(value, "\r\n"); j >= 0 {
+				value = value[:j]
+			}
+			if candidate := normalizeMethod(value); candidate != "" {
+				return candidate, true
+			}
+		}
+	}
+	return "", false
 }
 
 // normalizeLabel canonicalises an identity label the
@@ -1031,6 +1105,15 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 		methodKey := fmt.Sprintf("%d:%s", len(ex.Method), ex.Method)
 		if strings.Contains(ex.URL, "?") {
 			methodKey += fmt.Sprintf("\x00%d:%s", len(ex.URL), ex.URL)
+		}
+		// A form-body override (2026-12-29) likewise joins
+		// the key, bounded to the bodies effectiveMethod
+		// actually scans, so recordings differing only in
+		// the body cannot share an effective method.
+		if ex.RequestBody != "" &&
+			len(ex.RequestBody) <= maxOverrideBodyBytes {
+			methodKey += fmt.Sprintf("\x00%d:%s",
+				len(ex.RequestBody), ex.RequestBody)
 		}
 		for _, h := range ex.RequestHeaders {
 			if h.Present && strings.Contains(strings.ToLower(h.Name), "method") {

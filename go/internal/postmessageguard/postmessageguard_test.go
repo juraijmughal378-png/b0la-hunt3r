@@ -38,7 +38,6 @@ func TestListenerWithOriginCheckQuiet(t *testing.T) {
 		`<script>addEventListener('message', e => { if (e.origin !== 'https://ok.example.test') return; });</script>`,
 		`<script>addEventListener('message', e => { if (!allowedOrigins.includes(e.origin)) return; });</script>`,
 		`<script>window.onmessage = e => { if (trustedOrigin === e.origin) act(e.data); };</script>`,
-		`<script>addEventListener('message', e => { if (e.origin.includes('example.test')) act(); });</script>`,
 	} {
 		entries := Analyze([]models.Exchange{page(body)})
 		if len(entries) != 1 || entries[0].Verdict != VerdictListenerWithOriginCheck || entries[0].Loud {

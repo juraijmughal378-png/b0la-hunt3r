@@ -229,6 +229,15 @@ var (
 			`|Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,)`)
 	webnnBuilderRHSRe = regexp.MustCompile(
 		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?MLGraphBuilder\b`)
+	// A navigator alias (review 2026-12-29): the bare
+	// navigator object as a value, ml taken from such
+	// an alias, and the createContext call through one.
+	webnnNavRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*((?:window|globalThis|self)\s*\.\s*)?navigator\s*\)?\s*(?:;|,|\)|\]|}|$)`)
+	webnnAliasMLRHSRe = regexp.MustCompile(
+		`^\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*ml\s*\)?\s*(?:;|,|\)|\]|}|$)`)
+	webnnNavAliasContextRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*ml\s*\.\s*createContext\s*(?:\(|\.\s*(?:call|apply)\s*\()`)
 	placeholderRe = regexp.MustCompile("\x01([0-9]+)\x02")
 )
 
@@ -268,6 +277,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJS(snippet)
+		code = review29bNormalize(code)
 		navShadowed := shadowedGlobal(code, "navigator")
 		builderShadowed := shadowedGlobal(code, "MLGraphBuilder")
 		bareNav := func(match string) bool {
@@ -346,6 +356,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					}
 					return "builder"
 				}
+				if m := webnnAliasMLRHSRe.FindStringSubmatch(rhs); m != nil &&
+					live[m[1]] == "nav" {
+					return "ml"
+				}
+				if m := webnnNavRHSRe.FindStringSubmatchIndex(rhs); m != nil {
+					if m[2] < 0 && navShadowed {
+						return ""
+					}
+					return "nav"
+				}
 				return chainKind(rhs, live)
 			},
 			func(rhsName, rhsTail string, entries map[string]string) map[string]string {
@@ -365,6 +385,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					if alias, ok := entries["MLGraphBuilder"]; ok {
 						out[alias] = "builder"
 					}
+					if alias, ok := entries["navigator"]; ok {
+						out[alias] = "nav"
+					}
 				}
 				return out
 			})
@@ -372,6 +395,13 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			name := code[m[2]:m[3]]
 			if name != "navigator" && boundaryBefore(code, m[0]) &&
 				trackedKindAt(bindings, name, m[0]) == "ml" {
+				emit(VerdictCreateContext, "ml.createContext")
+			}
+		}
+		for _, m := range webnnNavAliasContextRe.FindAllStringSubmatchIndex(code, -1) {
+			name := code[m[2]:m[3]]
+			if name != "navigator" && boundaryBefore(code, m[0]) &&
+				trackedKindAt(bindings, name, m[0]) == "nav" {
 				emit(VerdictCreateContext, "ml.createContext")
 			}
 		}

@@ -172,6 +172,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, _ := lexJS(snippet)
+		code = review29bNormalize(code)
 		shadowed := map[string]bool{}
 		for _, p := range ctorPatterns {
 			if _, done := shadowed[p.name]; !done {

@@ -50,6 +50,12 @@ func scanTags(body string, fn func(htmlTag)) {
 	// byte lengths (İ, K) and would shift every index.
 	lower := asciiLower(body)
 	templateDepth := 0
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore a base token; script and template are
+	// still processed in select.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
 	type frame struct {
 		name        string
 		integration bool
@@ -125,6 +131,19 @@ func scanTags(body string, fn func(htmlTag)) {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if templateDepth == 0 && !inForeign() {
+				switch name {
+				case "select":
+					inSelect = false
+				case "frameset":
+					if framesetDepth > 0 {
+						framesetDepth--
+						if framesetDepth == 0 {
+							framesetDone = true
+						}
+					}
+				}
+			}
 			for s := len(stack) - 1; s >= 0; s-- {
 				if stack[s].name == name {
 					stack = stack[:s]
@@ -134,7 +153,18 @@ func scanTags(body string, fn func(htmlTag)) {
 			continue
 		}
 		if name == "plaintext" && !inForeign() {
+			if inSelect || framesetDepth > 0 || framesetDone {
+				continue
+			}
 			return
+		}
+		if templateDepth == 0 && !inForeign() &&
+			rawTextElements[name] &&
+			(inSelect || framesetDepth > 0 || framesetDone) &&
+			name != "script" &&
+			!(inSelect && name == "textarea") &&
+			!((framesetDepth > 0 || framesetDone) && name == "noframes") {
+			continue
 		}
 		content := ""
 		// Raw/RCDATA consumption is an HTML-content rule;
@@ -179,6 +209,42 @@ func scanTags(body string, fn func(htmlTag)) {
 				continue
 			}
 		}
+		if inSelect {
+			switch name {
+			case "script":
+			case "template":
+				templateDepth = 1
+				continue
+			case "input", "keygen", "textarea", "table":
+				inSelect = false // table pops the select (2026-12-29c)
+			case "select":
+				inSelect = false
+				continue
+			default:
+				continue
+			}
+			fn(htmlTag{name: name, attrs: attrs, content: content})
+			continue
+		}
+		if framesetDepth > 0 || framesetDone {
+			switch name {
+			case "script":
+				if framesetDone {
+					continue // "after frameset" ignores it (2026-12-29c)
+				}
+			case "frame", "frameset", "noframes":
+				if framesetDone {
+					continue
+				}
+				if name == "frameset" {
+					framesetDepth++
+				}
+			default:
+				continue
+			}
+			fn(htmlTag{name: name, attrs: attrs, content: content})
+			continue
+		}
 		switch name {
 		case "template":
 			templateDepth = 1
@@ -188,6 +254,10 @@ func scanTags(body string, fn func(htmlTag)) {
 				stack = append(stack, frame{name, false})
 			}
 			continue
+		case "select":
+			inSelect = true
+		case "frameset":
+			framesetDepth = 1
 		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})
 	}

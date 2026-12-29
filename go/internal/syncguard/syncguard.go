@@ -233,10 +233,11 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 	}
 	for _, snippet := range extractJS(body) {
-		if !snippetMayMatch(snippet, "ync", "erviceWorker") {
+		if !snippetMayMatch(snippet, "ync", "erviceWorker", "eval",
+			"unction", "etTimeout", "etInterval", "mport") {
 			continue
 		}
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		tr := &regTracker{code: code, reassign: map[string]*regexp.Regexp{}}
 		for _, m := range syncAssignRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {

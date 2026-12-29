@@ -231,7 +231,16 @@ func mayContainWorker(body string) bool {
 		strings.Contains(body, `\u`) ||
 		strings.Contains(body, `["`) ||
 		strings.Contains(body, "['") ||
-		strings.Contains(body, "[`")
+		strings.Contains(body, "[`") ||
+		// Review 2026-12-29c: string-eval / Reflect.get /
+		// named-frame spellings may assemble the
+		// constructor name from concatenated pieces.
+		strings.Contains(body, "Reflect") ||
+		strings.Contains(body, "eval") ||
+		strings.Contains(body, "Function") ||
+		strings.Contains(body, "setTimeout") ||
+		strings.Contains(body, "setInterval") ||
+		strings.Contains(body, "frames")
 }
 
 // scanState is the alias/shadow state at one point in a
@@ -239,7 +248,11 @@ func mayContainWorker(body string) bool {
 // "" once reassigned to something else) and global-object
 // names reassigned away from the global.
 type scanState struct {
-	aliases    map[string]string
+	aliases map[string]string
+	// globals tracks alias chains through the global
+	// object itself (const a = window; const b = a;
+	// new b.Worker(...), review 2026-12-29b).
+	globals    map[string]bool
 	badGlobals map[string]bool
 	shadowed   map[string]bool
 }
@@ -248,14 +261,24 @@ type scanState struct {
 // one hit.
 func scan(rawBody string, page *url.URL,
 	add func(verdict string, loud bool, shape string)) {
+	// Review 2026-12-29c rewrite first: a Worker assembled
+	// by Reflect.get/eval string concatenation may carry
+	// no worker needle until it is canonicalised.
+	rawBody = rewrite20261229c(rawBody)
 	if !mayContainWorker(rawBody) {
 		return
 	}
 	body, spans := codeViewSpans(rawBody)
+	shadowed := shadowedNames(body, spans)
 	state := &scanState{
-		aliases:    map[string]string{},
-		badGlobals: map[string]bool{},
-		shadowed:   shadowedNames(body, spans),
+		aliases: map[string]string{},
+		globals: map[string]bool{},
+		// A locally declared Reflect starts bad; an
+		// assignment from a global Reflect expression
+		// (const Reflect = window.Reflect) restores it,
+		// mirroring tracked Worker aliases.
+		badGlobals: map[string]bool{"Reflect": shadowed["Reflect"]},
+		shadowed:   shadowed,
 	}
 	events := aliasEvents(body, spans)
 	// Construction sites and alias events in source order,
@@ -281,7 +304,24 @@ func scan(rawBody string, page *url.URL,
 			applyAliasEvent(body, state, events[ei])
 			ei++
 		}
-		if inSpans(spans, at) || precededByMember(body, at) {
+		if inSpans(spans, at) {
+			continue
+		}
+		// A Reflect head may be bare, qualified through a
+		// global object (window.Reflect) or parenthesised
+		// ((Reflect)); a shadowed/reassigned Reflect or a
+		// non-global qualifier is some other object. The
+		// head check also reports how many grouping
+		// parentheses close after Reflect before
+		// .construct.
+		headParens := 0
+		if isReflect {
+			parens, headOK := reflectHeadParens(body, at, state)
+			if !headOK {
+				continue
+			}
+			headParens = parens
+		} else if precededByMember(body, at) {
 			continue
 		}
 		if i < len(body) && isIdentByte(body[i]) {
@@ -291,7 +331,7 @@ func scan(rawBody string, page *url.URL,
 		var argPos int
 		var ok bool
 		if isReflect {
-			kind, argPos, ok = parseReflectConstruction(body, i, state)
+			kind, argPos, ok = parseReflectConstruction(body, i, state, headParens)
 		} else {
 			kind, argPos, ok = parseConstruction(body, i, state)
 		}
@@ -448,6 +488,14 @@ func parseCtorExpr(s string, i int, state *scanState) (string, int, bool) {
 			kind = strings.ToLower(name)
 		}
 	default:
+		if state.globals[name] {
+			member, mend, ok := parseMemberName(s, end)
+			if !ok || (member != "Worker" && member != "SharedWorker") {
+				return "", i, false
+			}
+			kind, end = strings.ToLower(member), mend
+			break
+		}
 		tracked, seen := state.aliases[name]
 		if !seen || tracked == "" {
 			return "", i, false
@@ -480,10 +528,16 @@ func parseConstruction(s string, i int, state *scanState) (string, int, bool) {
 }
 
 // parseReflectConstruction reads .construct(Ctor, [arg…])
-// after a Reflect keyword ending at i, returning the kind
-// and the first argument-array element start.
-func parseReflectConstruction(s string, i int, state *scanState) (string, int, bool) {
-	member, end, ok := parseMemberName(s, i)
+// after a Reflect keyword ending at i, consuming the
+// headParens grouping parentheses that wrap the Reflect
+// head, returning the kind and the first argument-array
+// element start.
+func parseReflectConstruction(s string, i int, state *scanState, headParens int) (string, int, bool) {
+	end, ok := closeParens(s, i, headParens)
+	if !ok {
+		return "", i, false
+	}
+	member, end, ok := parseMemberName(s, end)
 	if !ok || member != "construct" {
 		return "", i, false
 	}
@@ -504,6 +558,144 @@ func parseReflectConstruction(s string, i int, state *scanState) (string, int, b
 		return "", i, false
 	}
 	return kind, end + 1, true
+}
+
+// trimSpaceBack returns i moved back over whitespace, so
+// s[:result] ends at the last non-whitespace byte before i.
+func trimSpaceBack(s string, i int) int {
+	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' ||
+		s[i-1] == '\r' || s[i-1] == '\f' || s[i-1] == '\v') {
+		i--
+	}
+	return i
+}
+
+// groupingParens counts the grouping parentheses
+// immediately wrapping the expression starting at start:
+// ((Reflect)) is two, while the call parenthesis in
+// foo(Reflect) is none — a '(' after a value (identifier,
+// ), ], string, number) calls it rather than grouping,
+// unless the identifier is an operator keyword such as
+// return or typeof.
+func groupingParens(s string, start int) int {
+	count, pos := 0, start
+	for {
+		p := trimSpaceBack(s, pos)
+		if p == 0 || s[p-1] != '(' {
+			return count
+		}
+		paren := p - 1
+		q := trimSpaceBack(s, paren)
+		if q > 0 {
+			c := s[q-1]
+			if c == ')' || c == ']' || c == '"' || c == '\'' || c == '`' {
+				return count
+			}
+			if q >= 2 && s[q-2:q] == "?." {
+				return count // foo?.(…) optional call
+			}
+			if isIdentByte(c) || c >= 0x80 {
+				wordStart := q
+				for wordStart > 0 && (isIdentByte(s[wordStart-1]) ||
+					s[wordStart-1] >= 0x80) {
+					wordStart--
+				}
+				switch s[wordStart:q] {
+				case "return", "typeof", "case", "delete", "void",
+					"in", "of", "instanceof", "new", "throw",
+					"yield", "await", "else", "do":
+				default:
+					return count
+				}
+			}
+		}
+		count++
+		pos = paren
+	}
+}
+
+// reflectHeadParens judges the Reflect keyword at at: a
+// bare Reflect must not be shadowed or reassigned away, a
+// qualified window.Reflect must hang off an unshadowed
+// global object (foo.Reflect and foo(window).Reflect are
+// dynamic), and either may be parenthesised. It returns
+// how many grouping parentheses close after Reflect
+// before .construct: ((window.Reflect)) is two,
+// (window).Reflect is none.
+func reflectHeadParens(s string, at int, state *scanState) (int, bool) {
+	j := trimSpaceBack(s, at)
+	if j == 0 || s[j-1] != '.' {
+		if precededByMember(s, at) || state.badGlobals["Reflect"] {
+			return 0, false
+		}
+		return groupingParens(s, at), true
+	}
+	qualEnd := j - 1 // before the dot
+	if qualEnd > 0 && s[qualEnd-1] == '?' {
+		qualEnd-- // optional chain window?.Reflect
+	}
+	qualEnd = trimSpaceBack(s, qualEnd)
+	qualParens := 0
+	for qualEnd > 0 && s[qualEnd-1] == ')' {
+		qualParens++
+		qualEnd = trimSpaceBack(s, qualEnd-1)
+	}
+	qualStart := qualEnd
+	for qualStart > 0 && (isIdentByte(s[qualStart-1]) ||
+		s[qualStart-1] >= 0x80) {
+		qualStart--
+	}
+	qualifier := s[qualStart:qualEnd]
+	globalQual := globalObjects[qualifier] &&
+		!state.shadowed[qualifier] && !state.badGlobals[qualifier]
+	if !globalQual && !state.globals[qualifier] ||
+		precededByMember(s, qualStart) {
+		return 0, false
+	}
+	grouping := groupingParens(s, qualStart)
+	if grouping < qualParens {
+		return 0, false // foo(window).Reflect: a call result
+	}
+	return grouping - qualParens, true
+}
+
+// parseReflectExpr reads a Reflect expression at i —
+// bare, global-qualified or parenthesised — for judging
+// an assignment to Reflect itself. A bare Reflect counts
+// only while it still names the global.
+func parseReflectExpr(s string, i int, state *scanState) (int, bool) {
+	i = skipSpace(s, i)
+	parens := 0
+	for i < len(s) && s[i] == '(' {
+		parens++
+		i = skipSpace(s, i+1)
+	}
+	name, end := readIdent(s, i)
+	switch {
+	case name == "Reflect":
+		if state.badGlobals["Reflect"] {
+			return i, false
+		}
+	case globalObjects[name]:
+		if state.shadowed[name] || state.badGlobals[name] {
+			return i, false
+		}
+		member, mend, ok := parseMemberName(s, end)
+		if !ok || member != "Reflect" {
+			return i, false
+		}
+		end = mend
+	default:
+		if !state.globals[name] {
+			return i, false
+		}
+		member, mend, ok := parseMemberName(s, end)
+		if !ok || member != "Reflect" {
+			return i, false
+		}
+		end = mend
+	}
+	return closeParens(s, end, parens)
 }
 
 // parseWorkerArg reads the first constructor argument at i:
@@ -791,8 +983,9 @@ func aliasEvents(body string, spans []litSpan) []aliasEvent {
 		for _, prop := range strings.Split(body[m[2]:m[3]], ",") {
 			name, target, found := strings.Cut(prop, ":")
 			name, _, _ = strings.Cut(name, "=")
-			name = strings.TrimSpace(name)
-			if name != "Worker" && name != "SharedWorker" {
+			name = strings.Trim(strings.TrimSpace(name), `'"`+"`")
+			if name != "Worker" && name != "SharedWorker" &&
+				name != "Reflect" && !globalObjects[name] {
 				continue
 			}
 			target, _, _ = strings.Cut(target, "=")
@@ -844,7 +1037,9 @@ func isCompareOrArrow(s string, i int) bool {
 func applyAliasEvent(body string, state *scanState, ev aliasEvent) {
 	if ev.rhs < 0 {
 		state.aliases[ev.name] = ""
-		if globalObjects[ev.name] || ev.name == "URL" {
+		state.globals[ev.name] = false
+		if globalObjects[ev.name] || ev.name == "URL" ||
+			ev.name == "Reflect" {
 			state.badGlobals[ev.name] = true
 		}
 		return
@@ -852,9 +1047,27 @@ func applyAliasEvent(body string, state *scanState, ev aliasEvent) {
 	if ev.destrct {
 		// const {Worker: W} = window — only a global
 		// object RHS makes W the real constructor.
-		rhs, _ := readIdent(body, skipSpace(body, ev.rhs))
-		if globalObjects[rhs] && !state.shadowed[rhs] &&
-			!state.badGlobals[rhs] {
+		// const {Reflect} = window likewise restores a
+		// shadowed Reflect; any other RHS leaves it bad.
+		// const {window: a} = globalThis binds a to the
+		// global object itself (review 2026-12-29b).
+		rhs, rhsEnd := readIdent(body, skipSpace(body, ev.rhs))
+		global := globalObjects[rhs] && !state.shadowed[rhs] &&
+			!state.badGlobals[rhs] || state.globals[rhs]
+		if globalObjects[ev.kind] {
+			end, ok := parseGlobalExpr29b(body, ev.rhs, state)
+			state.globals[ev.name] = ok && assignmentEnds(body, end)
+			state.aliases[ev.name] = ""
+			return
+		}
+		if ev.kind == "reflect" {
+			if ev.name == "Reflect" {
+				state.badGlobals["Reflect"] =
+					!(global && assignmentEnds(body, rhsEnd))
+			}
+			return
+		}
+		if global {
 			state.aliases[ev.name] = ev.kind
 		} else {
 			state.aliases[ev.name] = ""
@@ -864,13 +1077,67 @@ func applyAliasEvent(body string, state *scanState, ev aliasEvent) {
 	if kind, end, ok := parseCtorExpr(body, ev.rhs, state); ok &&
 		assignmentEnds(body, end) {
 		state.aliases[ev.name] = kind
+		state.globals[ev.name] = false
+		return
+	}
+	if end, ok := parseGlobalExpr29b(body, ev.rhs, state); ok &&
+		assignmentEnds(body, end) {
+		// const a = window / const b = a: a global-object
+		// alias chain (review 2026-12-29b).
+		state.globals[ev.name] = true
+		state.aliases[ev.name] = ""
+		if globalObjects[ev.name] {
+			state.badGlobals[ev.name] = false
+		}
 		return
 	}
 	state.aliases[ev.name] = ""
-	if globalObjects[ev.name] || ev.name == "URL" {
+	state.globals[ev.name] = false
+	if ev.name == "Reflect" {
+		// Reflect = window.Reflect keeps the global;
+		// any other RHS reassigns it away.
+		end, ok := parseReflectExpr(body, ev.rhs, state)
+		state.badGlobals["Reflect"] = !(ok && assignmentEnds(body, end))
+	} else if globalObjects[ev.name] || ev.name == "URL" {
 		rhs, _ := readIdent(body, skipSpace(body, ev.rhs))
 		state.badGlobals[ev.name] = !globalObjects[rhs]
 	}
+}
+
+// parseGlobalExpr29b reads a pure global-object
+// expression at i: a global-object name that is not
+// shadowed or reassigned away, or a tracked global
+// alias, optionally parenthesised and followed by
+// global-object members (window.window, a.self).
+func parseGlobalExpr29b(s string, i int, state *scanState) (int, bool) {
+	i = skipSpace(s, i)
+	parens := 0
+	for i < len(s) && s[i] == '(' {
+		parens++
+		i = skipSpace(s, i+1)
+	}
+	name, end := readIdent(s, i)
+	if name == "" {
+		return i, false
+	}
+	if globalObjects[name] {
+		if state.shadowed[name] || state.badGlobals[name] {
+			return i, false
+		}
+	} else if !state.globals[name] {
+		return i, false
+	}
+	for {
+		if member, mend, ok := parseMemberName(s, end); ok {
+			if !globalObjects[member] {
+				return i, false
+			}
+			end = mend
+			continue
+		}
+		break
+	}
+	return closeParens(s, end, parens)
 }
 
 // assignmentEnds reports whether the expression ending at
@@ -913,7 +1180,7 @@ var shadowDeclRes = map[string]*regexp.Regexp{}
 func init() {
 	for _, name := range []string{
 		"Worker", "SharedWorker", "window", "self",
-		"globalThis", "top", "parent", "URL",
+		"globalThis", "top", "parent", "URL", "Reflect",
 	} {
 		shadowDeclRes[name] = regexp.MustCompile(
 			`(?:function|class|const|let|var)\s+` + name + `\b|` +

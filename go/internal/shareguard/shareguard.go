@@ -195,7 +195,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		scanCode(code, literals, emit)
 	}
 }
@@ -589,7 +589,8 @@ var (
 
 var qualifierNameRe = regexp.MustCompile(`\b(window|globalThis|self|top|parent|frames|opener|navigator)\b`)
 
-var scanNeedles = []string{"share", "navigator", "nav", "sha", `\u`, `\x`, "&#", "%"}
+var scanNeedles = []string{"share", "navigator", "nav", "sha", `\u`, `\x`, "&#", "%",
+	"eval", "function", "settimeout", "setinterval", "import"}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
 	shadowed := shadowedNames(code)

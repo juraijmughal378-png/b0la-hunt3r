@@ -51,15 +51,31 @@ func scanTags(body string, fn func(htmlTag)) {
 		return
 	}
 	lower := asciiLower(body)
-	templateDepth := 0
-	foreignDepth := 0
+	// Inert contexts nest on a stack, not counters: a
+	// misnested close (</template> around an open <svg>)
+	// pops everything up to its match, as the tree
+	// builder does (2026-12-29c, cspguard wave15 parity).
+	var stack []string
+	depthOf := func(names ...string) int {
+		n := 0
+		for _, frame := range stack {
+			for _, name := range names {
+				if frame == name {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	templateDepth := func() int { return depthOf("template") }
+	foreignDepth := func() int { return depthOf("svg", "math") }
 	bodyStarted := false
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
 			return
 		}
-		if templateDepth == 0 && foreignDepth == 0 &&
+		if templateDepth() == 0 && foreignDepth() == 0 &&
 			strings.TrimSpace(body[i:i+j]) != "" {
 			bodyStarted = true // text starts the body
 		}
@@ -117,13 +133,12 @@ func scanTags(body string, fn func(htmlTag)) {
 			switch name {
 			case "body", "html", "frameset":
 				bodyStarted = true
-			case "template":
-				if templateDepth > 0 {
-					templateDepth--
-				}
-			case "svg", "math":
-				if foreignDepth > 0 {
-					foreignDepth--
+			case "template", "svg", "math":
+				for d := len(stack) - 1; d >= 0; d-- {
+					if stack[d] == name {
+						stack = stack[:d]
+						break
+					}
 				}
 			}
 			continue
@@ -131,8 +146,8 @@ func scanTags(body string, fn func(htmlTag)) {
 		if name == "plaintext" {
 			return
 		}
-		if rawTextElements[name] && foreignDepth == 0 {
-			if templateDepth == 0 && !headElements[name] {
+		if rawTextElements[name] && foreignDepth() == 0 {
+			if templateDepth() == 0 && !headElements[name] {
 				bodyStarted = true
 			}
 			close := rawTextClose(lower, name, i)
@@ -146,27 +161,25 @@ func scanTags(body string, fn func(htmlTag)) {
 			i = close + gt + 1
 			continue
 		}
-		if templateDepth > 0 || foreignDepth > 0 {
+		if templateDepth() > 0 || foreignDepth() > 0 {
 			switch name {
 			case "template":
-				if foreignDepth == 0 {
-					templateDepth++
-				}
+				stack = append(stack, name)
 			case "svg", "math":
 				if !selfClosing {
-					foreignDepth++
+					stack = append(stack, name)
 				}
 			}
 			continue
 		}
 		switch name {
 		case "template":
-			templateDepth = 1
+			stack = append(stack, name)
 			continue
 		case "svg", "math":
 			bodyStarted = true
 			if !selfClosing {
-				foreignDepth = 1
+				stack = append(stack, name)
 			}
 			continue
 		}

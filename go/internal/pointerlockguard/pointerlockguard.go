@@ -188,6 +188,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 	}
 	for _, snippet := range extractJS(body) {
 		code, literals := lexJSStringEvalC(snippet)
+		code = normalize20261229b(code, literals)
 		for range pointerRequestRe.FindAllStringIndex(code, -1) {
 			emit(VerdictRequest, "requestPointerLock")
 		}

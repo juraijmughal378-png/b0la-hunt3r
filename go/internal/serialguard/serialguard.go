@@ -181,7 +181,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJSStringEvalC(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		scanCode(code, literals, emit)
 	}
 }
@@ -381,7 +381,7 @@ var (
 )
 
 var scanNeedles = []string{"serial", "navigator", `\u`, "&#", "javascript", "srcdoc",
-	"eval", "function", "settimeout", "setinterval"}
+	"eval", "function", "settimeout", "setinterval", "import"}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
 	emitMethod := func(name string) {

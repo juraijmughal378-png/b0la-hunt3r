@@ -60,7 +60,9 @@ package redirect
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"regexp"
@@ -68,7 +70,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
@@ -131,6 +132,15 @@ var redirectParams = map[string]bool{
 	// WS-Fed wreply.
 	"postlogoutredirecturi": true, "relaystate": true,
 	"wreply": true,
+	// Compound post-action destinations (2026-12-29
+	// lane K): the success/error/logout redirect and
+	// continue/back/forward-to spellings login flows use.
+	"successredirect": true, "errorredirect": true,
+	"logoutredirect": true, "postloginredirect": true,
+	"continueto": true, "redirectpath": true,
+	"backto": true, "forwardto": true,
+	"targetpath": true, "destinationpath": true,
+	"redirecttourl": true, "afterlogin": true,
 }
 
 func normaliseParam(name string) string {
@@ -313,6 +323,10 @@ func classifyValue(value, ownHost, ownScheme string) (shape, host string) {
 	trimmed := wsStripReplacer.Replace(value)
 	trimmed = strings.TrimLeftFunc(trimmed, func(r rune) bool { return r <= 0x20 })
 	trimmed = strings.TrimSpace(trimmed)
+	// A fullwidth colon is folded to the scheme
+	// separator by NFKC-normalising stacks
+	// (2026-12-29 lane AX third pass).
+	trimmed = strings.ReplaceAll(trimmed, "\uff1a", ":")
 	if trimmed == "" {
 		return ShapeOther, ""
 	}
@@ -493,6 +507,78 @@ func parsePairs(raw string) map[string][]string {
 	return out
 }
 
+// duplicateJSONObject is a JSON object preserving every
+// key copy in document order: stacks disagree on
+// first-vs-last duplicate keys, so a last-wins parse
+// hides the copy a first-wins stack reads
+// (2026-12-29 lane AF second pass).
+type duplicateJSONObject struct {
+	keys   []string
+	values []any
+}
+
+func parseDuplicateJSON(body string) (any, bool) {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	v, ok := parseDuplicateJSONValue(dec, 0)
+	if !ok {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	return v, true
+}
+
+func parseDuplicateJSONValue(dec *json.Decoder, depth int) (any, bool) {
+	if depth > 1000 {
+		return nil, false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, true
+	}
+	switch delim {
+	case '{':
+		obj := &duplicateJSONObject{}
+		for dec.More() {
+			kt, err := dec.Token()
+			key, isKey := kt.(string)
+			if err != nil || !isKey {
+				return nil, false
+			}
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj.keys = append(obj.keys, key)
+			obj.values = append(obj.values, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return obj, true
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			val, ok := parseDuplicateJSONValue(dec, depth+1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, false
+		}
+		return arr, true
+	}
+	return nil, false
+}
+
 // bodyRedirectParams returns redirect-shaped string fields
 // in a JSON request body, by field name as sent.
 func bodyRedirectParams(body string) map[string][]string {
@@ -507,8 +593,8 @@ func bodyRedirectParams(body string) map[string][]string {
 	if body == "" {
 		return out
 	}
-	parsed, err := jsonx.Parse([]byte(body))
-	if err != nil {
+	parsed, ok := parseDuplicateJSON(body)
+	if !ok {
 		for name, vals := range parsePairs(body) {
 			if isRedirectParam(name) {
 				out[name] = append(out[name], vals...)
@@ -522,10 +608,10 @@ func bodyRedirectParams(body string) map[string][]string {
 			return
 		}
 		switch v := value.(type) {
-		case *jsonx.Object:
-			for _, key := range v.Keys {
+		case *duplicateJSONObject:
+			for i, key := range v.keys {
 				if isRedirectParam(key) {
-					switch val := v.Values[key].(type) {
+					switch val := v.values[i].(type) {
 					case string:
 						out[key] = append(out[key], val)
 					case []any:
@@ -536,7 +622,7 @@ func bodyRedirectParams(body string) map[string][]string {
 						}
 					}
 				}
-				walk(v.Values[key], depth-1)
+				walk(v.values[i], depth-1)
 			}
 		case []any:
 			for _, item := range v {

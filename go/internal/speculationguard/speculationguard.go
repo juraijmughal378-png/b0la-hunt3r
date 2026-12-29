@@ -380,11 +380,18 @@ func judgeRule(kind string, rawRule json.RawMessage, page, base *url.URL,
 		invalid()
 		return
 	}
+	// relative_to:"ruleset" resolves against the
+	// ruleset (document) URL, ignoring the document
+	// base URL (2026-12-29); "document"/absent honours it.
+	urlBase := base
 	if raw, has := rule["relative_to"]; has {
 		var rel string
 		if !jsonString(raw, &rel) || (rel != "ruleset" && rel != "document") {
 			invalid()
 			return
+		}
+		if rel == "ruleset" {
+			urlBase = page
 		}
 	}
 	rawURLs, has := rule["urls"]
@@ -404,7 +411,7 @@ func judgeRule(kind string, rawRule json.RawMessage, page, base *url.URL,
 		values = append(values, value)
 	}
 	for _, value := range values {
-		t := classifyTargetBase(page, base, value)
+		t := classifyTargetBase(page, urlBase, value)
 		shape := kind + ":" + t.Form + ":" + t.Relation + suffix
 		switch {
 		case t.Relation == "opaque" || t.Relation == "malformed":

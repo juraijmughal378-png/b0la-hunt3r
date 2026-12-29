@@ -40,7 +40,8 @@ func TestH19PreloadAndPassiveCarriers(t *testing.T) {
 		`<link rel="apple-touch-icon" href="http://cdn.example.net/f.png">`,
 		`<link rel="manifest" href="http://cdn.example.net/m.json">`,
 		`<link rel="preload" as="image" href="http://cdn.example.net/p.png">`,
-		`<frameset><frame src="http://frame.example.net/x"></frameset>`,
+		// frame src is mixed-active since 2026-12-29
+		// (review_20261229_test.go), not passive.
 		`<body background="http://img.example.net/bg.png">`,
 		`<table><tr><td background="http://img.example.net/bg.png">x</td></tr></table>`,
 		`<svg><use href="http://cdn.example.net/s.svg#i"></use></svg>`,

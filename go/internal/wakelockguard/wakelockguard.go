@@ -175,7 +175,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		return
 	}
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(snippet)
+		code, literals := lexJSStringEvalE(snippet)
 		scanCode(code, literals, emit)
 	}
 }
@@ -338,7 +338,8 @@ var (
 	sentinelQualRe = regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*WakeLockSentinel`)
 )
 
-var scanNeedles = []string{"wakelock", "sentinel", "navigator", `\u`}
+var scanNeedles = []string{"wakelock", "sentinel", "navigator", `\u`,
+	"eval", "function", "settimeout", "setinterval", "import"}
 
 func scanCode(code string, literals []string, emit func(verdict, shape string)) {
 	// A local binding of navigator shadows the global for

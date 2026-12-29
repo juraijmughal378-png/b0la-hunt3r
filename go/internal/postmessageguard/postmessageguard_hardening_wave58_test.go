@@ -127,13 +127,12 @@ func TestWave58QualifiedBracketEscapeSpellings(t *testing.T) {
 	}
 	// Origin-check spellings quiet a real listener:
 	// reversed comparison, bracket/escape origin,
-	// startsWith, allowlist .has, switch, and a check
+	// allowlist .has, switch, and a check
 	// inside the onmessage handler attribute itself.
 	checked := []string{
 		`<script>addEventListener('message', e => { if ('https://ok.example.test' !== e.origin) return; act(e.data); });</script>`,
 		`<script>addEventListener('message', e => { if (e['origin'] !== 'https://ok.example.test') return; act(e.data); });</script>`,
 		`<script>addEventListener('message', e => { if (e.orig\u0069n !== 'https://ok.example.test') return; act(e.data); });</script>`,
-		`<script>addEventListener('message', e => { if (!e.origin.startsWith('https://ok.example.test')) return; act(e.data); });</script>`,
 		`<script>addEventListener('message', e => { if (!allowed.has(e.origin)) return; act(e.data); });</script>`,
 		`<script>addEventListener('message', e => { switch (e.origin) { case 'https://ok.example.test': act(e.data); } });</script>`,
 		`<body onmessage="if (event.origin !== 'https://ok.example.test') return; act(event.data)"><p>hi</p></body>`,

@@ -43,6 +43,12 @@ var rawTextElements = map[string]bool{
 func scanTags(body string, fn func(htmlTag)) {
 	lower := asciiLower(body)
 	templateDepth := 0
+	// "In select"/"in frameset" modes (2026-12-29b)
+	// ignore link/base tokens; script and template
+	// are still processed in select.
+	inSelect := false
+	framesetDepth := 0
+	framesetDone := false
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -115,10 +121,33 @@ func scanTags(body string, fn func(htmlTag)) {
 			if name == "template" && templateDepth > 0 {
 				templateDepth--
 			}
+			if templateDepth == 0 {
+				switch name {
+				case "select":
+					inSelect = false
+				case "frameset":
+					if framesetDepth > 0 {
+						framesetDepth--
+						if framesetDepth == 0 {
+							framesetDone = true
+						}
+					}
+				}
+			}
 			continue
 		}
 		if name == "plaintext" {
+			if inSelect || framesetDepth > 0 || framesetDone {
+				continue
+			}
 			return
+		}
+		if templateDepth == 0 && rawTextElements[name] &&
+			(inSelect || framesetDepth > 0 || framesetDone) &&
+			name != "script" &&
+			!(inSelect && name == "textarea") &&
+			!((framesetDepth > 0 || framesetDone) && name == "noframes") {
+			continue
 		}
 		content := ""
 		if rawTextElements[name] {
@@ -142,9 +171,43 @@ func scanTags(body string, fn func(htmlTag)) {
 			}
 			continue
 		}
+		if inSelect {
+			switch name {
+			case "script", "input", "keygen", "textarea", "table":
+				if name != "script" {
+					inSelect = false
+				}
+				fn(htmlTag{name: name, attrs: attrs, content: content})
+			case "template":
+				templateDepth = 1
+			case "select":
+				inSelect = false
+			}
+			continue
+		}
+		if framesetDepth > 0 || framesetDone {
+			switch name {
+			case "script":
+				fn(htmlTag{name: name, attrs: attrs, content: content})
+			case "frame", "frameset":
+				if framesetDepth > 0 {
+					if name == "frameset" {
+						framesetDepth++
+					}
+					fn(htmlTag{name: name, attrs: attrs, content: content})
+				}
+			}
+			continue
+		}
 		if name == "template" {
 			templateDepth = 1
 			continue
+		}
+		if name == "select" {
+			inSelect = true
+		}
+		if name == "frameset" {
+			framesetDepth = 1
 		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})
 	}

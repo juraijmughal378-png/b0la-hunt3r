@@ -147,7 +147,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 }
 
 var (
-	// A parenthesised receiver/source is the same object:
+	// A parenthesised receiver/source is the same object
+	// (2026-12-29: a parenthesised method call,
+	// (navigator.credentials.create)(), keeps its
+	// receiver and counts like the plain call):
 	// (navigator).credentials.create(), (navigator.credentials)
 	// .create() and const c = (navigator.credentials) count
 	// like the plain spellings. The opening parens are part
@@ -158,7 +161,7 @@ var (
 		`(?:` + parenOpen + navigatorQualifier + `\s*\.\s*credentials` + parenClose +
 			`|` + parenOpen + navigatorQualifier + parenClose + `\s*\.\s*credentials(?:` + parenClose + `)?` +
 			`|` + navigatorQualifier + `\s*\.\s*credentials)` +
-			`\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+			`\s*\.\s*create\s*(?:(?:\s*\))*\s*\(|\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\()`)
 	// credAliasRe tracks `const x = navigator.credentials` (or a
 	// destructured spelling) so a later x.method() still
 	// inventories, while an untracked receiver stays inert.
@@ -178,7 +181,7 @@ var (
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*(\+=|-=|\*=|/=|%=|\*\*=|&&=|\|\|=|\?\?=|=)`)
 	aliasUseRe = regexp.MustCompile(
 		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
-			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*create\s*(?:(?:\s*\))*\s*\(|\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\()`)
 	// The create method as a value (review 2026-12-28d):
 	// const cr = navigator.credentials.create, destructured
 	// from credentials, or taken from a tracked credentials
@@ -193,7 +196,7 @@ var (
 	createMethodFromCredRe = regexp.MustCompile(
 		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*\.\s*create\b`)
 	createMethodUseRe = regexp.MustCompile(
-		`(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply|bind)\s*\(` +
+		`(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\(` +
 			`|Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,)`)
 	// Navigator / PublicKeyCredential aliases (wave 42):
 	// const nav = navigator; nav.credentials.create() and
@@ -209,7 +212,7 @@ var (
 		`\{\s*navigator(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:window|globalThis|self)\b`)
 	navUseRe = regexp.MustCompile(
 		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
-			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*credentials\s*\.\s*create\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+			`|([A-Za-z_$][A-Za-z0-9_$]*))\s*\.\s*credentials\s*\.\s*create\s*(?:(?:\s*\))*\s*\(|\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\()`)
 	credFromNavRe = regexp.MustCompile(
 		`\{\s*credentials(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
 	pkcAliasRe = regexp.MustCompile(
@@ -221,7 +224,7 @@ var (
 		`(?:` + parenOpen + `([A-Za-z_$][A-Za-z0-9_$]*)` + parenClose +
 			`\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)` +
 			`|([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities))` +
-			`\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+			`\s*(?:(?:\s*\))*\s*\(|\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\()`)
 	// Rebinding spellings that invalidate a tracked alias
 	// without a plain assignment to the bare name.
 	forRebindRe       = regexp.MustCompile(`\bfor\s*\(\s*(?:await\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:of|in)\b`)
@@ -236,7 +239,7 @@ var (
 		`(?:` + parenOpen + globalQualifier + `PublicKeyCredential` + parenClose +
 			`\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities)` +
 			`|` + globalQualifier + `PublicKeyCredential\s*\.\s*(isUserVerifyingPlatformAuthenticatorAvailable|isConditionalMediationAvailable|getClientCapabilities))` +
-			`\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
+			`\s*(?:(?:\s*\))*\s*\(|\.\s*(?:call|apply|bind)\s*(?:\s*\))*\s*\()`)
 	pkcFeatureRe = regexp.MustCompile(
 		"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*(?:window|globalThis|self)\b`)
 	pkcTypeofRe = regexp.MustCompile(
@@ -280,10 +283,21 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// \u escape spelling one.
 		if !strings.Contains(snippet, "red") &&
 			!strings.Contains(snippet, "ublic") &&
-			!strings.Contains(snippet, `\u`) {
+			!strings.Contains(snippet, `\u`) &&
+			!strings.Contains(snippet, "atob") &&
+			!strings.Contains(snippet, "fromCharCode") &&
+			!strings.Contains(snippet, "decodeURI") {
 			continue
 		}
 		code, literals := lexJS(snippet)
+		// Encoded computed members and destructure
+		// bindings in any entry position fold to the
+		// plain spellings judged below (2026-12-29b).
+		code = normalizeComputedMembersB(code, literals)
+		code = normalizeDestructuresB(code, literals)
+		// Reflect.get spellings fold to the plain
+		// member forms judged below (2026-12-29c).
+		code = normalizeReflectGetC(code, literals)
 		navShadowed := shadowedGlobal(code, "navigator")
 		pkcShadowed := shadowedGlobal(code, "PublicKeyCredential")
 		qualified := func(match string) bool {

@@ -182,11 +182,16 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		lower := strings.ToLower(snippet)
 		if !strings.Contains(lower, "vib") &&
 			!strings.Contains(lower, "navigator") &&
+			!strings.Contains(lower, "eval") &&
+			!strings.Contains(lower, "function") &&
+			!strings.Contains(lower, "settimeout") &&
+			!strings.Contains(lower, "setinterval") &&
+			!strings.Contains(lower, "import") &&
 			!strings.Contains(snippet, `\u`) &&
 			!bracketStringRe.MatchString(snippet) {
 			continue
 		}
-		code, _ := lexJS(snippet)
+		code, _ := lexJSStringEvalE(snippet)
 		code = review28bFrameQualifiers(code)
 		shadowed := navigatorDeclRe.MatchString(code) &&
 			!navigatorFromGlobalRe.MatchString(code)

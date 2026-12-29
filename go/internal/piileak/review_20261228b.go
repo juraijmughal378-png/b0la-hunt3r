@@ -43,12 +43,13 @@ func secretValueShape(value string) bool {
 }
 
 // embeddedValueShape finds a validated PII shape inside
-// free text: an address, an issued-range SSN or a
-// Luhn-valid card surrounded by a sentence is the same
-// data as the whole-value shape. Loud shapes win over
-// the quiet address. The scan window is bounded; the
-// same checksum/range validation keeps lookalikes
-// (invalid Luhn, 666 area, masked forms) quiet.
+// free text: an address, an issued-range SSN, a
+// checksum-valid IBAN or a Luhn-valid card surrounded by
+// a sentence is the same data as the whole-value shape.
+// Loud shapes win over the quiet address. The scan
+// window is bounded; the same checksum/range validation
+// keeps lookalikes (invalid Luhn, 666 area, masked
+// forms, bad IBAN mod-97) quiet.
 func embeddedValueShape(value string) (string, bool) {
 	v := strings.TrimSpace(foldText(value))
 	if len(v) > 8192 {
@@ -58,6 +59,9 @@ func embeddedValueShape(value string) (string, bool) {
 		if isSSN(m[1]) {
 			return "ssn", true
 		}
+	}
+	if embeddedIBAN(v) {
+		return "iban", true
 	}
 	for _, m := range embeddedCardRe.FindAllString(v, -1) {
 		if isCardNumber(strings.TrimSpace(m)) {
@@ -70,6 +74,65 @@ func embeddedValueShape(value string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// embeddedIBAN finds a checksum-valid IBAN inside free
+// text, compact or in printed four-character groups
+// (lane L, 2026-12-29): a candidate must open with the
+// country-plus-check-digits shape, following groups are
+// short alphanumeric fields only, and isIBAN's mod-97
+// check decides, so lookalike sentences stay quiet.
+func embeddedIBAN(v string) bool {
+	fields := strings.FieldsFunc(v, func(r rune) bool {
+		return strings.ContainsRune(" \t\n\r,;()[]{}\"'<>", r)
+	})
+	trim := func(s string) string {
+		return strings.Trim(s, ".,:;!?\"'()[]{}<>")
+	}
+	alnum := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' ||
+				c >= 'A' && c <= 'Z' || c == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	for i, field := range fields {
+		field = trim(field)
+		if j := strings.LastIndexAny(field, "=:"); j >= 0 {
+			field = field[j+1:]
+		}
+		if len(field) < 4 || !alnum(field) ||
+			!(field[0] >= 'A' && field[0] <= 'Z' || field[0] >= 'a' && field[0] <= 'z') ||
+			!(field[1] >= 'A' && field[1] <= 'Z' || field[1] >= 'a' && field[1] <= 'z') ||
+			field[2] < '0' || field[2] > '9' || field[3] < '0' || field[3] > '9' {
+			continue
+		}
+		if isIBAN(field) {
+			return true
+		}
+		joined, compact := field, len(strings.ReplaceAll(field, "-", ""))
+		for _, next := range fields[i+1:] {
+			next = trim(next)
+			if len(next) > 4 || !alnum(next) {
+				break
+			}
+			joined += " " + next
+			compact += len(next)
+			if compact > 34 {
+				break
+			}
+			if compact >= 15 && isIBAN(joined) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // classifyValue is directValueShape plus the secret

@@ -80,7 +80,7 @@ var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	objectIDRe = regexp.MustCompile(`^[0-9a-fA-F]{24}$`)
 	numericRe  = regexp.MustCompile(`^\d+$`)
-	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6}))?(?:\.(\d{1,6}))?$`)
+	versionRe  = regexp.MustCompile(`^(?:api[-_]?v|version[-_]?|ver[-_]?|v)(\d{1,6})(?:\.(\d{1,6})(?:\.(\d{1,6}))?)?(?:[-_.]?(alpha|beta|preview|rc)[-_.]?(\d{1,6}))?$`)
 )
 
 // Verdicts, in reporting (severity) order.
@@ -363,8 +363,10 @@ func isVersionSegment(segment string) bool {
 
 // parseVersionSegment reads a version segment in every
 // spelling real APIs ship (wave 6A, zombieapi rule):
-// bare v2 / v2.7 / v1.2.3 and the glued api-v1, apiv1,
-// version1, ver-1 forms. It returns the canonical
+// bare v2 / v2.7 / v1.2.3, the stage-suffixed v1beta1 /
+// v1alpha1 forms (2026-12-29; the stage digit is required,
+// so v2beta stays a route word), and the glued api-v1,
+// apiv1, version1, ver-1 forms. It returns the canonical
 // variant (leading zeros and trailing .0 components are
 // spelling) and the display spelling (a plain v-spelling
 // keeps its dotted form, v4.0; a glued spelling displays
@@ -384,6 +386,33 @@ func parseVersionSegment(segment string) (canonical, display string, ok bool) {
 	m := versionRe.FindStringSubmatch(lowered)
 	if m == nil {
 		return "", "", false
+	}
+	if m[4] != "" {
+		// Stage-suffixed form: v1beta1, V01BETA01 -> v1beta1,
+		// and the hyphenated semver spellings v1-rc1 /
+		// v1.0.0-rc.1 (2026-12-29 third pass). Trailing
+		// zero components are spelling: v1.0.0-rc.1 and
+		// v1rc1 are one variant.
+		trim := func(s string) string {
+			if trimmed := strings.TrimLeft(s, "0"); trimmed != "" {
+				return trimmed
+			}
+			return "0"
+		}
+		raw := []string{m[1]}
+		canon := []string{trim(m[1])}
+		for _, part := range m[2:4] {
+			if part == "" {
+				continue
+			}
+			raw = append(raw, part)
+			canon = append(canon, trim(part))
+		}
+		for len(canon) > 1 && canon[len(canon)-1] == "0" {
+			canon = canon[:len(canon)-1]
+		}
+		return "v" + strings.Join(canon, ".") + m[4] + trim(m[5]),
+			"v" + strings.Join(raw, ".") + m[4] + m[5], true
 	}
 	parts := []string{m[1]}
 	if m[2] != "" {
@@ -734,6 +763,10 @@ func betterDisplay(current, candidate string) string {
 				n -= 50 // leading-zero spelling v02 / v2.07
 			}
 		}
+		if strings.Contains(name, "alpha0") ||
+			strings.Contains(name, "beta0") {
+			n -= 50 // leading-zero stage spelling v1beta01
+		}
 		return n
 	}
 	if score(candidate) > score(current) ||
@@ -995,13 +1028,38 @@ func variantRank(name string) string {
 		return "2-unversioned"
 	default:
 		// Numeric versions oldest-first: v2 < v2.9 <
-		// v2.10 < v10 (zero-padded components).
-		parts := strings.Split(strings.TrimPrefix(name, "v"), ".")
-		padded := make([]string, len(parts))
-		for i, part := range parts {
-			padded[i] = fmt.Sprintf("%08s", part)
+		// v2.10 < v10 (zero-padded components), with a
+		// stage suffix before its release: v1alpha1 <
+		// v1beta1 < v1preview1 < v1rc1 < v1 (2026-12-29,
+		// rc/preview added second pass).
+		rest := strings.TrimPrefix(name, "v")
+		// Every numeric component is zero-padded and
+		// dot-joined before the stage rank, so a dotted
+		// stage form orders against its release too:
+		// v1.2beta1 < v1.2 and v1 < v1.1 (2026-12-29
+		// third pass).
+		padParts := func(s string) string {
+			parts := strings.Split(s, ".")
+			// A display spelling keeps trailing zeros
+			// (v1.0.0rc1); they are not a newer version.
+			for len(parts) > 1 && strings.TrimLeft(parts[len(parts)-1], "0") == "" {
+				parts = parts[:len(parts)-1]
+			}
+			for i, part := range parts {
+				parts[i] = fmt.Sprintf("%08s", part)
+			}
+			return strings.Join(parts, ".")
 		}
-		return "3-" + strings.Join(padded, ".")
+		for _, stage := range []struct {
+			word string
+			rank string
+		}{{"alpha", "00"}, {"beta", "10"}, {"preview", "15"}, {"rc", "20"}} {
+			if i := strings.Index(rest, stage.word); i > 0 {
+				return fmt.Sprintf("3-%s-%s-%08s",
+					padParts(rest[:i]), stage.rank, rest[i+len(stage.word):])
+			}
+		}
+		return fmt.Sprintf("3-%s-30-%08s", padParts(rest), "0")
 	}
 }
 

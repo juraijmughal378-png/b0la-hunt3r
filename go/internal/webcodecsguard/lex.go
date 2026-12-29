@@ -23,10 +23,16 @@ import (
 
 var (
 	bracketMemberRe = regexp.MustCompile("\\[\\s*\x01([0-9]+)\x02\\s*\\]")
-	optionalChainRe = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
-	optionalCallRe  = regexp.MustCompile(`\?\.\(`)
-	optionalIndexRe = regexp.MustCompile(`\?\.\s*\[`)
-	identRe         = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
+	// Computed access from concatenated literals
+	// (window['Video'+'Encoder']) folds like the plain
+	// bracket spelling (review 2026-12-29).
+	bracketConcatRe = regexp.MustCompile(
+		"\\[\\s*(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)+)\\s*\\]")
+	placeholderScanRe = regexp.MustCompile("\x01([0-9]+)\x02")
+	optionalChainRe   = regexp.MustCompile(`\?\.\s*([A-Za-z_$])`)
+	optionalCallRe    = regexp.MustCompile(`\?\.\(`)
+	optionalIndexRe   = regexp.MustCompile(`\?\.\s*\[`)
+	identRe           = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$]*$`)
 )
 
 // extractJS returns the executable JS snippets in a body.
@@ -61,6 +67,15 @@ func extractJS(body string) []string {
 		start := k
 		for k < len(body) && (isASCIIAlnum(body[k]) || body[k] == '-') {
 			k++
+		}
+		// The tag name runs to whitespace, "/" or ">":
+		// <script:foo> is an unknown element, not a
+		// script (review 2026-12-29c).
+		if start < k {
+			for k < len(body) && !isHTMLSpace(body[k]) &&
+				body[k] != '/' && body[k] != '>' && body[k] != 0 {
+				k++
+			}
 		}
 		if start == k {
 			i++
@@ -242,6 +257,14 @@ func parseAttrs(s string) map[string]string {
 			i++
 		}
 		name := strings.ToLower(s[start:i])
+		if name == "" {
+			// Stray "=" or ">" in attribute text (a
+			// quoted value ended early): skip one byte
+			// so the loop always progresses
+			// (review 2026-12-29b).
+			i++
+			continue
+		}
 		for i < len(s) && isHTMLSpace(s[i]) {
 			i++
 		}
@@ -300,6 +323,20 @@ func lexJS(src string) (string, []string) {
 	code = optionalCallRe.ReplaceAllString(code, "(")
 	code = optionalIndexRe.ReplaceAllString(code, "[")
 	code = optionalChainRe.ReplaceAllString(code, ".$1")
+	code = bracketConcatRe.ReplaceAllStringFunc(code, func(m string) string {
+		name := ""
+		for _, p := range placeholderScanRe.FindAllStringSubmatch(m, -1) {
+			n, err := strconv.Atoi(p[1])
+			if err != nil || n < 0 || n >= len(literals) {
+				return m
+			}
+			name += literals[n]
+		}
+		if !identRe.MatchString(name) {
+			return m
+		}
+		return "." + name
+	})
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])

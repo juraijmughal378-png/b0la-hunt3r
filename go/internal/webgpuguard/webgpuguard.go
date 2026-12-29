@@ -148,7 +148,7 @@ var adapterRe = regexp.MustCompile(
 	`(?:(?:\(\s*)+(?:(?:window|globalThis|self)\s*\.\s*)?navigator(?:\s*\))+\s*\.\s*gpu` +
 		`|(?:\(\s*)+(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu(?:\s*\))+` +
 		`|(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu)` +
-		`\s*\.\s*requestAdapter\s*\(`)
+		`\s*\.\s*requestAdapter\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()`)
 
 // deviceRe matches a requestDevice call on some receiver
 // (a GPUAdapter in real code). Receivers that are
@@ -184,6 +184,21 @@ var (
 	navUseRe = regexp.MustCompile(
 		`(?:\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)|([A-Za-z_$][A-Za-z0-9_$]*))` +
 			`\s*\.\s*gpu\s*\.\s*requestAdapter\s*\(`)
+	// The requestAdapter method as a value (review
+	// 2026-12-29): only a receiver-supplying use
+	// (ra.call/apply/bind, Reflect.apply) counts — a
+	// bare ra() throws Illegal invocation.
+	methodAliasRe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\)?\s*\.\s*gpu\s*\)?\s*\.\s*requestAdapter\b`)
+	methodFromGPURe = regexp.MustCompile(
+		`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)?\s*\.\s*requestAdapter\b`)
+	methodDestructureRe = regexp.MustCompile(
+		`\{\s*requestAdapter(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*(?:(?:window|globalThis|self)\s*\.\s*)?navigator\s*\.\s*gpu\b`)
+	methodFromGPUDestructureRe = regexp.MustCompile(
+		`\{\s*requestAdapter(?:\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(?:=[^,}]*)?(?:,[^}]*)?\}\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\b`)
+	methodUseRe = regexp.MustCompile(
+		`(?:Reflect\s*\.\s*apply\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,` +
+			`|([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:call|apply|bind)\s*\()`)
 	forRebindRe    = regexp.MustCompile(`\bfor\s*\(\s*(?:await\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:of|in)\b`)
 	incDecRe       = regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	qualifiedNavRe = regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*navigator\b`)
@@ -191,8 +206,9 @@ var (
 
 // Tracked-alias categories: which object a binding holds.
 const (
-	catGPU = iota // navigator.gpu
-	catNav        // navigator
+	catGPU    = iota // navigator.gpu
+	catNav           // navigator
+	catMethod        // navigator.gpu.requestAdapter as a value
 )
 
 // scanAdapterAliases inventories requestAdapter calls
@@ -285,6 +301,59 @@ func scanAdapterAliases(code string, navShadowed bool, emit func(verdict, shape 
 			kind: 0, cat: catGPU, from: source, fromCat: catNav})
 		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
 	}
+	// Method-value defines: a member or call after
+	// requestAdapter binds something else, not the
+	// method itself.
+	methodTailOK := func(end int) bool {
+		rest := strings.TrimSpace(code[end:])
+		return !strings.HasPrefix(rest, ".") &&
+			!strings.HasPrefix(rest, "(")
+	}
+	for _, m := range methodAliasRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) || !methodTailOK(m[1]) ||
+			(navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]])) {
+			continue
+		}
+		define(m[0], code[m[2]:m[3]], catMethod)
+	}
+	for _, m := range methodFromGPURe.FindAllStringSubmatchIndex(code, -1) {
+		source := code[m[4]:m[5]]
+		if source == "navigator" || !boundaryBefore(code, m[0]) ||
+			!methodTailOK(m[1]) || defPositions[m[0]] {
+			continue
+		}
+		events = append(events, aliasEvent{pos: m[0],
+			name: code[m[2]:m[3]], kind: 0, cat: catMethod,
+			from: source, fromCat: catGPU})
+		defPositions[m[0]] = true
+	}
+	for _, m := range methodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if !boundaryBefore(code, m[0]) ||
+			(navShadowed && !qualifiedNavRe.MatchString(code[m[0]:m[1]])) {
+			continue
+		}
+		alias := "requestAdapter"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		define(m[0], alias, catMethod)
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
+	for _, m := range methodFromGPUDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		source := code[m[4]:m[5]]
+		if source == "navigator" || source == "window" ||
+			source == "globalThis" || source == "self" ||
+			!boundaryBefore(code, m[0]) {
+			continue
+		}
+		alias := "requestAdapter"
+		if m[2] >= 0 {
+			alias = code[m[2]:m[3]]
+		}
+		events = append(events, aliasEvent{pos: m[0], name: alias,
+			kind: 0, cat: catMethod, from: source, fromCat: catGPU})
+		destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
+	}
 	for _, m := range assignRe.FindAllStringSubmatchIndex(code, -1) {
 		if !boundaryBefore(code, m[0]) || defPositions[m[0]] {
 			continue
@@ -370,13 +439,25 @@ func scanAdapterAliases(code string, navShadowed bool, emit func(verdict, shape 
 				name: name, kind: 2, cat: catNav})
 		}
 	}
+	for _, m := range methodUseRe.FindAllStringSubmatchIndex(code, -1) {
+		name := ""
+		if m[2] >= 0 {
+			name = code[m[2]:m[3]]
+		} else {
+			name = code[m[4]:m[5]]
+		}
+		if boundaryBefore(code, m[0]) {
+			events = append(events, aliasEvent{pos: m[0],
+				name: name, kind: 2, cat: catMethod})
+		}
+	}
 	sort.SliceStable(events, func(i, j int) bool {
 		if events[i].pos != events[j].pos {
 			return events[i].pos < events[j].pos
 		}
 		return events[i].kind < events[j].kind
 	})
-	tracked := map[string][2]bool{}
+	tracked := map[string][3]bool{}
 	for _, ev := range events {
 		switch ev.kind {
 		case 0:
@@ -385,22 +466,22 @@ func scanAdapterAliases(code string, navShadowed bool, emit func(verdict, shape 
 				tracked[ev.from][ev.fromCat]
 			tracked[ev.name] = cats
 		case 1:
-			tracked[ev.name] = [2]bool{}
+			tracked[ev.name] = [3]bool{}
 		case 3:
 			switch {
 			case ev.op == "&&=" || ev.op == "||=" || ev.op == "??=":
 				// Logical assignment keeps a truthy /
 				// non-nullish tracked object.
 			case ev.op != "=":
-				tracked[ev.name] = [2]bool{}
+				tracked[ev.name] = [3]bool{}
 			case ev.fromGPUOf != "":
-				var cats [2]bool
+				var cats [3]bool
 				cats[catGPU] = tracked[ev.fromGPUOf][catNav]
 				tracked[ev.name] = cats
 			case ev.from != "":
 				tracked[ev.name] = tracked[ev.from]
 			default:
-				tracked[ev.name] = [2]bool{}
+				tracked[ev.name] = [3]bool{}
 			}
 		case 2:
 			if tracked[ev.name][ev.cat] {
@@ -489,6 +570,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, _ := lexJS(snippet)
+		code = review29bNormalize(code)
 		navShadowed := shadowedGlobal(code, "navigator")
 		for _, m := range adapterRe.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) &&
