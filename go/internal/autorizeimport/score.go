@@ -299,6 +299,15 @@ type BenchmarkScore struct {
 // runs Autorize, so no JSON consumer can read a
 // score as a real Autorize result or as authenticated.
 func (s BenchmarkScore) MarshalJSON() ([]byte, error) {
+	// Lane Y 2026-12-29b: impossible hand-built figures
+	// (negative/over-cap counts, ratios outside [0,1],
+	// inverted Wilson intervals, duplicate ID lists)
+	// are refused, not serialised beside the labels.
+	// Partial scores stay serialisable: only values no
+	// ScoreVerdicts run could produce are rejected.
+	if err := s.validateMarshal(); err != nil {
+		return nil, err
+	}
 	type Alias BenchmarkScore
 	return json.Marshal(struct {
 		Alias
@@ -312,6 +321,152 @@ func (s BenchmarkScore) MarshalJSON() ([]byte, error) {
 		GroundTruthProvenance: "operator-authored labels supplied to the scorer; " +
 			"a seal is a sha256 hash of the label set, not a signature or authenticity",
 	})
+}
+
+func (s BenchmarkScore) validateMarshal() error {
+	badCount := func(n int) bool { return n < 0 || n > MaxGroundTruth }
+	badConfusion := func(c Confusion) bool {
+		for _, n := range []int{c.TP, c.FP, c.TN, c.FN, c.Uncertain,
+			c.UncertainVulnerable, c.UncertainSafe, c.Missing,
+			c.MissingVulnerable, c.MissingSafe, c.Matched, c.Total,
+			c.Vulnerable, c.Safe} {
+			if badCount(n) {
+				return true
+			}
+		}
+		return false
+	}
+	badRatio := func(v *float64) bool {
+		return v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v > 1)
+	}
+	badInterval := func(iv *Interval) bool {
+		return iv != nil && (badRatio(&iv.Low) || badRatio(&iv.High) || iv.Low > iv.High)
+	}
+	badMetrics := func(m Metrics) bool {
+		for _, v := range []*float64{m.Precision, m.Recall, m.DecidedRecall,
+			m.F1, m.Specificity, m.AccuracyDecided, m.UncertainRate, m.Coverage} {
+			if badRatio(v) {
+				return true
+			}
+		}
+		return badInterval(m.PrecisionWilson95) || badInterval(m.RecallWilson95)
+	}
+	if badConfusion(s.Confusion) || badMetrics(s.Metrics) ||
+		s.Extra < 0 || s.Extra > MaxVerdicts {
+		return fmt.Errorf("autorizeimport: score carries impossible counts or ratios; refusing to serialise")
+	}
+	for _, cs := range s.ByClass {
+		if badConfusion(cs.Confusion) || badMetrics(cs.Metrics) {
+			return fmt.Errorf("autorizeimport: per-class score carries impossible counts or ratios; refusing to serialise")
+		}
+	}
+	for _, r := range s.UncertainSensitivity {
+		for _, n := range []int{r.TP, r.FP, r.TN, r.FN, r.Uncertain, r.TriageFlags} {
+			if n < 0 || n > 3*MaxGroundTruth {
+				return fmt.Errorf("autorizeimport: sensitivity row carries impossible counts; refusing to serialise")
+			}
+		}
+		if badRatio(r.Precision) || badRatio(r.Recall) || badRatio(r.F1) ||
+			r.FlagsPerTP != nil && (math.IsNaN(*r.FlagsPerTP) ||
+				math.IsInf(*r.FlagsPerTP, 0) || *r.FlagsPerTP < 0) {
+			return fmt.Errorf("autorizeimport: sensitivity row carries impossible ratios; refusing to serialise")
+		}
+	}
+	// 2026-12-29c: duplicate class/sensitivity rows and
+	// ID lists beside disagreeing counts are impossible
+	// in a scored result.
+	// 2026-12-29d: ratios must agree with the counts
+	// beside them (benchmanifest 2026-12-29c rule), for
+	// the overall score and every per-class row.
+	consistent := func(c Confusion, m Metrics) bool {
+		close := func(v *float64, num, den int) bool {
+			return v == nil || den == 0 ||
+				math.Abs(*v-float64(num)/float64(den)) <= 1e-9
+		}
+		if !close(m.Precision, c.TP, c.TP+c.FP) ||
+			!close(m.Recall, c.TP, c.Vulnerable) ||
+			!close(m.DecidedRecall, c.TP, c.TP+c.FN) ||
+			!close(m.Specificity, c.TN, c.TN+c.FP) ||
+			!close(m.AccuracyDecided, c.TP+c.TN, c.TP+c.FP+c.TN+c.FN) ||
+			!close(m.UncertainRate, c.Uncertain, c.Matched) ||
+			!close(m.Coverage, c.Matched, c.Total) {
+			return false
+		}
+		if m.F1 != nil && c.TP+c.FP > 0 {
+			p := float64(c.TP) / float64(c.TP+c.FP)
+			want := 0.0
+			if p > 0 && c.Vulnerable > 0 {
+				r := float64(c.TP) / float64(c.Vulnerable)
+				want = 2 * p * r / (p + r)
+			}
+			if math.Abs(*m.F1-want) > 1e-9 {
+				return false
+			}
+		}
+		for _, iv := range []struct {
+			got *Interval
+			den int
+		}{{m.PrecisionWilson95, c.TP + c.FP}, {m.RecallWilson95, c.Vulnerable}} {
+			if iv.got == nil || iv.den == 0 {
+				continue
+			}
+			want := wilson95(c.TP, iv.den)
+			if want == nil || math.Abs(iv.got.Low-want.Low) > 1e-9 ||
+				math.Abs(iv.got.High-want.High) > 1e-9 {
+				return false
+			}
+		}
+		return true
+	}
+	if !consistent(s.Confusion, s.Metrics) {
+		return fmt.Errorf("autorizeimport: score ratios contradict its counts; refusing to serialise")
+	}
+	for _, cs := range s.ByClass {
+		if !consistent(cs.Confusion, cs.Metrics) {
+			return fmt.Errorf("autorizeimport: per-class ratios contradict its counts; refusing to serialise")
+		}
+	}
+	for _, r := range s.UncertainSensitivity {
+		if r.Precision != nil && r.TP+r.FP > 0 &&
+			math.Abs(*r.Precision-float64(r.TP)/float64(r.TP+r.FP)) > 1e-9 {
+			return fmt.Errorf("autorizeimport: sensitivity precision contradicts its counts; refusing to serialise")
+		}
+		if r.FlagsPerTP != nil && (r.TP == 0 ||
+			math.Abs(*r.FlagsPerTP-float64(r.TriageFlags)/float64(r.TP)) > 1e-9) {
+			return fmt.Errorf("autorizeimport: sensitivity flags-per-TP contradicts its counts; refusing to serialise")
+		}
+	}
+	seenClass := map[string]bool{}
+	for _, cs := range s.ByClass {
+		// Separator/case-folded duplicates (2026-12-29d),
+		// the fold validateGroundTruth already refuses.
+		key := normaliseFieldName(cs.Class)
+		if seenClass[key] {
+			return fmt.Errorf("autorizeimport: score lists a class twice; refusing to serialise")
+		}
+		seenClass[key] = true
+	}
+	seenTreatment := map[string]bool{}
+	for _, r := range s.UncertainSensitivity {
+		if seenTreatment[normaliseFieldName(r.Treatment)] {
+			return fmt.Errorf("autorizeimport: score lists a sensitivity treatment twice; refusing to serialise")
+		}
+		seenTreatment[normaliseFieldName(r.Treatment)] = true
+	}
+	if len(s.MissingIDs) > 0 && len(s.MissingIDs) != s.Missing ||
+		len(s.ExtraIDs) > 0 && len(s.ExtraIDs) != s.Extra {
+		return fmt.Errorf("autorizeimport: score ID lists disagree with their counts; refusing to serialise")
+	}
+	for _, ids := range [][]string{s.MissingIDs, s.ExtraIDs} {
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if seen[foldCaseID(id)] {
+				return fmt.Errorf("autorizeimport: score lists a case ID twice; refusing to serialise")
+			}
+			seen[foldCaseID(id)] = true
+		}
+	}
+	return nil
 }
 
 func scoreRatio(num, den int) *float64 {
@@ -767,10 +922,17 @@ func fmtRate(m *float64) string {
 // clampConfusion keeps a hand-built score's negative
 // counts out of the report, as verdictbench.Text
 // clamps its counts; ScoreVerdicts output is already
-// non-negative and renders unchanged.
+// non-negative and renders unchanged. Lane Y
+// 2026-12-29b: counts also cap at MaxGroundTruth (the
+// largest score ScoreVerdicts can produce), so MaxInt
+// hand-built counts cannot overflow Markdown
+// denominators or sensitivity triage flags negative.
 func clampCount(n int) int {
 	if n < 0 {
 		return 0
+	}
+	if n > MaxGroundTruth {
+		return MaxGroundTruth
 	}
 	return n
 }
@@ -811,9 +973,17 @@ var mdCellReplacer = strings.NewReplacer(
 func mdCell(s string) string { return mdCellReplacer.Replace(s) }
 
 func mdCellList(ids []string) string {
-	escaped := make([]string, len(ids))
-	for i, id := range ids {
-		escaped[i] = mdCell(id)
+	// De-duplicated in first-seen order (lane Y
+	// 2026-12-29b): ScoreVerdicts ID lists are unique,
+	// so a hand-built repeat listed one case twice.
+	seen := map[string]bool{}
+	var escaped []string
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		escaped = append(escaped, mdCell(id))
 	}
 	return strings.Join(escaped, ", ")
 }
@@ -892,7 +1062,14 @@ func (s BenchmarkScore) Markdown() string {
 		b.WriteString("### Per class\n\n")
 		b.WriteString("| Class | Total | Vuln | TP | FP | TN | FN | Uncertain | Missing | Precision | Recall | F1 |\n")
 		b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
+		seenClass := map[string]bool{}
 		for _, cs := range s.ByClass {
+			// Duplicate class rows print once (2026-12-29c).
+			if key := normaliseFieldName(cs.Class); seenClass[key] {
+				continue
+			} else {
+				seenClass[key] = true
+			}
 			cc := clampConfusion(cs.Confusion)
 			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |\n",
 				mdCell(cs.Class), cc.Total, cc.Vulnerable, cc.TP, cc.FP, cc.TN, cc.FN,

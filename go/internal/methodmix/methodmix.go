@@ -84,6 +84,32 @@ var standardMethods = map[string]bool{
 	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true,
 }
 
+// decodeSegmentKeepingEncodedSeparators percent-decodes
+// one escaped segment except %2F/%5C/%3B, which stay in
+// their encoded spelling so the segment can never merge
+// with the literal-separator route.
+func decodeSegmentKeepingEncodedSeparators(seg string) string {
+	protected := seg
+	for code, mark := range map[string]string{
+		"%2f": "\x01", "%5c": "\x02", "%3b": "\x03",
+	} {
+		for {
+			i := strings.Index(strings.ToLower(protected), code)
+			if i < 0 {
+				break
+			}
+			protected = protected[:i] + mark + protected[i+3:]
+		}
+	}
+	decoded, err := url.PathUnescape(protected)
+	if err != nil {
+		decoded = protected
+	}
+	return strings.NewReplacer(
+		"\x01", "%2F", "\x02", "%5C", "\x03", "%3B",
+	).Replace(decoded)
+}
+
 func isIDShaped(segment string) bool {
 	return numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
@@ -91,15 +117,23 @@ func isIDShaped(segment string) bool {
 }
 
 func templateOf(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
+	// A literal backslash is the same route browsers and
+	// frameworks normalise to slashes (review 2026-12-28);
+	// an encoded %5C is not (review 2026-12-29).
+	parsed, err := url.Parse(strings.ReplaceAll(rawURL, `\`, "/"))
 	if err != nil {
 		return ""
 	}
 	segments := []string{}
-	// A backslash spelling is the same route browsers and
-	// frameworks normalise to slashes (review 2026-12-28).
-	for _, seg := range strings.Split(
-		strings.ReplaceAll(parsed.Path, `\`, "/"), "/") {
+	// Split the escaped path (review 2026-12-29): Go's
+	// decoded Path turns %2F into a real segment boundary
+	// and %3B into a matrix-parameter cut, merging routes
+	// a server that keeps them encoded treats as distinct.
+	// Encoded separators stay inside their segment, marked
+	// so they never render as the literal route.
+	escaped := parsed.EscapedPath()
+	for _, seg := range strings.Split(escaped, "/") {
+		seg = decodeSegmentKeepingEncodedSeparators(seg)
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -273,6 +307,15 @@ func stripControl(s string) string {
 // (cust_1), still fold.
 func shortIDSegment(seg string) bool {
 	if versionRe.MatchString(seg) {
+		return false
+	}
+	// Common multi-digit route words are structure, not
+	// IDs (review 2026-12-29): sha256/base64 folded to
+	// {id} and merged distinct routes.
+	switch strings.ToLower(seg) {
+	case "md5", "sha1", "sha224", "sha256", "sha384",
+		"sha512", "base32", "base64", "oauth2", "http11",
+		"http2", "utf8", "utf16", "ipv4", "ipv6":
 		return false
 	}
 	hasLetter := false

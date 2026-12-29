@@ -293,6 +293,9 @@ func HTML(r Report) string {
 	if r.CoverageTrend != nil {
 		b.WriteString(renderCoverageTrendHTML(r.CoverageTrend))
 	}
+	if r.Telemetry != nil {
+		b.WriteString(renderTelemetryHTML(r.Telemetry))
+	}
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}

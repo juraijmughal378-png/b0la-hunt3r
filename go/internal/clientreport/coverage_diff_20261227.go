@@ -138,12 +138,38 @@ func (c *CoverageDiffSummary) validate() error {
 	if !c.GateTripped && len(c.GateReasons) > 0 {
 		return fmt.Errorf("coverage diff summary gate carries reasons but did not trip")
 	}
+	// Gate reasons are one per evaluated gate (the trend
+	// section already enforces this): duplicates or more
+	// reasons than gates inflate the gate accounting
+	// (lane D 2026-12-29). Lines compare trimmed, as
+	// rendering trims padding.
+	if len(c.GateReasons) > len(c.GateEvaluated) {
+		return fmt.Errorf("coverage diff summary gate reasons exceed evaluated gates")
+	}
+	seenReason := map[string]bool{}
+	for _, line := range c.GateReasons {
+		key := dupLineKey(line)
+		if seenReason[key] {
+			return fmt.Errorf("coverage diff summary lists a gate reason twice")
+		}
+		seenReason[key] = true
+	}
+	// Change lines list row changes, so they cannot
+	// outnumber the changes the counts record (lane Y
+	// 2026-12-29b; every sibling section bounds its
+	// lines this way). NewConfirmed/AddedUntested are
+	// subsets of regressions/added, not extra changes.
+	if len(c.ChangeLines) > c.Regressions+c.Improvements+
+		c.Ambiguous+c.Drift+c.Added+c.Removed {
+		return fmt.Errorf("coverage diff summary lists more change lines than changes")
+	}
 	seen := map[string]bool{}
 	for _, line := range c.ChangeLines {
-		if seen[line] {
+		key := dupLineKey(line)
+		if seen[key] {
 			return fmt.Errorf("coverage diff summary lists a change twice")
 		}
-		seen[line] = true
+		seen[key] = true
 	}
 	return nil
 }

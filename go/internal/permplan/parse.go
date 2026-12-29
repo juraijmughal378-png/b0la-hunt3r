@@ -17,6 +17,27 @@ import (
 // maxRequestBytes bounds ParseRequest input.
 const maxRequestBytes = 4 << 20
 
+// scrubDecodeError renders a decoder error without the
+// numeric values it echoes verbatim (review 2026-12-29).
+func scrubDecodeError(err error) string {
+	msg := err.Error()
+	var b strings.Builder
+	for i := 0; i < len(msg); {
+		if msg[i] >= '0' && msg[i] <= '9' {
+			b.WriteString("<number>")
+			for i < len(msg) && (msg[i] >= '0' && msg[i] <= '9' ||
+				msg[i] == '.' || msg[i] == 'e' || msg[i] == 'E' ||
+				msg[i] == '+' || msg[i] == '-') {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(msg[i])
+		i++
+	}
+	return b.String()
+}
+
 // wire types mirror Request with strict JSON names.
 // models.Operation has no JSON tags, so operations decode
 // through wireOperation (method/path/operation_id) instead
@@ -76,7 +97,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		// The decoder error can quote input offsets/types
 		// but not values for type errors; syntax errors
 		// name a byte offset. Neither echoes content.
-		return Request{}, fmt.Errorf("permplan: request is not valid JSON: %w", err)
+		return Request{}, fmt.Errorf("permplan: request is not valid JSON: %s", scrubDecodeError(err))
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {

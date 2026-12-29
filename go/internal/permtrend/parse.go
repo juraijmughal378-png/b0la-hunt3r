@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permdiff"
 )
@@ -30,6 +32,12 @@ func ParseTrend(raw []byte) (Trend, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return Trend{}, fmt.Errorf("permtrend: trend is empty")
 	}
+	if !utf8.Valid(raw) {
+		return Trend{}, fmt.Errorf("permtrend: trend is not valid UTF-8")
+	}
+	if err := requireTrendShape(raw); err != nil {
+		return Trend{}, err
+	}
 	if duplicateKey(raw) {
 		return Trend{}, fmt.Errorf("permtrend: trend has a duplicate JSON key")
 	}
@@ -51,6 +59,59 @@ func ParseTrend(raw []byte) (Trend, error) {
 		return Trend{}, err
 	}
 	return t, nil
+}
+
+// requireTrendShape rejects missing, null or
+// case-variant top-level (and gate) members before
+// decoding, mirroring permdiff (review 2026-12-29):
+// genuine Build output always emits every member, and a
+// trend with its gate deleted must not decode as
+// not-evaluated.
+func requireTrendShape(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil // strict decode reports the syntax error
+	}
+	check := func(obj map[string]json.RawMessage, keys []string, what string) error {
+		allowed := map[string]bool{}
+		for _, key := range keys {
+			allowed[key] = true
+			v, ok := obj[key]
+			if !ok {
+				return fmt.Errorf("permtrend: trend %s is missing its %s member", what, key)
+			}
+			if string(v) == "null" {
+				return fmt.Errorf("permtrend: trend %s %s member is null", what, key)
+			}
+		}
+		for key := range obj {
+			if !allowed[key] {
+				return fmt.Errorf("permtrend: trend %s has a non-canonical key", what)
+			}
+		}
+		return nil
+	}
+	if err := check(top, []string{
+		"schema_version", "notice", "snapshots", "steps", "row_histories",
+		"total_regressions_never_netted", "total_improvements_never_netted",
+		"total_new_confirmed_never_netted", "coverage_drops",
+		"largest_coverage_drop_percent", "coverage_sawtooth",
+		"min_coverage_percent", "max_coverage_percent", "final_coverage_percent",
+		"flapping_rows", "confirmed_flap_rows", "coverage_flap_rows",
+		"ever_confirmed_rows", "final_confirmed_rows",
+		"state_changing_ever_confirmed_rows",
+		"state_changing_final_confirmed_rows",
+		"unstable_rows_3plus_transitions", "gate",
+	}, "document"); err != nil {
+		return err
+	}
+	var gate map[string]json.RawMessage
+	if err := json.Unmarshal(top["gate"], &gate); err == nil {
+		if err := check(gate, []string{"evaluated", "tripped", "reasons"}, "gate"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ValidateTrend(t Trend) error {
@@ -123,6 +184,40 @@ func ValidateTrend(t Trend) error {
 	perSnap := make([]snapCounts, len(t.Snapshots))
 	added := make([]int, len(t.Steps))
 	removed := make([]int, len(t.Steps))
+	// Step-kind bounds recounted from the histories
+	// (review 2026-12-29): bounding step counts by the
+	// history count alone let a hand edit erase a step's
+	// regressions/new-confirmed or invent them on a
+	// steady trend. Added/removed kinds are fixed by the
+	// states; a matched row whose state changed carries
+	// exactly one of regression/improvement/ambiguous/
+	// drift (drift can replace the scored kind, so those
+	// are upper bounds); a same-state matched row carries
+	// at most one ambiguous/drift. New-confirmed is fixed
+	// where the recorded states prove a CONFIRMED verdict
+	// was gained, possible where a conflicting row's
+	// unrecorded verdict set could have gained the leg.
+	type stepBounds struct {
+		regFixed, regPossible, impPossible int
+		ambFixed, ambPossible              int
+		matchedDiff, sameState             int
+		ncFixed, ncPossible                int
+	}
+	bounds := make([]stepBounds, len(t.Steps))
+	carriesCertain := func(s string) bool {
+		switch s {
+		case "confirmed", "candidate", "demoted", "expected_access":
+			return true
+		}
+		return false
+	}
+	carriesNever := func(s string) bool {
+		switch s {
+		case "untested", "not_confirmed", "inconclusive":
+			return true
+		}
+		return false
+	}
 	for i, h := range t.Histories {
 		if len(h.States) != len(t.Snapshots) {
 			return fmt.Errorf("permtrend: history %d state count mismatch", i)
@@ -136,7 +231,7 @@ func ValidateTrend(t Trend) error {
 		if tr != h.Transitions {
 			return fmt.Errorf("permtrend: history %d transitions disagree", i)
 		}
-		tuple := strings.ToUpper(strings.TrimSpace(h.Method)) + "\x00" + h.Path + "\x00" + h.Owner + "\x00" + h.AccessedAs
+		tuple := strings.ToUpper(strings.TrimSpace(h.Method)) + "\x00" + h.Path + "\x00" + foldLabel(h.Owner) + "\x00" + foldLabel(h.AccessedAs)
 		if seenTuple[tuple] {
 			return fmt.Errorf("permtrend: history %d duplicates a row tuple", i)
 		}
@@ -148,7 +243,7 @@ func ValidateTrend(t Trend) error {
 		if h.RowID == "" || h.Path == "" || h.Owner == "" || h.AccessedAs == "" {
 			return fmt.Errorf("permtrend: history %d has an empty identity field", i)
 		}
-		if h.Owner == h.AccessedAs && h.Owner != "(redacted)" {
+		if foldLabel(h.Owner) == foldLabel(h.AccessedAs) && h.Owner != "(redacted)" {
 			return fmt.Errorf("permtrend: history %d is a self-pair, not a cross-identity row", i)
 		}
 		switch h.Class {
@@ -208,11 +303,50 @@ func ValidateTrend(t Trend) error {
 			return fmt.Errorf("permtrend: history %d is absent from every snapshot", i)
 		}
 		for j := 1; j < len(h.States); j++ {
-			if h.States[j-1] == "absent" && h.States[j] != "absent" {
+			a, b := h.States[j-1], h.States[j]
+			bd := &bounds[j-1]
+			switch {
+			case a == "absent" && b == "absent":
+				// Not in either snapshot: no change kind.
+			case a == "absent" && b != "absent":
 				added[j-1]++
-			}
-			if h.States[j-1] != "absent" && h.States[j] == "absent" {
+				switch b {
+				case "confirmed", "conflicting":
+					bd.regFixed++
+				case "candidate", "demoted", "inconclusive", "expected_access":
+					bd.ambFixed++
+				}
+				if b == "confirmed" {
+					bd.ncFixed++
+				} else if b == "conflicting" {
+					bd.ncPossible++
+				}
+			case a != "absent" && b == "absent":
 				removed[j-1]++
+				if a == "confirmed" {
+					bd.regFixed++
+				}
+			case a == b:
+				bd.sameState++
+				if a == "conflicting" {
+					bd.ncPossible++
+				}
+			default:
+				bd.matchedDiff++
+				switch permdiff.ClassifyTransition(a, b) {
+				case permdiff.KindRegression:
+					bd.regPossible++
+				case permdiff.KindImprovement:
+					bd.impPossible++
+				default:
+					bd.ambPossible++
+				}
+				if carriesCertain(b) && carriesNever(a) {
+					bd.ncFixed++
+				} else if carriesCertain(b) && a == "conflicting" ||
+					b == "conflicting" && carriesNever(a) {
+					bd.ncPossible++
+				}
 			}
 		}
 		everWant := false
@@ -279,12 +413,18 @@ func ValidateTrend(t Trend) error {
 		if st.Added != added[i] || st.Removed != removed[i] {
 			return fmt.Errorf("permtrend: step %d added/removed disagree with row histories", i)
 		}
-		// One change kind per union row per step bounds
-		// every step count by the history count.
-		if st.Regressions > len(t.Histories) || st.Improvements > len(t.Histories) ||
-			st.Ambiguous > len(t.Histories) || st.Drift > len(t.Histories) ||
-			st.NewConfirmed > len(t.Histories) {
-			return fmt.Errorf("permtrend: step %d count exceeds the row histories", i)
+		// Step kinds recounted as bounds from the
+		// histories (review 2026-12-29, see stepBounds).
+		bd := bounds[i]
+		kindSum := st.Regressions + st.Improvements + st.Ambiguous + st.Drift
+		if st.Regressions < bd.regFixed || st.Regressions > bd.regFixed+bd.regPossible ||
+			st.Improvements > bd.impPossible ||
+			st.Ambiguous < bd.ambFixed || st.Ambiguous > bd.ambFixed+bd.ambPossible+bd.sameState ||
+			st.Drift > bd.matchedDiff+bd.sameState ||
+			st.NewConfirmed < bd.ncFixed || st.NewConfirmed > bd.ncFixed+bd.ncPossible ||
+			kindSum < bd.regFixed+bd.ambFixed+bd.matchedDiff ||
+			kindSum > bd.regFixed+bd.ambFixed+bd.matchedDiff+bd.sameState {
+			return fmt.Errorf("permtrend: step %d counts disagree with row histories — refusing a hand-edited trend", i)
 		}
 	}
 	{
@@ -436,7 +576,17 @@ func duplicateKey(raw []byte) bool {
 			}
 		case string:
 			if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectingKey {
-				folded := strings.ToLower(tok)
+				// Fold as encoding/json matches fields,
+				// including long-s and Kelvin sign.
+				folded := strings.Map(func(r rune) rune {
+					switch r {
+					case 'ſ':
+						return 's'
+					case 'K':
+						return 'k'
+					}
+					return unicode.ToLower(r)
+				}, tok)
 				if stack[n-1].keys[folded] {
 					return true
 				}

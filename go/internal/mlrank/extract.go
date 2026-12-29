@@ -242,7 +242,21 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 		default:
 			continue // third identities not in schema v1
 		}
-		if _, dup := g.views[role]; !dup {
+		if prev, dup := g.views[role]; dup {
+			// Conflicting duplicate views (2026-12-29d):
+			// keeping the first silently ranked on
+			// whichever copy arrived first. Identical
+			// re-emissions stay harmless.
+			// A different object id under the same
+			// template is a different object, not a
+			// conflicting re-emission: the first
+			// object stays the template's view.
+			if prev.URL == ex.URL && (prev.Status != ex.Status ||
+				prev.ResponseBody != ex.ResponseBody) {
+				return nil, fmt.Errorf(
+					"mlrank: conflicting duplicate %s view for one template", role)
+			}
+		} else {
 			g.views[role] = ex
 		}
 	}

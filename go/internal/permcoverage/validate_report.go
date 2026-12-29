@@ -3,6 +3,7 @@ package permcoverage
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -79,7 +80,7 @@ func ValidateReport(rep Report) error {
 			return fmt.Errorf("permcoverage: coverage row %d duplicates a method/path/owner/accessed-as tuple", i)
 		}
 		tuples[k] = true
-		if strings.EqualFold(strings.TrimSpace(row.Owner), strings.TrimSpace(row.AccessedAs)) {
+		if foldLabel(row.Owner) == foldLabel(row.AccessedAs) {
 			return fmt.Errorf("permcoverage: coverage row %d is a self-pair baseline, not a cross-identity row", i)
 		}
 		if strings.TrimSpace(row.Method) == "" || strings.TrimSpace(row.Path) == "" ||
@@ -111,6 +112,13 @@ func ValidateReport(rep Report) error {
 			"unknown":
 		default:
 			return fmt.Errorf("permcoverage: coverage row %d has a non-canonical expectation", i)
+		}
+		// Relation/expectation consistency (review
+		// 2026-12-29): without it a confirmed finding
+		// hides as expected_access on an equal pair, or
+		// is invented on a higher pair.
+		if !relationExpectationOK(row.Relation, row.Expectation) {
+			return fmt.Errorf("permcoverage: coverage row %d expectation disagrees with its relation", i)
 		}
 		// State/expectation consistency from classify:
 		// confirmed/candidate only arise where access was
@@ -241,11 +249,19 @@ func ValidateReport(rep Report) error {
 	seenUntested := map[string]bool{}
 	for i, r := range rep.Untested {
 		row, ok := byID[r.Row.ID]
-		if !ok || r.State != StateUntested || !untestedIDs[r.Row.ID] || seenUntested[r.Row.ID] ||
-			r.Executions != 0 || len(r.Verdicts) != 0 ||
-			tupleKey(r.Row.Method, r.Row.Path, r.Row.Owner, r.Row.AccessedAs) !=
-				tupleKey(row.Row.Method, row.Row.Path, row.Row.Owner, row.Row.AccessedAs) {
+		// Exact copy, in Account's priority order (review
+		// 2026-12-29): tuple-only matching let the copy's
+		// class/tier/priority be forged, turning a DELETE
+		// skeleton check into a read check.
+		if !ok || seenUntested[r.Row.ID] || !reflect.DeepEqual(r, row) {
 			return fmt.Errorf("permcoverage: coverage untested entry %d does not match its row in this report", i)
+		}
+		if i > 0 {
+			prev := rep.Untested[i-1].Row
+			if prev.Priority < r.Row.Priority ||
+				prev.Priority == r.Row.Priority && prev.ID > r.Row.ID {
+				return fmt.Errorf("permcoverage: coverage untested list is not in priority order")
+			}
 		}
 		seenUntested[r.Row.ID] = true
 	}

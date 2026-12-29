@@ -10,10 +10,10 @@ import (
 
 func testPlan() permplan.Plan {
 	rows := []permplan.Row{
-		{ID: "r1", Method: "GET", Path: "/api/notes/{id}", Owner: "alice", AccessedAs: "bob", Relation: "equal", Expectation: "expected_denied", Class: "read", Tier: "P3", Priority: 10},
-		{ID: "r2", Method: "DELETE", Path: "/api/notes/{id}", Owner: "alice", AccessedAs: "bob", Relation: "equal", Expectation: "expected_denied", Class: "delete", Tier: "P1", Priority: 90},
-		{ID: "r3", Method: "PUT", Path: "/api/notes/{id}", Owner: "bob", AccessedAs: "alice", Relation: "equal", Expectation: "expected_denied", Class: "write", Tier: "P2", Priority: 50},
-		{ID: "r4", Method: "GET", Path: "/api/admin/users", Owner: "admin", AccessedAs: "bob", Relation: "lower", Expectation: "expected_denied", Class: "read", Tier: "P1", Priority: 80},
+		{ID: "r1", Method: "GET", Path: "/api/notes/{id}", Owner: "alice", AccessedAs: "bob", Relation: "equal_privilege", Expectation: "expected_denied", Class: "read", Tier: "P3", Priority: 10},
+		{ID: "r2", Method: "DELETE", Path: "/api/notes/{id}", Owner: "alice", AccessedAs: "bob", Relation: "equal_privilege", Expectation: "expected_denied", Class: "delete", Tier: "P1", Priority: 90},
+		{ID: "r3", Method: "PUT", Path: "/api/notes/{id}", Owner: "bob", AccessedAs: "alice", Relation: "equal_privilege", Expectation: "expected_denied", Class: "write", Tier: "P2", Priority: 50},
+		{ID: "r4", Method: "GET", Path: "/api/admin/users", Owner: "admin", AccessedAs: "bob", Relation: "lower_privilege_access", Expectation: "expected_denied", Class: "read", Tier: "P1", Priority: 80},
 	}
 	return permplan.Plan{
 		Rows:       rows,
@@ -235,6 +235,7 @@ func TestEmptyPlanNotComplete(t *testing.T) {
 
 func TestExpectedAccessNotAFinding(t *testing.T) {
 	plan := testPlan()
+	plan.Rows[3].Relation = "higher_privilege_access"
 	plan.Rows[3].Expectation = "expected_allowed_or_policy_dependent"
 	rep, err := Account(plan, []Executed{
 		{RowID: "r4", Verdict: "CONFIRMED", Reportable: true, Rule: "canary_marker_match"},
@@ -308,7 +309,7 @@ func TestAmbiguousTemplateIsUnknown(t *testing.T) {
 	plan := testPlan()
 	plan.Rows = append(plan.Rows, permplan.Row{
 		ID: "r5", Method: "GET", Path: "/api/notes/recent", Owner: "alice",
-		AccessedAs: "bob", Relation: "equal", Expectation: "expected_denied",
+		AccessedAs: "bob", Relation: "equal_privilege", Expectation: "expected_denied",
 		Class: "read", Tier: "P3", Priority: 5,
 	})
 	plan.Summary.Rows = len(plan.Rows)

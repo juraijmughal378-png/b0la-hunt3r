@@ -214,7 +214,7 @@ func Validate(r Recipe) []string {
 		problems = append(problems, "notes contain a control or format character")
 	}
 	if r.CreateMethod != "POST" {
-		problems = append(problems, fmt.Sprintf("create method %q is not POST", r.CreateMethod))
+		problems = append(problems, fmt.Sprintf("create method %q is not POST", safeEcho(r.CreateMethod)))
 	}
 	var createOrigin, createPath string
 	if strings.TrimSpace(r.CreateURLTemplate) == "" {
@@ -288,6 +288,13 @@ func Validate(r Recipe) []string {
 			label = fmt.Sprintf("write check %d", i)
 			problems = append(problems, label+": name is empty")
 		} else {
+			if safeEcho(label) != label {
+				// A secret-shaped or oversized check name
+				// must not echo into every problem string
+				// (review 2026-12-29).
+				problems = append(problems, fmt.Sprintf("write check %d: name is secret-shaped or oversized", i))
+				label = fmt.Sprintf("write check %d", i)
+			}
 			if hasControl(label) {
 				problems = append(problems, label+": name contains a control character")
 			}
@@ -310,7 +317,7 @@ func Validate(r Recipe) []string {
 		seenLegs[legKey] = true
 		if !validWriteMethods[wc.Method] {
 			problems = append(problems,
-				fmt.Sprintf("%s: write method %q is not one of PUT, PATCH, DELETE", label, wc.Method))
+				fmt.Sprintf("%s: write method %q is not one of PUT, PATCH, DELETE", label, safeEcho(wc.Method)))
 		}
 		if !strings.Contains(wc.URLTemplate, "{{id}}") {
 			problems = append(problems, label+": URL template does not contain {{id}}")
@@ -336,16 +343,16 @@ func Validate(r Recipe) []string {
 		}
 		if (wc.Method == "PUT" || wc.Method == "PATCH") &&
 			strings.TrimSpace(wc.BodyTemplate) == "" {
-			problems = append(problems, label+": "+wc.Method+" write check body is empty")
+			problems = append(problems, label+": "+safeEcho(wc.Method)+" write check body is empty")
 		}
 		problems = append(problems, checkJSONBody(label+" body template", wc.BodyTemplate)...)
 		problems = append(problems, checkBodyFields(label+" body template", wc.BodyTemplate)...)
 		if !validRestoreMethods[wc.RestoreMethod] {
 			problems = append(problems,
-				fmt.Sprintf("%s: restore method %q is not one of POST, PUT, PATCH", label, wc.RestoreMethod))
+				fmt.Sprintf("%s: restore method %q is not one of POST, PUT, PATCH", label, safeEcho(wc.RestoreMethod)))
 		} else if wc.Method == "DELETE" && wc.RestoreMethod != "POST" {
 			problems = append(problems,
-				label+": DELETE check must be restored by re-creating (POST), not "+wc.RestoreMethod)
+				label+": DELETE check must be restored by re-creating (POST), not "+safeEcho(wc.RestoreMethod))
 		} else if (wc.Method == "PUT" || wc.Method == "PATCH") && wc.RestoreMethod == "POST" {
 			problems = append(problems,
 				label+": update check must be restored in place (PUT/PATCH), not by re-creating (POST)")
@@ -362,6 +369,30 @@ func Validate(r Recipe) []string {
 	}
 
 	return problems
+}
+
+// safeEcho returns s only when it looks like a short
+// label/method/placeholder name; a secret-shaped,
+// oversized or control-bearing value is redacted so
+// Validate problems never echo credential material
+// (review 2026-12-29).
+func safeEcho(s string) string {
+	if len(s) > 40 || hasControl(s) {
+		return "(redacted)"
+	}
+	lower := strings.ToLower(s)
+	for _, hint := range []string{
+		"token=", "password=", "secret=", "api_key=",
+		"sk-", "sk_live", "ghp_", "gho_",
+		"github_pat_", "akia", "xoxb-", "xoxp-", "eyj",
+		"session=", "access_token=", "b0la-canary-",
+		"bearer ",
+	} {
+		if strings.Contains(lower, hint) {
+			return "(redacted)"
+		}
+	}
+	return s
 }
 
 func hasControl(s string) bool {
@@ -486,7 +517,14 @@ func sensitiveBodyField(name string) bool {
 		// Review 2026-12-28 second pass: superUser
 		// splits super+user, tenant_id/group_id glue
 		// to forms no word list matched.
-		"superuser", "tenantid", "groupid":
+		"superuser", "tenantid", "groupid",
+		// Review 2026-12-29: ownership/visibility/id
+		// mass-assignment spellings of the same class;
+		// visibility/is_public makes the canary shared
+		// by design and undermines the read proof.
+		"authorid", "createdby", "orgid",
+		"organizationid", "organisationid", "ispublic",
+		"id", "jwt", "visibility":
 		return true
 	}
 	for _, w := range words {
@@ -498,7 +536,8 @@ func sensitiveBodyField(name string) bool {
 			"sessionid", "jsessionid",
 			"otp", "role", "roles", "admin", "superuser",
 			"permission", "permissions", "privilege",
-			"privileges", "groups",
+			"privileges", "privileged", "administrator",
+			"author", "visibility", "jwt", "groups",
 			// Plain owner/tenant/staff assignment is
 			// the same privilege move spelled short.
 			"owner", "tenant", "staff":
@@ -532,7 +571,7 @@ func checkPlaceholders(label, text string, allowed map[string]bool) []string {
 		name := rest[open+2 : open+2+end]
 		if !allowed[name] {
 			problems = append(problems,
-				fmt.Sprintf("%s contains disallowed placeholder {{%s}}", label, name))
+				fmt.Sprintf("%s contains disallowed placeholder {{%s}}", label, safeEcho(name)))
 		}
 		rest = rest[open+2+end+2:]
 	}

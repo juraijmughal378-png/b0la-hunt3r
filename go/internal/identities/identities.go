@@ -381,6 +381,12 @@ func canonicalCredentialPairs(id models.Identity) []string {
 				}
 				continue
 			}
+			// No parseable name=value pair: a server
+			// sees no session cookie, so this carries
+			// no principal (review 2026-12-29) — the
+			// raw garbage must not count as one.
+			add("h\x00" + lower + "\x00")
+			continue
 		}
 		v := strings.Join(strings.Fields(value), " ")
 		if lower == "authorization" || lower == "proxy-authorization" {
@@ -445,13 +451,18 @@ func canonicalAuthValue(v string) string {
 				return "basic\x00" + strings.ToLower(user)
 			}
 		}
-		return trimTokenPadding(blob)
+		// Malformed Basic (undecodable, or no colon)
+		// carries no principal a server would accept
+		// (review 2026-12-29).
+		return ""
 	case "digest":
 		// Same for Digest: username names the principal;
-		// nonce/response rotate per request.
+		// nonce/response rotate per request. No username
+		// param is no principal.
 		if user, ok := digestUsername(v); ok {
 			return "digest\x00" + strings.ToLower(user)
 		}
+		return ""
 	}
 	if len(fields) == 1 {
 		return trimTokenPadding(strings.Trim(fields[0], "\"'"))
@@ -459,28 +470,65 @@ func canonicalAuthValue(v string) string {
 	return scheme + " " + strings.Join(fields[1:], " ")
 }
 
-// digestUsername extracts username="..." (or the bare
-// username=token form) from a Digest parameter list.
+// digestUsername extracts the username auth-param from
+// a Digest parameter list, parsing params properly
+// (review 2026-12-29): taking the first "username="
+// substring let a uri="/x?username=fake" param hide the
+// real principal behind it. Quoted strings may carry
+// commas and escaped quotes; param order is free.
 func digestUsername(v string) (string, bool) {
-	lower := strings.ToLower(v)
-	idx := strings.Index(lower, "username=")
-	if idx < 0 {
+	rest := strings.TrimSpace(v)
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		rest = rest[i+1:] // drop the scheme word
+	} else {
 		return "", false
 	}
-	rest := strings.TrimSpace(v[idx+len("username="):])
-	if strings.HasPrefix(rest, "\"") {
-		if end := strings.Index(rest[1:], "\""); end >= 0 {
-			return rest[1 : 1+end], rest[1:1+end] != ""
+	for len(rest) > 0 {
+		rest = strings.TrimLeft(rest, " \t,")
+		if rest == "" {
+			break
 		}
-		return "", false
+		eq := strings.Index(rest, "=")
+		if eq < 0 {
+			return "", false
+		}
+		name := strings.ToLower(strings.TrimSpace(rest[:eq]))
+		rest = strings.TrimLeft(rest[eq+1:], " \t")
+		var value string
+		if strings.HasPrefix(rest, "\"") {
+			var b strings.Builder
+			i := 1
+			closed := false
+			for ; i < len(rest); i++ {
+				if rest[i] == '\\' && i+1 < len(rest) {
+					i++
+					b.WriteByte(rest[i])
+					continue
+				}
+				if rest[i] == '"' {
+					closed = true
+					break
+				}
+				b.WriteByte(rest[i])
+			}
+			if !closed {
+				return "", false
+			}
+			value = b.String()
+			rest = rest[i+1:]
+		} else {
+			end := strings.Index(rest, ",")
+			if end < 0 {
+				end = len(rest)
+			}
+			value = strings.TrimSpace(rest[:end])
+			rest = rest[end:]
+		}
+		if name == "username" {
+			return value, value != ""
+		}
 	}
-	user := strings.FieldsFunc(rest, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t'
-	})
-	if len(user) == 0 || user[0] == "" {
-		return "", false
-	}
-	return user[0], true
+	return "", false
 }
 
 // canonicalTokenValue does the same reduction for a
@@ -488,9 +536,14 @@ func digestUsername(v string) (string, bool) {
 // Bearer-style scheme prefix.
 func canonicalTokenValue(v string) string {
 	fields := strings.Fields(v)
-	if len(fields) >= 2 {
+	if len(fields) >= 1 {
 		switch strings.ToLower(fields[0]) {
 		case "bearer", "token", "jwt":
+			// Scheme alone carries nothing, exactly as
+			// in Authorization (review 2026-12-29).
+			if len(fields) == 1 {
+				return ""
+			}
 			return trimTokenPadding(strings.Trim(fields[1], "\"'"))
 		}
 	}
@@ -698,12 +751,16 @@ func principalCookieName(name string) bool {
 		"access", "refresh", "bearer",
 		// Review 2026-12-28 second pass: the ASP.NET
 		// auth cookies carry no session/token word.
-		".aspnetcore.cookies", ".aspnet.applicationcookie":
+		".aspnetcore.cookies", ".aspnet.applicationcookie",
+		// Review 2026-12-29: cookie-session / koa-session
+		// defaults carry no session/token word either.
+		"express:sess", "koa:sess":
 		return true
 	}
 	return strings.HasSuffix(lower, ".sid") ||
 		strings.HasSuffix(lower, "_sid") ||
-		strings.HasSuffix(lower, "-sid")
+		strings.HasSuffix(lower, "-sid") ||
+		strings.HasSuffix(lower, ":sess")
 }
 
 func parseEntry(entry any, index int, seenLabels map[string]bool) (models.Identity, error) {

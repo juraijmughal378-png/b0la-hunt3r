@@ -48,7 +48,20 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
+
+// foldLabel is the duplicate/matching form of an identity
+// label: the same fold every downstream surface applies
+// (permcoverage/permdiff/permtrend/oracle/bfla), so a pair
+// planned here as cross-identity is never one identity
+// respelled — accents, combining marks and fullwidth
+// spellings included (review 2026-12-29 lane BI). The
+// JSON-key fold in parse.go stays separate: struct-field
+// matching is a different domain.
+func foldLabel(s string) string {
+	return proofcontract.FoldIdentityLabel(s)
+}
 
 // Notice is stamped on every plan. Planning only.
 const Notice = "planning only: no traffic sent; a plan row is not a finding and proves nothing about the target"
@@ -1139,7 +1152,7 @@ func (p Plan) Verify() error {
 	seen := map[string]bool{}
 	seenTuple := map[string]bool{}
 	for _, row := range p.Rows {
-		if strings.EqualFold(strings.TrimSpace(row.Owner), strings.TrimSpace(row.AccessedAs)) {
+		if foldLabel(row.Owner) == foldLabel(row.AccessedAs) {
 			return fmt.Errorf("permplan: row %s is a self-pair", row.ID)
 		}
 		if !validLabel(row.Owner) || !validLabel(row.AccessedAs) {
@@ -1165,7 +1178,7 @@ func (p Plan) Verify() error {
 			return fmt.Errorf("permplan: duplicate row id %s", row.ID)
 		}
 		seen[row.ID] = true
-		tuple := row.Method + "\x00" + row.Path + "\x00" + row.Owner + "\x00" + row.AccessedAs
+		tuple := row.Method + "\x00" + row.Path + "\x00" + foldLabel(row.Owner) + "\x00" + foldLabel(row.AccessedAs)
 		if seenTuple[tuple] {
 			return fmt.Errorf("permplan: duplicate row for %s %s owner/accessed-as pair", row.Method, row.Path)
 		}
@@ -1323,16 +1336,17 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 		if !validLabel(label) || label != id.Label {
 			return nil, nil, fmt.Errorf("permplan: identities[%d] label is empty, padded, oversized, or carries whitespace/control/format characters (labels only — never credential material)", i)
 		}
-		if first, dup := seen[foldKey(label)]; dup {
-			// Case-variant labels are the same account
-			// spelled twice; planning them as two
+		if first, dup := seen[foldLabel(label)]; dup {
+			// Fold-variant labels (case, accents,
+			// fullwidth) are the same account spelled
+			// twice; planning them as two
 			// identities would plan a self-pair as a
 			// cross-identity row. No label echo: a
 			// duplicated bare token pasted as a label must
 			// not be repeated into logs.
 			return nil, nil, fmt.Errorf("permplan: identities[%d] duplicates identities[%d] label; pairs would be ambiguous", i, first)
 		}
-		seen[foldKey(label)] = i
+		seen[foldLabel(label)] = i
 		role := strings.ToLower(strings.TrimSpace(id.Role))
 		if role != "" && !models.ValidRole(role) {
 			return nil, nil, fmt.Errorf("permplan: identities[%d] role is not admin, user or anonymous", i)
@@ -1396,7 +1410,7 @@ func resolveIdentities(in []Identity) ([]resolvedIdentity, []string, error) {
 // isAnonymousLabel reports whether a label names the
 // unauthenticated identity however it was declared.
 func isAnonymousLabel(label string) bool {
-	switch strings.ToLower(label) {
+	switch foldLabel(label) {
 	case "anonymous", "unauthenticated", "anon", "guest":
 		return true
 	}
@@ -1408,6 +1422,11 @@ func isAnonymousLabel(label string) bool {
 // instead of being stored in a plan.
 func validLabel(label string) bool {
 	if label == "" || len([]rune(label)) > maxLabelRunes || !utf8.ValidString(label) {
+		return false
+	}
+	if foldLabel(label) == "" {
+		// Combining-marks-only: no visible identity, and
+		// it folds to the empty label downstream.
 		return false
 	}
 	if credentialShape(label) {
@@ -1423,7 +1442,7 @@ func validLabel(label string) bool {
 	// credential material. (A pasted bare token is
 	// indistinguishable from a label by shape; the real
 	// guard is that no credential field exists to fill.)
-	switch strings.ToLower(label) {
+	switch foldLabel(label) {
 	case "bearer", "authorization", "password", "secret", "cookie",
 		"token", "apikey", "api-key", "jwt", "credential", "credentials",
 		"private-key", "session":
@@ -2124,8 +2143,15 @@ func routeSignature(path string) string {
 }
 
 func decodeSegment(s string) string {
-	if un, err := url.PathUnescape(s); err == nil {
-		return un
+	// Loop like planlint (review 2026-12-29): a
+	// double-encoded action (%2564elete) is still a
+	// delete to a double-decoding server.
+	for i := 0; i < 3; i++ {
+		un, err := url.PathUnescape(s)
+		if err != nil || un == s {
+			return s
+		}
+		s = un
 	}
 	return s
 }
@@ -2260,6 +2286,10 @@ var mutatingWords = map[string]bool{
 	"create": true, "import": true, "upload": true,
 	"merge": true, "favorite": true, "favourite": true,
 	"upvote": true, "downvote": true, "bookmark": true,
+	// Review 2026-12-29: planlint named unpublish/
+	// deprovision; neither named logout/run/deploy.
+	"unpublish": true, "deprovision": true,
+	"logout": true, "run": true, "deploy": true,
 }
 
 // destructiveSegment returns the most destructive action
@@ -2281,9 +2311,22 @@ var mutatingWords = map[string]bool{
 func destructiveSegment(path string) string {
 	var segments []string
 	for _, s := range strings.Split(path, "/") {
-		if s != "" {
-			segments = append(segments, s)
+		if s == "" {
+			continue
 		}
+		// An encoded slash hides an action segment
+		// before the parameter (review 2026-12-29):
+		// /notes%2fdelete/{id} routes as
+		// /notes/delete/{id} on a decoding server.
+		if !strings.ContainsAny(s, "{}") {
+			for _, part := range strings.Split(decodeSegment(s), "/") {
+				if part != "" {
+					segments = append(segments, part)
+				}
+			}
+			continue
+		}
+		segments = append(segments, s)
 	}
 	if len(segments) == 0 {
 		return ""

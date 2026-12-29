@@ -141,10 +141,14 @@ func (c *CoverageTrendSummary) validate() error {
 		if strings.TrimSpace(line) == "" {
 			return fmt.Errorf("coverage trend summary empty line")
 		}
-		if seenLine[line] {
+		// Trimmed comparison (lane D 2026-12-29):
+		// rendering trims padding, so a padded copy is
+		// the same line listed twice.
+		key := dupLineKey(line)
+		if seenLine[key] {
 			return fmt.Errorf("coverage trend summary lists a line twice")
 		}
-		seenLine[line] = true
+		seenLine[key] = true
 	}
 	// Flap lines carry their kind prefix from the
 	// perm-trend conversion; a [confirmed] line beside

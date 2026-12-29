@@ -162,8 +162,14 @@ type Problem struct {
 // reviewed plan differ from the plan that runs.
 // Trailing data after the plan object is also rejected.
 func Parse(raw []byte) (Plan, error) {
+	if len(raw) > 16<<20 {
+		return Plan{}, fmt.Errorf("plan exceeds the %d-byte bound", 16<<20)
+	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return Plan{}, fmt.Errorf("plan is empty")
+	}
+	if !utf8.Valid(raw) {
+		return Plan{}, fmt.Errorf("plan is not valid UTF-8")
 	}
 	if key, dup := duplicateKey(raw); dup {
 		return Plan{}, fmt.Errorf("plan has duplicate JSON key %s", fieldEcho(key))
@@ -178,7 +184,9 @@ func Parse(raw []byte) (Plan, error) {
 		if name, ok := unknownFieldName(err); ok {
 			return Plan{}, fmt.Errorf("plan is not valid JSON: unknown field %s", fieldEcho(name))
 		}
-		return Plan{}, fmt.Errorf("plan is not valid JSON: %w", err)
+		// Never wrap the raw decoder error: it echoes
+		// numeric values verbatim (review 2026-12-29).
+		return Plan{}, fmt.Errorf("plan is not valid JSON: %s", scrubDecodeError(err))
 	}
 	// Exactly one JSON value: anything after the plan
 	// object (other than whitespace) is an error.
@@ -187,9 +195,17 @@ func Parse(raw []byte) (Plan, error) {
 		if err == nil {
 			return Plan{}, fmt.Errorf("plan has trailing data after the JSON object")
 		}
-		return Plan{}, fmt.Errorf("plan has trailing data after the JSON object: %w", err)
+		return Plan{}, fmt.Errorf("plan has trailing data after the JSON object")
 	}
 	return plan, nil
+}
+
+var decodeNumberRe = regexp.MustCompile(`[0-9][0-9.eE+-]*`)
+
+// scrubDecodeError renders a decoder error without the
+// values it echoes (numbers verbatim, review 2026-12-29).
+func scrubDecodeError(err error) string {
+	return decodeNumberRe.ReplaceAllString(err.Error(), "<number>")
 }
 
 // fieldEcho renders a JSON field name for an error
@@ -486,6 +502,13 @@ func Lint(plan Plan) []Problem {
 		// and manufacture or destroy proof.
 		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); rm != "" && rm != "GET" && rm != "POST" && rm != "QUERY" {
 			add(label, SeverityError, "read_method must be GET, POST (GraphQL query) or QUERY")
+		}
+		if rm := strings.ToUpper(strings.TrimSpace(check.ReadMethod)); (rm == "POST" || rm == "QUERY") &&
+			strings.TrimSpace(check.ReadBody) == "" {
+			// Review 2026-12-29: a POST/QUERY snapshot leg
+			// with no body is a mutating leg with no
+			// GraphQL-query justification.
+			add(label, SeverityError, "read_method POST/QUERY requires a safe read_body (single GraphQL query, or QUERY with a mutation-free JSON filter)")
 		}
 		if strings.TrimSpace(check.ReadBody) != "" &&
 			(!stateverify.IsSafeReadBody(check.ReadMethod, check.ReadBody) ||
@@ -818,6 +841,37 @@ var destructiveWords = map[string]bool{
 	"modify": true, "assign": true, "move": true,
 	"increment": true, "decrement": true, "like": true,
 	"subscribe": true, "unsubscribe": true,
+	// Review 2026-12-29: permplan's mutating set named
+	// these; planlint's read-leg set did not, so an
+	// execute/pay/create/verify read leg linted clean.
+	"execute": true, "pay": true, "create": true,
+	"verify": true, "accept": true, "invite": true,
+	"submit": true, "send": true, "enable": true,
+	"activate": true, "unban": true, "confirm": true,
+	"join": true, "leave": true, "follow": true,
+	"unfollow": true, "vote": true, "checkout": true,
+	"trigger": true, "retry": true, "pause": true,
+	"resume": true, "complete": true, "rotate": true,
+	"regenerate": true, "clear": true, "add": true,
+	"charge": true, "claim": true, "withdraw": true,
+	"close": true, "finalize": true, "redeem": true,
+	"capture": true, "ship": true, "invalidate": true,
+	"unlink": true, "detach": true, "process": true,
+	"book": true, "import": true, "upload": true,
+	"merge": true, "favorite": true, "favourite": true,
+	"upvote": true, "downvote": true, "bookmark": true,
+	"logout": true, "run": true, "deploy": true,
+}
+
+// deleteClassWords are the destructive subset that is
+// never a lone collection name (review 2026-12-29):
+// /api/share/1 names a resource, /admin/delete/1 does
+// not.
+var deleteClassWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true,
+	"wipe": true, "purge": true, "erase": true,
+	"expunge": true, "terminate": true, "drop": true,
+	"truncate": true,
 }
 
 // actionWords splits s into lower-cased words on every
@@ -882,14 +936,14 @@ func carrierAction(name, value string) string {
 	// http_method_override) tunnel the same verb.
 	normalised = strings.ReplaceAll(normalised, "_", "-")
 	switch normalised {
-	case "action", "operation", "op", "cmd", "command",
+	case "action", "action-name", "operation", "op", "cmd", "command",
 		"verb", "intent", "do", "task":
 		for _, w := range actionWords(value) {
 			if destructiveWords[w] {
 				return w
 			}
 		}
-	case "method", "method-override", "http-method-override",
+	case "method", "http-method", "method-override", "http-method-override",
 		"x-http-method-override", "x-method-override",
 		"x-http-method", "x-original-http-method":
 		switch strings.ToUpper(strings.TrimSpace(value)) {
@@ -1071,12 +1125,35 @@ func destructiveActionSegment(rawURL string) string {
 					afterCollection = true
 				}
 			}
-			if compound || afterCollection {
+			if compound || afterCollection || deleteClassWords[act] {
 				return act
 			}
 		}
 	}
+	// With no id-like segment, a slug id (abc, my-note)
+	// still anchors an action zone after the collection
+	// segment (review 2026-12-29): /notes/abc/delete/extra
+	// and /notes/delete/abc linted clean judging only the
+	// last segment. The collection itself (first segment
+	// after any api/admin/version prefix) is excluded, so
+	// /api/share/abc and /delete-requests/abc stay clean.
 	candidates := segs[len(segs)-1:]
+	if !hasID {
+		collection := 0
+		for collection < len(segs) {
+			switch strings.ToLower(segs[collection]) {
+			case "api", "admin", "rest", "v1", "v2", "v3":
+				collection++
+				continue
+			}
+			break
+		}
+		if collection+1 < len(segs) {
+			candidates = segs[collection+1:]
+		} else {
+			candidates = nil
+		}
+	}
 	for i, seg := range segs {
 		if idLikeSegment(seg) {
 			if i+1 < len(segs) {

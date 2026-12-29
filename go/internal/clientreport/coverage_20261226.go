@@ -84,12 +84,19 @@ func (c *CoverageSummary) validate() error {
 		return fmt.Errorf("coverage summary lists %d untested rows, untested count %d",
 			len(c.UntestedRows), c.Untested)
 	}
+	// Compare trimmed (lane D 2026-12-29): rendering
+	// trims padding, so " row" beside "row" is one row
+	// listed twice, not two rows.
 	seenRows := map[string]bool{}
 	for _, row := range c.UntestedRows {
-		if seenRows[row] {
+		key := dupLineKey(row)
+		if key == "" {
+			return fmt.Errorf("coverage summary lists an empty untested row")
+		}
+		if seenRows[key] {
 			return fmt.Errorf("coverage summary lists an untested row twice")
 		}
-		seenRows[row] = true
+		seenRows[key] = true
 	}
 	wantComplete := c.Untested == 0 && c.Conflicting == 0 && c.UnknownExecs == 0 && c.Planned > 0
 	if c.Complete != wantComplete {
@@ -101,6 +108,11 @@ func (c *CoverageSummary) validate() error {
 		"not_confirmed": c.NotConfirmed, "inconclusive": c.Inconclusive,
 		"demoted": c.Demoted, "conflicting": c.Conflicting,
 		"expected_access": c.ExpectedAccess,
+		// Lane Y 2026-12-29b: unknown/untestable escaped
+		// this bound, so MaxInt rendered beside a
+		// one-row plan.
+		"unknown": c.UnknownExecs, "untestable": c.UntestableOps,
+		"untested": c.Untested,
 	} {
 		if v > 1000000 {
 			return fmt.Errorf("coverage summary %s exceeds the accepted bound", name)

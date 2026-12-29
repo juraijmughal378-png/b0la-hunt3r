@@ -196,8 +196,8 @@ func Account(plan permplan.Plan, executed []Executed) (Report, error) {
 			row := plan.Rows[i]
 			if rec.Method != "" && !strings.EqualFold(rec.Method, row.Method) ||
 				rec.Path != "" && rec.Path != row.Path ||
-				rec.Owner != "" && rec.Owner != row.Owner ||
-				rec.AccessedAs != "" && rec.AccessedAs != row.AccessedAs {
+				rec.Owner != "" && foldLabel(rec.Owner) != foldLabel(row.Owner) ||
+				rec.AccessedAs != "" && foldLabel(rec.AccessedAs) != foldLabel(row.AccessedAs) {
 				unknown = append(unknown, Unknown{Index: idx, Reason: "row_id_tuple_mismatch", Record: rec, Matched: row.ID})
 				continue
 			}
@@ -261,6 +261,10 @@ func Account(plan permplan.Plan, executed []Executed) (Report, error) {
 		ByTier:        map[string]Breakdown{},
 	}
 	for i, row := range plan.Rows {
+		// Canonicalise folded spellings so the emitted
+		// report passes ValidateReport (review 2026-12-29).
+		row.Class = normalizeClass(row.Class)
+		row.Expectation = normalizeClass(row.Expectation)
 		res := classify(row, perRow[i])
 		rep.Rows = append(rep.Rows, res)
 		bump := func(m map[string]Breakdown, key string) {
@@ -343,24 +347,99 @@ func validatePlan(plan permplan.Plan) error {
 			return fmt.Errorf("permcoverage: plan row %d duplicates a method/path/owner/accessed-as tuple", i)
 		}
 		tuples[k] = true
-		if strings.EqualFold(strings.TrimSpace(row.Owner), strings.TrimSpace(row.AccessedAs)) {
+		if foldLabel(row.Owner) == foldLabel(row.AccessedAs) {
 			return fmt.Errorf("permcoverage: plan row %d is a self-pair baseline, not a cross-identity row", i)
 		}
 		if strings.TrimSpace(row.Method) == "" || strings.TrimSpace(row.Path) == "" ||
 			strings.TrimSpace(row.Owner) == "" || strings.TrimSpace(row.AccessedAs) == "" {
 			return fmt.Errorf("permcoverage: plan row %d has an empty method/path/owner/accessed-as field", i)
 		}
+		// Canonical spellings only (review 2026-12-29):
+		// Account previously accepted bogus relation/
+		// tier/method/priority and emitted a report its
+		// own ValidateReport rejected. Class/expectation
+		// keep their disguised-spelling folding (review
+		// 2026-12-26) and are canonicalised in the report.
 		switch normalizeClass(row.Class) {
 		case "read", "write", "delete":
 		default:
 			return fmt.Errorf("permcoverage: plan row %d has an unknown class", i)
 		}
+		switch row.Relation {
+		case "equal_privilege", "lower_privilege_access",
+			"higher_privilege_access", "unknown_privilege":
+		default:
+			return fmt.Errorf("permcoverage: plan row %d has a non-canonical relation", i)
+		}
+		switch row.Tier {
+		case "P1", "P2", "P3", "P4":
+		default:
+			return fmt.Errorf("permcoverage: plan row %d has a non-canonical tier", i)
+		}
+		switch normalizeClass(row.Expectation) {
+		case "expected_denied", "expected_allowed_or_policy_dependent", "unknown":
+		default:
+			return fmt.Errorf("permcoverage: plan row %d has an unknown expectation", i)
+		}
+		if !relationExpectationOK(row.Relation, normalizeClass(row.Expectation)) {
+			return fmt.Errorf("permcoverage: plan row %d expectation disagrees with its relation", i)
+		}
+		if row.Priority < 0 || row.Priority > 1000 {
+			return fmt.Errorf("permcoverage: plan row %d priority outside the accepted bound", i)
+		}
+		for _, ch := range row.Method {
+			if !(ch >= 'A' && ch <= 'Z' || ch == '-') {
+				return fmt.Errorf("permcoverage: plan row %d method is not a canonical verb token", i)
+			}
+		}
+		if row.OwnerLevel != nil && row.AccessedLevel != nil {
+			wantRelation := "equal_privilege"
+			if *row.AccessedLevel < *row.OwnerLevel {
+				wantRelation = "lower_privilege_access"
+			} else if *row.AccessedLevel > *row.OwnerLevel {
+				wantRelation = "higher_privilege_access"
+			}
+			if row.Relation != wantRelation {
+				return fmt.Errorf("permcoverage: plan row %d relation disagrees with its privilege levels", i)
+			}
+		}
 	}
 	return nil
 }
 
+// relationExpectationOK mirrors permplan's relate:
+// equal/lower pairs are expected-denied, higher pairs
+// expected-allowed-or-policy-dependent, unknown pairs
+// denied-or-unknown (review 2026-12-29).
+func relationExpectationOK(relation, expectation string) bool {
+	switch relation {
+	case "equal_privilege", "lower_privilege_access":
+		return expectation == "expected_denied"
+	case "higher_privilege_access":
+		return expectation == "expected_allowed_or_policy_dependent"
+	case "unknown_privilege":
+		return expectation == "expected_denied" || expectation == "unknown"
+	}
+	return false
+}
+
 func tupleKey(method, path, owner, accessedAs string) string {
-	return strings.ToUpper(strings.TrimSpace(method)) + "\x00" + path + "\x00" + owner + "\x00" + accessedAs
+	return strings.ToUpper(strings.TrimSpace(method)) + "\x00" + path + "\x00" + foldLabel(owner) + "\x00" + foldLabel(accessedAs)
+}
+
+// foldLabel is the duplicate/matching form of an identity
+// label (review 2026-12-29 second pass): permplan treats
+// case-variant labels as the same account, so tuple keys
+// fold case, padding, fullwidth ASCII and the long-s /
+// Kelvin folds instead of splitting one identity into
+// two rows, histories or snapshot entries.
+func foldLabel(s string) string {
+	// The proof-contract fold, not a weaker local one:
+	// zero-width, lookalike, mathematical and combining
+	// spellings are the same identity on every other
+	// surface, so they must not split rows here either
+	// (lane AQ third pass, 2026-12-29).
+	return proofcontract.FoldIdentityLabel(s)
 }
 
 // normalizeVerdict folds spelling variants (case,
@@ -429,7 +508,21 @@ func classify(row permplan.Row, recs []Executed) RowResult {
 		// row out of the confirmed count.
 		anyDemoting, allReportable := false, true
 		for _, r := range recs {
-			if r.Reportable && proofcontract.IsNonConfirmingRule(proofcontract.NormalizeRuleName(r.Rule)) {
+			// A known non-confirming rule is a downgrade
+			// the oracle already made (review 2026-12-29):
+			// it demotes whether or not the record also
+			// claims reportable — with reportable false it
+			// previously resurfaced as a candidate.
+			// field_stripped_read / cache_leak are likewise
+			// non-reportable classes on every other surface
+			// (matrixreport effectiveReportable/Candidate);
+			// field_stripped_read matches a read row's class
+			// here, so without this it promoted to confirmed.
+			if proofcontract.IsNonConfirmingRule(proofcontract.NormalizeRuleName(r.Rule)) {
+				anyDemoting = true
+			}
+			switch strings.ToLower(strings.TrimSpace(r.Class)) {
+			case "field_stripped_read", "cache_leak":
 				anyDemoting = true
 			}
 			if !r.Reportable {
@@ -438,7 +531,7 @@ func classify(row permplan.Row, recs []Executed) RowResult {
 		}
 		if anyDemoting {
 			res.State = StateDemoted
-			res.Detail = "CONFIRMED + reportable beside a known non-confirming rule — demoted, not a finding"
+			res.Detail = "CONFIRMED beside a known non-confirming rule or non-reportable class — demoted, not a finding"
 			return res
 		}
 		if normalizeClass(row.Expectation) != "expected_denied" {
@@ -507,8 +600,8 @@ func templateKey(method, owner, accessedAs, path string) string {
 	if trimmed := strings.Trim(path, "/"); trimmed != "" {
 		segs = strings.Count(trimmed, "/") + 1
 	}
-	return strings.ToUpper(strings.TrimSpace(method)) + "\x00" + owner +
-		"\x00" + accessedAs + "\x00" + fmt.Sprint(segs)
+	return strings.ToUpper(strings.TrimSpace(method)) + "\x00" + foldLabel(owner) +
+		"\x00" + foldLabel(accessedAs) + "\x00" + fmt.Sprint(segs)
 }
 
 // templateMatches returns candidate plan rows (already

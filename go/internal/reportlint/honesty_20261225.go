@@ -96,7 +96,10 @@ func foldIdentity(s string) string {
 // the state-changing operation, function fixes the
 // role/privilege gate, read fixes the ownership scope.
 func classAwareWeakFix(f Finding) bool {
-	fix := strings.ToLower(normalizeForScan(f.FixRecommendation))
+	// Curly apostrophes fold to straight (lane D
+	// 2026-12-29): "don’t add" is the same negation.
+	fix := strings.NewReplacer("’", "'", "‘", "'").
+		Replace(strings.ToLower(normalizeForScan(f.FixRecommendation)))
 	containsAny := func(terms ...string) bool {
 		for _, term := range terms {
 			if strings.Contains(fix, term) {
@@ -111,7 +114,29 @@ func classAwareWeakFix(f Finding) bool {
 		"do not require", "don't add", "don't enforce",
 		"don't check", "don't require", "no need to",
 		"not required", "leave it open", "leave the function open",
-		"leave access as", "leave owner access") ||
+		"leave access as", "leave owner access",
+		// Same instruction, other spellings (lane D
+		// 2026-12-29). Verb-phrase specific so "never
+		// trust the client owner id; enforce ..." and
+		// "remove client-supplied owner ids" stay clean.
+		"do not scope", "do not restrict", "do not validate",
+		"do not implement", "do not apply", "do not verify",
+		"never add", "never enforce", "never check",
+		"never require", "never scope", "never restrict",
+		"never implement", "never validate",
+		"skip the authorization", "skip authorization",
+		"skip the access control", "skip access control",
+		"skip the ownership", "skip ownership",
+		"remove authorization", "remove the authorization",
+		"remove access control", "remove the access control",
+		"remove ownership check", "remove the ownership check",
+		"avoid adding", "avoid enforcing", "avoid checking",
+		"avoid requiring", "avoid scoping",
+		"not needed", "authorization is unnecessary",
+		"checks are unnecessary", "check is unnecessary",
+		"scope is unnecessary",
+		"without authorization check", "without authorization checks",
+		"without access control", "without ownership check") ||
 		(strings.Contains(fix, "leave") &&
 			containsAny("as is", "unchanged", "open to everyone")) {
 		return true

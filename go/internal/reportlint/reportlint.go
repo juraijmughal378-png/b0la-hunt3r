@@ -22,6 +22,7 @@ package reportlint
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -291,7 +292,12 @@ func Lint(doc Document) Result {
 				"summary counts an unknown severity [value redacted]")
 			continue
 		}
-		claimedBySeverity[canon] += doc.Summary.BySeverity[sev]
+		// Saturating add (lane Y 2026-12-29b): three
+		// case spellings carrying MaxInt, MaxInt, 3
+		// wrapped the aggregate to exactly the listed
+		// count and passed the gate.
+		claimedBySeverity[canon] = saturatingAdd(
+			claimedBySeverity[canon], doc.Summary.BySeverity[sev])
 	}
 	for _, sev := range sortedKeys(claimedBySeverity) {
 		if want := claimedBySeverity[sev]; want != bySeverity[sev] {
@@ -705,6 +711,17 @@ func hasUsableRef(refs []string) bool {
 	return false
 }
 
+// saturatingAdd adds two non-negative counts without
+// wrapping: an overflowing claim stays huge (and so
+// mismatches any real finding list) instead of wrapping
+// onto a small listed count.
+func saturatingAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
 func claimedTotal(s SummaryClaim) int {
 	n := 0
 	if s.TotalFindings != nil && *s.TotalFindings > n {
@@ -716,7 +733,7 @@ func claimedTotal(s SummaryClaim) int {
 	sum := 0
 	for _, v := range s.BySeverity {
 		if v > 0 {
-			sum += v
+			sum = saturatingAdd(sum, v)
 		}
 	}
 	if sum > n {
@@ -1162,6 +1179,17 @@ var secretPatterns = []struct {
 			`(?:password|passwd|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|` +
 			`access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|` +
 			`private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|` +
+			// 2026-12-29c: code/phrase/exponent/cookie labels.
+			`reset[_-]?code|two[_-]?factor[_-]?code|security[_-]?code|` +
+			`recovery[_-]?codes?|backup[_-]?codes?|confirmation[_-]?code|` +
+			`verification[_-]?code|otp[_-]?code|mnemonic(?:[_-]?phrase)?|` +
+			`seed[_-]?phrase|private[_-]?exponent|pin[_-]?code|` +
+			`set[_]?cookie|passcode|` +
+			// 2026-12-29d: next code/key label family.
+			`access[_-]?code|activation[_-]?code|unlock[_-]?code|` +
+			`invite[_-]?code|pairing[_-]?code|totp[_-]?code|` +
+			`authenticator[_-]?code|derived[_-]?key|root[_-]?key|` +
+			`backup[_-]?key|vault[_-]?key|` +
 			`client[_-]?secret|api[_-]?secret|app[_-]?secret|secret)` +
 			`["']?\s*([:=])\s*(["']?)([^\s"',;\]}]{4,})`),
 		credentialAssignmentLike,
@@ -1179,7 +1207,30 @@ var secretPatterns = []struct {
 			"privatekey", "private_key", "private-key",
 			"accesskey", "access_key", "access-key",
 			"signingkey", "signing_key", "signing-key",
-			"encryptionkey", "encryption_key", "encryption-key"}, true},
+			"encryptionkey", "encryption_key", "encryption-key",
+			"resetcode", "reset_code", "reset-code", "twofactorcode",
+			"two_factor_code", "two-factor-code", "securitycode",
+			"security_code", "security-code", "recoverycode",
+			"recovery_code", "recovery-code", "backupcode",
+			"backup_code", "backup-code", "confirmationcode",
+			"confirmation_code", "confirmation-code",
+			"verificationcode", "verification_code",
+			"verification-code", "otpcode", "otp_code", "otp-code",
+			"mnemonic", "seedphrase", "seed_phrase", "seed-phrase",
+			"privateexponent", "private_exponent",
+			"private-exponent", "pincode", "pin_code", "pin-code",
+			"setcookie", "set_cookie", "passcode",
+			"accesscode", "access_code", "access-code",
+			"activationcode", "activation_code", "activation-code",
+			"unlockcode", "unlock_code", "unlock-code",
+			"invitecode", "invite_code", "invite-code",
+			"pairingcode", "pairing_code", "pairing-code",
+			"totpcode", "totp_code", "totp-code",
+			"authenticatorcode", "authenticator_code",
+			"authenticator-code", "derivedkey", "derived_key",
+			"derived-key", "rootkey", "root_key", "root-key",
+			"backupkey", "backup_key", "backup-key",
+			"vaultkey", "vault_key", "vault-key"}, true},
 	{"private_key", regexp.MustCompile(`-----` + `BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----`), nil, []string{"PRIVATE KEY"}, false},
 	// Wave3A 2026-12-22: credential-bearing forms a shape
 	// list missed — basic-auth URLs (an endpoint field

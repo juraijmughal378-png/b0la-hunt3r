@@ -37,6 +37,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // Notice is printed on every surface.
@@ -376,7 +377,22 @@ func Compare(baseline, current permcoverage.Report, opts Options) (Diff, error) 
 
 func tupleKey(r permcoverage.RowResult) string {
 	return strings.ToUpper(strings.TrimSpace(r.Row.Method)) + "\x00" +
-		r.Row.Path + "\x00" + r.Row.Owner + "\x00" + r.Row.AccessedAs
+		r.Row.Path + "\x00" + foldLabel(r.Row.Owner) + "\x00" + foldLabel(r.Row.AccessedAs)
+}
+
+// foldLabel is the duplicate/matching form of an identity
+// label (review 2026-12-29 second pass): permplan treats
+// case-variant labels as the same account, so tuple keys
+// fold case, padding, fullwidth ASCII and the long-s /
+// Kelvin folds instead of splitting one identity into
+// two rows, histories or snapshot entries.
+func foldLabel(s string) string {
+	// The proof-contract fold, not a weaker local one:
+	// zero-width, lookalike, mathematical and combining
+	// spellings are the same identity on every other
+	// surface, so they must not split rows here either
+	// (lane AQ third pass, 2026-12-29).
+	return proofcontract.FoldIdentityLabel(s)
 }
 
 func changeFor(kind string, r permcoverage.RowResult, baseState, curState string) Change {
@@ -450,6 +466,15 @@ func intPtrEqual(a, b *int) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// ClassifyTransition is classifyTransition's kind for
+// other surfaces recounting a diff from recorded states
+// (permtrend step validation, review 2026-12-29), so the
+// scoring table lives in exactly one place.
+func ClassifyTransition(from, to string) string {
+	kind, _ := classifyTransition(from, to)
+	return kind
 }
 
 // classifyTransition scores one matched-row state change.

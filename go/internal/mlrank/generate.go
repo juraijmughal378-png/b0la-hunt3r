@@ -15,9 +15,14 @@ import "math/rand"
 // Taxonomy priors (BOLA-in-the-wild, 107 HackerOne
 // reports): state-changing BOLA is 41.7% of confirmed,
 // GraphQL global-ID abuse is systematic.
+// maxGenerateRows bounds synthetic generation: above it
+// Generate/GenerateV2 refuse (empty) rather than panic
+// on make() or OOM (2026-12-29c).
+const maxGenerateRows = 1000000
+
 func Generate(seed int64, n int) []Row {
-	if n <= 0 {
-		return []Row{} // negative n panicked make()
+	if n <= 0 || n > maxGenerateRows {
+		return []Row{} // negative/huge n panicked make() (2026-12-29c)
 	}
 	rng := rand.New(rand.NewSource(seed))
 	rows := make([]Row, 0, n)

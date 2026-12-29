@@ -190,6 +190,25 @@ func DriftPSI(reference, current []Row) []float64 {
 			vals[i] = r.Features[f]
 		}
 		sort.Float64s(vals)
+		if vals[0] == vals[len(vals)-1] {
+			// Constant reference (lane D 2026-12-29):
+			// every quantile edge sits on the constant,
+			// so current values below it fell in the
+			// reference's first bin and a total downward
+			// shift read PSI 0. Score exact-match vs
+			// moved as two bins instead.
+			same := 0
+			for _, r := range current {
+				if r.Features[f] == vals[0] {
+					same++
+				}
+			}
+			curSame := math.Max(float64(same)/float64(len(current)), 1e-4)
+			curDiff := math.Max(1-float64(same)/float64(len(current)), 1e-4)
+			out[f] = (curSame-1)*math.Log(curSame) +
+				(curDiff-1e-4)*math.Log(curDiff/1e-4)
+			continue
+		}
 		edges := make([]float64, bins-1)
 		for b := 1; b < bins; b++ {
 			edges[b-1] = vals[len(vals)*b/bins]

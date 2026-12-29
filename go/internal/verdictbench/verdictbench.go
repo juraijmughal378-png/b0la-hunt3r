@@ -606,15 +606,97 @@ func formatWilson(iv *Interval) string {
 		formatMetric(&iv.Low, 0, 1), formatMetric(&iv.High, 0, 1))
 }
 
-func metricsLine(label string, m Metrics) string {
+// metricsLine renders one metrics row with counts
+// bounded by the corpus they were scored over (lane Y
+// 2026-12-29b): a hand-built Report printed TP 999
+// beside "cases: 1". Every count in a real run is at
+// most the corpus size, indeterminate included.
+func metricsLine(label string, m Metrics, corpus, vulnerable int) string {
+	bounded := func(n int) int {
+		if n = clampCount(n); n > corpus {
+			return corpus
+		}
+		return n
+	}
+	tp, fp := bounded(m.TruePositives), bounded(m.FalsePositives)
+	fn, tn := bounded(m.FalseNegatives), bounded(m.TrueNegatives)
+	ind := bounded(m.Indeterminate)
+	// Ratios must agree with the counts beside them
+	// (2026-12-29d): an in-range stated precision is
+	// derived from TP/FP, an in-range recall/flags-per-TP
+	// the counts refute renders n/a, and F1 follows from
+	// the precision/recall actually rendered. Out-of-range
+	// stated figures keep the pinned clamping behaviour
+	// (wave19BA): they are impossible figures, not claims.
+	finite := func(v *float64) bool {
+		return v != nil && !math.IsNaN(*v) && !math.IsInf(*v, 0)
+	}
+	var precision, recall, f1, flagsPerTP *float64
+	switch {
+	case finite(m.Precision) && (*m.Precision < 0 || *m.Precision > 1):
+		precision = m.Precision // clamped by formatMetric
+	case tp+fp > 0:
+		p := float64(tp) / float64(tp+fp)
+		precision = &p
+	}
+	if finite(m.Recall) {
+		switch {
+		case *m.Recall < 0 || *m.Recall > 1:
+			recall = m.Recall // clamped by formatMetric
+		case tp == 0 && *m.Recall > 0 && fn+ind+vulnerable > 0:
+			// No true positive, yet recall claimed.
+		case *m.Recall >= 1 && fn > 0:
+			// Perfect recall beside false negatives.
+		case *m.Recall == 0 && tp > 0:
+			// Zero recall beside true positives.
+		default:
+			recall = m.Recall
+		}
+	}
+	switch {
+	case finite(m.F1) && (*m.F1 < 0 || *m.F1 > 1):
+		f1 = m.F1 // clamped by formatMetric
+	case precision != nil && *precision >= 0 && *precision <= 1 &&
+		(recall != nil && *recall >= 0 && *recall <= 1 || *precision == 0):
+		f := 0.0
+		if recall != nil && *precision+*recall > 0 {
+			f = 2 * *precision * *recall / (*precision + *recall)
+		}
+		// A stated F1 rounded to the printed 3 decimals
+		// stays; a gross contradiction is replaced by
+		// the derived figure.
+		if finite(m.F1) && math.Abs(*m.F1-f) <= 1e-3 {
+			f = *m.F1
+		}
+		f1 = &f
+	}
+	if finite(m.FlagsPerTP) {
+		switch {
+		case *m.FlagsPerTP < 0:
+			flagsPerTP = m.FlagsPerTP // clamped
+		case tp > 0 &&
+			*m.FlagsPerTP >= float64(tp+fp)/float64(tp)-1e-9 &&
+			*m.FlagsPerTP <= float64(tp+fp+ind)/float64(tp)+1e-9:
+			flagsPerTP = m.FlagsPerTP
+		}
+	}
+	precisionWilson := m.PrecisionWilson95
+	if precision == nil || precisionWilson != nil &&
+		(*precision < precisionWilson.Low-1e-9 || *precision > precisionWilson.High+1e-9) {
+		precisionWilson = nil
+	}
+	recallWilson := m.RecallWilson95
+	if recall == nil || recallWilson != nil &&
+		(*recall < recallWilson.Low-1e-9 || *recall > recallWilson.High+1e-9) {
+		recallWilson = nil
+	}
 	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s%s, recall %s%s, F1 %s, flags/TP %s\n",
-		label, clampCount(m.TruePositives), clampCount(m.FalsePositives),
-		clampCount(m.FalseNegatives), clampCount(m.TrueNegatives),
-		clampCount(m.Indeterminate), formatMetric(m.Precision, 0, 1),
-		formatWilson(m.PrecisionWilson95),
-		formatMetric(m.Recall, 0, 1), formatWilson(m.RecallWilson95),
-		formatMetric(m.F1, 0, 1),
-		formatMetric(m.FlagsPerTP, 0, 1e19))
+		label, tp, fp, fn, tn, ind,
+		formatMetric(precision, 0, 1),
+		formatWilson(precisionWilson),
+		formatMetric(recall, 0, 1), formatWilson(recallWilson),
+		formatMetric(f1, 0, 1),
+		formatMetric(flagsPerTP, 0, 1e19))
 }
 
 // formatMs / formatUs render timing figures without
@@ -647,16 +729,30 @@ func (r Report) Text() string {
 	b.WriteString("  live-lab Autorize itself was NOT run (no Burp); these are not live crAPI/Juice Shop or field numbers\n")
 	// A hand-built Report can carry impossible figures;
 	// render the clamped shape Run would have produced.
-	corpus := clampCount(r.CorpusSize)
-	if corpus < len(r.Cases) {
-		corpus = len(r.Cases)
+	// Duplicate case rows count once (2026-12-29c):
+	// Run refuses duplicate IDs, so a hand-built list
+	// repeating one case must not inflate the corpus
+	// or print the row twice.
+	distinctCases := make([]CaseResult, 0, len(r.Cases))
+	seenCase := map[string]bool{}
+	for _, c := range r.Cases {
+		key := foldConfusable(c.ID)
+		if seenCase[key] {
+			continue
+		}
+		seenCase[key] = true
+		distinctCases = append(distinctCases, c)
 	}
-	if len(r.Cases) > 0 && corpus > len(r.Cases) {
+	corpus := clampCount(r.CorpusSize)
+	if corpus < len(distinctCases) {
+		corpus = len(distinctCases)
+	}
+	if len(distinctCases) > 0 && corpus > len(distinctCases) {
 		// Run always lists every case it scored; an
 		// inflated CorpusSize beside a short case list
 		// would shrink the per-case timing denominator
 		// and manufacture a faster figure.
-		corpus = len(r.Cases)
+		corpus = len(distinctCases)
 	}
 	vulnerable := clampCount(r.VulnerableCount)
 	if vulnerable > corpus {
@@ -671,10 +767,27 @@ func (r Report) Text() string {
 		corpus, vulnerable, corpus-vulnerable)
 	b.WriteString("  corpus is adversarially weighted (public/reflected/cache shapes over-represented); corpus precision is not field precision\n")
 	b.WriteString("  similarity primary counts \"Is enforced??\" as a triage flag (indeterminate overlaps TP/FP); oracle positive = reportable only (CONFIRMED twice)\n")
-	b.WriteString(metricsLine("similarity baseline", r.Similarity))
-	b.WriteString(metricsLine("deterministic oracle", r.Oracle))
+	b.WriteString(metricsLine("similarity baseline", r.Similarity, corpus, vulnerable))
+	b.WriteString(metricsLine("deterministic oracle", r.Oracle, corpus, vulnerable))
+	seenSensitivity := map[string]bool{}
 	for _, row := range r.Sensitivity {
-		b.WriteString(metricsLine(foldControls(row.Label), row.Metrics))
+		// Duplicate sensitivity rows print one line
+		// (lane Y 2026-12-29b): Run emits one row per
+		// treatment label.
+		label := foldControls(row.Label)
+		// Folded duplicate rows print once (2026-12-29d):
+		// case/padding/separator spellings are one row.
+		key := strings.Map(func(r rune) rune {
+			if r == '-' || r == '_' || r == ' ' {
+				return -1
+			}
+			return r
+		}, strings.ToLower(strings.TrimSpace(label)))
+		if seenSensitivity[key] {
+			continue
+		}
+		seenSensitivity[key] = true
+		b.WriteString(metricsLine(label, row.Metrics, corpus, vulnerable))
 	}
 	perCase := func(elapsed time.Duration) float64 {
 		if iterations <= 0 || corpus <= 0 {
@@ -688,7 +801,7 @@ func (r Report) Text() string {
 		formatMs(float64(simElapsed)/float64(time.Millisecond)), formatUs(perCase(simElapsed)),
 		formatMs(float64(oracleElapsed)/float64(time.Millisecond)), formatUs(perCase(oracleElapsed)))
 	b.WriteString("  per-case verdicts (GT = ground truth vulnerable):\n")
-	cases := append([]CaseResult(nil), r.Cases...)
+	cases := append([]CaseResult(nil), distinctCases...)
 	sort.SliceStable(cases, func(i, j int) bool { return cases[i].ID < cases[j].ID })
 	for _, c := range cases {
 		gt := "no"

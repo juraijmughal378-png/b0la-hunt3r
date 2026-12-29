@@ -143,9 +143,34 @@ func ValidateDiff(d Diff) error {
 		"untestable_listed_baseline": d.UntestableListedBaseline,
 		"untestable_listed_current":  d.UntestableListedCurrent,
 	} {
-		if v < 0 {
-			return fmt.Errorf("permdiff: diff %s count is negative", name)
+		// Bounds mirror permcoverage's 100000 plan/executed
+		// caps (review 2026-12-29): unbounded counts let
+		// breakdown sums wrap int64 back to the headline.
+		if v < 0 || v > 100000 {
+			return fmt.Errorf("permdiff: diff %s count is outside the accepted bound", name)
 		}
+	}
+	if len(d.Changes) > 200000 {
+		return fmt.Errorf("permdiff: diff carries more changes than two bounded plans can produce")
+	}
+	for _, delta := range []int{
+		d.Delta.Planned, d.Delta.ExecutedRows, d.Delta.Untested,
+		d.Delta.Confirmed, d.Delta.Candidate, d.Delta.NotConfirmed,
+		d.Delta.Inconclusive, d.Delta.Demoted, d.Delta.Conflicting,
+		d.Delta.ExpectedAccess, d.Delta.DuplicateRows,
+		d.Delta.UnknownExecs, d.Delta.UntestableOps,
+	} {
+		if delta < -100000 || delta > 100000 {
+			return fmt.Errorf("permdiff: diff delta outside the accepted bound — refusing a hand-edited diff")
+		}
+	}
+	// Duplicate-row delta bound (lane AQ third pass):
+	// each snapshot's duplicate-row count lies within
+	// [0, planned], so the delta lies within
+	// [-baselinePlanned, currentPlanned]; beyond that it
+	// is hand-edited, however plausible the rest looks.
+	if d.Delta.DuplicateRows < -d.BaselinePlanned || d.Delta.DuplicateRows > d.CurrentPlanned {
+		return fmt.Errorf("permdiff: diff duplicate_rows delta disagrees with its planned counts — refusing a hand-edited diff")
 	}
 	if d.BaselineExecuted > d.BaselinePlanned || d.CurrentExecuted > d.CurrentPlanned {
 		return fmt.Errorf("permdiff: diff executed rows exceed planned rows")
@@ -284,6 +309,41 @@ func ValidateDiff(d Diff) error {
 			}
 		} else if ch.BaselineID == "" {
 			return fmt.Errorf("permdiff: diff change %d is matched but carries no baseline_row_id", i)
+		} else {
+			// Matched kind recount (review 2026-12-29):
+			// relabelling a regression "ambiguous" erased
+			// it from the headline and passed the gate.
+			// A state change scores exactly
+			// ClassifyTransition, or drift when plan
+			// meaning changed; same state is neutral,
+			// ambiguous (verdict/detail moved) or drift.
+			if ch.BaselineState == ch.CurrentState {
+				switch ch.Kind {
+				case KindNeutral, KindAmbiguous, KindDrift:
+				default:
+					return fmt.Errorf("permdiff: diff change %d kind disagrees with its matched states", i)
+				}
+			} else if ch.Kind != KindDrift &&
+				ch.Kind != ClassifyTransition(ch.BaselineState, ch.CurrentState) {
+				return fmt.Errorf("permdiff: diff change %d kind disagrees with its matched states", i)
+			}
+		}
+		// Identity fields must be in the scrubbed form
+		// Compare emits, and the reason must carry no
+		// secret-shaped or control material (review
+		// 2026-12-29): the parsed artefact is handed to
+		// consumers, not only rendered as text.
+		if scrubbed := ScrubChange(ch); scrubbed.RowID != ch.RowID ||
+			scrubbed.BaselineID != ch.BaselineID || scrubbed.Method != ch.Method ||
+			scrubbed.Path != ch.Path || scrubbed.Owner != ch.Owner ||
+			scrubbed.AccessedAs != ch.AccessedAs {
+			return fmt.Errorf("permdiff: diff change %d identity fields are not in scrubbed form", i)
+		}
+		if secretShaped(ch.Reason) || strings.ContainsFunc(ch.Reason, func(r rune) bool {
+			return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+				unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+		}) {
+			return fmt.Errorf("permdiff: diff change %d reason carries secret-shaped or control material", i)
 		}
 		if ch.Kind == KindDrift {
 			if len(ch.DriftFields) == 0 {
@@ -403,9 +463,12 @@ func ValidateDiff(d Diff) error {
 		var basePlanned, curPlanned, baseExecuted, curExecuted int
 		for _, row := range breakdown.rows {
 			if !breakdown.keys[row.Key] || seenKey[row.Key] ||
-				row.BaselinePlanned < 0 || row.CurrentPlanned < 0 ||
-				row.BaselineExecuted < 0 || row.CurrentExecuted < 0 ||
-				row.BaselineUntested < 0 || row.CurrentUntested < 0 ||
+				row.BaselinePlanned < 0 || row.BaselinePlanned > 100000 ||
+				row.CurrentPlanned < 0 || row.CurrentPlanned > 100000 ||
+				row.BaselineExecuted < 0 || row.BaselineExecuted > 100000 ||
+				row.CurrentExecuted < 0 || row.CurrentExecuted > 100000 ||
+				row.BaselineUntested < 0 || row.BaselineUntested > 100000 ||
+				row.CurrentUntested < 0 || row.CurrentUntested > 100000 ||
 				row.BaselinePlanned != row.BaselineExecuted+row.BaselineUntested ||
 				row.CurrentPlanned != row.CurrentExecuted+row.CurrentUntested {
 				return fmt.Errorf("permdiff: diff %s breakdown disagrees with itself — refusing a hand-edited diff", breakdown.name)
@@ -431,8 +494,8 @@ func ValidateDiff(d Diff) error {
 		default:
 			return fmt.Errorf("permdiff: diff unknown-reason delta carries an unknown reason")
 		}
-		if delta == 0 {
-			return fmt.Errorf("permdiff: diff unknown-reason delta carries a zero entry")
+		if delta == 0 || delta < -100000 || delta > 100000 {
+			return fmt.Errorf("permdiff: diff unknown-reason delta carries a zero or out-of-bound entry")
 		}
 		reasonSum += delta
 	}
@@ -442,10 +505,22 @@ func ValidateDiff(d Diff) error {
 	for _, movement := range [][]string{d.UntestableAdded, d.UntestableRemoved} {
 		seen := map[string]bool{}
 		for _, entry := range movement {
-			if entry == "" || seen[entry] {
-				return fmt.Errorf("permdiff: diff untestable movement carries an empty or duplicate entry")
+			if entry == "" || seen[entry] || secretShaped(entry) ||
+				strings.ContainsFunc(entry, func(r rune) bool {
+					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+				}) {
+				return fmt.Errorf("permdiff: diff untestable movement carries an empty, duplicate or secret-shaped entry")
 			}
 			seen[entry] = true
+		}
+	}
+	for _, reason := range d.Gate.Reasons {
+		if reason == "" || secretShaped(reason) ||
+			strings.ContainsFunc(reason, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+					unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+			}) {
+			return fmt.Errorf("permdiff: diff gate reason carries secret-shaped or control material")
 		}
 	}
 	seenGate := map[string]bool{}

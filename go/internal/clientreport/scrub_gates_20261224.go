@@ -262,6 +262,19 @@ var labelShapes = [][]string{
 	{"access", "token"}, {"refresh", "token"},
 	{"auth", "token"}, {"client", "secret"},
 	{"secret", "key"}, {"aws", "secret", "access", "key"},
+	// 2026-12-29d: code/phrase/cookie/key labels scrub
+	// learned beside reportlint/signals/differ.
+	{"reset", "code"}, {"two", "factor", "code"},
+	{"security", "code"}, {"mnemonic"}, {"mnemonic", "phrase"},
+	{"private", "exponent"}, {"pin", "code"}, {"set", "cookie"},
+	{"passphrase"}, {"passcode"}, {"recovery", "code"},
+	{"recovery", "codes"}, {"backup", "code"}, {"backup", "codes"},
+	{"confirmation", "code"}, {"verification", "code"},
+	{"otp", "code"}, {"seed", "phrase"}, {"access", "code"},
+	{"activation", "code"}, {"unlock", "code"}, {"invite", "code"},
+	{"pairing", "code"}, {"totp", "code"},
+	{"authenticator", "code"}, {"derived", "key"}, {"root", "key"},
+	{"backup", "key"}, {"vault", "key"}, {"connection", "string"},
 }
 
 // labelEndsAt returns every end offset of a label shape

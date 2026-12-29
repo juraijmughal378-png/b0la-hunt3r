@@ -28,6 +28,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permdiff"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 const Notice = "Coverage trend only: no traffic was sent. " +
@@ -176,7 +177,7 @@ func Build(reports []permcoverage.Report, opts Options) (Trend, error) {
 	for i, r := range reports {
 		seen := map[string]bool{}
 		for _, row := range r.Rows {
-			key := strings.ToUpper(strings.TrimSpace(row.Row.Method)) + "\x00" + row.Row.Path + "\x00" + row.Row.Owner + "\x00" + row.Row.AccessedAs
+			key := strings.ToUpper(strings.TrimSpace(row.Row.Method)) + "\x00" + row.Row.Path + "\x00" + foldLabel(row.Row.Owner) + "\x00" + foldLabel(row.Row.AccessedAs)
 			seen[key] = true
 			h, ok := byKey[key]
 			if !ok {
@@ -222,7 +223,7 @@ func Build(reports []permcoverage.Report, opts Options) (Trend, error) {
 		// to one tuple (review 2026-12-28b): refuse
 		// plainly instead of emitting an artefact
 		// ParseTrend rejects as a duplicate.
-		scrubbedKey := strings.ToUpper(strings.TrimSpace(h.Method)) + "\x00" + h.Path + "\x00" + h.Owner + "\x00" + h.AccessedAs
+		scrubbedKey := strings.ToUpper(strings.TrimSpace(h.Method)) + "\x00" + h.Path + "\x00" + foldLabel(h.Owner) + "\x00" + foldLabel(h.AccessedAs)
 		if scrubbedTuples[scrubbedKey] {
 			return Trend{}, fmt.Errorf("permtrend: row identities collide after redaction — refusing an ambiguous trend")
 		}
@@ -331,4 +332,19 @@ func evaluate(t Trend, opts Options) Gate {
 		add("min-final-coverage", t.FinalCoverage < opts.MinFinalCoverage-1e-9, fmt.Sprintf("final coverage %.2f%% below %.2f%%", t.FinalCoverage, opts.MinFinalCoverage))
 	}
 	return g
+}
+
+// foldLabel is the duplicate/matching form of an identity
+// label (review 2026-12-29 second pass): permplan treats
+// case-variant labels as the same account, so tuple keys
+// fold case, padding, fullwidth ASCII and the long-s /
+// Kelvin folds instead of splitting one identity into
+// two rows, histories or snapshot entries.
+func foldLabel(s string) string {
+	// The proof-contract fold, not a weaker local one:
+	// zero-width, lookalike, mathematical and combining
+	// spellings are the same identity on every other
+	// surface, so they must not split rows here either
+	// (lane AQ third pass, 2026-12-29).
+	return proofcontract.FoldIdentityLabel(s)
 }

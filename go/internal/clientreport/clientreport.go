@@ -102,6 +102,8 @@ type Input struct {
 	CoverageDiff *CoverageDiffSummary
 	// CoverageTrend renders perm-trend CLI 202 section.
 	CoverageTrend *CoverageTrendSummary
+	// Telemetry renders telemetry-bola CLI 203 section.
+	Telemetry *TelemetrySummary
 }
 
 // ManifestStatus is what the caller established about
@@ -283,6 +285,7 @@ type Report struct {
 	Coverage        *CoverageSummary
 	CoverageDiff    *CoverageDiffSummary
 	CoverageTrend   *CoverageTrendSummary
+	Telemetry       *TelemetrySummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -337,6 +340,7 @@ func Build(in Input) (Report, error) {
 		Coverage:        copyCoverage(in.Coverage),
 		CoverageDiff:    copyCoverageDiff(in.CoverageDiff),
 		CoverageTrend:   copyCoverageTrend(in.CoverageTrend),
+		Telemetry:       copyTelemetry(in.Telemetry),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -356,6 +360,9 @@ func Build(in Input) (Report, error) {
 		return Report{}, err
 	}
 	if err := r.CoverageTrend.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.Telemetry.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -739,11 +746,11 @@ var (
 	// first token.
 	headerRe = regexp.MustCompile(`(?i)\b(authorization|cookie)(\s*[:=]\s*)[^\r\n]+`)
 	// JSON/quoted labelled secrets: {"password": "..."}.
-	jsonLabelRe = regexp.MustCompile("(?i)([\"'](?:authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)[\"']\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,}]+)")
+	jsonLabelRe = regexp.MustCompile("(?i)([\"'](?:authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key|reset[-_ ]?code|two[-_ ]?factor[-_ ]?code|security[-_ ]?code|mnemonic(?:[-_ ]?phrase)?|private[-_ ]?exponent|pin[-_ ]?code|set[-_ ]?cookie|passphrase|passcode|recovery[-_ ]?codes?|backup[-_ ]?codes?|confirmation[-_ ]?code|verification[-_ ]?code|otp[-_ ]?code|seed[-_ ]?phrase|access[-_ ]?code|activation[-_ ]?code|unlock[-_ ]?code|invite[-_ ]?code|pairing[-_ ]?code|totp[-_ ]?code|authenticator[-_ ]?code|derived[-_ ]?key|root[-_ ]?key|backup[-_ ]?key|vault[-_ ]?key|connection[-_ ]?string)[\"']\\s*:\\s*)(\"[^\"]*\"|'[^']*'|[^\\s,}]+)")
 	// Labelled secrets, including underscore-prefixed
 	// labels (client_secret, aws_secret_access_key)
 	// where a word boundary before the label fails.
-	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key|reset[-_ ]?code|two[-_ ]?factor[-_ ]?code|security[-_ ]?code|mnemonic(?:[-_ ]?phrase)?|private[-_ ]?exponent|pin[-_ ]?code|set[-_ ]?cookie|passphrase|passcode|recovery[-_ ]?codes?|backup[-_ ]?codes?|confirmation[-_ ]?code|verification[-_ ]?code|otp[-_ ]?code|seed[-_ ]?phrase|access[-_ ]?code|activation[-_ ]?code|unlock[-_ ]?code|invite[-_ ]?code|pairing[-_ ]?code|totp[-_ ]?code|authenticator[-_ ]?code|derived[-_ ]?key|root[-_ ]?key|backup[-_ ]?key|vault[-_ ]?key|connection[-_ ]?string)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -958,6 +965,18 @@ func scrub(s string) string {
 		}
 	}
 	return s
+}
+
+// dupLineKey is the duplicate-line comparison key for
+// summary sections (2026-12-29d): scrubbed (lines
+// differing only in a credential value print identically,
+// 2026-12-29c) and newline-folded exactly as inline
+// renders, so "row one" beside "row\none" is one row
+// listed twice, not two rows.
+func dupLineKey(line string) string {
+	s := scrub(strings.TrimSpace(line))
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	return inlineFoldReplacer.Replace(s)
 }
 
 func hasNonASCIIByte(s string) bool {
@@ -1571,6 +1590,9 @@ func Markdown(r Report) string {
 	}
 	if r.CoverageTrend != nil {
 		b.WriteString(renderCoverageTrendMD(r.CoverageTrend))
+	}
+	if r.Telemetry != nil {
+		b.WriteString(renderTelemetryMD(r.Telemetry))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

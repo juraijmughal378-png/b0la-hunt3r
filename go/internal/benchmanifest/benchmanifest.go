@@ -594,6 +594,79 @@ type Score struct {
 // authenticated. A seal is a sha256 hash, not a
 // signature.
 func (s Score) MarshalJSON() ([]byte, error) {
+	// Lane Y 2026-12-29b: impossible hand-built figures
+	// (negative/over-cap counts, ratios outside [0,1],
+	// inverted Wilson intervals) are refused, not
+	// serialised beside the labels. Partial scores stay
+	// serialisable.
+	badRatio := func(v *float64) bool {
+		return v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 || *v > 1)
+	}
+	badInterval := func(iv *Interval) bool {
+		return iv != nil && (badRatio(&iv.Low) || badRatio(&iv.High) || iv.Low > iv.High)
+	}
+	for _, n := range []int{s.TP, s.FP, s.FN, s.TN, s.Indeterminate, s.Missing, s.Flags} {
+		if n < 0 || n > maxCases {
+			return nil, fmt.Errorf("benchmanifest: score carries impossible counts; refusing to serialise")
+		}
+	}
+	if badRatio(s.Precision) || badRatio(s.Recall) || badRatio(s.F1) ||
+		badInterval(s.PrecisionWilson95) || badInterval(s.RecallWilson95) ||
+		s.FlagsPerTP != nil && (math.IsNaN(*s.FlagsPerTP) ||
+			math.IsInf(*s.FlagsPerTP, 0) || *s.FlagsPerTP < 0) {
+		return nil, fmt.Errorf("benchmanifest: score carries impossible ratios; refusing to serialise")
+	}
+	// 2026-12-29c: a stated ratio must agree with the
+	// counts beside it (partial scores with no ratio, or
+	// no denominator, stay serialisable).
+	close := func(v *float64, num, den int) bool {
+		return v == nil || den == 0 ||
+			math.Abs(*v-float64(num)/float64(den)) <= 1e-9
+	}
+	if !close(s.Precision, s.TP, s.TP+s.FP) ||
+		!close(s.Recall, s.TP, s.TP+s.FN) {
+		return nil, fmt.Errorf("benchmanifest: score ratios contradict its counts; refusing to serialise")
+	}
+	if s.F1 != nil && s.Precision != nil && s.Recall != nil {
+		want := 0.0
+		if *s.Precision+*s.Recall > 0 {
+			want = 2 * *s.Precision * *s.Recall / (*s.Precision + *s.Recall)
+		}
+		if math.Abs(*s.F1-want) > 1e-9 {
+			return nil, fmt.Errorf("benchmanifest: score F1 contradicts precision/recall; refusing to serialise")
+		}
+	}
+	// 2026-12-29d: F1 against the counts alone, Wilson
+	// intervals exact for their denominator, and
+	// flags-per-TP against flags/TP beside it.
+	if s.F1 != nil && s.TP+s.FP > 0 {
+		p := float64(s.TP) / float64(s.TP+s.FP)
+		want := 0.0
+		if p > 0 && s.TP+s.FN > 0 {
+			r := float64(s.TP) / float64(s.TP+s.FN)
+			want = 2 * p * r / (p + r)
+		}
+		if math.Abs(*s.F1-want) > 1e-9 {
+			return nil, fmt.Errorf("benchmanifest: score F1 contradicts its counts; refusing to serialise")
+		}
+	}
+	for _, iv := range []struct {
+		got *Interval
+		den int
+	}{{s.PrecisionWilson95, s.TP + s.FP}, {s.RecallWilson95, s.TP + s.FN}} {
+		if iv.got == nil || iv.den == 0 {
+			continue
+		}
+		want := wilson95(s.TP, iv.den)
+		if want == nil || math.Abs(iv.got.Low-want.Low) > 1e-9 ||
+			math.Abs(iv.got.High-want.High) > 1e-9 {
+			return nil, fmt.Errorf("benchmanifest: score Wilson interval contradicts its counts; refusing to serialise")
+		}
+	}
+	if s.FlagsPerTP != nil && (s.TP == 0 ||
+		math.Abs(*s.FlagsPerTP-float64(s.Flags)/float64(s.TP)) > 1e-9) {
+		return nil, fmt.Errorf("benchmanifest: score flags-per-TP contradicts its counts; refusing to serialise")
+	}
 	type Alias Score
 	return json.Marshal(struct {
 		Alias
