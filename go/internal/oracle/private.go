@@ -389,7 +389,14 @@ func ExtractPrivateValues(body string, exclude ...string) []PrivateValue {
 	if len(body) > MaxExtractBodyBytes {
 		return nil
 	}
-	dec := json.NewDecoder(strings.NewReader(body))
+	// Duplicate keys: which value is the owner's depends
+	// on the reader (first-wins vs last-wins), so no
+	// value in the body is extracted as owner-private
+	// proof (lane V second pass, 2026-12-29).
+	if jsonAmbiguousBody(body) {
+		return nil
+	}
+	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {

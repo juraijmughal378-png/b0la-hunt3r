@@ -35,6 +35,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
@@ -103,7 +104,10 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if !canary.Valid(in.Marker) {
 		return Result{}, fmt.Errorf("%w: marker not well-formed", ErrNotCanaryObject)
 	}
-	if in.Owner.Label == "" || in.As.Label == "" || strings.EqualFold(in.Owner.Label, in.As.Label) {
+	if proofcontract.FoldIdentityLabel(in.Owner.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.As.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.Owner.Label) ==
+			proofcontract.FoldIdentityLabel(in.As.Label) {
 		return Result{}, errors.New("stateverify: owner and accessed-as must be distinct named identities")
 	}
 	for _, label := range []string{in.Owner.Label, in.As.Label} {
@@ -254,6 +258,23 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	}
 	if !pre.Exists || !pre.MarkerPresent {
 		return Result{}, fmt.Errorf("%w: owner pre-state status %d markerPresent=%v", ErrNotCanaryObject, pre.Status, pre.MarkerPresent)
+	}
+	if pre.AmbiguousBody {
+		// Parser-ambiguous owner view (duplicate keys /
+		// trailing data): no sharing declaration in it
+		// can be trusted, and no write may be sent on it
+		// (lane V second pass, 2026-12-29).
+		return Result{
+			Decision: oracle.Decision{
+				Verdict: oracle.Inconclusive, Rule: oracle.RuleStateAmbiguous,
+				OwnerLabel: in.Owner.Label, AccessedAs: in.As.Label,
+				MarkerHash: pre.MarkerHash, Class: writeClass(method),
+				Reason: "owner pre-state body is parser-ambiguous JSON (duplicate keys or trailing data); no write sent",
+			},
+			Pre: pre, Post: pre, PreRead: preRead, PostRead: preRead,
+			CleanupVerified: true,
+			CleanupDetail:   "no write sent; object untouched",
+		}, nil
 	}
 	if (pre.PublicWrite() || pre.SharedWriteWith(in.As.Label)) && !pre.DeniedFor(in.As.Label) {
 		// Shared-by-design: the canary object declares
@@ -563,7 +584,7 @@ func sameSnapshot(a, b oracle.Snapshot) bool {
 		slices.Equal(a.SharedWithHashes, b.SharedWithHashes) &&
 		slices.Equal(a.SharedWriteWithHashes, b.SharedWriteWithHashes) &&
 		slices.Equal(a.DeniedWithHashes, b.DeniedWithHashes) &&
-		a.SharingKnown == b.SharingKnown
+		a.SharingKnown == b.SharingKnown && a.AmbiguousBody == b.AmbiguousBody
 }
 
 // preStateShapeRefusal returns why a marker-bearing

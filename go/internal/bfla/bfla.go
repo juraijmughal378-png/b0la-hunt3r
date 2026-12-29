@@ -343,7 +343,10 @@ func (in Input) validate() error {
 	if in.Engine == nil {
 		return fmt.Errorf("%w: engine is required", ErrInvalidInput)
 	}
-	if in.Admin.Label == "" || in.Low.Label == "" || in.Admin.Label == in.Low.Label {
+	if proofcontract.FoldIdentityLabel(in.Admin.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.Low.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.Admin.Label) ==
+			proofcontract.FoldIdentityLabel(in.Low.Label) {
 		return fmt.Errorf("%w: admin and low-privilege identities must be distinct named identities", ErrInvalidInput)
 	}
 	for _, label := range []string{in.Admin.Label, in.Low.Label} {
@@ -2119,7 +2122,7 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 			// does not grant the privileged function.
 			if obs.AdminDeclPublic || low.DeclPublic {
 				d.Verdict, d.Rule = oracle.Inconclusive, RulePublicAccess
-				d.Reason = "proof object declares itself public in the response; public access, not function-level authorization bypass"
+				d.Reason = "proof object declares itself public in the response (or the response is parser-ambiguous JSON: duplicate keys/trailing data); public access, not function-level authorization bypass"
 				return d
 			}
 			if obs.AdminDeclShared || low.DeclShared {

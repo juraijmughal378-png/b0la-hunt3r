@@ -353,6 +353,51 @@ func Build(in Input) (Pack, error) {
 			writesUsed = true
 		}
 	}
+	// The whole recorded leg is judged, not just its
+	// method spelling (review 2026-12-29): a write/delete
+	// class over plain GET, a GET _method tunnel, a GET
+	// GraphQL mutation, a custom verb (PURGE), or a
+	// state-changing control/function leg attested
+	// writes_excluded beside a replay script warning it
+	// replays a state-changing write. Same judge the
+	// replay builder uses, over every recorded leg.
+	switch d.Class {
+	case oracle.ClassObjectWrite, oracle.ClassObjectDelete,
+		oracle.ClassStateTransition:
+		writesUsed = true
+	}
+	recorded := []models.Exchange{
+		in.Baseline, in.First.Exchange, in.Second.Exchange,
+	}
+	if in.AccessedBaseline != nil {
+		recorded = append(recorded, *in.AccessedBaseline)
+	}
+	for _, ctl := range []*replay.Result{
+		in.NegativeControl, in.Unauthenticated,
+	} {
+		if ctl != nil {
+			recorded = append(recorded, ctl.Exchange)
+		}
+	}
+	for _, ex := range recorded {
+		if legExchangeStateChanging(ex) {
+			writesUsed = true
+		}
+	}
+	if f := in.Function; f != nil {
+		if f.CleanupApplicable ||
+			strings.TrimSpace(f.ProofKind) ==
+				proofcontract.ProofKindStateChange {
+			writesUsed = true
+		}
+		for _, leg := range f.Legs {
+			if legExchangeStateChanging(models.Exchange{
+				Method: leg.Method, URL: leg.URL,
+			}) {
+				writesUsed = true
+			}
+		}
+	}
 
 	pack := proofcontract.Pack{
 		SchemaVersion: proofcontract.SchemaVersion,
@@ -953,25 +998,38 @@ func maskDisguisedValue(s, v, replacement string) string {
 		return s
 	}
 	for {
-		view, starts, ends := disguisedValueView(s)
-		at := -1
-		for i := 0; i+len(target) <= len(view); i++ {
-			match := true
-			for j, r := range target {
-				if view[i+j] != r {
-					match = false
+		// Two views: the full re-decoding view catches
+		// double-encoded spellings, but it also folds a
+		// literal % a first decoding produced (a value
+		// spelled &percnt;delta views as %delta, then
+		// %de as an escape) — the second view keeps
+		// that % literal (lane AP 2026-12-29).
+		rewritten := false
+		for _, redecodePercent := range []bool{true, false} {
+			view, starts, ends := disguisedValueViewMode(s, redecodePercent)
+			at := -1
+			for i := 0; i+len(target) <= len(view); i++ {
+				match := true
+				for j, r := range target {
+					if view[i+j] != r {
+						match = false
+						break
+					}
+				}
+				if match {
+					at = i
 					break
 				}
 			}
-			if match {
-				at = i
+			if at >= 0 {
+				s = s[:starts[at]] + replacement + s[ends[at+len(target)-1]:]
+				rewritten = true
 				break
 			}
 		}
-		if at < 0 {
+		if !rewritten {
 			return s
 		}
-		s = s[:starts[at]] + replacement + s[ends[at+len(target)-1]:]
 	}
 }
 
@@ -1026,6 +1084,10 @@ var valueLookalikes = map[rune]rune{
 // percent and plain double/triple spellings alike —
 // bounded, with spans merged back to the original bytes.
 func disguisedValueView(s string) (view []rune, starts, ends []int) {
+	return disguisedValueViewMode(s, true)
+}
+
+func disguisedValueViewMode(s string, redecodePercent bool) (view []rune, starts, ends []int) {
 	push := func(r rune, start, end int) {
 		if folded, keep := foldValueRune(r); keep {
 			view = append(view, folded)
@@ -1061,7 +1123,8 @@ func disguisedValueView(s string) (view []rune, starts, ends []int) {
 			if end > len(view) {
 				end = len(view)
 			}
-			if r, n, ok := decodeValueEscape(string(view[i:end])); ok && n > 0 {
+			if r, n, ok := decodeValueEscape(string(view[i:end])); ok && n > 0 &&
+				(redecodePercent || view[i] != '%') {
 				// n counts bytes of the rendered window;
 				// escape spellings are ASCII, so bytes
 				// and runes coincide for the consumed
@@ -1094,22 +1157,38 @@ func decodeRune(s string) (rune, int) {
 func decodeValueEscape(s string) (rune, int, bool) {
 	switch {
 	case strings.HasPrefix(s, "&#"):
-		end := strings.IndexByte(s, ';')
-		if end < 0 || end > 10 {
+		// Numeric references decode with or without a
+		// semicolon in text (&#61 is =), leading zeros
+		// included; the digit run is consumed whole as
+		// a browser consumes it, saturating past the
+		// Unicode range to U+FFFD (lane AP 2026-12-29).
+		i := 2
+		base := 10
+		if i < len(s) && (s[i] == 'x' || s[i] == 'X') {
+			base = 16
+			i++
+		}
+		start, n := i, 0
+		for i < len(s) {
+			d := digitValue(s[i], base)
+			if d < 0 {
+				break
+			}
+			if n <= 0x10ffff {
+				n = n*base + d
+			}
+			i++
+		}
+		if i == start {
 			return 0, 0, false
 		}
-		body := s[2:end]
-		var n int
-		var err error
-		if strings.HasPrefix(body, "x") || strings.HasPrefix(body, "X") {
-			_, err = fmt.Sscanf(body[1:], "%x", &n)
-		} else {
-			_, err = fmt.Sscanf(body, "%d", &n)
+		if i < len(s) && s[i] == ';' {
+			i++
 		}
-		if err != nil || n < 0 || n > 0x10ffff {
-			return 0, 0, false
+		if n > 0x10ffff {
+			n = 0xfffd
 		}
-		return rune(n), end + 1, true
+		return rune(n), i, true
 	case strings.HasPrefix(s, "&amp;"):
 		return '&', 5, true
 	case strings.HasPrefix(s, "&lt;"):
@@ -1124,6 +1203,18 @@ func decodeValueEscape(s string) (rune, int, bool) {
 		return '=', 8, true
 	case strings.HasPrefix(s, "&colon;"):
 		return ':', 7, true
+	case strings.HasPrefix(s, "&"):
+		// Named references for ASCII punctuation a
+		// renderer folds back (&sol; is /, &lowbar; is
+		// _, &Tab; a tab): a value spelled with them is
+		// the plain value to every reader (lane AP
+		// 2026-12-29).
+		if end := strings.IndexByte(s, ';'); end > 1 && end <= 9 {
+			if r, ok := namedASCIIEntity[s[1:end]]; ok {
+				return r, end + 1, true
+			}
+		}
+		return 0, 0, false
 	case strings.HasPrefix(s, `\u`) && len(s) >= 6:
 		var n int
 		if _, err := fmt.Sscanf(s[2:6], "%04x", &n); err != nil {
@@ -1156,6 +1247,30 @@ func decodeValueEscape(s string) (rune, int, bool) {
 		return rune(n), 3, true
 	}
 	return 0, 0, false
+}
+
+// namedASCIIEntity maps the HTML named references that
+// spell ASCII punctuation or whitespace.
+var namedASCIIEntity = map[string]rune{
+	"Tab": '\t', "NewLine": '\n', "sol": '/', "bsol": '\\',
+	"percnt": '%', "commat": '@', "lowbar": '_', "plus": '+',
+	"num": '#', "dollar": '$', "semi": ';', "lpar": '(',
+	"rpar": ')', "lsqb": '[', "rsqb": ']', "lcub": '{',
+	"rcub": '}', "verbar": '|', "quest": '?', "excl": '!',
+	"ast": '*', "comma": ',', "period": '.', "grave": '`',
+	"Hat": '^',
+}
+
+func digitValue(c byte, base int) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case base == 16 && c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case base == 16 && c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 var (

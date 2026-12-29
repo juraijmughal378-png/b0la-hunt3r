@@ -290,6 +290,13 @@ var (
 	ipv4Re            = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	jwtRe             = regexp.MustCompile(`eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`)
 	allCapsSnakeRe    = regexp.MustCompile(`^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$`)
+	// Per-request correlation values (2026-12-29):
+	// request_id/trace/correlation numbers and short
+	// strings differ on every response by design; left
+	// unfolded they fabricate a body split between two
+	// copies of the same error variant.
+	dynamicJSONRe = regexp.MustCompile(`(?i)("(?:request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span)"\s*:\s*)("[^"]*"|-?\d+(?:\.\d+)?)`)
+	dynamicBareRe = regexp.MustCompile(`(?i)\b(request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span)(\s*[:=]\s*)("[^"]*"|'[^']*'|[A-Za-z0-9._-]+)`)
 )
 
 // maskEvidence hides secret-shaped values in error body
@@ -363,6 +370,8 @@ func maskDynamic(s string) string {
 		}
 		return tok
 	})
+	s = dynamicJSONRe.ReplaceAllString(s, `$1"{masked}"`)
+	s = dynamicBareRe.ReplaceAllString(s, "$1$2{masked}")
 	s = bearerRe.ReplaceAllString(s, "$1 {masked}")
 	s = secretAssignRe.ReplaceAllString(s, "$1$2{masked}")
 	return opaqueTokenRe.ReplaceAllStringFunc(s, func(tok string) string {
@@ -559,6 +568,75 @@ func parseAtonPart(part string) (uint64, error) {
 	return v, nil
 }
 
+// maskEchoedIDs folds occurrences of the requested
+// object id itself in an error body ("order 111 not
+// found" for /orders/111): the echo of the caller's
+// own input differs per request by construction and
+// is not an error-variant signal (2026-12-29). Only
+// ID-shaped path/query values fold, only as whole
+// tokens, so variant words and error codes that merely
+// contain the digits stay distinguishable.
+func maskEchoedIDs(body, rawURL string) string {
+	parsed, err := parseBrowserURL(rawURL)
+	if err != nil {
+		return body
+	}
+	var echoes []string
+	for _, seg := range canonicalSegments(parsed) {
+		if isIDShaped(seg) {
+			echoes = append(echoes, seg)
+		} else if m := dottedIDRe.FindStringSubmatch(seg); m != nil {
+			echoes = append(echoes, seg[:len(seg)-len(m[1])-1])
+		}
+	}
+	for _, values := range parsed.Query() {
+		for _, v := range values {
+			if isIDShaped(v) {
+				echoes = append(echoes, v)
+			}
+		}
+	}
+	for _, echo := range echoes {
+		if echo == "" {
+			continue
+		}
+		body = maskEchoToken(body, echo)
+	}
+	return body
+}
+
+// maskEchoToken replaces whole-token occurrences of
+// echo with {id}. A neighbouring dot-digit (an IP
+// octet, a version) or word character means the digits
+// are part of a larger token, not the echoed id.
+func maskEchoToken(body, echo string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(body, echo)
+		if i < 0 {
+			b.WriteString(body)
+			return b.String()
+		}
+		end := i + len(echo)
+		prevOK := i == 0 || !isEchoWordByte(body[i-1]) && body[i-1] != '.'
+		nextOK := end == len(body) || !isEchoWordByte(body[end]) &&
+			!(body[end] == '.' && end+1 < len(body) &&
+				body[end+1] >= '0' && body[end+1] <= '9')
+		if prevOK && nextOK {
+			b.WriteString(body[:i])
+			b.WriteString("{id}")
+		} else {
+			b.WriteString(body[:end])
+		}
+		body = body[end:]
+	}
+}
+
+func isEchoWordByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
 // Analyze groups the 403/404 exchanges by endpoint template and
 // reports the existence-oracle state of each, sorted by template.
 // Non-403/404 exchanges are ignored: 401 is authentication, not
@@ -598,10 +676,11 @@ func Analyze(exchanges []models.Exchange) []TemplateAnalysis {
 				analysis.Identities = append(analysis.Identities, label)
 			}
 		}
+		body := maskEchoedIDs(ex.ResponseBody, ex.URL)
 		if ex.Status == 403 {
-			analysis.Bodies403 = append(analysis.Bodies403, ex.ResponseBody)
+			analysis.Bodies403 = append(analysis.Bodies403, body)
 		} else {
-			analysis.Bodies404 = append(analysis.Bodies404, ex.ResponseBody)
+			analysis.Bodies404 = append(analysis.Bodies404, body)
 		}
 	}
 

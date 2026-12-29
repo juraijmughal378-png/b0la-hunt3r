@@ -134,7 +134,7 @@ var (
 	// longer word cannot match. The declared length is
 	// checked against the class name in hasPHPObject, so a
 	// prose mention with a lying length does not inventory.
-	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])[OC]:(\d+):\\?"([A-Za-z_\\][A-Za-z0-9_\\]*)\\?":\d+:\{`)
+	phpObjectRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_])([OC]):(\d+):\\?"([A-Za-z_\\][A-Za-z0-9_\\]*)\\?":(\d+):\{`)
 
 	// YAML unsafe construction tags: !!python/object and
 	// its /apply and /new forms, plus the expanded
@@ -218,14 +218,18 @@ func (e Entry) Detail() string {
 			served = true
 		}
 	}
+	// A hit count contradicting the statuses (0 hits
+	// beside a 200, fewer hits than distinct statuses)
+	// supports no verdict claim (2026-12-29).
+	supported := e.Hits > 0 && e.Hits >= len(statuses)
 	switch {
-	case e.Verdict == VerdictDeserializationMarkerServed && served:
+	case supported && e.Verdict == VerdictDeserializationMarkerServed && served:
 		return fmt.Sprintf("%s and was served 2xx (%s) — signal only: a 2xx does not prove the server deserialized it; confirm live whether the format reaches a decoder; fix if confirmed: do not deserialize untrusted input — use a data-only format, or sign and allowlist types",
 			where, seen)
-	case e.Verdict == VerdictMarkerRefused && onlyRefused(statuses):
+	case supported && e.Verdict == VerdictMarkerRefused && onlyRefused(statuses):
 		return fmt.Sprintf("%s and every recorded attempt was refused 4xx (%s) — consistent with the marker being rejected",
 			where, seen)
-	case e.Verdict == VerdictMarkerInconclusive:
+	case supported && e.Verdict == VerdictMarkerInconclusive:
 		return fmt.Sprintf("%s with no 2xx serve and not only 4xx refusals (%s) — cannot be judged from the recording alone",
 			where, seen)
 	default:
@@ -603,24 +607,210 @@ func isNameChar(c byte) bool {
 // hasPHPObject reports whether the body carries a well-formed
 // PHP serialized object: the declared class-name length matches
 // the class name as unserialize would read it (JSON-escaped
-// backslashes in a namespaced name count once), and the
-// property block the regex opened is closed — a truncated
-// O:8:"stdClass":0:{ is a fragment unserialize rejects, not
-// an object graph.
+// backslashes in a namespaced name count once), and the block
+// after the opening brace is exactly what the declaration
+// promises — a truncated O:8:"stdClass":0:{, a count-1 object
+// with an empty block, or a count-2 object with one property
+// are fragments unserialize rejects, not object graphs
+// (2026-12-29; the old any-later-brace check also rescanned
+// the tail at every candidate, quadratic on fragment noise).
 func hasPHPObject(body string) bool {
 	for _, loc := range phpObjectRe.FindAllStringSubmatchIndex(body, -1) {
-		declared, err := strconv.Atoi(body[loc[2]:loc[3]])
+		declared, err := strconv.Atoi(body[loc[4]:loc[5]])
+		if err != nil {
+			continue
+		}
+		count, err := strconv.Atoi(body[loc[8]:loc[9]])
 		if err != nil {
 			continue
 		}
 		// The capture may swallow the backslash of an escaped
 		// closing quote; a class name never ends in one.
-		class := strings.ReplaceAll(strings.TrimSuffix(body[loc[4]:loc[5]], `\`), `\\`, `\`)
-		if len(class) == declared && strings.Contains(body[loc[1]:], "}") {
+		class := strings.ReplaceAll(strings.TrimSuffix(body[loc[6]:loc[7]], `\`), `\\`, `\`)
+		if len(class) != declared {
+			continue
+		}
+		if _, ok := phpBlockEnd(body[loc[1]:], body[loc[2]], count, 0); ok {
 			return true
 		}
 	}
 	return false
+}
+
+// phpBlockEnd validates the block after an O:/C: header's
+// opening brace and returns the offset just past its closing
+// brace. For O: the block holds exactly count properties
+// (string key, serialized value); for C: exactly count data
+// bytes. Depth-bounded; every step consumes input, so the
+// scan is linear in the block.
+func phpBlockEnd(s string, kind byte, count, depth int) (int, bool) {
+	if depth > 64 || count < 0 {
+		return 0, false
+	}
+	if kind == 'C' {
+		if count < len(s) && s[count] == '}' {
+			return count + 1, true
+		}
+		return 0, false
+	}
+	pos := 0
+	for i := 0; i < count; i++ {
+		next, ok := phpStringEnd(s, pos, 's')
+		if !ok {
+			return 0, false
+		}
+		pos, ok = phpValueEnd(s, next, depth+1)
+		if !ok {
+			return 0, false
+		}
+	}
+	if pos < len(s) && s[pos] == '}' {
+		return pos + 1, true
+	}
+	return 0, false
+}
+
+// phpNumber reads a non-negative decimal integer at pos,
+// terminated by term, returning the offset past term.
+func phpNumber(s string, pos int, term byte) (int, int, bool) {
+	start := pos
+	for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+		pos++
+	}
+	if pos == start || pos >= len(s) || s[pos] != term {
+		return 0, 0, false
+	}
+	n, err := strconv.Atoi(s[start:pos])
+	if err != nil {
+		return 0, 0, false
+	}
+	return n, pos + 1, true
+}
+
+// phpStringEnd validates an s:<len>:"<bytes>"; token (or the
+// E: enum spelling) at pos, quotes optionally JSON-escaped,
+// the declared length matching the bytes as written.
+func phpStringEnd(s string, pos int, kind byte) (int, bool) {
+	if pos+1 >= len(s) || s[pos] != kind || s[pos+1] != ':' {
+		return 0, false
+	}
+	length, next, ok := phpNumber(s, pos+2, ':')
+	if !ok {
+		return 0, false
+	}
+	pos = next
+	if pos < len(s) && s[pos] == '\\' {
+		pos++
+	}
+	if pos >= len(s) || s[pos] != '"' {
+		return 0, false
+	}
+	pos++
+	if length > len(s)-pos {
+		return 0, false
+	}
+	pos += length
+	if pos < len(s) && s[pos] == '\\' {
+		pos++
+	}
+	if pos+1 >= len(s) || s[pos] != '"' || s[pos+1] != ';' {
+		return 0, false
+	}
+	return pos + 2, true
+}
+
+// phpValueEnd validates one serialized value at pos and
+// returns the offset just past it.
+func phpValueEnd(s string, pos, depth int) (int, bool) {
+	if depth > 64 || pos >= len(s) {
+		return 0, false
+	}
+	switch s[pos] {
+	case 'N':
+		if pos+1 < len(s) && s[pos+1] == ';' {
+			return pos + 2, true
+		}
+	case 'b':
+		if pos+3 < len(s) && s[pos+1] == ':' &&
+			(s[pos+2] == '0' || s[pos+2] == '1') && s[pos+3] == ';' {
+			return pos + 4, true
+		}
+	case 'i', 'r', 'R':
+		if pos+1 < len(s) && s[pos+1] == ':' {
+			next := pos + 2
+			if s[pos] == 'i' && next < len(s) && s[next] == '-' {
+				next++
+			}
+			_, end, ok := phpNumber(s, next, ';')
+			return end, ok
+		}
+	case 'd':
+		if pos+1 < len(s) && s[pos+1] == ':' {
+			if end := strings.IndexByte(s[pos+2:], ';'); end > 0 {
+				return pos + 2 + end + 1, true
+			}
+		}
+	case 's', 'E':
+		return phpStringEnd(s, pos, s[pos])
+	case 'a':
+		if pos+1 >= len(s) || s[pos+1] != ':' {
+			return 0, false
+		}
+		count, next, ok := phpNumber(s, pos+2, ':')
+		if !ok || next >= len(s) || s[next] != '{' {
+			return 0, false
+		}
+		pos = next + 1
+		for i := 0; i < count; i++ {
+			if pos < len(s) && s[pos] == 'i' {
+				pos, ok = phpValueEnd(s, pos, depth+1)
+			} else {
+				pos, ok = phpStringEnd(s, pos, 's')
+			}
+			if !ok {
+				return 0, false
+			}
+			pos, ok = phpValueEnd(s, pos, depth+1)
+			if !ok {
+				return 0, false
+			}
+		}
+		if pos < len(s) && s[pos] == '}' {
+			return pos + 1, true
+		}
+	case 'O', 'C':
+		kind := s[pos]
+		if pos+1 >= len(s) || s[pos+1] != ':' {
+			return 0, false
+		}
+		declared, next, ok := phpNumber(s, pos+2, ':')
+		if !ok {
+			return 0, false
+		}
+		pos = next
+		if pos < len(s) && s[pos] == '\\' {
+			pos++
+		}
+		if pos >= len(s) || s[pos] != '"' || declared > len(s)-pos-1 {
+			return 0, false
+		}
+		pos += 1 + declared
+		if pos < len(s) && s[pos] == '\\' {
+			pos++
+		}
+		if pos+1 >= len(s) || s[pos] != '"' || s[pos+1] != ':' {
+			return 0, false
+		}
+		count, next, ok := phpNumber(s, pos+2, ':')
+		if !ok || next >= len(s) || s[next] != '{' {
+			return 0, false
+		}
+		end, ok := phpBlockEnd(s[next+1:], kind, count, depth+1)
+		if ok {
+			return next + 1 + end, true
+		}
+	}
+	return 0, false
 }
 
 // tolerantUnescape percent-decodes one pass, leaving invalid

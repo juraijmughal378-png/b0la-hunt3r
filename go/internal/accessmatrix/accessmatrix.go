@@ -324,15 +324,18 @@ func canaryNeedle(marker string) string {
 // canaryInResponse reports whether the response carries the
 // needle anywhere it can disclose content: the body, or a
 // present response header's value (Content-Disposition
-// filename, ETag, a debug header). Body-only searching
+// filename, ETag, a debug header) or name (a debug header
+// named for the object; header names are recorded even
+// where values are allowlisted away). Body-only searching
 // missed header disclosure and read a leak inconclusive
-// (review 2026-12-28).
+// (review 2026-12-28; header names lane Q 2026-12-29).
 func canaryInResponse(exchange models.Exchange, needle string) bool {
 	if strings.Contains(exchange.ResponseBody, needle) {
 		return true
 	}
 	for _, h := range exchange.ResponseHeaders {
-		if h.Present && strings.Contains(h.Value, needle) {
+		if h.Present && (strings.Contains(h.Value, needle) ||
+			strings.Contains(h.Name, needle)) {
 			return true
 		}
 	}
@@ -874,7 +877,12 @@ func ResponseContainsObject(obj models.OwnedObject, exchange models.Exchange) bo
 			return false
 		}
 		for _, h := range exchange.RequestHeaders {
-			if oracle.ContainsControlValue(h.Value, needle) {
+			// Header names too: a marker carried as a
+			// request header name and echoed in the
+			// response is reflection, not access
+			// (lane Q 2026-12-29).
+			if oracle.ContainsControlValue(h.Value, needle) ||
+				oracle.ContainsControlValue(h.Name, needle) {
 				return false
 			}
 		}

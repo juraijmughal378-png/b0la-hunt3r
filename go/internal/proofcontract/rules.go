@@ -118,6 +118,14 @@ func NormalizeRuleName(rule string) string {
 			// "access_refused\ufe0f").
 			continue
 		}
+		if base, ok := foldPrecomposed(r); ok {
+			// Precomposed (NFC) spelling of the same
+			// accented letter the combining form
+			// drops the mark from.
+			b.WriteString(base)
+			lastUnderscore = false
+			continue
+		}
 		r = foldRuleRune(r)
 		switch {
 		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
@@ -326,9 +334,121 @@ func foldLabelText(s string) string {
 		if isIgnorableRune(r) || isCombiningMark(r) {
 			continue
 		}
+		if base, ok := foldPrecomposed(r); ok {
+			b.WriteString(base)
+			continue
+		}
 		b.WriteRune(foldRuleRune(r))
 	}
 	return b.String()
+}
+
+// foldPrecomposed maps a precomposed accented letter
+// (NFC) to the base letter(s) its decomposed spelling
+// (NFD) folds to when the combining mark is dropped:
+// "josé" and "jose\u0301" are one identity to every
+// reader, but the combining-drop alone folded them to
+// "josé" and "jose", so an NFC owner and an NFD
+// accessed-as passed as distinct identities (lane V
+// second pass, 2026-12-29). Input is already
+// lower-cased. Ligatures and ß fold to the letter
+// sequence they display.
+func foldPrecomposed(r rune) (string, bool) {
+	switch {
+	case r >= 0xe0 && r <= 0xe5:
+		return "a", true
+	case r == 0xe6:
+		return "ae", true
+	case r == 0xe7:
+		return "c", true
+	case r >= 0xe8 && r <= 0xeb:
+		return "e", true
+	case r >= 0xec && r <= 0xef:
+		return "i", true
+	case r == 0xf0:
+		return "d", true
+	case r == 0xf1:
+		return "n", true
+	case r >= 0xf2 && r <= 0xf6 || r == 0xf8:
+		return "o", true
+	case r >= 0xf9 && r <= 0xfc:
+		return "u", true
+	case r == 0xfd || r == 0xff:
+		return "y", true
+	case r == 0xfe:
+		return "th", true
+	case r == 0xdf:
+		return "ss", true
+	}
+	switch r {
+	case 0x101, 0x103, 0x105, 0x1ce, 0x1df, 0x227, 0x1e01:
+		return "a", true
+	case 0x107, 0x109, 0x10b, 0x10d:
+		return "c", true
+	case 0x10f, 0x111:
+		return "d", true
+	case 0x113, 0x115, 0x117, 0x119, 0x11b, 0x1d3, 0x229:
+		return "e", true
+	case 0x11d, 0x11f, 0x121, 0x123, 0x1e7:
+		return "g", true
+	case 0x125, 0x127:
+		return "h", true
+	case 0x129, 0x12b, 0x12d, 0x12f, 0x131, 0x1d0:
+		return "i", true
+	case 0x133:
+		return "ij", true
+	case 0x135:
+		return "j", true
+	case 0x137:
+		return "k", true
+	case 0x13a, 0x13c, 0x13e, 0x140, 0x142:
+		return "l", true
+	case 0x144, 0x146, 0x148, 0x14b:
+		return "n", true
+	case 0x14d, 0x14f, 0x151, 0x1a1, 0x1d2, 0x22b:
+		return "o", true
+	case 0x153:
+		return "oe", true
+	case 0x155, 0x157, 0x159:
+		return "r", true
+	case 0x15b, 0x15d, 0x15f, 0x161:
+		return "s", true
+	case 0x163, 0x165, 0x167:
+		return "t", true
+	case 0x169, 0x16b, 0x16d, 0x16f, 0x171, 0x173, 0x1b0, 0x1d4:
+		return "u", true
+	case 0x175:
+		return "w", true
+	case 0x177:
+		return "y", true
+	case 0x17a, 0x17c, 0x17e:
+		return "z", true
+	// Greek tonos/dialytika precomposed forms.
+	case 0x3ac:
+		return "a", true
+	case 0x3ad:
+		return "\u03b5", true
+	case 0x3ae:
+		return "\u03b7", true
+	case 0x3af, 0x390, 0x3ca:
+		return "\u03b9", true
+	case 0x3cc:
+		return "o", true
+	case 0x3cd, 0x3b0, 0x3cb:
+		return "u", true
+	case 0x3ce:
+		return "w", true
+	// Cyrillic precomposed forms.
+	case 0x439, 0x45d:
+		return "\u0438", true
+	case 0x451, 0x450:
+		return "e", true
+	case 0x491:
+		return "\u0433", true
+	case 0x45e:
+		return "y", true
+	}
+	return "", false
 }
 
 // FoldIdentityLabel folds an identity label for

@@ -1618,9 +1618,14 @@ func coalesceRootFields(fields []rootField, vars map[string]any) []rootField {
 		case out[i].skipped(vars) && !f.skipped(vars):
 			out[i] = f
 		case !out[i].skipped(vars) && !f.skipped(vars):
-			out[i].Selection = append(
+			// Merge, not just append: identical child
+			// fields union their selections, so a
+			// conflict one level down (documents{x:id}
+			// vs documents{x:body}) is one selection
+			// set validation can refuse (2026-12-29).
+			out[i].Selection = mergeSelFields(append(
 				append([]selField(nil), out[i].Selection...),
-				f.Selection...)
+				f.Selection...))
 		}
 	}
 	return out

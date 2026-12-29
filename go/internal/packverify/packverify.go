@@ -255,6 +255,15 @@ func parseManifest(data []byte) (Manifest, error) {
 	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
 		return Manifest{}, fmt.Errorf("packverify: manifest must be a JSON object")
 	}
+	// Invalid UTF-8 and unpaired-surrogate escapes are
+	// silently rewritten to U+FFFD by Go's decoder while
+	// strict readers reject or keep them: the same
+	// manifest bytes would name different files per
+	// reader (lane AP 2026-12-29, mirroring
+	// proofcontract.Parse).
+	if problem := jsonEncodingProblem(data); problem != "" {
+		return Manifest{}, fmt.Errorf("packverify: manifest %s", problem)
+	}
 	var m Manifest
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -770,6 +779,117 @@ func VerifyDir(dir string) Result {
 	}
 }
 
+// jsonEncodingProblem reports why data is not clean
+// JSON text encoding — invalid UTF-8 bytes, or a \u
+// escape for a lone surrogate — or "" when it is.
+// Go's decoder rewrites both to U+FFFD while strict
+// readers reject the bytes or keep the surrogate, so
+// the document would mean different text per reader
+// (lane AP 2026-12-29).
+func jsonEncodingProblem(data []byte) string {
+	if !utf8.Valid(data) {
+		return "is not valid UTF-8"
+	}
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+		case '\\':
+			if i+1 < len(data) && data[i+1] == 'u' && i+5 < len(data) {
+				if v, err := strconv.ParseUint(
+					string(data[i+2:i+6]), 16, 32); err == nil {
+					switch {
+					case v >= 0xd800 && v <= 0xdbff:
+						if i+11 >= len(data) ||
+							data[i+6] != '\\' || data[i+7] != 'u' {
+							return "carries an unpaired surrogate escape"
+						}
+						lo, err := strconv.ParseUint(
+							string(data[i+8:i+12]), 16, 32)
+						if err != nil || lo < 0xdc00 || lo > 0xdfff {
+							return "carries an unpaired surrogate escape"
+						}
+						i += 11
+						continue
+					case v >= 0xdc00 && v <= 0xdfff:
+						return "carries an unpaired surrogate escape"
+					}
+				}
+			}
+			i++ // skip the escaped byte
+		}
+	}
+	return ""
+}
+
+// duplicateJSONKeys token-scans one JSON document and
+// reports a duplicate object key at any depth (compared
+// after decoding, so escaped spellings count), or
+// nesting past the scan cap. A malformed document
+// reports false; the caller's decode judges it.
+func duplicateJSONKeys(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dup, ok := scanDuplicateValue(dec, 0)
+	return ok && dup
+}
+
+func scanDuplicateValue(dec *json.Decoder, depth int) (bool, bool) {
+	if depth > 512 {
+		return true, true
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false, true
+	}
+	dup := false
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				dup = true
+			}
+			seen[key] = true
+			inner, ok := scanDuplicateValue(dec, depth+1)
+			if !ok {
+				return false, false
+			}
+			dup = dup || inner
+		}
+	case '[':
+		for dec.More() {
+			inner, ok := scanDuplicateValue(dec, depth+1)
+			if !ok {
+				return false, false
+			}
+			dup = dup || inner
+		}
+	default:
+		return false, false
+	}
+	if _, err := dec.Token(); err != nil {
+		return false, false
+	}
+	return dup, true
+}
+
 // ArtefactContentProblem reports why an optional
 // artefact's content is not even the shape its name
 // claims, or "" when it is (review 2026-12-28 second
@@ -784,7 +904,21 @@ func VerifyDir(dir string) Result {
 // Evidence sealing calls this too, so a pack cannot be
 // sealed into a state its own verifier rejects. Other
 // artefact names have no shape bar here.
+//
+// Every artefact also clears the raw-marker bar
+// (review 2026-12-29): file *names* were scanned for a
+// raw canary marker, contents never were, so a sealed
+// pack whose report.md carried the raw marker verified
+// clean — a "verified" pack leaking the exact proof
+// value the redaction attestation says is never stored.
+// Plain, percent/entity-encoded and base64/hex/base32
+// spellings (the shapes the name sanitiser recognises)
+// are refused; the marker itself is never echoed.
 func ArtefactContentProblem(name string, data []byte) string {
+	if containsRawCanaryMarker(data) {
+		return sanitizeEcho(name) +
+			" carries a raw canary marker; markers travel only as their SHA-256 hash"
+	}
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
 	switch name {
 	case "report.html":
@@ -800,6 +934,17 @@ func ArtefactContentProblem(name string, data []byte) string {
 			return name + " is not an HTML document; a pack must carry a real HTML report, not garbage"
 		}
 	case "report.sarif":
+		if jsonEncodingProblem(trimmed) != "" {
+			return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+		}
+		// Duplicate keys anywhere in the log: the
+		// version/runs one reader sees must not be
+		// hidden by a later duplicate spelling a
+		// last-wins decode prefers (lane V second
+		// pass, 2026-12-29).
+		if duplicateJSONKeys(trimmed) {
+			return name + " is not a SARIF 2.1.0 log; a pack must carry a real SARIF report, not garbage"
+		}
 		var log map[string]json.RawMessage
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
 		if err := dec.Decode(&log); err != nil || log == nil {
@@ -828,6 +973,58 @@ func ArtefactContentProblem(name string, data []byte) string {
 		}
 	}
 	return ""
+}
+
+// containsRawCanaryMarker reports whether data carries
+// a raw canary marker in any spelling the echo
+// sanitiser recognises: plain/confusable, percent- or
+// entity-encoded, split by format/combining characters,
+// or encoded whole as a base64/hex/base32 token.
+func containsRawCanaryMarker(data []byte) bool {
+	s := string(data)
+	if echoMarkerRe.MatchString(s) ||
+		echoEncodedMarkerRe.MatchString(s) {
+		return true
+	}
+	// UTF-16/32 text interleaves NUL bytes with the
+	// marker's ASCII; a reader opening the artefact
+	// sees the raw marker plainly, so the NUL-stripped
+	// view is judged too (lane AP 2026-12-29).
+	if bytes.IndexByte(data, 0) >= 0 {
+		view := strings.ReplaceAll(s, "\x00", "")
+		if echoMarkerRe.MatchString(view) ||
+			echoEncodedMarkerRe.MatchString(view) {
+			return true
+		}
+		for _, token := range echoTokenRe.FindAllString(view, -1) {
+			if len(token) >= 60 &&
+				redactEchoEncodedToken(token) != token {
+				return true
+			}
+		}
+	}
+	if strings.IndexFunc(s, func(r rune) bool { return r >= 0x80 }) >= 0 {
+		folded := strings.Map(func(r rune) rune {
+			if unicode.Is(unicode.Cf, r) ||
+				unicode.Is(unicode.Mn, r) ||
+				unicode.Is(unicode.Me, r) {
+				return -1
+			}
+			return r
+		}, s)
+		if folded != s && echoMarkerRe.MatchString(folded) {
+			return true
+		}
+	}
+	for _, token := range echoTokenRe.FindAllString(s, -1) {
+		// An encoded marker token is at least the
+		// base64 spelling of the 44-char marker.
+		if len(token) >= 60 &&
+			redactEchoEncodedToken(token) != token {
+			return true
+		}
+	}
+	return false
 }
 
 // openPackDir anchors a pack directory by descriptor

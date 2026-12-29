@@ -520,10 +520,10 @@ type introField struct {
 var introQueryFields = []introField{
 	{"document", "Document", []introArg{{"id", "ID!", nil}}},
 	{"node", "Document", []introArg{{"id", "ID!", nil}}},
-	{"nodes", "Document", []introArg{{"ids", "[ID!]!", nil}}},
+	{"nodes", "[Document]", []introArg{{"ids", "[ID!]!", nil}}},
 	{"viewer", "Viewer", nil},
 	{"documentsConnection", "Connection", []introArg{{"first", "Int", nil}, {"after", "String", nil}}},
-	{"searchDocuments", "Document", []introArg{{"query", "String!", nil}}},
+	{"searchDocuments", "[Document]", []introArg{{"query", "String!", nil}}},
 }
 
 var introMutationFields = []introField{
@@ -535,7 +535,7 @@ var includeDeprecatedArg = []introArg{{"includeDeprecated", "Boolean", "false"}}
 
 var introObjectFields = map[string][]introField{
 	"Document":      {{"id", "ID", nil}, {"title", "String", nil}, {"body", "String", nil}, {"owner", "String", nil}},
-	"Viewer":        {{"documents", "Document", nil}},
+	"Viewer":        {{"documents", "[Document]", nil}},
 	"Connection":    {{"edges", "Edge", nil}, {"pageInfo", "PageInfo", nil}},
 	"Edge":          {{"cursor", "String", nil}, {"node", "Document", nil}},
 	"PageInfo":      {{"hasNextPage", "Boolean", nil}, {"endCursor", "String", nil}},

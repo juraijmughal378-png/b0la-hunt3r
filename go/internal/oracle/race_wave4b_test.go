@@ -32,10 +32,13 @@ func TestWave4BOracleConcurrentJudging(t *testing.T) {
 		ObjectToken:  `"BasketItem":{"id":12,"BasketId":14`,
 		ControlToken: `"BasketItem":{"id":13,"BasketId":14`,
 		PreStatus:    200,
-		PreBody:      `{"BasketItem":{"id":12,"BasketId":14},"BasketItem":{"id":13,"BasketId":14}}`,
-		WriteStatus:  204,
-		PostStatus:   200,
-		PostBody:     `{"BasketItem":{"id":13,"BasketId":14}}`,
+		// Array form: duplicate "BasketItem" keys at the
+		// top level are parser-ambiguous and no longer
+		// judge (lane V second pass, 2026-12-29).
+		PreBody:     `{"items":[{"BasketItem":{"id":12,"BasketId":14}},{"BasketItem":{"id":13,"BasketId":14}}]}`,
+		WriteStatus: 204,
+		PostStatus:  200,
+		PostBody:    `{"items":[{"BasketItem":{"id":13,"BasketId":14}}]}`,
 	}
 	wantJudge := Judge(in)
 	wantWrite := JudgeWrite(win)

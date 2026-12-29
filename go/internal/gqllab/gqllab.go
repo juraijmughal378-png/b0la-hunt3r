@@ -122,6 +122,9 @@ type Server struct {
 // field has executed. Safe to call while traffic is
 // live, unlike reading Requests directly.
 func (s *Server) RequestCount(field string) int {
+	if s == nil {
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.Requests[field]
@@ -157,6 +160,9 @@ func (s *Server) plantLocked() {
 // Replant restores the seed documents (used between the
 // two clean delete runs so run two is independent).
 func (s *Server) Replant() {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.plantLocked()
@@ -228,8 +234,14 @@ func (s *Server) enforces(resolver string) bool {
 		return true
 	case Partial:
 		return resolver == "document" || resolver == "viewer" || resolver == "nodes" || resolver == "documentsConnection"
-	default:
+	case Vulnerable:
 		return false
+	default:
+		// A hand-built or mutated Mode New would have
+		// refused ("Defended", "") must fail closed,
+		// never fall through to vulnerable (lane BD
+		// 2026-12-29).
+		return true
 	}
 }
 
@@ -647,6 +659,13 @@ const MaxBatch = 10
 // any other forgotten resolver.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s == nil || !ValidMode(s.Mode) {
+			// Hand-built zero/typo'd-mode servers refuse
+			// rather than panic on nil maps or serve
+			// as vulnerable (lane BD 2026-12-29).
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"errors": []any{map[string]any{"message": "lab not initialised"}}})
+			return
+		}
 		if r.URL.Path != "/graphql" || r.Method != http.MethodPost {
 			writeJSON(w, http.StatusNotFound, map[string]any{"errors": []any{map[string]any{"message": "not found"}}})
 			return
@@ -664,6 +683,12 @@ func (s *Server) Handler() http.Handler {
 		// Compute under the lock, write outside it: a
 		// slow reader must not stall every lab request.
 		s.mu.Lock()
+		if s.Requests == nil {
+			s.Requests = map[string]int{}
+		}
+		if s.docs == nil {
+			s.docs = map[string]*document{}
+		}
 		if strings.HasPrefix(trimmed, "[") {
 			var batch []gqlRequest
 			if duplicateEnvelopeKeys(body) || json.Unmarshal(body, &batch) != nil || len(batch) == 0 || len(batch) > MaxBatch {
@@ -703,7 +728,78 @@ func (s *Server) Handler() http.Handler {
 // or identity past a benign first.
 func duplicateEnvelopeKeys(body []byte) bool {
 	dec := json.NewDecoder(strings.NewReader(string(body)))
-	return dupKeysValue(dec, 0)
+	if dupKeysValue(dec, 0) {
+		return true
+	}
+	// Case-variant envelope keys are duplicates in
+	// effect: the envelope decodes into a struct and
+	// encoding/json matches fields case-insensitively,
+	// so {"query":...,"Query":...} would execute the
+	// second query last-wins and a lone "Query" would
+	// be read as the query member. Keys inside
+	// variables are GraphQL variable names —
+	// case-sensitive, never checked here.
+	return caseVariantEnvelopeKeys(body)
+}
+
+// caseVariantEnvelopeKeys reports whether the envelope
+// object (or any batch element object) carries a
+// case-variant of query/variables/operationName.
+// Malformed JSON also reports true (refuse).
+func caseVariantEnvelopeKeys(body []byte) bool {
+	dec := json.NewDecoder(strings.NewReader(string(body)))
+	// mode: 0 root value, 1 envelope object (check its
+	// keys), 2 anything else.
+	var scan func(mode, depth int) bool
+	scan = func(mode, depth int) bool {
+		if depth > 64 {
+			return true
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return false
+		}
+		switch delim {
+		case '{':
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return true
+				}
+				key, _ := keyTok.(string)
+				if mode != 2 {
+					for _, name := range []string{"query", "variables", "operationName"} {
+						if key != name && strings.EqualFold(key, name) {
+							return true
+						}
+					}
+				}
+				if scan(2, depth+1) {
+					return true
+				}
+			}
+			_, err := dec.Token()
+			return err != nil
+		case '[':
+			child := 2
+			if mode == 0 {
+				child = 1 // batch elements are envelopes
+			}
+			for dec.More() {
+				if scan(child, depth+1) {
+					return true
+				}
+			}
+			_, err := dec.Token()
+			return err != nil
+		}
+		return true
+	}
+	return scan(0, 0)
 }
 
 // dupKeysValue reports whether the value at the
@@ -1053,6 +1149,24 @@ func (s *Server) executeLocked(who string, req gqlRequest) map[string]any {
 	// which occurrences contribute (validation above
 	// judged every occurrence as written).
 	fields = coalesceRootFields(fields, vars)
+	// The coalesced union is a new selection set no
+	// validation pass has judged as a whole: conflicting
+	// sub-selections across occurrences (x:id in one,
+	// x:body in the other) must refuse like every other
+	// merging shape, not execute last-wins (2026-12-29).
+	// The union's expanded nodes are a subset of what
+	// per-occurrence validation already counted, so a
+	// fresh shared budget cannot false-refuse on size.
+	unionBudget := new(int)
+	for _, f := range fields {
+		if f.Name == "__typename" {
+			continue
+		}
+		if msg := validateSelectionBudget(f.Selection, rootReturnType[f.Name], vars, fragments, map[string]bool{}, map[string]string{}, unionBudget); msg != "" {
+			return map[string]any{"data": nil,
+				"errors": []any{gqlError(msg, "BAD_REQUEST", nil)}}
+		}
+	}
 	data := map[string]any{}
 	var errs []any
 	// Execution rebuilds introspection payloads under

@@ -80,7 +80,12 @@ func FuzzJudgeProofPlacement(f *testing.F) {
 		validStatus := status >= 100 && status <= 599
 		switch placement {
 		case 1, 5:
-			if validStatus && d.Verdict != Confirmed {
+			// A parser-ambiguous body (duplicate keys /
+			// trailing data after a JSON document, e.g.
+			// JSON noise with the proof appended) is
+			// not a clean placement: it downgrades
+			// (lane V second pass, 2026-12-29).
+			if validStatus && !jsonAmbiguousBody(body) && d.Verdict != Confirmed {
 				t.Fatalf("clean proof placement %d status %d not confirmed: %+v", placement, status, d)
 			}
 			if !validStatus && d.Verdict != Inconclusive {

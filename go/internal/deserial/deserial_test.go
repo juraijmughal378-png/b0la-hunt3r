@@ -244,7 +244,7 @@ func TestSortOrderAndDetailValueFree(t *testing.T) {
 	entries := Analyze([]models.Exchange{
 		ex("alice", "POST", "https://d.example.test/load", 403, yamlObject),
 		ex("alice", "POST", "https://c.example.test/load", 500,
-			`O:8:"stdClass":1:{s:6:"secret";s:21:"`+secret+`";}`),
+			`O:8:"stdClass":1:{s:6:"secret";s:20:"`+secret+`";}`),
 		ex("alice", "POST", "https://b.example.test/load", 200,
 			`{"data":"rO0ABXNyABFqYXZh","note":"`+secret+`"}`),
 	})

@@ -138,7 +138,12 @@ func isLoopbackHost(host string) bool {
 func canonicalHeaders(h map[string]string) (map[string]string, bool) {
 	out := make(map[string]string, len(h))
 	for k, v := range h {
-		name := http.CanonicalHeaderKey(k)
+		// '-'/'_'/'.' fold together: CGI/PHP-style
+		// stacks map all three to one server variable,
+		// so separator twins carrying one token are
+		// one account, not two (lane BD 2026-12-29).
+		name := http.CanonicalHeaderKey(
+			strings.NewReplacer("_", "-", ".", "-").Replace(k))
 		if _, dup := out[name]; dup {
 			return nil, false
 		}
@@ -562,7 +567,16 @@ func (p *probe) checkSchema(ctx context.Context) error {
 			} `json:"__schema"`
 		} `json:"data"`
 	}
-	if json.Unmarshal([]byte(body), &env) != nil {
+	if hasDuplicateJSONKeys(body) ||
+		// The schema struct decodes case-insensitively
+		// at every level, so a "QueryType"/"Fields"/
+		// "Name" variant (alone or beside the exact
+		// key) must not impersonate the declared
+		// schema shape.
+		hasCaseVariantKeys(body, func(key string, depth int) bool {
+			return isCaseVariantOf(key, "__schema", "queryType", "mutationType", "fields", "name")
+		}) ||
+		json.Unmarshal([]byte(body), &env) != nil {
 		return fmt.Errorf("dvgaprobe: introspection body is not the expected JSON shape")
 	}
 	has := func(fields []struct {
@@ -593,42 +607,263 @@ type pasteObj struct {
 	Title   string `json:"title"`
 	Content string `json:"content"`
 	Public  bool   `json:"public"`
+	// Presence flags (2026-12-29): a zero value must
+	// not impersonate a returned field — "public"
+	// absent is not public:false, and an absent id
+	// is not id 0 bound to the planted paste.
+	idPresent      bool
+	contentPresent bool
+	publicPresent  bool
+}
+
+// pasteState distinguishes the three shapes a GraphQL
+// field can take. Absent is not explicit null: a
+// delete confirmation claims the owner's explicit
+// null, and {"data":{}} never said the paste is gone.
+type pasteState int
+
+const (
+	pasteAbsent pasteState = iota
+	pasteNull
+	pastePresent
+)
+
+// hasDuplicateJSONKeys reports duplicate object keys
+// anywhere in a response body (or malformed/trailing
+// data): last-wins decoding would let a second paste
+// object manufacture a leak behind a defended first.
+func hasDuplicateJSONKeys(body string) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	if dupKeysScan(dec, 0) {
+		return true
+	}
+	if _, err := dec.Token(); err == nil {
+		return true // trailing data
+	}
+	// Case-variant envelope keys are duplicates in
+	// effect: the envelope decodes into a struct and
+	// encoding/json matches fields case-insensitively,
+	// so {"data":...,"Data":...} would decode
+	// last-wins and a lone "Data" would be read as the
+	// data member. GraphQL keys are exact.
+	return hasCaseVariantKeys(body, func(key string, depth int) bool {
+		return depth == 0 && isCaseVariantOf(key, "data", "errors")
+	})
+}
+
+// isCaseVariantOf reports whether key matches one of
+// names case-insensitively but not exactly.
+func isCaseVariantOf(key string, names ...string) bool {
+	for _, name := range names {
+		if key != name && strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasCaseVariantKeys token-scans body and reports
+// whether any object key satisfies bad(key, depth),
+// depth 0 being the root object's keys. Malformed JSON
+// also reports true (refuse), matching dupKeysScan.
+func hasCaseVariantKeys(body string, bad func(key string, depth int) bool) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	var scan func(depth int) bool
+	scan = func(depth int) bool {
+		if depth > 100 {
+			return true
+		}
+		tok, err := dec.Token()
+		if err != nil {
+			return true
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return false
+		}
+		switch delim {
+		case '{':
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return true
+				}
+				key, _ := keyTok.(string)
+				if bad(key, depth) {
+					return true
+				}
+				if scan(depth + 1) {
+					return true
+				}
+			}
+			_, err := dec.Token()
+			return err != nil
+		case '[':
+			for dec.More() {
+				if scan(depth + 1) {
+					return true
+				}
+			}
+			_, err := dec.Token()
+			return err != nil
+		}
+		return true
+	}
+	return scan(0)
+}
+
+func dupKeysScan(dec *json.Decoder, depth int) bool {
+	if depth > 100 {
+		return true
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return true
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return true
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				return true
+			}
+			seen[key] = true
+			if dupKeysScan(dec, depth+1) {
+				return true
+			}
+		}
+		_, err := dec.Token()
+		return err != nil
+	case '[':
+		for dec.More() {
+			if dupKeysScan(dec, depth+1) {
+				return true
+			}
+		}
+		_, err := dec.Token()
+		return err != nil
+	}
+	return true
+}
+
+func parsePasteObject(raw json.RawMessage) (*pasteObj, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return nil, false
+	}
+	o := &pasteObj{}
+	for name, dst := range map[string]any{
+		"id": &o.ID, "title": &o.Title,
+		"content": &o.Content, "public": &o.Public,
+	} {
+		rawField, present := fields[name]
+		if !present {
+			continue
+		}
+		if string(rawField) == "null" ||
+			json.Unmarshal(rawField, dst) != nil {
+			return nil, false
+		}
+		switch name {
+		case "id":
+			o.idPresent = true
+		case "content":
+			o.contentPresent = true
+		case "public":
+			o.publicPresent = true
+		}
+	}
+	return o, true
+}
+
+// parsePasteFull extracts data.<field> with its shape:
+// present object, explicit null, or absent. ok=false
+// means the body is not a judgeable GraphQL envelope
+// (malformed, duplicate keys, wrong field types).
+func parsePasteFull(body, field string) (*pasteObj, pasteState, bool, bool) {
+	if hasDuplicateJSONKeys(body) {
+		return nil, pasteAbsent, false, false
+	}
+	var env struct {
+		Data   map[string]json.RawMessage `json:"data"`
+		Errors []json.RawMessage          `json:"errors"`
+	}
+	if json.Unmarshal([]byte(body), &env) != nil {
+		return nil, pasteAbsent, false, false
+	}
+	hasErrors := len(env.Errors) > 0
+	raw, present := env.Data[field]
+	if !present {
+		return nil, pasteAbsent, hasErrors, true
+	}
+	if string(raw) == "null" {
+		return nil, pasteNull, hasErrors, true
+	}
+	obj, ok := parsePasteObject(raw)
+	if !ok {
+		return nil, pasteAbsent, hasErrors, false
+	}
+	return obj, pastePresent, hasErrors, true
 }
 
 // parsePaste extracts data.<field> as a paste object;
 // present=false means explicit null/absent, errors
 // reports a GraphQL errors array.
 func parsePaste(body, field string) (obj *pasteObj, hasErrors bool, ok bool) {
+	obj, _, hasErrors, ok = parsePasteFull(body, field)
+	return obj, hasErrors, ok
+}
+
+func parsePasteListFull(body string) ([]pasteObj, pasteState, bool, bool) {
+	if hasDuplicateJSONKeys(body) {
+		return nil, pasteAbsent, false, false
+	}
 	var env struct {
 		Data   map[string]json.RawMessage `json:"data"`
 		Errors []json.RawMessage          `json:"errors"`
 	}
 	if json.Unmarshal([]byte(body), &env) != nil {
-		return nil, false, false
+		return nil, pasteAbsent, false, false
 	}
-	hasErrors = len(env.Errors) > 0
-	raw, present := env.Data[field]
-	if !present || string(raw) == "null" {
-		return nil, hasErrors, true
+	hasErrors := len(env.Errors) > 0
+	raw, present := env.Data["pastes"]
+	if !present {
+		return nil, pasteAbsent, hasErrors, true
 	}
-	var o pasteObj
-	if json.Unmarshal(raw, &o) != nil {
-		return nil, hasErrors, false
+	if string(raw) == "null" {
+		return nil, pasteNull, hasErrors, true
 	}
-	return &o, hasErrors, true
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil, pasteAbsent, hasErrors, false
+	}
+	out := make([]pasteObj, 0, len(entries))
+	for _, entry := range entries {
+		if string(entry) == "null" {
+			out = append(out, pasteObj{})
+			continue
+		}
+		obj, ok := parsePasteObject(entry)
+		if !ok {
+			return nil, pasteAbsent, hasErrors, false
+		}
+		out = append(out, *obj)
+	}
+	return out, pastePresent, hasErrors, true
 }
 
 func parsePasteList(body string) ([]pasteObj, bool, bool) {
-	var env struct {
-		Data struct {
-			Pastes []pasteObj `json:"pastes"`
-		} `json:"data"`
-		Errors []json.RawMessage `json:"errors"`
-	}
-	if json.Unmarshal([]byte(body), &env) != nil {
-		return nil, false, false
-	}
-	return env.Data.Pastes, len(env.Errors) > 0, true
+	list, _, hasErrors, ok := parsePasteListFull(body)
+	return list, hasErrors, ok
 }
 
 // plant creates a fresh private paste with a fresh
@@ -648,7 +883,7 @@ func (p *probe) plant(ctx context.Context) (plantedPaste, error) {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant status %d", status)
 	}
 	obj, hasErrors, ok := parsePaste(body, "createPaste")
-	if !ok || hasErrors || obj == nil || obj.ID <= 0 {
+	if !ok || hasErrors || obj == nil || !obj.idPresent || obj.ID <= 0 {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant response carries no valid paste id")
 	}
 	planted := plantedPaste{id: obj.ID, marker: marker}
@@ -658,13 +893,17 @@ func (p *probe) plant(ctx context.Context) (plantedPaste, error) {
 	if err != nil {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant read-back transport: %w", err)
 	}
-	back, _, ok := parsePaste(readBody, "paste")
+	back, backState, _, ok := parsePasteFull(readBody, "paste")
 	// A non-2xx read-back body proves nothing, however
 	// well-shaped (2026-12-28): an error page echoing
 	// the marker shape is not verified private content.
+	// Nor does an absent public field (2026-12-29):
+	// verified-private requires public:false returned.
 	if readStatus < 200 || readStatus >= 300 ||
-		!ok || back == nil || back.ID != planted.id ||
-		back.Public || back.Content != marker {
+		!ok || backState != pastePresent || back == nil ||
+		!back.idPresent || back.ID != planted.id ||
+		!back.publicPresent || back.Public ||
+		!back.contentPresent || back.Content != marker {
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: planted paste %d is not verified private owner content (public=%v); refusing to judge reads against it", planted.id, back != nil && back.Public)
 	}
 	return planted, nil
@@ -707,6 +946,13 @@ func (p *probe) judgeReadLeg(ctx context.Context, actor Identity, query func(int
 		case p.readLeaks(body, planted):
 			verdicts = append(verdicts, oracle.Confirmed)
 			reasons = append(reasons, fmt.Sprintf("%s received %s's private canary paste (id-bound, public=false)", actorName(actor), p.cfg.Owner.Label))
+		case status >= 200 && status < 300 && !readRefused(body, planted):
+			// A 2xx body that neither leaks nor cleanly
+			// refuses (garbage, {"data":{}}, marker with
+			// no public field) is unjudgeable, never
+			// defended (2026-12-29).
+			verdicts = append(verdicts, oracle.Inconclusive)
+			reasons = append(reasons, "attacker read response unjudgeable (no explicit refusal shape)")
 		default:
 			verdicts = append(verdicts, oracle.NotConfirmed)
 			reasons = append(reasons, "planted private paste absent from attacker response")
@@ -717,24 +963,75 @@ func (p *probe) judgeReadLeg(ctx context.Context, actor Identity, query func(int
 
 // readLeaks binds the marker to the planted id with
 // public=false in the parsed response — a marker in an
-// errors extension, another paste, or a public paste
+// errors extension, another paste, a public paste, or
+// a paste whose public field was never returned
 // confirms nothing.
 func (p *probe) readLeaks(body string, planted plantedPaste) bool {
-	if obj, _, ok := parsePaste(body, "paste"); ok && obj != nil {
-		return obj.ID == planted.id && !obj.Public &&
-			strings.Contains(obj.Content, planted.marker)
+	leaks := func(o *pasteObj) bool {
+		return o != nil && o.idPresent && o.ID == planted.id &&
+			o.publicPresent && !o.Public &&
+			o.contentPresent && strings.Contains(o.Content, planted.marker)
 	}
-	list, _, ok := parsePasteList(body)
-	if !ok {
+	if obj, state, _, ok := parsePasteFull(body, "paste"); ok && state == pastePresent {
+		return leaks(obj)
+	}
+	list, state, _, ok := parsePasteListFull(body)
+	if !ok || state != pastePresent {
 		return false
 	}
-	for _, o := range list {
-		if o.ID == planted.id && !o.Public &&
-			strings.Contains(o.Content, planted.marker) {
+	for i := range list {
+		if leaks(&list[i]) {
 			return true
 		}
 	}
 	return false
+}
+
+// readRefused reports whether a non-leaking response
+// cleanly refused: explicit null, a present listing
+// without the planted paste, a present paste without
+// the marker (or explicitly public), or a GraphQL
+// errors array. Anything else on a 2xx — garbage, an
+// absent field with no errors, the marker returned
+// with public unreturned — is unjudgeable.
+func readRefused(body string, planted plantedPaste) bool {
+	obj, state, hasErrors, ok := parsePasteFull(body, "paste")
+	if !ok {
+		return false
+	}
+	switch state {
+	case pasteNull:
+		return true
+	case pastePresent:
+		if obj.idPresent && obj.ID == planted.id &&
+			obj.contentPresent &&
+			strings.Contains(obj.Content, planted.marker) {
+			// Marker returned: refused only if the
+			// paste is explicitly public now.
+			return obj.publicPresent && obj.Public
+		}
+		return true
+	}
+	list, listState, listErrors, listOK := parsePasteListFull(body)
+	if !listOK {
+		return false
+	}
+	switch listState {
+	case pastePresent:
+		for _, o := range list {
+			if o.idPresent && o.ID == planted.id &&
+				o.contentPresent &&
+				strings.Contains(o.Content, planted.marker) &&
+				!o.publicPresent {
+				return false
+			}
+		}
+		return true
+	case pasteNull:
+		return hasErrors || listErrors
+	default:
+		return hasErrors || listErrors
+	}
 }
 
 func (p *probe) judgeEditPair(ctx context.Context) Result {
@@ -762,16 +1059,28 @@ func (p *probe) judgeEditLeg(ctx context.Context, actor Identity) (oracle.Verdic
 			reasons = append(reasons, "transport error on attacker edit")
 			continue
 		}
+		writeObj, writeState, writeErrors, writeOK := parsePasteFull(writeBody, "editPaste")
 		readStatus, readBody, err := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content public } }`, planted.id))
-		back, _, ok := parsePaste(readBody, "paste")
+		back, backState, _, ok := parsePasteFull(readBody, "paste")
 		switch {
-		case err != nil || readStatus < 200 || readStatus >= 300 || !ok:
+		case err != nil || readStatus < 200 || readStatus >= 300 || !ok ||
+			backState != pastePresent || back == nil ||
+			!back.idPresent || back.ID != planted.id ||
+			!back.contentPresent:
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, "owner read-back unreadable after attacker edit")
-		case back != nil && back.Content == edited:
-			_, writeErrors, _ := parsePaste(writeBody, "editPaste")
-			if writeErrors || systematicStatus(status) {
+		case back.Content == edited:
+			// Clean acceptance only (2026-12-29): an
+			// edit answered 403/404, carrying errors,
+			// or returning another paste's id changed
+			// content unattributed — the delete leg
+			// already required this, the edit leg did
+			// not.
+			if writeErrors || !writeOK ||
+				status < 200 || status >= 300 ||
+				writeState != pastePresent || writeObj == nil ||
+				!writeObj.idPresent || writeObj.ID != planted.id {
 				verdicts = append(verdicts, oracle.Inconclusive)
 				reasons = append(reasons, "content changed but attacker edit was not cleanly accepted; unattributed")
 			} else {
@@ -781,9 +1090,12 @@ func (p *probe) judgeEditLeg(ctx context.Context, actor Identity) (oracle.Verdic
 		case systematicStatus(status):
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, fmt.Sprintf("attacker edit answered %d; authorization never judged", status))
-		default:
+		case back.Content == planted.marker:
 			verdicts = append(verdicts, oracle.NotConfirmed)
 			reasons = append(reasons, "owner read-back unchanged after attacker edit")
+		default:
+			verdicts = append(verdicts, oracle.Inconclusive)
+			reasons = append(reasons, "owner read-back holds unexpected content after attacker edit; unattributed")
 		}
 	}
 	return combinePair(verdicts, reasons)
@@ -819,16 +1131,18 @@ func (p *probe) judgeDeleteLeg(ctx context.Context, actor Identity) (oracle.Verd
 			reasons = append(reasons, "transport error on attacker delete")
 			continue
 		}
-		writeObj, writeErrors, writeOK := parsePaste(writeBody, "deletePaste")
+		writeObj, writeState, writeErrors, writeOK := parsePasteFull(writeBody, "deletePaste")
 		readStatus, readBody, err := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content public } }`, planted.id))
-		back, _, ok := parsePaste(readBody, "paste")
+		back, backState, _, ok := parsePasteFull(readBody, "paste")
 		controlStatus, controlBody, cerr := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content public } }`, control.id))
-		controlBack, _, cok := parsePaste(controlBody, "paste")
+		controlBack, controlState, _, cok := parsePasteFull(controlBody, "paste")
 		controlIntact := cerr == nil && cok &&
 			controlStatus >= 200 && controlStatus < 300 &&
-			controlBack != nil &&
+			controlState == pastePresent && controlBack != nil &&
+			controlBack.idPresent && controlBack.ID == control.id &&
+			controlBack.contentPresent &&
 			controlBack.Content == control.marker
 		switch {
 		case err != nil || readStatus < 200 || readStatus >= 300 || !ok:
@@ -837,13 +1151,22 @@ func (p *probe) judgeDeleteLeg(ctx context.Context, actor Identity) (oracle.Verd
 		case !controlIntact:
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, "control paste missing from owner view; delete unattributed")
-		case back == nil && writeOK && !writeErrors && writeObj != nil &&
+		case backState == pasteNull && writeOK && !writeErrors &&
+			writeState == pastePresent && writeObj != nil &&
+			writeObj.idPresent && writeObj.ID == planted.id &&
 			status >= 200 && status < 300:
 			verdicts = append(verdicts, oracle.Confirmed)
 			reasons = append(reasons, fmt.Sprintf("%s's deletePaste removed %s's canary paste (owner explicit null, control intact)", actorName(actor), p.cfg.Owner.Label))
-		case back == nil:
+		case backState != pastePresent:
+			// Explicit null without clean acceptance, or
+			// an absent field that never said the paste
+			// is gone (2026-12-29): unattributed either
+			// way, never the claimed explicit null.
 			verdicts = append(verdicts, oracle.Inconclusive)
-			reasons = append(reasons, "paste gone but attacker delete was not cleanly accepted; unattributed")
+			reasons = append(reasons, "paste gone or unreported but attacker delete was not cleanly accepted; unattributed")
+		case back == nil || !back.idPresent || back.ID != planted.id:
+			verdicts = append(verdicts, oracle.Inconclusive)
+			reasons = append(reasons, "owner read-back returned a different paste after attacker delete; unattributed")
 		case systematicStatus(status):
 			verdicts = append(verdicts, oracle.Inconclusive)
 			reasons = append(reasons, fmt.Sprintf("attacker delete answered %d; authorization never judged", status))
@@ -864,8 +1187,9 @@ func (p *probe) cleanup(ctx context.Context) bool {
 			fmt.Sprintf(`mutation { deletePaste(id: %d) { id } }`, planted.id))
 		status, body, err := p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`{ paste(id: %d) { id content } }`, planted.id))
-		back, _, parsed := parsePaste(body, "paste")
-		if err != nil || status < 200 || status >= 300 || !parsed || back != nil {
+		_, backState, _, parsed := parsePasteFull(body, "paste")
+		if err != nil || status < 200 || status >= 300 || !parsed ||
+			backState != pasteNull {
 			ok = false
 		}
 	}

@@ -41,6 +41,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
@@ -195,8 +196,23 @@ type Decision struct {
 // a self-replay must never confirm, however it is spelled
 // (JudgeWrite already enforced this; Judge did not).
 func distinctIdentities(owner, accessed string) bool {
-	owner, accessed = strings.TrimSpace(owner), strings.TrimSpace(accessed)
-	return owner != "" && accessed != "" && !strings.EqualFold(owner, accessed)
+	owner, accessed = proofcontract.FoldIdentityLabel(owner),
+		proofcontract.FoldIdentityLabel(accessed)
+	return owner != "" && accessed != "" && owner != accessed
+}
+
+// sameIdentity reports whether two labels name the same
+// identity under the fold every later surface applies
+// (proofcontract.FoldIdentityLabel: format/variation
+// characters dropped, fullwidth and lookalike spellings
+// folded). Plain EqualFold let a self-replay spelled
+// "alice<ZWSP>" confirm and skipped the registered
+// marker when the owner label carried a format character
+// (review 2026-12-29).
+func sameIdentity(a, b string) bool {
+	fa, fb := proofcontract.FoldIdentityLabel(a),
+		proofcontract.FoldIdentityLabel(b)
+	return fa != "" && fa == fb
 }
 
 // Judge classifies one replay deterministically.
@@ -232,7 +248,7 @@ func Judge(in Input) Decision {
 	// cannot relabel e.g. the owner's own response into a
 	// cross-identity proof.
 	if presented := strings.TrimSpace(res.AccessedAs); presented != "" &&
-		!strings.EqualFold(presented, accessedAs) {
+		!sameIdentity(presented, accessedAs) {
 		d.Verdict, d.Rule = Inconclusive, RuleSameIdentity
 		d.Reason = fmt.Sprintf("replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessedAs)
 		return d
@@ -269,13 +285,14 @@ func Judge(in Input) Decision {
 	if in.Registry != nil {
 		for _, marker := range bodyMarkers(body) {
 			owner, ok := in.Registry.OwnerOf(marker)
-			if !ok || !strings.EqualFold(strings.TrimSpace(owner), ownerLabel) ||
-				strings.EqualFold(strings.TrimSpace(owner), accessedAs) {
+			if !ok || !sameIdentity(owner, ownerLabel) ||
+				sameIdentity(owner, accessedAs) {
 				continue
 			}
 			dd := d
 			matcher := newControlMatcher(marker)
-			declPublic, declShared := sharingForNeedle(body, marker).grants(accessedAs)
+			decl := sharingForNeedle(body, marker)
+			declPublic, declShared := decl.grants(accessedAs)
 			switch {
 			case reflectedInRequest(res, marker) ||
 				matcher.controlContains(in.NegativeControlBody):
@@ -294,6 +311,12 @@ func Judge(in Input) Decision {
 				dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 				dd.MarkerHash = canary.Hash(marker)
 				dd.Reason = fmt.Sprintf("owner canary also appears in %s baseline traffic (shared object?)", accessedAs)
+				noteDowngrade(dd)
+				continue
+			case decl.Ambiguous:
+				dd.Verdict, dd.Rule = Inconclusive, RuleStateAmbiguous
+				dd.MarkerHash = canary.Hash(marker)
+				dd.Reason = "response body is parser-ambiguous JSON (duplicate keys or trailing data); which object was served depends on the reader, so the marker match cannot confirm"
 				noteDowngrade(dd)
 				continue
 			case declPublic:
@@ -351,7 +374,8 @@ func Judge(in Input) Decision {
 		// previously checked only the baseline.)
 		dd := d
 		matcher := newControlMatcher(pv.Value)
-		declPublic, declShared := sharingForNeedle(body, pv.Value).grants(accessedAs)
+		decl := sharingForNeedle(body, pv.Value)
+		declPublic, declShared := decl.grants(accessedAs)
 		switch {
 		case reflectedInRequest(res, pv.Value) ||
 			matcher.controlContains(in.NegativeControlBody):
@@ -370,6 +394,12 @@ func Judge(in Input) Decision {
 			dd.Verdict, dd.Rule = Inconclusive, RuleSharedBaseline
 			dd.Field = pv.Field
 			dd.Reason = fmt.Sprintf("private value of field %q also appears in %s baseline traffic", pv.Field, accessedAs)
+			noteDowngrade(dd)
+			continue
+		case decl.Ambiguous:
+			dd.Verdict, dd.Rule = Inconclusive, RuleStateAmbiguous
+			dd.Field = pv.Field
+			dd.Reason = fmt.Sprintf("response body is parser-ambiguous JSON (duplicate keys or trailing data); which object was served depends on the reader, so the private field %q match cannot confirm", pv.Field)
 			noteDowngrade(dd)
 			continue
 		case declPublic:
@@ -578,7 +608,10 @@ func ConfirmTwice(first, second Decision) Decision {
 // non-empty bound field.
 func markerBound(first, second Decision) bool {
 	if first.MarkerHash != "" || second.MarkerHash != "" {
-		return first.MarkerHash != "" && first.MarkerHash == second.MarkerHash
+		// Hex case is spelling, not identity (every bound
+		// check EqualFolds it); a respelled hash still binds.
+		return strings.TrimSpace(first.MarkerHash) != "" &&
+			strings.EqualFold(strings.TrimSpace(first.MarkerHash), strings.TrimSpace(second.MarkerHash))
 	}
 	return first.Field != "" && first.Field == second.Field
 }
@@ -1680,7 +1713,10 @@ func jsonStrings(s string) (string, bool) {
 // like {"email":…} {"email":…} is not silently read as
 // its first document.
 func decodeSingleJSON(s string) (any, bool) {
-	dec := json.NewDecoder(strings.NewReader(s))
+	if jsonAmbiguousBody(s) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(s)))
 	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, false

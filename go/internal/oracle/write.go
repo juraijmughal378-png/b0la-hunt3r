@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,6 +178,13 @@ type Snapshot struct {
 	// claimed — a systematic session refusal, not
 	// state proof in either direction.
 	AuthChallenge bool
+	// AmbiguousBody: the body is parser-ambiguous JSON
+	// (duplicate object keys or trailing data after the
+	// first document): first-wins and last-wins readers
+	// disagree about the state it shows, so it can prove
+	// neither a baseline nor a change (lane V second
+	// pass, 2026-12-29).
+	AmbiguousBody bool
 	// SystematicRefusal: the body is a systematic
 	// refusal shape (session/token expiry, throttling,
 	// login bounce) whatever its status claimed. A
@@ -265,6 +273,7 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 			s.ETag = h.Value
 		}
 	}
+	s.AmbiguousBody = jsonAmbiguousBody(body)
 	s.Version = jsonStringField(body, "version", "_version", "rev", "_rev")
 	s.SoftDeleted = softDeleted(body, marker)
 	s.ObjectNull = objectNull(body)
@@ -307,17 +316,24 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 // same hash as the raw spelling: re-spelling alone is
 // not an alteration.
 func CanonicalHash(body string) string {
-	var v any
-	// UseNumber (review 2026-12-27): float64 collapses
-	// snowflake IDs above 2^53, so swapping an object for
-	// its neighbour hashed identical.
-	dec := json.NewDecoder(strings.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(&v); err == nil && !dec.More() {
-		raw, err := json.Marshal(stripVolatile(v))
-		if err == nil {
-			sum := sha256.Sum256([]byte(maskMarkerSpellings(string(raw))))
-			return hex.EncodeToString(sum[:])
+	// Parser-ambiguous JSON hashes raw: canonicalising
+	// through a last-wins decode would erase the first
+	// duplicate value, so two states a first-wins
+	// reader tells apart would hash equal (lane V
+	// second pass, 2026-12-29).
+	if !jsonAmbiguousBody(body) {
+		var v any
+		// UseNumber (review 2026-12-27): float64 collapses
+		// snowflake IDs above 2^53, so swapping an object for
+		// its neighbour hashed identical.
+		dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
+		dec.UseNumber()
+		if err := dec.Decode(&v); err == nil && !dec.More() {
+			raw, err := json.Marshal(stripVolatile(v))
+			if err == nil {
+				sum := sha256.Sum256([]byte(maskMarkerSpellings(string(raw))))
+				return hex.EncodeToString(sum[:])
+			}
 		}
 	}
 	sum := sha256.Sum256([]byte(maskMarkerSpellings(body)))
@@ -511,10 +527,21 @@ func jsonStringField(body string, keys ...string) string {
 // 2026-12-28; CanonicalHash and the sharing parse already
 // learned this, object-id extraction had not).
 func decodeJSONObject(body string) (map[string]any, bool) {
-	dec := json.NewDecoder(strings.NewReader(body))
+	// Duplicate keys / trailing data: the object's id,
+	// version and error shape would depend on the
+	// reader, so the body names no object at all here
+	// (lane V second pass, 2026-12-29).
+	if jsonAmbiguousBody(body) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
 	dec.UseNumber()
 	var v map[string]any
 	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, false
 	}
 	return v, true
@@ -557,7 +584,7 @@ func JudgeWrite(in WriteInput) Decision {
 	method := strings.ToUpper(strings.TrimSpace(in.Method))
 	// Labels differing only by case/whitespace are the
 	// same identity: a self-write must never confirm.
-	if owner == "" || accessed == "" || strings.EqualFold(owner, accessed) {
+	if !distinctIdentities(owner, accessed) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = "owner and accessed-as must be distinct named identities"
 		return d
@@ -610,6 +637,11 @@ func JudgeWrite(in WriteInput) Decision {
 		return d
 	}
 	d.MarkerHash = in.Pre.MarkerHash
+	if in.Pre.AmbiguousBody {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "owner pre-state body is parser-ambiguous JSON (duplicate keys or trailing data); which object state was served depends on the reader, so it cannot be a write baseline"
+		return d
+	}
 	if in.Pre.AuthChallenge || in.Pre.SystematicRefusal {
 		d.Verdict, d.Rule = Inconclusive, RuleNoPreState
 		d.Reason = "owner pre-state carried an authentication challenge or systematic refusal shape; a challenged read is not a canary baseline"
@@ -636,7 +668,7 @@ func JudgeWrite(in WriteInput) Decision {
 		return d
 	}
 	if presented := strings.TrimSpace(in.Write.AccessedAs); presented != "" &&
-		!strings.EqualFold(presented, accessed) {
+		!sameIdentity(presented, accessed) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("write replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessed)
 		return d
@@ -699,6 +731,11 @@ func JudgeWrite(in WriteInput) Decision {
 	if in.Post.TransportErr != "" || in.Post.Status >= 500 {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("post-state unreadable (status %d, err %q); eventual consistency or outage cannot be excluded", in.Post.Status, in.Post.TransportErr)
+		return d
+	}
+	if in.Post.AmbiguousBody {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "owner post-state body is parser-ambiguous JSON (duplicate keys or trailing data); which object state was served depends on the reader, so no change is proven"
 		return d
 	}
 

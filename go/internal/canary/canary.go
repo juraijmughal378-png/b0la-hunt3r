@@ -2019,6 +2019,93 @@ func maskedBindingField(v string) string {
 	return MaskMarkers(v)
 }
 
+// carriesMarkerBody reports whether a binding field carries
+// this canary's 32-hex body, contiguous or separator-split,
+// in any case. The body alone is the whole secret — the
+// prefix is a public constant — so a field naming just the
+// body reconstructs the raw marker wherever it prints
+// (lane Q 2026-12-29). Encoded spellings of the body count
+// too (lane BD 2026-12-29): percent/entity/escape/fullwidth
+// forms collapse in the marker view, and base64, hex-of-hex,
+// ROT13 and reversed forms are exact transforms of a
+// 128-bit secret. An unrelated 32-hex value (a plain
+// object id) does not match and stays printable.
+func carriesMarkerBody(field, marker string) bool {
+	if !Valid(marker) {
+		return false
+	}
+	body := marker[len(MarkerPrefix):]
+	view, _, _ := decodeMarkerView(field, false)
+	var b strings.Builder
+	for _, c := range view {
+		if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	compact := b.String()
+	rot13 := strings.Map(func(r rune) rune {
+		switch {
+		case 'a' <= r && r <= 'm':
+			return r + 13
+		case 'n' <= r && r <= 'z':
+			return r - 13
+		}
+		return r
+	}, body)
+	reversed := []byte(body)
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+	for _, form := range []string{
+		body, rot13, string(reversed),
+		hex.EncodeToString([]byte(body)),
+	} {
+		if strings.Contains(compact, form) {
+			return true
+		}
+	}
+	// Base64 is case-sensitive: compare in the
+	// case-preserving view, separators dropped.
+	preserved, _, _ := decodeMarkerViewMode(field, false, true)
+	keep := func(extra string) string {
+		var out strings.Builder
+		for _, c := range preserved {
+			if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+				('0' <= c && c <= '9') || strings.IndexByte(extra, c) >= 0 {
+				out.WriteByte(c)
+			}
+		}
+		return out.String()
+	}
+	std, urlSafe := keep("+/="), keep("-_=")
+	for _, form := range []string{
+		base64.StdEncoding.EncodeToString([]byte(body)),
+		base64.RawStdEncoding.EncodeToString([]byte(body)),
+	} {
+		if strings.Contains(std, form) {
+			return true
+		}
+	}
+	for _, form := range []string{
+		base64.URLEncoding.EncodeToString([]byte(body)),
+		base64.RawURLEncoding.EncodeToString([]byte(body)),
+	} {
+		if strings.Contains(urlSafe, form) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskedBindingFieldFor is maskedBindingField plus the
+// hex-body rule for this canary's own marker.
+func maskedBindingFieldFor(v, marker string) string {
+	if carriesMarkerBody(v, marker) {
+		return "{redacted}"
+	}
+	return maskedBindingField(v)
+}
+
 // String renders the canary hash-only, so logging or
 // formatting one (%v/%+v/%s/%q, slog) can never leak the
 // raw marker. Binding fields are masked too: a hand-built
@@ -2026,9 +2113,9 @@ func maskedBindingField(v string) string {
 // SourceEndpoint is still safe to print (wave 14B).
 func (c Canary) String() string {
 	return "Canary{MarkerHash:" + strconv.Quote(c.markerHash()) +
-		", OwnerLabel:" + strconv.Quote(maskedBindingField(c.OwnerLabel)) +
-		", ObjectID:" + strconv.Quote(maskedBindingField(c.ObjectID)) +
-		", SourceEndpoint:" + strconv.Quote(maskedBindingField(c.SourceEndpoint)) + "}"
+		", OwnerLabel:" + strconv.Quote(maskedBindingFieldFor(c.OwnerLabel, c.Marker)) +
+		", ObjectID:" + strconv.Quote(maskedBindingFieldFor(c.ObjectID, c.Marker)) +
+		", SourceEndpoint:" + strconv.Quote(maskedBindingFieldFor(c.SourceEndpoint, c.Marker)) + "}"
 }
 
 // GoString keeps %#v formatting hash-only too.
@@ -2047,9 +2134,9 @@ func (c Canary) MarshalJSON() ([]byte, error) {
 		SourceEndpoint string `json:"source_endpoint,omitempty"`
 	}{
 		MarkerSHA256:   c.markerHash(),
-		OwnerLabel:     maskedBindingField(c.OwnerLabel),
-		ObjectID:       maskedBindingField(c.ObjectID),
-		SourceEndpoint: maskedBindingField(c.SourceEndpoint),
+		OwnerLabel:     maskedBindingFieldFor(c.OwnerLabel, c.Marker),
+		ObjectID:       maskedBindingFieldFor(c.ObjectID, c.Marker),
+		SourceEndpoint: maskedBindingFieldFor(c.SourceEndpoint, c.Marker),
 	})
 }
 
@@ -2067,16 +2154,18 @@ func (c Canary) MarshalText() ([]byte, error) {
 func (c Canary) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("marker_sha256", c.markerHash()),
-		slog.String("owner_label", maskedBindingField(c.OwnerLabel)),
-		slog.String("object_id", maskedBindingField(c.ObjectID)),
-		slog.String("source_endpoint", maskedBindingField(c.SourceEndpoint)),
+		slog.String("owner_label", maskedBindingFieldFor(c.OwnerLabel, c.Marker)),
+		slog.String("object_id", maskedBindingFieldFor(c.ObjectID, c.Marker)),
+		slog.String("source_endpoint", maskedBindingFieldFor(c.SourceEndpoint, c.Marker)),
 	)
 }
 
 // Registry holds every canary planted in a run, keyed by
 // marker. It is the oracle's ground truth for "whose
 // marker is this?" and the cleanup list for teardown.
-// Safe for concurrent use. The zero value is ready to use.
+// Safe for concurrent use. The zero value is ready to use;
+// a nil *Registry reads as empty and refuses writes rather
+// than panicking (lane Q 2026-12-29).
 type Registry struct {
 	mu       sync.RWMutex
 	byMarker map[string]Canary
@@ -2102,6 +2191,9 @@ func (r *Registry) Register(c Canary) error {
 // present, so MintFor can re-mint on a collision instead
 // of merging into (or erroring on) an existing canary.
 func (r *Registry) register(c Canary) (existed bool, err error) {
+	if r == nil {
+		return false, errors.New("canary registry is nil")
+	}
 	if !Valid(c.Marker) {
 		return false, fmt.Errorf("%w: %q", ErrInvalidMarker, Hash(c.Marker))
 	}
@@ -2138,6 +2230,15 @@ func (r *Registry) register(c Canary) (existed bool, err error) {
 	if err := checkEndpointCredentials("canary object id", c.ObjectID); err != nil {
 		return false, err
 	}
+	// The hex body alone reconstructs the marker (the
+	// prefix is public): no binding field may carry it,
+	// however split or cased (lane Q 2026-12-29). The
+	// error names no part of the value.
+	for _, field := range []string{c.OwnerLabel, c.ObjectID, c.SourceEndpoint} {
+		if carriesMarkerBody(field, c.Marker) {
+			return false, errors.New("canary binding field must not contain the marker body")
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.byMarker == nil {
@@ -2146,8 +2247,8 @@ func (r *Registry) register(c Canary) (existed bool, err error) {
 	if prev, ok := r.byMarker[c.Marker]; ok {
 		if foldOwnerKey(prev.OwnerLabel) != foldOwnerKey(c.OwnerLabel) {
 			return true, fmt.Errorf("canary %s already registered to %q, cannot reassign to %q",
-				Hash(c.Marker), maskedBindingField(prev.OwnerLabel),
-				maskedBindingField(c.OwnerLabel))
+				Hash(c.Marker), maskedBindingFieldFor(prev.OwnerLabel, c.Marker),
+				maskedBindingFieldFor(c.OwnerLabel, c.Marker))
 		}
 		// Re-registering must not erase the planted object
 		// binding: the cleanup list is built from it, and
@@ -2196,6 +2297,9 @@ func (r *Registry) MintFor(ownerLabel string) (Canary, error) {
 // OwnerOf returns the identity that owns the object
 // carrying marker, and whether the marker is registered.
 func (r *Registry) OwnerOf(marker string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	c, ok := r.byMarker[marker]
@@ -2204,6 +2308,9 @@ func (r *Registry) OwnerOf(marker string) (string, bool) {
 
 // Lookup returns the full canary record for marker.
 func (r *Registry) Lookup(marker string) (Canary, bool) {
+	if r == nil {
+		return Canary{}, false
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	c, ok := r.byMarker[marker]
@@ -2213,6 +2320,9 @@ func (r *Registry) Lookup(marker string) (Canary, bool) {
 // ForOwner returns every canary owned by ownerLabel,
 // sorted by marker for determinism.
 func (r *Registry) ForOwner(ownerLabel string) []Canary {
+	if r == nil {
+		return nil
+	}
 	ownerLabel = normalizeOwner(ownerLabel)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -2230,6 +2340,9 @@ func (r *Registry) ForOwner(ownerLabel string) []Canary {
 // This is the cleanup list: every planted object the run
 // must delete (or report as left behind) at teardown.
 func (r *Registry) All() []Canary {
+	if r == nil {
+		return []Canary{}
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	out := make([]Canary, 0, len(r.byMarker))
@@ -2244,6 +2357,9 @@ func (r *Registry) All() []Canary {
 // object has been cleaned up. Removing an unknown marker
 // is a no-op reporting false.
 func (r *Registry) Remove(marker string) bool {
+	if r == nil {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, ok := r.byMarker[marker]; !ok {
@@ -2255,6 +2371,9 @@ func (r *Registry) Remove(marker string) bool {
 
 // Len returns the number of registered canaries.
 func (r *Registry) Len() int {
+	if r == nil {
+		return 0
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.byMarker)

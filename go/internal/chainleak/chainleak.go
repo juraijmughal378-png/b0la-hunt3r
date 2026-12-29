@@ -76,7 +76,6 @@ var (
 	gqlArgRe      = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(\[(?:\\.|"(?:\\.|[^"\\])*"|[^\]"])*\]|"(?:\\.|[^"\\])*"|-?[A-Za-z0-9][A-Za-z0-9_.-]{3,})`)
 	xmlTagRe      = regexp.MustCompile(`<([A-Za-z_][\w:.-]*)[^>]*>([^<]+)</[A-Za-z_][\w:.-]*>`)
 	xmlAttrRe     = regexp.MustCompile(`([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	xmlCdataRe    = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
 	multipartRe   = regexp.MustCompile(`(?i)content-disposition:\s*form-data;[^\r\n]*?name=(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
 	unicodeEscRe  = regexp.MustCompile(`\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})`)
 )
@@ -980,6 +979,58 @@ func addFieldValue(out map[string][]string, field, raw string, array bool) {
 	}
 }
 
+// stripXMLNonContent removes XML comments and processing
+// instructions (unterminated ones to end of body) and
+// unwraps CDATA sections to their verbatim text, in one
+// linear scan so a comment-like spelling inside CDATA
+// stays text and CDATA-like spelling inside a comment
+// stays discarded.
+func stripXMLNonContent(s string) string {
+	if !strings.Contains(s, "<!") && !strings.Contains(s, "<?") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for len(s) > 0 {
+		next, kind := -1, ""
+		for _, marker := range []string{"<!--", "<?", "<![CDATA["} {
+			if i := strings.Index(s, marker); i >= 0 && (next < 0 || i < next) {
+				next, kind = i, marker
+			}
+		}
+		if next < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:next])
+		rest := s[next+len(kind):]
+		switch kind {
+		case "<!--":
+			end := strings.Index(rest, "-->")
+			if end < 0 {
+				return b.String()
+			}
+			s = rest[end+3:]
+		case "<?":
+			end := strings.Index(rest, "?>")
+			if end < 0 {
+				return b.String()
+			}
+			s = rest[end+2:]
+		default: // CDATA: verbatim text
+			end := strings.Index(rest, "]]>")
+			if end < 0 {
+				b.WriteString(rest)
+				return b.String()
+			}
+			b.WriteString(rest[:end])
+			s = rest[end+3:]
+		}
+		b.WriteByte(' ')
+	}
+	return b.String()
+}
+
 // parseXMLBody extracts id-like element text and attribute
 // values from an XML/SOAP body (wave9). Repeated plural
 // elements are a list, so plural spellings count here.
@@ -988,8 +1039,11 @@ func parseXMLBody(body string) (map[string][]string, bool) {
 	if !strings.HasPrefix(trimmed, "<") {
 		return nil, false
 	}
-	// CDATA sections carry the element text verbatim.
-	trimmed = xmlCdataRe.ReplaceAllString(trimmed, "$1")
+	// CDATA sections carry the element text verbatim;
+	// comments and processing instructions are discarded
+	// by a parser, so markup inside them neither
+	// discloses nor uses a value (2026-12-29).
+	trimmed = stripXMLNonContent(trimmed)
 	out := map[string][]string{}
 	fieldOf := func(name string) string {
 		if i := strings.LastIndex(name, ":"); i >= 0 {

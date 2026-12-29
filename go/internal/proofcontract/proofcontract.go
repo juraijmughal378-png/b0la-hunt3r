@@ -283,7 +283,17 @@ func normalizeRule(rule string) string {
 // duplicate and matches keys case-insensitively), which is
 // exactly how a refused verdict becomes confirmed in one
 // reader and stays refused in another.
+// maxPackBytes caps one pack document, matching the
+// pack-file cap directory verification already applies
+// (packverify.MaxFileBytes): a direct Parse caller must
+// not be handed an unbounded artefact to decode, scan
+// and re-marshal (lane V second pass, 2026-12-29).
+const maxPackBytes = 64 << 20
+
 func Parse(data []byte) (Pack, error) {
+	if len(data) > maxPackBytes {
+		return Pack{}, fmt.Errorf("proof contract: pack exceeds the %d-byte cap", maxPackBytes)
+	}
 	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
 		return Pack{}, fmt.Errorf("proof contract: pack must be a JSON object")
 	}
@@ -372,7 +382,7 @@ func rejectUnpairedSurrogates(data []byte) error {
 // fails if any object repeats a key.
 func rejectDuplicateKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := scanValue(dec); err != nil {
+	if err := scanValue(dec, 0); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -381,7 +391,13 @@ func rejectDuplicateKeys(data []byte) error {
 	return nil
 }
 
-func scanValue(dec *json.Decoder) error {
+func scanValue(dec *json.Decoder, depth int) error {
+	// A real pack nests a handful of levels; past the
+	// cap the recursive scan (and the key check after
+	// it) would grow with attacker-chosen nesting.
+	if depth > 128 {
+		return fmt.Errorf("pack JSON nesting too deep")
+	}
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -403,7 +419,7 @@ func scanValue(dec *json.Decoder) error {
 				return fmt.Errorf("duplicate object key %q", key)
 			}
 			seen[key] = true
-			if err := scanValue(dec); err != nil {
+			if err := scanValue(dec, depth+1); err != nil {
 				return err
 			}
 		}
@@ -411,7 +427,7 @@ func scanValue(dec *json.Decoder) error {
 		return err
 	case '[':
 		for dec.More() {
-			if err := scanValue(dec); err != nil {
+			if err := scanValue(dec, depth+1); err != nil {
 				return err
 			}
 		}
@@ -492,6 +508,39 @@ func redactMarkers(s string) string {
 		// not rewrite in place: scrub the quoted
 		// segments rather than echo a decodable secret.
 		s = quotedRe.ReplaceAllString(s, `"[redacted]"`)
+	}
+	return s
+}
+
+// scrubCredentialEcho removes credential values from a
+// validation problem before it is reported: the shapes
+// containsCredentialShape flags are rewritten in place
+// where they can be, and a spelling that only a
+// decoding (or %q-unescaping) reader reveals scrubs
+// the quoted segments instead, mirroring redactMarkers.
+// Ordinary quoted values ("bogus") stay quoted.
+func scrubCredentialEcho(s string) string {
+	for _, re := range []*regexp.Regexp{
+		bearerShapeRe, credHeaderShapeRe,
+		credAssignShapeRe, credXMLShapeRe,
+	} {
+		s = re.ReplaceAllStringFunc(s, func(m string) string {
+			idx := re.FindStringSubmatchIndex(m)
+			if idx == nil || !credentialShapeValue(m[idx[2]:idx[3]]) {
+				return m
+			}
+			return m[:idx[2]] + "<redacted>" + m[idx[3]:]
+		})
+	}
+	unescaped := strings.ReplaceAll(s, `\"`, `"`)
+	if containsCredentialShape(s) || containsCredentialShape(unescaped) {
+		s = quotedRe.ReplaceAllString(s, `"[redacted]"`)
+		unescaped = strings.ReplaceAll(s, `\"`, `"`)
+		if containsCredentialShape(s) || containsCredentialShape(unescaped) {
+			// A credential shape outside any quoted
+			// segment: safety over diagnostics.
+			return "[redacted problem]"
+		}
 	}
 	return s
 }
@@ -671,6 +720,10 @@ func isCredentialName(name string) bool {
 		"-", "_", ".", "_", " ", "_").Replace(folded)
 	switch normalised {
 	case "token", "password", "passwd", "pwd", "pass",
+		// Review 2026-12-29: passphrase is a password
+		// synonym and totp a one-time-code carrier;
+		// neither bound while otp_code did.
+		"passphrase", "totp",
 		"secret", "session", "session_id", "sessionid", "sid",
 		"phpsessid", "jsessionid", "auth", "authorization",
 		"cookie", "credential", "credentials", "signature",
@@ -694,6 +747,7 @@ func isCredentialName(name string) bool {
 		strings.HasSuffix(normalised, "_hash") &&
 			(strings.Contains(normalised, "token") ||
 				strings.Contains(normalised, "password") ||
+				strings.Contains(normalised, "passphrase") ||
 				strings.Contains(normalised, "secret") ||
 				strings.Contains(normalised, "credential") ||
 				strings.Contains(normalised, "session") ||
@@ -701,6 +755,8 @@ func isCredentialName(name string) bool {
 		strings.HasSuffix(normalised, "_code") &&
 			(strings.Contains(normalised, "auth") ||
 				strings.Contains(normalised, "otp") ||
+				strings.Contains(normalised, "totp") ||
+				strings.Contains(normalised, "mfa") ||
 				strings.Contains(normalised, "verification") ||
 				strings.Contains(normalised, "reset") ||
 				strings.Contains(normalised, "magic") ||
@@ -731,6 +787,7 @@ func isCredentialName(name string) bool {
 		if len(words) > 1 {
 			switch words[len(words)-1] {
 			case "token", "password", "passwd", "pwd", "pass",
+				"passphrase", "totp",
 				"secret", "session", "auth", "authorization",
 				"cookie", "credential", "credentials",
 				"signature", "key", "jwt", "sig", "bearer",
@@ -741,10 +798,11 @@ func isCredentialName(name string) bool {
 				// the credential word rides in front.
 				for _, word := range words[:len(words)-1] {
 					switch word {
-					case "token", "password", "passwd", "secret",
-						"session", "auth", "cookie", "credential",
-						"credentials", "otp", "verification",
-						"reset", "magic", "invite":
+					case "token", "password", "passwd", "passphrase",
+						"secret", "session", "auth", "cookie",
+						"credential", "credentials", "otp", "totp",
+						"mfa", "verification", "reset", "magic",
+						"invite":
 						return true
 					}
 				}
@@ -814,9 +872,14 @@ func Validate(pack Pack) Result {
 	problems := []string{}
 	add := func(format string, args ...any) {
 		// Problems quote pack values (identities, hosts);
-		// a value that is itself a raw marker must never be
-		// echoed back into a report.
-		problems = append(problems, redactMarkers(fmt.Sprintf(format, args...)))
+		// a value that is itself a raw marker or a
+		// credential must never be echoed back into a
+		// report (review 2026-12-29: only markers were
+		// scrubbed, so a credential-shaped severity or
+		// identity was repeated in the problem flagging
+		// it).
+		problems = append(problems,
+			scrubCredentialEcho(redactMarkers(fmt.Sprintf(format, args...))))
 	}
 
 	if pack.SchemaVersion != LegacySchemaVersion && pack.SchemaVersion != SchemaVersion {
@@ -1141,6 +1204,15 @@ func Validate(pack Pack) Result {
 	// marker in any free-text field turns the evidence pack
 	// itself into the leak, however valid the rest is.
 	for field, value := range packTextFields(pack) {
+		if !utf8.ValidString(value) {
+			// Parse refuses invalid UTF-8 bytes; a
+			// hand-built pack must not Validate with
+			// them either — json.Marshal rewrites them
+			// to U+FFFD, so the pack on disk would not
+			// be the pack that was validated (lane AP
+			// 2026-12-29).
+			add("%s must be valid UTF-8 text", field)
+		}
 		if containsRawMarker(value) {
 			add("%s must not contain a raw canary marker (hash only)", field)
 		}
@@ -1461,8 +1533,19 @@ var (
 	// 2026-12-28).
 	credHeaderShapeRe = regexp.MustCompile(
 		`(?i)\b(?:authorization|cookie|x-api-key|api-key|apikey)\s*:\s*(\S+)`)
+	// Review 2026-12-29: the name may be quoted, as in a
+	// JSON snippet pasted into free text
+	// ({"token": "..."}); the quote between name and
+	// colon used to break the match. Metadata compounds
+	// (token_type, password_hint) still do not match:
+	// the name must end at the quote/colon.
 	credAssignShapeRe = regexp.MustCompile(
-		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passwd|secret|session(?:[_-]?id)?)\s*[:=]\s*"?([^\s",;}\]]+)`)
+		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passphrase|passwd|secret|totp|session(?:[_-]?id)?)["']?\s*[:=]\s*"?([^\s",;}\]]+)`)
+	// An XML element carrying the value as its text
+	// (<password>...</password>) is the same carrier in
+	// another spelling (review 2026-12-29).
+	credXMLShapeRe = regexp.MustCompile(
+		`(?i)<(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passphrase|passwd|secret|totp|session(?:[_-]?id)?)>\s*([^<\s]+)\s*</[a-z][a-z0-9_-]*>`)
 	bearerShapeRe = regexp.MustCompile(
 		`(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})`)
 )
@@ -1543,7 +1626,7 @@ func containsCredentialShapePlain(s string) bool {
 			return true
 		}
 	}
-	for _, re := range []*regexp.Regexp{credHeaderShapeRe, credAssignShapeRe} {
+	for _, re := range []*regexp.Regexp{credHeaderShapeRe, credAssignShapeRe, credXMLShapeRe} {
 		for _, m := range re.FindAllStringSubmatch(s, -1) {
 			if credentialShapeValue(m[1]) {
 				return true

@@ -143,6 +143,16 @@ func isIDLike(fieldName string) bool {
 	if nonIDWords[normalised] {
 		return false
 	}
+	// Prefixed forms name no identifier either: isValid,
+	// amountPaid, rockSolid end in a non-id word, not in
+	// an id suffix (2026-12-29). validId/gridId end in
+	// "id" itself and stay id-like; the 3-letter "oid"
+	// is exact-only, so postOid stays id-like.
+	for word := range nonIDWords {
+		if len(word) >= 4 && strings.HasSuffix(normalised, word) {
+			return false
+		}
+	}
 	return normalised == "id" || normalised == "uuid" || normalised == "guid" ||
 		strings.HasSuffix(normalised, "id") || strings.HasSuffix(normalised, "uuid")
 }
@@ -299,8 +309,14 @@ func displayName(s string) string {
 	if strings.Contains(s, "@") {
 		return "{redacted}"
 	}
-	if i := strings.Index(s, "="); i > 0 && reviewCredentialPair(s) {
-		return s[:i] + "={redacted}"
+	if reviewCredentialPair(s) {
+		// name=value and name:value spellings alike
+		// (2026-12-29: the colon form printed verbatim).
+		for i := 0; i < len(s); i++ {
+			if s[i] == '=' || s[i] == ':' {
+				return s[:i+1] + "{redacted}"
+			}
+		}
 	}
 	if secretShaped(s) {
 		return "{redacted}"
@@ -321,24 +337,29 @@ func displayOperation(operation models.Operation) models.Operation {
 	segs := strings.Split(operation.Path, "/")
 	for i, segment := range segs {
 		if strings.Contains(segment, "{") {
-			segs[i] = paramRe.ReplaceAllStringFunc(segment, func(match string) string {
-				inner := match[1 : len(match)-1]
+			// Literal text around each parameter gets
+			// the same redaction as a whole segment: a
+			// secret-shaped literal glued to a
+			// parameter (sk-…-{postId}) printed
+			// verbatim when only control stripping
+			// applied here (2026-12-29). Judging the
+			// chunks separately keeps an ordinary
+			// parameter name from redacting its
+			// literal neighbours, and vice versa.
+			var b strings.Builder
+			last := 0
+			for _, span := range paramSpans(segment) {
+				b.WriteString(displayName(segment[last:span[0]]))
+				inner := segment[span[0]+1 : span[1]-1]
 				if secretShaped(inner) {
-					return "{redacted}"
+					b.WriteString("{redacted}")
+				} else {
+					b.WriteString("{" + displayName(inner) + "}")
 				}
-				return "{" + displayName(inner) + "}"
-			})
-			// Literal text around the parameter gets the
-			// same control stripping (displayName on the
-			// whole segment would redact it if the
-			// parameter name alone looked secret-shaped).
-			segs[i] = strings.Map(func(r rune) rune {
-				if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
-					r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
-					return -1
-				}
-				return r
-			}, segs[i])
+				last = span[1]
+			}
+			b.WriteString(displayName(segment[last:]))
+			segs[i] = b.String()
 			continue
 		}
 		segs[i] = displayName(segment)

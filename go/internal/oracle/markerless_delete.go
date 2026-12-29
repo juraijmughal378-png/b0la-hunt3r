@@ -163,7 +163,10 @@ func semanticTokenObjects(body, token string) ([]map[string]any, bool) {
 	if len(want) < 2 {
 		return nil, false
 	}
-	dec := json.NewDecoder(strings.NewReader(body))
+	if jsonAmbiguousBody(body) {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
@@ -298,9 +301,7 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		strings.Contains(in.ControlToken, in.ObjectToken) {
 		return inconclusive("object and control tokens overlap; the control proves nothing")
 	}
-	if strings.TrimSpace(in.OwnerLabel) == "" ||
-		strings.TrimSpace(in.AccessedAs) == "" ||
-		strings.EqualFold(strings.TrimSpace(in.OwnerLabel), strings.TrimSpace(in.AccessedAs)) {
+	if !distinctIdentities(in.OwnerLabel, in.AccessedAs) {
 		return inconclusive("owner and accessed-as must be distinct named identities; a self-delete is not a finding")
 	}
 	for _, volatile := range []string{"updatedat", "updated_at", "timestamp", "etag", "version", "modified"} {
@@ -317,6 +318,15 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		d.Verdict, d.Rule, d.Class = Inconclusive, RuleNoPreState, ""
 		d.Reason = "owner pre-state does not contain both the object and control tokens; plant fresh owned objects, no judgement"
 		return d
+	}
+	if jsonAmbiguousBody(in.PreBody) || jsonAmbiguousBody(in.PostBody) {
+		// Duplicate keys / trailing data: which object
+		// state the owner view shows (soft-deleted under
+		// one spelling, live under the other; public
+		// under one, private under the other) depends on
+		// the reader, so token movement proves nothing
+		// (lane V second pass, 2026-12-29).
+		return inconclusive("owner pre/post-state body is parser-ambiguous JSON (duplicate keys or trailing data); token movement cannot be attributed")
 	}
 	if semanticTokenSoftDeleted(in.PreBody, in.ObjectToken) ||
 		semanticTokenSoftDeleted(in.PreBody, in.ControlToken) {
@@ -415,7 +425,7 @@ func CombineMarkerless(first, second Decision) Decision {
 		same(first.OwnerLabel, second.OwnerLabel) &&
 		same(first.AccessedAs, second.AccessedAs) &&
 		first.Rule == RuleStateDeleted && second.Rule == RuleStateDeleted &&
-		first.MarkerHash == second.MarkerHash &&
+		strings.EqualFold(strings.TrimSpace(first.MarkerHash), strings.TrimSpace(second.MarkerHash)) &&
 		first.Field == second.Field && first.FieldPath == second.FieldPath {
 		return Decision{
 			Verdict: Confirmed, Class: first.Class,

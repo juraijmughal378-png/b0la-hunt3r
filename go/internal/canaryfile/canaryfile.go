@@ -14,12 +14,15 @@
 package canaryfile
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
 )
@@ -291,7 +294,204 @@ func redactMarkers(s string) string {
 	// Every spelling MaskMarkers collapses — upper-case,
 	// percent-encoded, base64, ROT13 — not just the exact
 	// canonical form (review 2026-12-26).
-	return canary.MaskMarkers(s)
+	return redactEncodedHexRuns(redactHexRuns(canary.MaskMarkers(s)))
+}
+
+// redactEncodedHexRuns masks encoded spellings of a
+// 32+-hex-digit body in a diagnostic path (lane BD
+// 2026-12-29): percent-encoded or \u-escaped per
+// character, fullwidth hex, and base64 (std/url, padded
+// or raw) decoding to 32 hex digits. Short sequences and
+// ordinary path components are untouched.
+func redactEncodedHexRuns(s string) string {
+	isHexByte := func(c byte) bool {
+		return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' ||
+			'A' <= c && c <= 'F'
+	}
+	hexText := func(decoded string) bool {
+		digits := 0
+		for i := 0; i < len(decoded); i++ {
+			if isHexByte(decoded[i]) {
+				digits++
+			} else if decoded[i] != '-' && decoded[i] != '_' && decoded[i] != '.' {
+				return false
+			}
+		}
+		return digits >= 32
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		// Percent-encoded run: (%XX)+
+		if s[i] == '%' && i+2 < len(s) && isHexByte(s[i+1]) && isHexByte(s[i+2]) {
+			j := i
+			var decoded strings.Builder
+			for j+2 < len(s) && s[j] == '%' && isHexByte(s[j+1]) && isHexByte(s[j+2]) {
+				n, _ := strconv.ParseUint(s[j+1:j+3], 16, 8)
+				decoded.WriteByte(byte(n))
+				j += 3
+			}
+			if hexText(decoded.String()) {
+				b.WriteString("{redacted}")
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		// Unicode-escape run: (\uXXXX)+
+		if s[i] == '\\' && i+5 < len(s) && s[i+1] == 'u' &&
+			isHexByte(s[i+2]) && isHexByte(s[i+3]) && isHexByte(s[i+4]) && isHexByte(s[i+5]) {
+			j := i
+			var decoded strings.Builder
+			for j+5 < len(s) && s[j] == '\\' && s[j+1] == 'u' &&
+				isHexByte(s[j+2]) && isHexByte(s[j+3]) && isHexByte(s[j+4]) && isHexByte(s[j+5]) {
+				n, _ := strconv.ParseUint(s[j+2:j+6], 16, 32)
+				decoded.WriteRune(rune(n))
+				j += 6
+			}
+			if hexText(decoded.String()) {
+				b.WriteString("{redacted}")
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		// Fullwidth/mixed hex run.
+		if r, size := utf8.DecodeRuneInString(s[i:]); size > 1 && isFullwidthHex(r) {
+			j, digits := i, 0
+			for j < len(s) {
+				rj, sj := utf8.DecodeRuneInString(s[j:])
+				if isFullwidthHex(rj) || sj == 1 && isHexByte(s[j]) {
+					digits++
+					j += sj
+					continue
+				}
+				if sj == 1 && (s[j] == '-' || s[j] == '_' || s[j] == '.') &&
+					j+1 < len(s) {
+					if rn, _ := utf8.DecodeRuneInString(s[j+1:]); isFullwidthHex(rn) || isHexByte(s[j+1]) {
+						j++
+						continue
+					}
+				}
+				break
+			}
+			if digits >= 32 {
+				b.WriteString("{redacted}")
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		// Base64 token carrying a 32-hex body: any
+		// 43/44-char window decoding to 32 hex digits.
+		if isBase64Byte(s[i]) {
+			j := i
+			for j < len(s) && isBase64Byte(s[j]) {
+				j++
+			}
+			if j-i >= 43 && base64CarriesHexBody(s[i:j]) {
+				b.WriteString("{redacted}")
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func isFullwidthHex(r rune) bool {
+	return '０' <= r && r <= '９' || 'ａ' <= r && r <= 'ｆ' ||
+		'Ａ' <= r && r <= 'Ｆ'
+}
+
+func isBase64Byte(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' ||
+		'0' <= c && c <= '9' || c == '+' || c == '/' ||
+		c == '-' || c == '_' || c == '='
+}
+
+func base64CarriesHexBody(token string) bool {
+	if len(token) > 8192 {
+		token = token[:8192]
+	}
+	for _, width := range []int{44, 43} {
+		for start := 0; start+width <= len(token); start++ {
+			window := token[start : start+width]
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.RawStdEncoding,
+				base64.URLEncoding, base64.RawURLEncoding,
+			} {
+				raw, err := enc.DecodeString(window)
+				if err != nil || len(raw) != 32 {
+					continue
+				}
+				hexOnly := true
+				for _, c := range raw {
+					if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' ||
+						'A' <= c && c <= 'F') {
+						hexOnly = false
+						break
+					}
+				}
+				if hexOnly {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// redactHexRuns masks a bare run of 32 or more hex digits
+// (separators between groups allowed) in a diagnostic
+// path: a marker's hex body alone is the whole secret —
+// the prefix is a public constant — and a path component
+// naming just the body echoed verbatim into errors
+// (lane Q 2026-12-29). The canary-sha256: hash form
+// MaskMarkers produces is the sanctioned spelling and
+// stays. Ordinary path components (short digit runs,
+// names) are untouched.
+func redactHexRuns(s string) string {
+	isHex := func(c byte) bool {
+		return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' ||
+			'A' <= c && c <= 'F'
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if !isHex(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j, hexDigits := i, 0
+		for j < len(s) {
+			if isHex(s[j]) {
+				hexDigits++
+				j++
+				continue
+			}
+			if (s[j] == '-' || s[j] == '_' || s[j] == '.') &&
+				j+1 < len(s) && isHex(s[j+1]) {
+				j++
+				continue
+			}
+			break
+		}
+		if hexDigits >= 32 &&
+			!strings.HasSuffix(s[:i], "canary-sha256:") {
+			b.WriteString("{redacted}")
+		} else {
+			b.WriteString(s[i:j])
+		}
+		i = j
+	}
+	return b.String()
 }
 
 // redactedError carries a marker-redacted message while

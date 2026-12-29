@@ -356,14 +356,23 @@ func canonicalAuthority(scheme, authority string) string {
 			}
 		}
 	}
+	host = hashSecretHostLabels(host)
 	if port != "" {
 		if isAllDigits(port) {
 			port = normalisePort(port)
 			if port == defaultPort(scheme) {
 				port = ""
 			}
+		} else if len(port) == 64 && isHex(port) {
+			port = strings.ToLower(port) // already hashed
 		} else {
-			port = strings.ToLower(port)
+			// A non-numeric port is not a port; it is a
+			// credential carrier spelling (2026-12-29).
+			// Hash it like a secret segment: distinct
+			// spellings stay distinct, the value itself
+			// never reaches a template.
+			sum := sha256.Sum256([]byte(strings.ToLower(port)))
+			port = hex.EncodeToString(sum[:])
 		}
 	}
 	if port != "" {
@@ -1270,11 +1279,23 @@ func canonicalMarker(match string) string {
 }
 
 func kvSecretPattern(bareValue string) *regexp.Regexp {
-	label := `(password|passwd|pwd|api[-_.]?key|access[-_]?token|` +
+	// Compound labels (2026-12-29): db_password=,
+	// aws_secret_access_key=, password_hash= and
+	// camelCase dbPassword= persisted verbatim when
+	// the pattern demanded a boundary immediately
+	// before the core label and the separator
+	// immediately after it. A separator-joined prefix
+	// and an allowlisted suffix (key/value/hash/id/
+	// code/access/...) may surround the core;
+	// token_count / password_policy stay vocabulary.
+	core := `(?:password|passwd|pwd|api[-_.]?key|access[-_]?token|` +
 		`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
 		`secret|token|session[-_]?id|session|sid|otp|totp|pin|cvv|` +
 		`signature|auth[-_]?code|verification[-_]?code|authorization|auth|` +
 		`private[-_]?key)`
+	label := `((?:[A-Za-z0-9]+[-_.])*` + core +
+		`(?:[-_.](?:key|value|hash|id|code|access|secret|token|password|credential|auth))*` +
+		`|[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Secret|Token|ApiKey|APIKey|PrivateKey|AccessKey|SessionId|SessionID)(?:Value|Hash|Id|ID|Key|Code)?)`
 	return regexp.MustCompile(`(?i)\b` + label +
 		`(?:(\s*["']?\s*[:=]\s*")([^"]*)"` +
 		`|(\s*["']?\s*[:=]\s*')([^']*)'` +
@@ -1439,6 +1460,57 @@ func sanitiseMarkerField(s string) string {
 	return truncateBytes(sanitiseText(trimmed, true), maxMarkerBytes)
 }
 
+// hashSecretHostLabels hashes token-shaped host labels
+// (a credential riding as a subdomain) the way secret
+// path segments are hashed (2026-12-29). The hash is
+// over the lowercased label so the stored URL and the
+// template of the original agree; a 64-hex label is
+// already hash-shaped and stays (idempotent).
+func hashSecretHostLabels(host string) string {
+	if strings.HasPrefix(host, "[") {
+		return host
+	}
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		if isSecretToken(label) {
+			sum := sha256.Sum256([]byte(strings.ToLower(label)))
+			labels[i] = hex.EncodeToString(sum[:])
+		}
+	}
+	return strings.Join(labels, ".")
+}
+
+// sanitiseAuthority cleans a stored authority: userinfo
+// dropped, token-shaped host labels and a non-numeric
+// port hashed, ordinary host/port spelling preserved.
+func sanitiseAuthority(authority string) string {
+	if i := strings.LastIndex(authority, "@"); i >= 0 {
+		authority = authority[i+1:]
+	}
+	host, port := authority, ""
+	hasPort := false
+	if strings.HasPrefix(authority, "[") {
+		if j := strings.Index(authority, "]"); j >= 0 {
+			host = authority[:j+1]
+			if rest := authority[j+1:]; strings.HasPrefix(rest, ":") {
+				port, hasPort = rest[1:], true
+			}
+		}
+	} else if i := strings.LastIndex(authority, ":"); i >= 0 {
+		host, port, hasPort = authority[:i], authority[i+1:], true
+	}
+	host = hashSecretHostLabels(host)
+	if !hasPort {
+		return host
+	}
+	if port != "" && !isAllDigits(port) &&
+		!(len(port) == 64 && isHex(port)) {
+		sum := sha256.Sum256([]byte(strings.ToLower(port)))
+		port = hex.EncodeToString(sum[:])
+	}
+	return host + ":" + port
+}
+
 // sanitiseURL returns the stored form of a finding URL:
 // route and object-id evidence kept, credentials and
 // secret segments removed. See sanitiseFinding.
@@ -1455,9 +1527,7 @@ func sanitiseURL(raw string) string {
 	var head string
 	switch {
 	case authority != "":
-		if i := strings.LastIndex(authority, "@"); i >= 0 {
-			authority = authority[i+1:] // userinfo credentials
-		}
+		authority = sanitiseAuthority(authority)
 		if scheme != "" {
 			head = scheme + "://" + authority
 		} else {

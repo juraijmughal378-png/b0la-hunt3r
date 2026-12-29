@@ -204,6 +204,18 @@ func canonicalHostPort(scheme, host string) string {
 			name = net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)).String()
 		}
 	}
+	if net.ParseIP(name) == nil && !strings.Contains(name, ":") {
+		// A secret-shaped host label is credential
+		// material, not route structure, exactly like a
+		// secret path segment (2026-12-29).
+		labels := strings.Split(name, ".")
+		for i, label := range labels {
+			if reviewSecretShaped(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		name = strings.Join(labels, ".")
+	}
 	if strings.Contains(name, ":") {
 		name = "[" + name + "]"
 	}

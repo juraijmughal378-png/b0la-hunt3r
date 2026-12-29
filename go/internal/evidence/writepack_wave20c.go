@@ -88,6 +88,25 @@ func WritePack(dir string, pack Pack) error {
 		// and verification).
 		return fmt.Errorf("evidence: refusing to write a pack whose HTML is not an HTML document")
 	}
+	for _, artefact := range []struct {
+		name string
+		data []byte
+	}{
+		{packverify.PackFile, pack.ContractJSON},
+		{packverify.ReportFile, []byte(pack.Markdown)},
+		{packverify.ReplayFile, []byte(pack.ReplayScript)},
+	} {
+		if problem := packverify.ArtefactContentProblem(
+			artefact.name, artefact.data); problem != "" {
+			// Review 2026-12-29: a hand-assembled pack
+			// whose report or replay carried the raw
+			// canary marker was sealed as evidence.
+			// Same content bar as sealing/verification;
+			// the problem names the artefact only.
+			return fmt.Errorf(
+				"evidence: refusing to write a pack: %s", problem)
+		}
+	}
 	parsed, err := proofcontract.Parse(pack.ContractJSON)
 	canonical, marshalErr := json.Marshal(pack.Contract)
 	roundTrip, roundTripErr := json.Marshal(parsed)

@@ -40,10 +40,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // sharingDecl is what one body declares about who may
@@ -54,7 +57,15 @@ import (
 // (Denied, a veto). Names are normalised: trimmed,
 // lowercased.
 type sharingDecl struct {
-	Public bool
+	// Ambiguous: the body is parser-ambiguous JSON
+	// (duplicate object keys, trailing data after the
+	// first document, or nesting past the scan cap):
+	// first-wins and last-wins readers disagree about
+	// what was served, so no declaration in it can be
+	// trusted either way and it must never confirm
+	// (lane V second pass, 2026-12-29).
+	Ambiguous bool
+	Public    bool
 	// PublicWrite: the public grant is write-capable or
 	// capability-unstated. An explicitly read-only public
 	// form (public_read, viewers:["everyone"]) sets
@@ -79,7 +90,10 @@ func (s sharingDecl) denied(accessed string) bool {
 // by accessed legitimate, and whether that is because
 // the object is public (vs shared with accessed).
 func (s sharingDecl) grants(accessed string) (public, shared bool) {
-	accessed = strings.ToLower(strings.TrimSpace(accessed))
+	if s.Ambiguous {
+		return true, false
+	}
+	accessed = proofcontract.FoldIdentityLabel(accessed)
 	if accessed != "" && s.denied(accessed) {
 		return false, false
 	}
@@ -105,7 +119,10 @@ func (s sharingDecl) grants(accessed string) (public, shared bool) {
 // (conservative: never manufacture a finding from a
 // legitimately shared object), as does public.
 func (s sharingDecl) grantsWrite(accessed string) (public, shared bool) {
-	accessed = strings.ToLower(strings.TrimSpace(accessed))
+	if s.Ambiguous {
+		return true, false
+	}
+	accessed = proofcontract.FoldIdentityLabel(accessed)
 	if accessed != "" && s.denied(accessed) {
 		return false, false
 	}
@@ -160,8 +177,95 @@ const maxSharingNodes = 1 << 22
 // parseSharingBody parses with UseNumber: numeric
 // sharee ids above 2^53 (snowflakes) must not round
 // through float64 into a neighbour identity.
+// jsonAmbiguousBody reports whether body is JSON whose
+// meaning depends on the reader: a duplicate object key
+// at any depth (compared after decoding, so an escaped
+// spelling is the same key), trailing non-whitespace
+// after the first document, or nesting past the scan
+// cap. A body that is not JSON at all (HTML, plain
+// text) is not ambiguous in this sense — the marker in
+// it is judged by the other controls — and neither is
+// a malformed first document, which no reader parses
+// as the object it gestures at. A UTF-8 BOM is
+// stripped first: some servers emit one, and the
+// declaration behind it must still be honoured.
+func jsonAmbiguousBody(body string) bool {
+	trimmed := stripJSONBOM(body)
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dup, ok := scanJSONAmbiguous(dec, 0)
+	if !ok {
+		return false
+	}
+	if dup {
+		return true
+	}
+	_, err := dec.Token()
+	return err != io.EOF // trailing data after the document
+}
+
+// scanJSONAmbiguous token-scans one JSON value,
+// reporting (duplicateKeyOrTooDeep, wellFormed).
+func scanJSONAmbiguous(dec *json.Decoder, depth int) (bool, bool) {
+	if depth > 1000 {
+		return true, true
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return false, true
+	}
+	ambiguous := false
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false, false
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				ambiguous = true
+			}
+			seen[key] = true
+			inner, ok := scanJSONAmbiguous(dec, depth+1)
+			if !ok {
+				return false, false
+			}
+			ambiguous = ambiguous || inner
+		}
+	case '[':
+		for dec.More() {
+			inner, ok := scanJSONAmbiguous(dec, depth+1)
+			if !ok {
+				return false, false
+			}
+			ambiguous = ambiguous || inner
+		}
+	default:
+		return false, false
+	}
+	if _, err := dec.Token(); err != nil {
+		return false, false
+	}
+	return ambiguous, true
+}
+
+// stripJSONBOM removes a UTF-8 BOM (and surrounding
+// whitespace) so a declaration behind it parses the
+// same as one without.
+func stripJSONBOM(body string) string {
+	return strings.TrimPrefix(strings.TrimSpace(body), "\ufeff")
+}
+
 func parseSharingBody(body string) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(body))
+	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
@@ -177,6 +281,9 @@ func parseSharingBody(body string) (any, error) {
 func sharingForNeedle(body, needle string) sharingDecl {
 	if needle == "" || len(body) > maxSharingBodyBytes {
 		return sharingDecl{}
+	}
+	if jsonAmbiguousBody(body) {
+		return sharingDecl{Ambiguous: true, Public: true, PublicWrite: true}
 	}
 	root, err := parseSharingBody(body)
 	if err != nil {
@@ -234,7 +341,10 @@ func sharingForNeedle(body, needle string) sharingDecl {
 
 // SharingGrantsForNeedle reports whether an ancestor
 // object of needle in body declares itself public or
-// shared with accessed — the response-proof form of
+// shared with accessed — public is also reported for a
+// parser-ambiguous JSON body (duplicate keys / trailing
+// data), which must downgrade rather than confirm: the
+// response-proof form of
 // the check (oracle.Judge applies it internally;
 // verify-action's response proof applies it to the
 // admin baseline and low-privilege bodies, lane AL
@@ -264,6 +374,9 @@ func SharingWriteGrants(body, accessed string) (public, shared bool) {
 func sharingAnywhere(body string) sharingDecl {
 	if len(body) > maxSharingBodyBytes {
 		return sharingDecl{}
+	}
+	if jsonAmbiguousBody(body) {
+		return sharingDecl{Ambiguous: true, Public: true, PublicWrite: true}
 	}
 	root, err := parseSharingBody(body)
 	if err != nil {
@@ -295,6 +408,7 @@ func sharingAnywhere(body string) sharingDecl {
 }
 
 func mergeSharing(dst *sharingDecl, src sharingDecl) {
+	dst.Ambiguous = dst.Ambiguous || src.Ambiguous
 	dst.Public = dst.Public || src.Public
 	dst.PublicWrite = dst.PublicWrite || src.PublicWrite
 	dst.Names = append(dst.Names, src.Names...)
@@ -318,9 +432,14 @@ func dedupeSorted(in []string) []string {
 
 // normaliseSharingKey folds key spellings:
 // shared_with / sharedWith / shared-with -> sharedwith.
+// Unicode spellings fold too (lane V second pass,
+// 2026-12-29): a zero-width or fullwidth
+// "visibility" key, and a fullwidth "public" word,
+// are the declaration a reader sees — plain ToLower
+// let them confirm as private.
 func normaliseSharingKey(k string) string {
 	return strings.NewReplacer("_", "", "-", "", " ", "").
-		Replace(strings.ToLower(strings.TrimSpace(k)))
+		Replace(proofcontract.FoldIdentityLabel(k))
 }
 
 // visibilityDecl classifies a visibility/audience word:
@@ -838,7 +957,11 @@ func collectDeniedNames(v any, out *sharingDecl) {
 // and "users/bob" resource names. An email stays an
 // email — it does not bind a bare label.
 func normaliseShareeName(name string) string {
-	name = strings.ToLower(strings.TrimSpace(name))
+	// Fold first: a sharee spelled with format
+	// characters, fullwidth or lookalikes is still that
+	// sharee (review 2026-12-29); plain ToLower let a
+	// shared object confirm as BOLA.
+	name = proofcontract.FoldIdentityLabel(name)
 	name = strings.TrimPrefix(name, "@")
 	for _, prefix := range []string{
 		"users/", "user/", "accounts/", "principals/",
@@ -933,6 +1056,6 @@ func sharingNeedleIn(t, needle, lowerNeedle string,
 // it: snapshots travel into evidence packs, and a
 // sharing list can carry emails.
 func sharingNameHash(name string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(name))))
+	sum := sha256.Sum256([]byte(proofcontract.FoldIdentityLabel(name)))
 	return hex.EncodeToString(sum[:])
 }

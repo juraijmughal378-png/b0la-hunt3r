@@ -59,7 +59,7 @@ func TestCanonicalHashSpeedCorpusUnchanged(t *testing.T) {
 		"ac0e4c9cd5186f408b06c09ffb90dafe374f91cc8ce3522f35b410b26732414c",
 		"b0cf750f09a78f28cd2f4e3359446d441176983766276927c2ec499266499d99", // 2026-12-27: exact integer digits (snowflake IDs)
 		"7f8e3c607ee7066b397334cfb109aa206575a8736ccb44c28d1da75c88b06c28",
-		"65c9cbc507398dd4e40d498eefbe8622b42a923d68561315cd9d56bc2eda02b5",
+		"7f97c657f32212181a40cd227f5739072174f5406c6ee02f2f9bf461ab68ee49", // 2026-12-29: duplicate-key body hashes raw, first value no longer erased
 		"f04ee8fa303bdd2d419ddfb0e454cb95a13d7e64ccd88ee3e475e1713dfa5961",
 		"3cc814b587d11b7b7efc289d9f7094bed9191ff31e800253442e6a09bed86355",
 		"3fe01def54b1c6cd795b2ebfcbab64150f6a507bce043040c662c682eebfed1e",

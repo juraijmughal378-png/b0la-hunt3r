@@ -50,6 +50,8 @@ package coverage
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -140,8 +142,20 @@ func LoadSpec(path string) (map[string]any, error) {
 		// second documents, which would make which spec was
 		// loaded ambiguous.
 		decoder := yaml.NewDecoder(bytes.NewReader(text))
+		var node yaml.Node
+		if yamlErr := decoder.Decode(&node); yamlErr != nil {
+			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
+		}
+		if yamlDuplicateKeys(&node, 0) {
+			// The parser rejects a plain repeated key,
+			// but a key anchored once and repeated by
+			// alias (? &k paths / ? *k) decodes
+			// last-wins and hides the first
+			// declaration from the inventory.
+			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
+		}
 		var yamlSpec map[string]any
-		if yamlErr := decoder.Decode(&yamlSpec); yamlErr != nil {
+		if yamlErr := node.Decode(&yamlSpec); yamlErr != nil {
 			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 		}
 		var extra any
@@ -157,6 +171,70 @@ func LoadSpec(path string) (map[string]any, error) {
 		return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 	}
 	return spec, nil
+}
+
+// yamlDuplicateKeys reports whether any YAML mapping in
+// node repeats a key once alias keys are resolved to the
+// scalar they anchor. Alias VALUES are not followed: the
+// anchored mapping is walked at its definition, and
+// following aliases could expand a small anchored spec
+// exponentially. Merge keys (<<) are exempt — repeated
+// merges and explicit overrides of merged keys are
+// defined YAML semantics, not ambiguity.
+func yamlDuplicateKeys(node *yaml.Node, depth int) bool {
+	if node == nil || depth > 10000 {
+		return node != nil
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		seen := map[string]bool{}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := yamlKeyIdentity(node.Content[i])
+			if !yamlIsMergeKey(node.Content[i]) {
+				if seen[key] {
+					return true
+				}
+				seen[key] = true
+			}
+			if yamlDuplicateKeys(node.Content[i+1], depth+1) {
+				return true
+			}
+		}
+	case yaml.DocumentNode, yaml.SequenceNode:
+		for _, child := range node.Content {
+			if yamlDuplicateKeys(child, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// yamlKeyIdentity is the decoded identity of a mapping
+// key: an alias key resolves to its anchored scalar, and
+// scalars compare by decoded value so spellings that
+// collapse to one map key (yes/true, 0x10/16) collide.
+func yamlKeyIdentity(key *yaml.Node) string {
+	if key.Kind == yaml.AliasNode && key.Alias != nil {
+		key = key.Alias
+	}
+	var decoded any
+	if err := key.Decode(&decoded); err == nil {
+		if s, ok := decoded.(string); ok {
+			return s
+		}
+		return fmt.Sprintf("%#v", decoded)
+	}
+	return key.Tag + "\x00" + key.Value
+}
+
+// yamlIsMergeKey reports whether key is the YAML merge
+// key (<<), as opposed to a quoted "<<" string key.
+func yamlIsMergeKey(key *yaml.Node) bool {
+	if key.Kind == yaml.AliasNode && key.Alias != nil {
+		key = key.Alias
+	}
+	return key.Tag == "!!merge" && key.Value == "<<"
 }
 
 // hasDuplicateJSONKeys reports whether any JSON object in text
@@ -726,13 +804,18 @@ func pythonStr(value any, def string) string {
 // escapes into a line-oriented report), format characters are
 // dropped, and the result is bounded in length. Scanning stops
 // once the bound is reached, so a huge label costs bounded work.
+// A label cut by either bound carries a short hash of the
+// full label, so distinct long identities sharing the kept
+// prefix never merge into one CoveredBy label (2026-12-29).
 func sanitizeLabel(s string) string {
 	out := make([]rune, 0, maxLabelRunes)
 	pendingSpace := false
 	scanned := 0
+	scanCapped := false
 	for _, r := range s {
 		scanned++
 		if scanned > maxLabelScanRunes {
+			scanCapped = true
 			break
 		}
 		if unicode.Is(unicode.Cf, r) && !unicode.IsControl(r) {
@@ -756,7 +839,17 @@ func sanitizeLabel(s string) string {
 			break
 		}
 	}
-	return strings.TrimSpace(string(out))
+	label := strings.TrimSpace(string(out))
+	if label != "" && (len(out) >= maxLabelRunes || scanCapped) {
+		sum := sha256.Sum256([]byte(s))
+		suffix := "~" + hex.EncodeToString(sum[:4])
+		runes := []rune(label)
+		if keep := maxLabelRunes - len(suffix); len(runes) > keep {
+			runes = runes[:keep]
+		}
+		label = strings.TrimSpace(string(runes)) + suffix
+	}
+	return label
 }
 
 // normalizeMethod canonicalises a method for comparison:

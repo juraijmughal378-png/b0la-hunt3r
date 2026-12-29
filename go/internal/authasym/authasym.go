@@ -137,10 +137,34 @@ func cleanDetail(value string) string {
 		return models.RedactPath(strings.Join(parts, "/"))
 	}
 	if secretSegment(value) || models.IsTokenPathSegment(value) ||
-		strings.ContainsAny(value, "@,;") || credentialPairValue(value) {
+		strings.ContainsAny(value, "@,;") || credentialPairValue(value) ||
+		schemeCredentialValue(value) {
 		return "{redacted}"
 	}
 	return value
+}
+
+// schemeCredentialValue reports a credential word followed
+// by its value with only whitespace between ("Bearer
+// <token>", "Basic <base64>", "password <value>"): no '='
+// or ':' for credentialPairValue to see, and the whole
+// string is not itself token-shaped, so it printed
+// verbatim at the Detail boundary (lane Q 2026-12-29).
+// Control/format characters were folded to U+FFFD above,
+// so they count as separators here too.
+func schemeCredentialValue(value string) bool {
+	fields := strings.Fields(strings.ReplaceAll(value, "�", " "))
+	if len(fields) < 2 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "bearer", "basic", "password", "passwd", "passphrase",
+		"token", "secret", "apikey", "api_key", "api-key",
+		"auth", "authorization", "cookie", "session",
+		"credential", "credentials":
+		return true
+	}
+	return false
 }
 
 // normalizeToken folds a method or state spelling: case is

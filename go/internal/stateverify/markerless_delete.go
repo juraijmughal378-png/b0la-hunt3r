@@ -10,6 +10,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/oracle"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/replay"
 )
 
@@ -44,8 +45,10 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if in.Engine == nil || !in.Engine.AllowsWrites() {
 		return MarkerlessResult{}, ErrWritesNotAllowed
 	}
-	if in.Owner.Label == "" || in.As.Label == "" ||
-		strings.EqualFold(in.Owner.Label, in.As.Label) {
+	if proofcontract.FoldIdentityLabel(in.Owner.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.As.Label) == "" ||
+		proofcontract.FoldIdentityLabel(in.Owner.Label) ==
+			proofcontract.FoldIdentityLabel(in.As.Label) {
 		return MarkerlessResult{}, fmt.Errorf("markerless delete needs two distinct identities")
 	}
 	for _, label := range []string{in.Owner.Label, in.As.Label} {
@@ -124,6 +127,7 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if probe.Verdict == oracle.Inconclusive &&
 		probe.Rule != oracle.RuleSharedBaseline &&
 		probe.Rule != oracle.RulePublicAccess &&
+		probe.Rule != oracle.RuleStateAmbiguous &&
 		!strings.Contains(probe.Reason, "still present") {
 		return MarkerlessResult{}, fmt.Errorf("%w: %s", ErrNotCanaryObject, probe.Reason)
 	}
@@ -135,7 +139,7 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 	if pub, shared := oracle.SharingWriteGrants(pre.Exchange.ResponseBody, in.As.Label); pub || shared {
 		rule, what := oracle.RuleSharedBaseline, "shared with "+in.As.Label
 		if pub {
-			rule, what = oracle.RulePublicAccess, "public"
+			rule, what = oracle.RulePublicAccess, "public (or parser-ambiguous JSON: duplicate keys/trailing data, so no sharing declaration in it can be trusted)"
 		}
 		return MarkerlessResult{
 			Decision: oracle.Decision{
