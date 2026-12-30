@@ -332,6 +332,9 @@ func secretSegment(seg string) bool {
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
@@ -356,8 +359,8 @@ func secretSegment(seg string) bool {
 			return true
 		}
 	}
-	if strings.HasPrefix(lower, "aiza") && len(lower) >= 35 &&
-		isAlnumRun(strings.ReplaceAll(strings.ReplaceAll(lower[:35], "-", ""), "_", "")) {
+	if strings.HasPrefix(lower, "aiza") && len(lower) >= 12 &&
+		isAlnumRun(strings.ReplaceAll(strings.ReplaceAll(lower[:12], "-", ""), "_", "")) {
 		return true
 	}
 	// A provider key as an assignment/custom-method value
@@ -430,6 +433,9 @@ func containsSecretShape(s string) bool {
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
@@ -636,11 +642,79 @@ func originOf(rawURL string) string {
 			parsed, err = url.Parse(decoded)
 		}
 		if err != nil {
+			// An invalid port (https://a.lab:bad/…) is
+			// rejected by net/url, but the authority still
+			// names a host: salvage it, or every such host
+			// shares the unknown origin "" and the same
+			// route on two hosts collapses into one record
+			// (lane BK wave9).
+			if scheme, host, port, ok := salvageAuthority(rawURL); ok {
+				return canonicalOrigin(scheme, host, port)
+			}
 			return ""
 		}
 	}
-	scheme := strings.ToLower(parsed.Scheme)
-	host := strings.TrimRight(strings.ToLower(foldHostName(parsed.Hostname())), ".")
+	return canonicalOrigin(parsed.Scheme, parsed.Hostname(), parsed.Port())
+}
+
+// salvageAuthority extracts scheme/host/port from an
+// absolute or scheme-relative URL net/url rejected,
+// without trusting the port to be numeric. Userinfo is
+// dropped, never retained.
+func salvageAuthority(rawURL string) (scheme, host, port string, ok bool) {
+	rest := rawURL
+	if i := strings.Index(rest, "://"); i > 0 {
+		scheme, rest = rest[:i], rest[i+3:]
+		for j, r := range scheme {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				j > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')) {
+				return "", "", "", false
+			}
+		}
+	} else if strings.HasPrefix(rest, "//") {
+		rest = rest[2:]
+	} else {
+		return "", "", "", false
+	}
+	authority := rest
+	if j := strings.IndexAny(authority, `/\?#`); j >= 0 {
+		authority = authority[:j]
+	}
+	if j := strings.LastIndex(authority, "@"); j >= 0 {
+		authority = authority[j+1:]
+	}
+	switch {
+	case strings.HasPrefix(authority, "["):
+		if j := strings.Index(authority, "]"); j >= 0 {
+			host, port = authority[1:j], strings.TrimPrefix(authority[j+1:], ":")
+		} else {
+			host = authority[1:]
+		}
+	default:
+		if j := strings.LastIndex(authority, ":"); j >= 0 {
+			host, port = authority[:j], authority[j+1:]
+		} else {
+			host = authority
+		}
+	}
+	if strings.Contains(host, "%") {
+		if decoded, err := url.PathUnescape(host); err == nil &&
+			!strings.ContainsAny(decoded, "%/?#@\\[]") {
+			host = decoded
+		}
+	}
+	if host == "" {
+		return "", "", "", false
+	}
+	return scheme, host, port, true
+}
+
+// canonicalOrigin renders the grouping origin from its
+// parts: case, trailing dot and default port folded,
+// loopback spellings unified.
+func canonicalOrigin(scheme, host, port string) string {
+	scheme = strings.ToLower(scheme)
+	host = strings.TrimRight(strings.ToLower(foldHostName(host)), ".")
 	if host == "" {
 		return ""
 	}
@@ -655,7 +729,7 @@ func originOf(rawURL string) string {
 			host = ip.String()
 		}
 	}
-	port := parsed.Port()
+	port = strings.ToLower(port)
 	if n, err := strconv.Atoi(port); port != "" && err == nil {
 		if scheme == "https" && n == 443 || scheme == "http" && n == 80 {
 			port = ""

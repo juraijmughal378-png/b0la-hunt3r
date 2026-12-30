@@ -310,7 +310,7 @@ var (
 	reflectGetCredsRe  = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*` + qualifier + `navigator\s*,\s*` + literalExpr + `\s*\)\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
 	// Reflect.get(window, "navigator") names the same
 	// navigator object (2026-12-29c).
-	reflectGetNavRe = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*(?:window|globalThis|self)\s*,\s*` + literalExpr + `\s*\)\s*\.\s*credentials\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
+	reflectGetNavRe    = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*get\s*\(\s*\(?\s*(?:window|globalThis|self)\s*,\s*` + literalExpr + `\s*\)\s*\.\s*credentials\s*\.\s*(get|store)(?:\s*\.\s*(call|apply|bind))?\s*\(`)
 	reflectConstructRe = regexp.MustCompile(globalPrefix + `Reflect\s*\.\s*construct\s*\(\s*\(?\s*` + qualifier + `(PasswordCredential|FederatedCredential)\s*\)?\s*,`)
 
 	credAliasDeclRe   = regexp.MustCompile(`(?:^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*` + qualifier + `navigator\s*\)?\s*\.\s*credentials`)
@@ -350,6 +350,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 }
 
 func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verdict, shape string), depth int) {
+	code = review30Normalize(code, literals)
+	code = review30StringVars(code, literals)
+	code = review30RootAliases(code, literals)
 	code = normalizeVariableMembers(code, literals)
 	code = normalizeComputedMembers(code, literals)
 	scanStringEval(code, literals, page, emit, depth)

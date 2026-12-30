@@ -55,9 +55,9 @@ package cookieprefix
 
 import (
 	"crypto/sha256"
-	"html"
 	"encoding/hex"
 	"fmt"
+	"html"
 	"net"
 	"net/url"
 	"sort"

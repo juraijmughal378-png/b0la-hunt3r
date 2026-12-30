@@ -201,7 +201,10 @@ var reviewSecretPrefixes = []string{
 	"whsec_", "npm_", "hf_", "glpat-", "pypi-", "xoxe-",
 	"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
-	"xoxa-", "xoxr-", "xoxs-",
+	"xoxa-", "xoxr-", "xoxs-", "gsk_", "xai-", "sg.", "shpat_",
+	"shpca_", "shppa_", "shpss_", "ya29.", "dop_v1_", "doo_v1_",
+	"dor_v1_", "r8_", "pplx-", "sq0atp-", "sq0csp-", "hvs.",
+	"hvb.", "gocspx-", "glrt-", "xapp-", "akia", "asia", "aiza",
 }
 
 func reviewSecretShaped(s string) bool {

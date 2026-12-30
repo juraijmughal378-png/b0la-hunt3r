@@ -389,7 +389,12 @@ func charsetParams(contentType string) []string {
 	var out []string
 	for _, p := range splitParams(params) {
 		name, value, ok := strings.Cut(p, "=")
-		if ok && strings.EqualFold(strings.TrimSpace(name), "charset") {
+		// BOM/zero-width padding around the parameter
+		// name/value is padding, as in contenttypeguard
+		// (wave 9, 2026-12-30).
+		name = strings.Trim(name, " \t\r\n\uFEFF\u200B")
+		if ok && strings.EqualFold(name, "charset") {
+			value = strings.Trim(value, " \t\r\n\uFEFF\u200B")
 			out = append(out, strings.Trim(strings.TrimSpace(value), `"`))
 		}
 	}
@@ -658,7 +663,8 @@ func normalizeCharset(cs string) string {
 	cs = strings.ToLower(strings.TrimSpace(cs))
 	// Spaced quoted spellings (charset=" utf-8 ") name
 	// the same label (wave 15 AO).
-	cs = strings.TrimSpace(strings.Trim(cs, `"`))
+	cs = strings.Trim(strings.TrimSpace(strings.Trim(cs, `"`)),
+		" \t\r\n\uFEFF\u200B")
 	switch cs {
 	case "utf8", "unicode-1-1-utf-8", "unicode11utf8",
 		"unicode20utf8", "x-unicode20utf8":

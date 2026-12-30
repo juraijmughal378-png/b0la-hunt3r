@@ -341,6 +341,9 @@ func secretSegment(seg string) bool {
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
@@ -365,8 +368,8 @@ func secretSegment(seg string) bool {
 			return true
 		}
 	}
-	if strings.HasPrefix(lower, "aiza") && len(lower) >= 35 &&
-		isAlnumRun(strings.ReplaceAll(strings.ReplaceAll(lower[:35], "-", ""), "_", "")) {
+	if strings.HasPrefix(lower, "aiza") && len(lower) >= 12 &&
+		isAlnumRun(strings.ReplaceAll(strings.ReplaceAll(lower[:12], "-", ""), "_", "")) {
 		return true
 	}
 	// A provider key as an assignment/custom-method value
@@ -442,6 +445,9 @@ func containsSecretShape(s string) bool {
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true

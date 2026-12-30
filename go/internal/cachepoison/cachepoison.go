@@ -621,8 +621,14 @@ func sharedCacheable(headers []models.HeaderRecord) bool {
 	if hasHeader(headers, "age") {
 		return true
 	}
-	if v, ok := headerValue(headers, "x-cache"); ok && xCacheHit(v) {
-		return true
+	// Duplicate X-Cache records (one per cache layer) all
+	// count, like duplicate Cache-Control/Vary/Expires: a
+	// MISS from one layer must not hide a HIT from another
+	// (lane AD 2026-12-30).
+	for _, v := range headerValues(headers, "x-cache") {
+		if xCacheHit(v) {
+			return true
+		}
 	}
 	ccValues := headerValues(headers, "cache-control")
 	// Duplicate numeric directives: the smallest value
@@ -921,7 +927,10 @@ func foreignHosts(e models.Exchange, req *url.URL) map[string]bool {
 		}
 	}
 	scan(e.ResponseBody)
-	if loc, ok := headerValue(e.ResponseHeaders, "location"); ok {
+	// Every recorded Location value is scanned: a same-host
+	// first record must not hide a foreign-host duplicate
+	// (lane AD 2026-12-30).
+	for _, loc := range headerValues(e.ResponseHeaders, "location") {
 		scan(loc)
 	}
 	return out
@@ -1499,13 +1508,6 @@ func headerValues(headers []models.HeaderRecord, name string) []string {
 		}
 	}
 	return out
-}
-
-func headerValue(headers []models.HeaderRecord, name string) (string, bool) {
-	if values := headerValues(headers, name); len(values) > 0 {
-		return values[0], true
-	}
-	return "", false
 }
 
 func hasHeader(headers []models.HeaderRecord, name string) bool {

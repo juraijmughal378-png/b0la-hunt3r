@@ -208,7 +208,16 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	}
 	byToken := map[string]map[int]*tokenUse{}
 	for i, ex := range exchanges {
-		for field, values := range tokenFieldValues(ex.RequestBody, ex.URL) {
+		fields := tokenFieldValues(ex.RequestBody, ex.URL)
+		if len(fields) == 0 {
+			continue
+		}
+		// Replay is judged within one origin: a token is
+		// bound to the sitekey/hostname it was issued for,
+		// so one submission on each of two origins is not
+		// evidence either fails single-use (2026-12-30).
+		origin := canonicalOrigin(ex.URL)
+		for field, values := range fields {
 			for _, value := range values {
 				if utf8.RuneCountInString(value) < minTokenLen {
 					continue
@@ -216,7 +225,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// Key by hash: the token value itself is
 				// never retained beyond this comparison.
 				sum := sha256.Sum256([]byte(value))
-				value = hex.EncodeToString(sum[:])
+				value = origin + "\x00" + hex.EncodeToString(sum[:])
 				uses := byToken[value]
 				if uses == nil {
 					uses = map[int]*tokenUse{}

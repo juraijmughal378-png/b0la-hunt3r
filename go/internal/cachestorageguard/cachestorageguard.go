@@ -209,10 +209,20 @@ func scan(body, contentType string, page *url.URL, add func(verdict string, loud
 		// "caches" or a \u escape spelling part of it.
 		if !strings.Contains(snippet, "caches") &&
 			!strings.Contains(snippet, "cach") &&
-			!strings.Contains(snippet, `\u`) {
+			!strings.Contains(snippet, `\u`) &&
+			// String-eval / Reflect spellings may carry no
+			// caches fragment ('cac' + 'hes', eval(s)).
+			!strings.Contains(snippet, "eval") &&
+			!strings.Contains(snippet, "Function") &&
+			!strings.Contains(snippet, "setTimeout") &&
+			!strings.Contains(snippet, "setInterval") &&
+			!strings.Contains(snippet, "Reflect") &&
+			!(strings.Contains(snippet, "+") &&
+				strings.ContainsAny(snippet, "'\"`")) {
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code, literals = review30NormalizeAll(code, literals)
 		code = h29bNormalizeReflectGet(code, literals)
 		shadowed := map[string]bool{}
 		for _, name := range []string{"caches", "window",

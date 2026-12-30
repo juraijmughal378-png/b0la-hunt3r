@@ -444,9 +444,17 @@ func lineKeyOriginValues(body string) []string {
 }
 
 var (
-	xmlElementRe    = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>([^<]+)</[^\s>/]+\s*>`)
-	xmlAttrRe       = regexp.MustCompile(`([^\s=/>]+)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
-	xmlCDATARe      = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>\s*<!\[CDATA\[(.*?)\]\]>\s*</[^\s>/]+\s*>`)
+	xmlElementRe = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>([^<]+)</[^\s>/]+\s*>`)
+	xmlAttrRe    = regexp.MustCompile(`([^\s=/>]+)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+	xmlCDATARe   = regexp.MustCompile(`(?is)<([^\s>/]+)(?:\s[^>]*)?>\s*<!\[CDATA\[(.*?)\]\]>\s*</[^\s>/]+\s*>`)
+	// Comments and non-origin CDATA text are not markup a
+	// server XML parser reads as elements/attributes, so
+	// an origin spelling inside either must not mint a
+	// reflected signal (lane AD 2026-12-30). Unterminated
+	// forms strip to end of body, as a parser rejects or
+	// truncates there too.
+	xmlCommentRe    = regexp.MustCompile(`(?s)<!--.*?(?:-->|\z)`)
+	xmlCDATAStripRe = regexp.MustCompile(`(?s)<!\[CDATA\[.*?(?:\]\]>|\z)`)
 	multipartNameRe = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s;]+))`)
 )
 
@@ -470,6 +478,10 @@ func xmlOriginValues(body string) []string {
 		}
 		return isOriginParam(name)
 	}
+	// Commented-out markup is not a parameter: strip
+	// comments before any extraction (lane AD
+	// 2026-12-30).
+	body = xmlCommentRe.ReplaceAllString(body, "")
 	// A CDATA section is element text a server reads
 	// verbatim (no entity decoding inside it); the plain
 	// element regex cannot see past the "<![" opener
@@ -479,6 +491,10 @@ func xmlOriginValues(body string) []string {
 			values = append(values, strings.TrimSpace(m[2]))
 		}
 	}
+	// Remaining CDATA is literal text of some other
+	// element; origin markup spelled inside it is not an
+	// element/attribute either.
+	body = xmlCDATAStripRe.ReplaceAllString(body, "")
 	for _, m := range xmlElementRe.FindAllStringSubmatch(body, -1) {
 		if originName(m[1]) {
 			values = append(values, unescape(strings.TrimSpace(m[2])))

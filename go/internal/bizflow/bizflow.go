@@ -337,7 +337,7 @@ func hostOf(rawURL string) (display, key string) {
 	if !strings.Contains(hostname, ":") {
 		labels := strings.Split(hostname, ".")
 		for i, label := range labels {
-			if models.IsTokenPathSegment(label) ||
+			if reviewSecretShaped(label) || models.IsTokenPathSegment(label) ||
 				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 				labels[i] = "{redacted}"
 			}
@@ -489,6 +489,8 @@ func templateOf(rawURL string) string {
 				} else {
 					segments = append(segments, name+"={redacted}")
 				}
+			} else if reviewSecretShaped(seg) {
+				segments = append(segments, "{redacted}")
 			} else {
 				segments = append(segments, models.FoldPathSegment(seg))
 			}
@@ -737,6 +739,13 @@ func (e Entry) Detail() string {
 	if reviewSecretShaped(e.Field) || reviewCredentialPair(e.Field) {
 		e.Field = "{redacted}"
 	}
+	// Method/flow/step are vocabulary in Analyze output; a
+	// hand-built secret in any of them must not print (wave5).
+	for _, field := range []*string{&e.Method, &e.Flow, &e.Step} {
+		if reviewSecretShaped(*field) || reviewCredentialPair(*field) {
+			*field = "{redacted}"
+		}
+	}
 	if e.Host != "" {
 		host := clean(e.Host)
 		labels := strings.Split(host, ".")
@@ -751,8 +760,14 @@ func (e Entry) Detail() string {
 	if hits < 0 {
 		hits = 0
 	}
+	statuses := []int{}
+	for _, s := range dedupeInts(e.Statuses) {
+		if s >= 100 && s <= 599 {
+			statuses = append(statuses, s)
+		}
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
-		hits, identityList, joinStatuses(dedupeInts(e.Statuses)))
+		hits, identityList, joinStatuses(statuses))
 	// Evidence guards (review 2026-12-28): a verdict whose
 	// own evidence fields are absent (no price field, an
 	// unknown quantity shape, no step, no retry shape or

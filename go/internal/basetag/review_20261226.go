@@ -239,7 +239,7 @@ func originKeyReview(raw string) string {
 		return ""
 	}
 	scheme := strings.ToLower(page.Scheme)
-	host := strings.TrimRight(strings.ToLower(strings.Map(func(r rune) rune {
+	host := strings.TrimSuffix(strings.ToLower(strings.Map(func(r rune) rune {
 		if r >= 0xff01 && r <= 0xff5e {
 			return r - 0xfee0
 		}

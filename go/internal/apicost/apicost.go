@@ -10,8 +10,10 @@
 //   - large pagination: a limit-shaped parameter (limit,
 //     page_size, per_page, count, top, first, take,
 //     max_results and kin, in the query string, a JSON
-//     body at any depth, or a form body) at or above
-//     LargePageThreshold, or the -1 "everything" sentinel.
+//     body at any depth, a form body, or a GraphQL
+//     connection argument bound by literal, variable or
+//     variable default) at or above LargePageThreshold,
+//     or the -1 "everything" sentinel.
 //   - unpaginated list: a 2xx response carrying a JSON
 //     array (top level, or under data/items/results/…)
 //     of at least LargeListThreshold elements while the
@@ -537,18 +539,6 @@ func observe(ex models.Exchange) []observation {
 			break // one limit candidate per parameter
 		}
 	}
-	if ex.Status >= 200 && ex.Status < 300 {
-		if !paginated {
-			if n, field, ok := listLength(ex.ResponseBody); ok && n >= LargeListThreshold {
-				out = append(out, observation{kind: KindUnpaginatedList, param: field, observed: int64(n), servedBy: true})
-			}
-		}
-		if len(ex.ResponseBody) >= LargeResponseThreshold {
-			out = append(out, observation{kind: KindLargeResponse, observed: int64(len(ex.ResponseBody)), servedBy: true})
-		}
-	} else if len(ex.ResponseBody) >= LargeResponseThreshold {
-		out = append(out, observation{kind: KindLargeResponse, observed: int64(len(ex.ResponseBody))})
-	}
 	// GraphQL-over-HTTP answers validation failures 200
 	// with errors and no data: nothing executed, so the
 	// query's depth/aliases were not served (2026-12-28).
@@ -556,7 +546,7 @@ func observe(ex models.Exchange) []observation {
 	// refusal evidence, judged below.
 	graphqlRejected := ex.Status >= 200 && ex.Status < 300 &&
 		graphqlErrorsOnly(ex.ResponseBody)
-	queries := graphqlQueries(ex)
+	queries := graphqlOperations(ex)
 	if graphqlRejected {
 		queries = nil
 	} else if ex.Status >= 200 && ex.Status < 300 {
@@ -582,12 +572,39 @@ func observe(ex models.Exchange) []observation {
 		}
 	}
 	for _, query := range queries {
-		if d := braceDepth(query); d >= GraphQLDepthThreshold {
+		if d := braceDepth(query.text); d >= GraphQLDepthThreshold {
 			out = append(out, observation{kind: KindGraphQLDepth, observed: int64(d)})
 		}
-		if a := aliasCount(query); a >= GraphQLAliasThreshold {
+		if a := aliasCount(query.text); a >= GraphQLAliasThreshold {
 			out = append(out, observation{kind: KindGraphQLAliases, observed: int64(a)})
 		}
+		// A connection argument sizes the page exactly
+		// like a limit parameter (users(first: 100000),
+		// first: $n bound from variables or a variable
+		// default); a small argument is pagination
+		// requested (2026-12-30 lane AV).
+		for _, arg := range graphqlPageArgs(query) {
+			if arg.value > 0 || arg.value == -1 {
+				paginated = true
+			}
+			if arg.value >= LargePageThreshold || arg.value == -1 {
+				out = append(out, observation{
+					kind: KindPaginationLimit, param: arg.param,
+					observed: arg.value})
+			}
+		}
+	}
+	if ex.Status >= 200 && ex.Status < 300 {
+		if !paginated {
+			if n, field, ok := listLength(ex.ResponseBody); ok && n >= LargeListThreshold {
+				out = append(out, observation{kind: KindUnpaginatedList, param: field, observed: int64(n), servedBy: true})
+			}
+		}
+		if len(ex.ResponseBody) >= LargeResponseThreshold {
+			out = append(out, observation{kind: KindLargeResponse, observed: int64(len(ex.ResponseBody)), servedBy: true})
+		}
+	} else if len(ex.ResponseBody) >= LargeResponseThreshold {
+		out = append(out, observation{kind: KindLargeResponse, observed: int64(len(ex.ResponseBody))})
 	}
 	// One exchange contributes at most one hit per
 	// (kind, parameter): duplicate limit spellings in a
@@ -825,20 +842,30 @@ func listLength(body string) (int, string, bool) {
 	return best, field, best > 0
 }
 
-// graphqlQueries extracts observable GraphQL query text:
+// graphqlOperation is one observable GraphQL document
+// with the variable values its envelope bound (duplicate
+// keys all kept, judged worst-first like duplicate limit
+// fields).
+type graphqlOperation struct {
+	text      string
+	variables map[string][]string
+}
+
+// graphqlOperations extracts observable GraphQL documents:
 // a JSON envelope's "query" (single or batch array,
-// duplicate keys all read), a raw GraphQL body
-// (application/graphql, shorthand included), a form
-// body's query field, or the ?query= parameter. The
-// Apollo upload wrapper is read too: an "operations"
-// field (urlencoded, multipart form-data, or a
-// JSON-in-JSON string) carrying the envelope or batch
-// itself, duplicates all read so a benign first value
-// cannot hide a deep later one (2026-12-29c, amplify's
-// rule). Persisted envelopes yield none.
-func graphqlQueries(ex models.Exchange) []string {
-	var out []string
-	// collectEnvelope reads query text from one envelope
+// duplicate keys all read) paired with its sibling
+// "variables", a raw GraphQL body (application/graphql,
+// shorthand included), a form body's query/variables
+// fields, or the ?query=&variables= parameters. The Apollo
+// upload wrapper is read too: an "operations" field
+// (urlencoded, multipart form-data, or a JSON-in-JSON
+// string) carrying the envelope or batch itself,
+// duplicates all read so a benign first value cannot hide
+// a deep later one (2026-12-29c, amplify's rule).
+// Persisted envelopes yield none.
+func graphqlOperations(ex models.Exchange) []graphqlOperation {
+	var out []graphqlOperation
+	// collectEnvelope reads documents from one envelope
 	// node (object, or batch array of objects), unwrapping
 	// a nested operations value a bounded number of times
 	// so crafted JSON-in-JSON cannot nest without limit.
@@ -853,6 +880,8 @@ func graphqlQueries(ex models.Exchange) []string {
 				collectEnvelope(item, depth)
 			}
 		case 'o':
+			var texts []string
+			variables := map[string][]string{}
 			for i, key := range node.keys {
 				child := node.vals[i]
 				switch {
@@ -863,7 +892,9 @@ func graphqlQueries(ex models.Exchange) []string {
 					// rule); the capitalised spelling
 					// must not hide the document
 					// (2026-12-29).
-					out = append(out, child.scalar)
+					texts = append(texts, child.scalar)
+				case strings.EqualFold(key, "variables"):
+					collectVariables(child, variables)
 				case strings.EqualFold(key, "operations"):
 					if child.kind == 's' {
 						if inner, err := parseDupJSON(
@@ -874,6 +905,9 @@ func graphqlQueries(ex models.Exchange) []string {
 						collectEnvelope(child, depth+1)
 					}
 				}
+			}
+			for _, text := range texts {
+				out = append(out, graphqlOperation{text, variables})
 			}
 		}
 	}
@@ -890,9 +924,21 @@ func graphqlQueries(ex models.Exchange) []string {
 			}
 		}
 	}
+	appendForm := func(values url.Values) {
+		variables := map[string][]string{}
+		for _, raw := range fieldValues(values, "variables") {
+			if root, err := parseDupJSON(
+				strings.TrimSpace(raw)); err == nil {
+				collectVariables(root, variables)
+			}
+		}
+		for _, text := range queryFieldValues(values) {
+			out = append(out, graphqlOperation{text, variables})
+		}
+	}
 	body := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ex.RequestBody), "\ufeff"))
 	if isRawGraphQL(body) {
-		out = append(out, body)
+		out = append(out, graphqlOperation{text: body})
 	} else if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
 		if root, err := parseDupJSON(body); err == nil {
 			collectEnvelope(root, 0)
@@ -901,16 +947,157 @@ func graphqlQueries(ex models.Exchange) []string {
 		collectOperations(operations)
 	} else if strings.Contains(body, "=") {
 		if values, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil {
-			out = append(out, queryFieldValues(values)...)
+			appendForm(values)
 			collectOperations(fieldValues(values, "operations"))
 		}
 	}
 	if parsed, err := url.Parse(wsStripReplacer.Replace(ex.URL)); err == nil {
 		if values, err := url.ParseQuery(strings.ReplaceAll(parsed.RawQuery, ";", "&")); err == nil {
-			out = append(out, queryFieldValues(values)...)
+			appendForm(values)
 		}
 	}
 	return out
+}
+
+// graphqlQueries is the document texts alone, for
+// callers that do not judge variable bindings.
+func graphqlQueries(ex models.Exchange) []string {
+	var out []string
+	for _, op := range graphqlOperations(ex) {
+		out = append(out, op.text)
+	}
+	return out
+}
+
+// collectVariables reads scalar variable bindings from a
+// variables object (or a JSON string carrying one);
+// duplicate keys keep every value.
+func collectVariables(node *dupNode, out map[string][]string) {
+	if node == nil {
+		return
+	}
+	if node.kind == 's' {
+		if inner, err := parseDupJSON(
+			strings.TrimSpace(node.scalar)); err == nil {
+			collectVariables(inner, out)
+		}
+		return
+	}
+	if node.kind != 'o' {
+		return
+	}
+	for i, key := range node.keys {
+		child := node.vals[i]
+		if child.kind == 's' {
+			out[key] = append(out[key], child.scalar)
+		}
+		if child.kind == 'a' {
+			for _, item := range child.arr {
+				if item.kind == 's' {
+					out[key] = append(out[key], item.scalar)
+				}
+			}
+		}
+	}
+}
+
+type graphqlPageArg struct {
+	param string
+	value int64
+}
+
+var graphqlVarDefaultRe = regexp.MustCompile(
+	`\$([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[\[\]A-Za-z0-9_!]+\s*=\s*(-?\d+)`)
+
+// graphqlPageArgs reads page-size arguments from the
+// executed document: a limit-shaped argument name inside
+// argument parentheses (input objects included) bound to
+// an integer literal, a variable from the envelope, or a
+// variable default. Strings, comments, skipped fields and
+// unspread fragments are already excised by
+// executedGraphQL, so a spelling inside them sizes
+// nothing (2026-12-30 lane AV).
+func graphqlPageArgs(op graphqlOperation) []graphqlPageArg {
+	s := executedGraphQL(op.text)
+	defaults := map[string]string{}
+	for _, m := range graphqlVarDefaultRe.FindAllStringSubmatch(s, -1) {
+		if _, ok := defaults[m[1]]; !ok {
+			defaults[m[1]] = m[2]
+		}
+	}
+	var out []graphqlPageArg
+	paren := 0
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '(':
+			paren++
+		case s[i] == ')':
+			if paren > 0 {
+				paren--
+			}
+		case paren > 0 && isGraphQLNameStart(s[i]):
+			j := i
+			for j < len(s) && isGraphQLName(s[j]) {
+				j++
+			}
+			name := s[i:j]
+			k := j
+			for k < len(s) && isGraphQLSpace(s[k]) {
+				k++
+			}
+			// A variable definition ($first: Int) is
+			// not an argument; the $ before the name
+			// tells them apart.
+			prev := i - 1
+			for prev >= 0 && isGraphQLSpace(s[prev]) {
+				prev--
+			}
+			if k < len(s) && s[k] == ':' &&
+				(prev < 0 || s[prev] != '$') &&
+				limitParams[normalise(name)] {
+				v := k + 1
+				for v < len(s) && isGraphQLSpace(s[v]) {
+					v++
+				}
+				var values []string
+				if v < len(s) && s[v] == '$' {
+					w := v + 1
+					for w < len(s) && isGraphQLName(s[w]) {
+						w++
+					}
+					varName := s[v+1 : w]
+					values = op.variables[varName]
+					if len(values) == 0 {
+						if d, ok := defaults[varName]; ok {
+							values = []string{d}
+						}
+					}
+				} else {
+					w := v
+					for w < len(s) && (isGraphQLName(s[w]) ||
+						s[w] == '-' || s[w] == '+' || s[w] == '.') {
+						w++
+					}
+					if w > v {
+						values = []string{s[v:w]}
+					}
+				}
+				for _, raw := range values {
+					if n, ok := parseCount(raw); ok {
+						out = append(out, graphqlPageArg{
+							displayParam(name), n})
+					}
+				}
+			}
+			i = j - 1
+		}
+	}
+	return out
+}
+
+func isGraphQLNameStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' ||
+		c >= 'A' && c <= 'Z'
 }
 
 // fieldValues collects a form parameter under any casing

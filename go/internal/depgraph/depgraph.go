@@ -281,20 +281,43 @@ var secretPrefixes = []string{
 	"xoxa-", "xoxs-", "hf_", "akia", "asia", "aiza",
 }
 
+// percentDecoded decodes percent-encoding for judging
+// only (bounded, like canonicalSegment): a credential
+// spelled %73%6b-proj-… or password%3D… is the same
+// secret as its plain spelling and must redact the
+// same way, while an ordinary encoded segment keeps
+// its written spelling in the output (2026-12-30).
+func percentDecoded(s string) string {
+	for range 3 {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return s
+}
+
 // secretShaped reports whether a spec string carries credential
 // material: a known provider prefix glued anywhere, or a
-// token-shaped value.
+// token-shaped value, in its raw or percent-decoded
+// spelling.
 func secretShaped(s string) bool {
-	if reviewSecretShaped(s) {
-		return true
-	}
-	lower := strings.ToLower(foldLookalikes(s))
-	for _, prefix := range secretPrefixes {
-		if strings.Contains(lower, prefix) {
+	for _, form := range []string{s, percentDecoded(s)} {
+		if reviewSecretShaped(form) {
+			return true
+		}
+		lower := strings.ToLower(foldLookalikes(form))
+		for _, prefix := range secretPrefixes {
+			if strings.Contains(lower, prefix) {
+				return true
+			}
+		}
+		if models.IsTokenPathSegment(form) {
 			return true
 		}
 	}
-	return models.IsTokenPathSegment(s)
+	return false
 }
 
 // displayName redacts a secret-shaped field/operation
@@ -303,31 +326,38 @@ func secretShaped(s string) bool {
 // field named "evil\nFAKE LOG postId" must not forge log
 // lines (wave 20).
 func displayName(s string) string {
+	strip := func(v string) string {
+		return strings.Map(func(r rune) rune {
+			if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+				r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, v)
+	}
 	// An email-shaped segment and a credential
 	// name=value segment are values, not route
-	// structure (review 2026-12-26).
-	if strings.Contains(s, "@") {
-		return "{redacted}"
-	}
-	if reviewCredentialPair(s) {
-		// name=value and name:value spellings alike
-		// (2026-12-29: the colon form printed verbatim).
-		for i := 0; i < len(s); i++ {
-			if s[i] == '=' || s[i] == ':' {
-				return s[:i+1] + "{redacted}"
+	// structure (review 2026-12-26), in the raw or
+	// percent-decoded spelling alike (2026-12-30:
+	// password%3D… printed verbatim).
+	for _, form := range []string{s, percentDecoded(s)} {
+		if strings.Contains(form, "@") {
+			return "{redacted}"
+		}
+		if reviewCredentialPair(form) {
+			// name=value and name:value spellings alike
+			// (2026-12-29: the colon form printed verbatim).
+			for i := 0; i < len(form); i++ {
+				if form[i] == '=' || form[i] == ':' {
+					return strip(form[:i+1]) + "{redacted}"
+				}
 			}
 		}
 	}
 	if secretShaped(s) {
 		return "{redacted}"
 	}
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
-			r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, s)
+	return strip(s)
 }
 
 // displayOperation returns the operation with secret-shaped

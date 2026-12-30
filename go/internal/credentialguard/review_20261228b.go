@@ -366,6 +366,12 @@ func scanIndirectStringEvalB(code string, literals []string,
 		}
 	}
 	for _, m := range reflectApplyEvalRe.FindAllStringSubmatchIndex(code, -1) {
+		// A shadowed bare Reflect is a local object
+		// (2026-12-30).
+		if !strings.Contains(code[m[0]:m[0]+strings.Index(code[m[0]:m[1]], "Reflect")], ".") &&
+			review30Shadowed(code, "Reflect") {
+			continue
+		}
 		args, _ := callArgs(code, m[1])
 		fn, _ := argAt(args, 0)
 		fn = strings.TrimSpace(fn)

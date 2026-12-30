@@ -212,6 +212,12 @@ func scanIndirectStringEval(code string, literals []string,
 	}
 	// eval.call(null, "…") / eval.apply(null, ["…"]).
 	for _, m := range evalCallApplyRe.FindAllStringSubmatchIndex(code, -1) {
+		// A shadowed bare eval/setTimeout is a local
+		// function, not the platform one (2026-12-30).
+		if !strings.Contains(code[m[0]:m[2]], ".") &&
+			review30Shadowed(code, code[m[2]:m[3]]) {
+			continue
+		}
 		args, _ := callArgs(code, m[1])
 		arg, _ := argAt(args, 1)
 		arg = strings.TrimSpace(arg)

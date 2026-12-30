@@ -321,7 +321,9 @@ func (e Entry) Detail() string {
 	knownMarkers := map[string]bool{
 		"title-index-of": true, "h1-index-of": true,
 		"h2-index-of": true, "h3-index-of": true,
-		"h4-index-of":         true,
+		"h4-index-of": true,
+		"h5-index-of": true, "h6-index-of": true,
+		"caption-index-of":    true,
 		"apache-footer":       true,
 		"last-modified-table": true, "nginx-autoindex": true,
 		"parent-directory-link": true, "file-listing-links": true,
@@ -350,6 +352,31 @@ func (e Entry) Detail() string {
 	template := scrubTemplate(e.Template)
 	idText := strings.Join(ids, ", ")
 	markerText := strings.Join(markers, ", ")
+	// Evidence guards (wave5): a verdict its own hits,
+	// statuses or markers refute must not assert the
+	// listing claim, mirroring debugpath/bizflow.
+	has2xx, has403 := false, false
+	for _, s := range statuses {
+		has2xx = has2xx || s >= 200 && s < 300
+		has403 = has403 || s == 403
+	}
+	supported := false
+	switch e.Verdict {
+	case VerdictServed:
+		supported = hits > 0 && has2xx && len(markers) > 0
+	case VerdictBlocked:
+		supported = hits > 0 && has403 &&
+			containsString(markers, "index-of-in-403-body")
+	case VerdictParentLink:
+		supported = hits > 0 && has2xx &&
+			containsString(markers, "parent-directory-link") &&
+			containsString(markers, "file-listing-links")
+	}
+	if !supported && (e.Verdict == VerdictServed ||
+		e.Verdict == VerdictBlocked || e.Verdict == VerdictParentLink) {
+		return fmt.Sprintf("%s %s carries a directory-listing verdict its recorded evidence does not support — not judged here; %d hit(s), identities %s, statuses %v",
+			method, template, hits, idText, statuses)
+	}
 	switch e.Verdict {
 	case VerdictBlocked:
 		return fmt.Sprintf("%s %s refused the request but the body still carries directory-listing markers (%s) — autoindex is enabled behind the refusal and may answer on another path or vhost; %d hit(s), identities %s, statuses %v — signal only: confirm no sibling path serves the listing; fix: disable autoindex (Options -Indexes / autoindex off) rather than only blocking this path",
@@ -730,7 +757,8 @@ func secretShapedLabel(label string) bool {
 		"glpat-", "glrt-", "akia", "asia", "aiza", "xoxb-", "xoxp-",
 		"xapp-", "npm_", "pypi-", "dop_v1_", "shpat_", "shpca_",
 		"shppa_", "shpss_", "gsk_", "sg.", "gocspx-",
-		"hf_", "bearer", "basic",
+		"hf_", "bearer", "basic", "xai-", "ya29.", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "doo_v1_", "dor_v1_",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true

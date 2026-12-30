@@ -15,12 +15,8 @@ func foldExtraLetter(r rune) rune {
 	switch {
 	case r >= 0x0300 && r <= 0x036f:
 		return -1
-	case r >= 0xff10 && r <= 0xff19:
-		return '0' + r - 0xff10
-	case r >= 0xff21 && r <= 0xff3a:
-		return 'A' + r - 0xff21
-	case r >= 0xff41 && r <= 0xff5a:
-		return 'a' + r - 0xff41
+	case r >= 0xff01 && r <= 0xff5e: // fullwidth, punctuation included (wave 8)
+		return r - 0xfee0
 	case r >= 0x24b6 && r <= 0x24cf:
 		return 'A' + r - 0x24b6
 	case r >= 0x24d0 && r <= 0x24e9:

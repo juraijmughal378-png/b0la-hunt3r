@@ -572,6 +572,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code, literals = review30NormalizeAll(code, literals)
 		code = h29bNormalizeReflectGet(code, literals)
 		scanCode(code, literals, add)
 	}

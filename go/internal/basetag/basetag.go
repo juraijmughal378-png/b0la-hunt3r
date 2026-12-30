@@ -331,11 +331,17 @@ func normalizeHost(host string) string {
 	// label compares as the unicode label it encodes —
 	// otherwise one host false-flags as cross-origin
 	// (wave 40, mirroring sri canonicalHost).
-	h := strings.TrimRight(foldHostLookalikes(
-		strings.ToLower(strings.TrimSpace(host))), ".")
+	// One trailing dot folds; two are a distinct host
+	// (wave9 BQ, relguard/targetblank convention), so
+	// app.example.test.. never pools with the plain host.
+	h := foldHostLookalikes(
+		strings.ToLower(strings.TrimSpace(host)))
 	if unescaped, err := url.PathUnescape(h); err == nil {
-		h = strings.TrimRight(foldHostLookalikes(
-			strings.ToLower(unescaped)), ".")
+		h = foldHostLookalikes(strings.ToLower(unescaped))
+	}
+	h = strings.TrimSuffix(h, ".")
+	if strings.HasSuffix(h, ".") {
+		return h // double-dot host: distinct, not IPv4-folded
 	}
 	if ip, candidate, valid := parseWHATWGIPv4(h); candidate && valid {
 		return ip.String()
@@ -365,7 +371,7 @@ func browserHostOK(host string) bool {
 	if strings.Contains(host, "%") {
 		return false
 	}
-	folded := strings.TrimRight(foldHostLookalikes(
+	folded := strings.TrimSuffix(foldHostLookalikes(
 		strings.ToLower(host)), ".")
 	if unescaped, err := url.PathUnescape(folded); err == nil {
 		folded = unescaped

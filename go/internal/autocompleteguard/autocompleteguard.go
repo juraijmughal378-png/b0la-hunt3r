@@ -163,7 +163,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		body = stripNonExecutable(stripHTMLComments(body))
+		body = blankForeignFields(stripNonExecutable(stripHTMLComments(body)))
 		if !strings.Contains(strings.ToLower(body), "<input") {
 			continue
 		}

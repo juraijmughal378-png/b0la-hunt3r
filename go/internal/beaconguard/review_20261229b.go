@@ -123,6 +123,7 @@ func review29bLiteralText(literals []jsLiteral, expr string) (string, bool) {
 func review29bNormalize(code string, literals []jsLiteral) (string, []jsLiteral) {
 	for range 6 {
 		before := code
+		code = review30Normalize(code, literals)
 		code = review29cNormalize(code, literals)
 		code = review29bNamedFrames(code, literals)
 		code = review29bReflectGet(code, literals)
