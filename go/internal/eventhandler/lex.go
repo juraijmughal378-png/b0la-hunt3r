@@ -363,6 +363,11 @@ func lexJS(src string) (string, []string) {
 		literals = append(literals, value.String())
 		return "[\x01" + strconv.Itoa(len(literals)-1) + "\x02]"
 	})
+	// Alias/Reflect normalisation runs before bracket
+	// folding (Reflect.construct(Function, ['x']) would
+	// lose its array to .x) and again after it
+	// (const e = window['eval'] only folds then).
+	code = normalizeAliasReflect(code, literals)
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -371,6 +376,7 @@ func lexJS(src string) (string, []string) {
 		}
 		return "." + literals[n]
 	})
+	code = normalizeAliasReflect(code, literals)
 	return code, literals
 }
 

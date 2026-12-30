@@ -470,7 +470,7 @@ func foldSegment(seg string) string {
 	if seg == "" {
 		return ""
 	}
-	if strings.Contains(seg, "@") {
+	if strings.Contains(seg, "@") || secretSegmentShape(seg) {
 		return "{redacted}"
 	}
 	if isIDShaped(seg) || idSuffixSegment(seg) {
@@ -526,6 +526,7 @@ var secretLabelPrefixes = []string{
 	"ghs_", "ghr_", "github_pat_", "xoxb-", "xoxp-",
 	"xoxa-", "xoxr-", "xoxs-", "-----begin", "whsec_",
 	"npm_", "pypi-", "xoxe-", "hf_", "glpat-",
+	"dop_v1_", "shpat_",
 }
 
 func secretLabelShape(label string) bool {
@@ -538,8 +539,63 @@ func secretLabelShape(label string) bool {
 	for _, field := range strings.FieldsFunc(label, func(r rune) bool {
 		return r <= 0x20 || strings.ContainsRune(`/:\|,;=`, r)
 	}) {
-		if models.IsTokenPathSegment(field) {
+		if models.IsTokenPathSegment(field) || awsKeyShaped(field) {
 			return true
+		}
+	}
+	return false
+}
+
+// awsKeyShaped reports a full-length AWS/Google key id
+// (AKIA/ASIA + 16, AIza + 31) at a field start, length-
+// and boundary-bound so asia-team stays an ordinary
+// label (lane AL wave5).
+func awsKeyShaped(field string) bool {
+	lower := strings.ToLower(field)
+	for _, spec := range []struct {
+		prefix string
+		total  int
+	}{{"akia", 20}, {"asia", 20}, {"aiza", 35}} {
+		if !strings.HasPrefix(lower, spec.prefix) ||
+			len(lower) < spec.total {
+			continue
+		}
+		ok := true
+		for i := 0; i < spec.total; i++ {
+			c := lower[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+				spec.prefix == "aiza" && (c == '-' || c == '_')) {
+				ok = false
+				break
+			}
+		}
+		if ok && (len(lower) == spec.total ||
+			!(lower[spec.total] >= 'a' && lower[spec.total] <= 'z' ||
+				lower[spec.total] >= '0' && lower[spec.total] <= '9')) {
+			return true
+		}
+	}
+	return false
+}
+
+// secretSegmentShape reports provider-key material in
+// one path segment, boundary-bound: a prefix at the
+// segment start or after a separator, so
+// risk-management (whose "sk-" is mid-word) stays route
+// structure (lane AL wave5).
+func secretSegmentShape(seg string) bool {
+	lower := strings.ToLower(strings.TrimLeft(seg, "([{<\"'"))
+	if awsKeyShaped(lower) {
+		return true
+	}
+	for _, prefix := range secretLabelPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+		for _, sep := range []string{"-", "_", ".", "=", ":", "|", ","} {
+			if strings.Contains(lower, sep+prefix) {
+				return true
+			}
 		}
 	}
 	return false

@@ -193,7 +193,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if len(body) > maxBodyScan {
 			body = body[:maxBodyScan]
 		}
-		page, err := url.Parse(ex.URL)
+		page, err := parseURLFolded(ex.URL)
 		if err != nil || page.Host == "" {
 			continue
 		}
@@ -205,7 +205,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// <base href> before the map retargets them.
 			base := page
 			if script.baseSeen {
-				if ref, err := url.Parse(cleanURLReference(
+				if ref, err := parseURLFolded(cleanURLReference(
 					strings.ReplaceAll(script.baseHref, `\`, "/"))); err == nil {
 					if resolved := page.ResolveReference(ref); resolved.Host != "" &&
 						(strings.EqualFold(resolved.Scheme, "http") ||
@@ -357,7 +357,7 @@ func normalizeAuthority(raw string) string {
 }
 
 func normalizedHost(u *url.URL) string {
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := canonicalHost(u.Hostname())
 	if host == "" {
 		return ""
 	}
@@ -394,7 +394,7 @@ func classifyTargetBase(page, base *url.URL, raw string) target {
 			}
 			return target{Form: form, Scheme: scheme, Relation: "opaque"}
 		}
-		ref, err := url.Parse(normalizeAuthority(raw))
+		ref, err := parseURLFolded(normalizeAuthority(raw))
 		if err != nil || ref.Host == "" {
 			return target{Form: "malformed", Scheme: scheme, Relation: "malformed"}
 		}
@@ -404,7 +404,7 @@ func classifyTargetBase(page, base *url.URL, raw string) target {
 	}
 	// No scheme: relative to a special-scheme page, where
 	// backslashes are slashes (\\host is protocol-relative).
-	ref, err := url.Parse(strings.ReplaceAll(raw, `\`, "/"))
+	ref, err := parseURLFolded(strings.ReplaceAll(raw, `\`, "/"))
 	if err != nil {
 		return target{Form: "malformed", Relation: "malformed"}
 	}
@@ -432,8 +432,8 @@ func originRelation(page, ref *url.URL) string {
 		return "same-origin"
 	}
 	if strings.EqualFold(page.Scheme, ref.Scheme) &&
-		strings.EqualFold(strings.TrimSuffix(page.Hostname(), "."),
-			strings.TrimSuffix(ref.Hostname(), ".")) &&
+		canonicalHost(page.Hostname()) ==
+			canonicalHost(ref.Hostname()) &&
 		effectivePort(page) == effectivePort(ref) {
 		return "same-origin"
 	}
@@ -921,7 +921,7 @@ func resolvedURLKey(page *url.URL, raw string) string {
 	} else {
 		raw = strings.ReplaceAll(raw, `\`, "/")
 	}
-	ref, err := url.Parse(raw)
+	ref, err := parseURLFolded(raw)
 	if err != nil {
 		return ""
 	}
@@ -1029,7 +1029,7 @@ func normalizeMethod(method string) string {
 // secure context: localhost/*.localhost, loopback IPs,
 // and inet_aton spellings of 127/8.
 func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = canonicalHost(host)
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}

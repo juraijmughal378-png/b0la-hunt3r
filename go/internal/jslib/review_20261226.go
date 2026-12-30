@@ -96,6 +96,49 @@ func reviewSecretShaped(s string) bool {
 			return true
 		}
 	}
+	return reviewAWSKeyShaped(lower) || reviewJWTShape(lower)
+}
+
+// reviewAWSKeyShaped reports a full-length AWS/Google
+// key id (AKIA/ASIA + 16, AIza + 31) at a word start,
+// length- and boundary-bound so asia-team and
+// asia-pacific stay ordinary labels (lane AL wave5).
+func reviewAWSKeyShaped(lower string) bool {
+	for _, spec := range []struct {
+		prefix string
+		total  int
+	}{{"akia", 20}, {"asia", 20}, {"aiza", 35}} {
+		for at := 0; ; {
+			i := strings.Index(lower[at:], spec.prefix)
+			if i < 0 {
+				break
+			}
+			i += at
+			at = i + 1
+			if i > 0 && (lower[i-1] >= 'a' && lower[i-1] <= 'z' ||
+				lower[i-1] >= '0' && lower[i-1] <= '9') {
+				continue
+			}
+			if i+spec.total > len(lower) {
+				continue
+			}
+			ok := true
+			for j := i; j < i+spec.total; j++ {
+				c := lower[j]
+				if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+					spec.prefix == "aiza" && (c == '-' || c == '_')) {
+					ok = false
+					break
+				}
+			}
+			end := i + spec.total
+			if ok && (end == len(lower) ||
+				!(lower[end] >= 'a' && lower[end] <= 'z' ||
+					lower[end] >= '0' && lower[end] <= '9')) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -199,4 +242,48 @@ func dedupeReview(list []string, clean func(string) string) []string {
 		}
 	}
 	return out
+}
+
+// reviewJWTShape reports a JWT-shaped value
+// (eyJ<header>.<payload>.<signature>, base64url
+// segments) anywhere in s (wave9 BQ): a token recorded
+// as an identity/library/shape must redact like the
+// provider-prefixed secrets, not print.
+func reviewJWTShape(s string) bool {
+	lower := strings.ToLower(s)
+	for at := 0; ; {
+		i := strings.Index(lower[at:], "eyj")
+		if i < 0 {
+			return false
+		}
+		i += at
+		at = i + 1
+		rest := lower[i:]
+		parts := strings.SplitN(rest, ".", 4)
+		if len(parts) < 3 {
+			continue
+		}
+		ok := len(parts[0]) >= 10 && len(parts[1]) >= 3
+		sig := 0
+		for sig < len(parts[2]) {
+			c := parts[2][sig]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+				c == '-' || c == '_') {
+				break
+			}
+			sig++
+		}
+		for _, seg := range parts[:2] {
+			for j := 0; j < len(seg); j++ {
+				c := seg[j]
+				if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+					c == '-' || c == '_') {
+					ok = false
+				}
+			}
+		}
+		if ok && sig >= 3 {
+			return true
+		}
+	}
 }

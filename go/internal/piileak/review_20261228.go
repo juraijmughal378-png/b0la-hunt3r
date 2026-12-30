@@ -31,15 +31,14 @@ func containerHasMaterial(v any, depth int, budget *int) bool {
 	case string:
 		return !emptyOrMasked(t)
 	case *jsonx.Object:
-		for _, k := range t.Keys {
-			if containerHasMaterial(t.Values[k], depth+1, budget) {
-				return true
-			}
-		}
-		return false
+		return containerHasMaterial(
+			dupFromJSONX(t.Keys, t.Values), depth, budget)
 	case jsonx.Object:
-		for _, k := range t.Keys {
-			if containerHasMaterial(t.Values[k], depth+1, budget) {
+		return containerHasMaterial(
+			dupFromJSONX(t.Keys, t.Values), depth, budget)
+	case *dupObject:
+		for _, v := range t.vals {
+			if containerHasMaterial(v, depth+1, budget) {
 				return true
 			}
 		}

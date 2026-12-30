@@ -318,3 +318,20 @@ func headerValueFolded(headers []models.HeaderRecord, name string) (string, bool
 	}
 	return "", false
 }
+
+// firstHeaderValueFolded returns the value of the first
+// present record for name, reporting false when that
+// record's value was not recorded — for headers where
+// only the first occurrence takes effect (HSTS), a later
+// recorded value must not stand in for it (2026-12-30).
+func firstHeaderValueFolded(headers []models.HeaderRecord, name string) (string, bool) {
+	for _, h := range headers {
+		if h.Present && foldHeaderName(h.Name) == name {
+			if h.Value == "" || !headerValueSafeLocal(h.Value) {
+				return "", false
+			}
+			return foldHeaderValue(h.Value), true
+		}
+	}
+	return "", false
+}

@@ -526,15 +526,20 @@ func decodeHeader(token string) (headerShape, bool) {
 		// JSON deserialisers some verifiers use, so
 		// they are judged like the plain spelling
 		// instead of making the token invisible
-		// (2026-12-23).
-		switch strings.ToLower(key) {
+		// (2026-12-23). Disguised keys (fullwidth or
+		// homoglyph "ａlg"/"ｊku") fold the same way
+		// disguised values already do, so a duplicate
+		// alg=none cannot hide behind a plain HS256
+		// (2026-12-30).
+		foldedKey := strings.ToLower(foldDisguised(key))
+		switch foldedKey {
 		case "alg", "typ", "kid", "jku", "x5u", "jwk", "x5c":
 			var value any
 			if err := dec.Decode(&value); err != nil {
 				return headerShape{}, false
 			}
 			text, isString := value.(string)
-			switch strings.ToLower(key) {
+			switch foldedKey {
 			case "alg":
 				// A non-string duplicate must not hide a
 				// string alg beside it (worst-first, wave
@@ -549,16 +554,23 @@ func decodeHeader(token string) (headerShape, bool) {
 					algs = append(algs, algStrings(value)...)
 				}
 			case "typ":
-				if isString && !typSeen {
+				if isString && !typSeen &&
+					strings.TrimSpace(text) != "" {
 					typSeen = true
 					shape.typ = sanitiseHeaderValue(text)
 				}
 			case "jku", "x5u", "jwk", "x5c":
 				// Embedded key/cert (jwk/x5c) is the
 				// same key-substitution shape (2026-12-28b).
-				shape.hasKeyURL = true
+				// A null/empty/false value names no key
+				// source and claims nothing (2026-12-30b).
+				if keyHeaderCarries(foldedKey, value) {
+					shape.hasKeyURL = true
+				}
 			case "kid":
-				shape.hasKid = true
+				if kidCarries(value) {
+					shape.hasKid = true
+				}
 				// An array kid (["x UNION SELECT"]) is
 				// the same shape to a lookup that
 				// coerces or takes an element
@@ -598,6 +610,58 @@ func decodeHeader(token string) (headerShape, bool) {
 		}
 	}
 	return shape, true
+}
+
+// keyHeaderCarries reports whether a jku/x5u/jwk/x5c
+// value actually names or embeds key material: a non-empty
+// URL string, a non-empty JWK object, or a cert chain with
+// a non-empty entry (2026-12-30b).
+func keyHeaderCarries(key string, value any) bool {
+	switch key {
+	case "jku", "x5u":
+		text, ok := value.(string)
+		return ok && strings.TrimSpace(text) != ""
+	case "jwk":
+		object, ok := value.(map[string]any)
+		return ok && len(object) > 0
+	default: // x5c
+		if text, ok := value.(string); ok {
+			return strings.TrimSpace(text) != ""
+		}
+		items, ok := value.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range items {
+			if text, ok := item.(string); ok &&
+				strings.TrimSpace(text) != "" {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// kidCarries reports whether a kid value names a key at
+// all: null/false/empty-string/empty-container kids carry
+// no identifier (2026-12-30b).
+func kidCarries(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		for _, nested := range v {
+			if kidCarries(nested) {
+				return true
+			}
+		}
+		return false
+	case map[string]any:
+		return len(v) > 0
+	case float64:
+		return true
+	}
+	return false
 }
 
 // algStrings collects the string elements of an array

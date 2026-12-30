@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
 )
 
 // Wave 37 HTML surface: only markup a browser would act on
@@ -236,6 +238,14 @@ func normalizeLabel(label string) string {
 	}
 	if reviewLabelShaped(label) {
 		return "{redacted}~" + reviewHashSuffix(label)
+	}
+	// A token-shaped field riding after a name (a JWT,
+	// a long random token) is secret material, not a
+	// label (wave 9, 2026-12-30; sibling parity).
+	for _, field := range strings.Fields(label) {
+		if models.IsTokenPathSegment(field) {
+			return "{redacted}~" + reviewHashSuffix(label)
+		}
 	}
 	return label
 }

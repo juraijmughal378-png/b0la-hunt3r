@@ -15,13 +15,37 @@ import (
 // self qualified only — a member foo.eval is not the global)
 // and appends it, placeholder indices offset into the merged
 // literal table. Depth is capped; inert strings stay inert.
+// Lane AB wave4 (2026-12-30): the Function body is the
+// LAST argument — earlier arguments are parameter names,
+// so Function('x', body), Function.call/apply and
+// Reflect.construct/apply(Function, [...]) lex only the
+// final literal (a non-literal body lexes nothing, and a
+// parameter name is never inventoried as code).
+// Reflect.apply(eval, recv, [code]) and a parenthesised
+// (window.)eval / (Function) run the string identically
+// to the direct forms and are folded in the same pass.
+const (
+	litC       = `\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*`
+	globalC    = `(?:(?:window|globalThis|self)\s*\.\s*)?`
+	lastLitC   = `(?:` + litC + `\s*,\s*)*(` + litC + `)\s*,?\s*`
+	parenOpenC = `(?:\(\s*)+`
+	parenShutC = `(?:\s*\))+`
+)
+
 var stringEvalCallReC = regexp.MustCompile(
 	`(?:^|[^A-Za-z0-9_$.])(?:` +
-		`(?:(?:window|globalThis|self)\s*\.\s*)?(?:eval|Function|setTimeout|setInterval)\s*\(\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
-		`|\(\s*(?:0|void\s+0)\s*,\s*(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\)\s*\(\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
-		`|(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\.\s*call\s*\(\s*[^,()]*,\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)` +
-		`|(?:(?:window|globalThis|self)\s*\.\s*)?eval\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)\s*\]` +
-		`|Reflect\s*\.\s*construct\s*\(\s*(?:(?:window|globalThis|self)\s*\.\s*)?Function\s*,\s*\[\s*(\x01[0-9]+\x02(?:\s*\+\s*\x01[0-9]+\x02)*)\s*\])`)
+		globalC + `(?:eval|setTimeout|setInterval)\s*\(\s*(` + litC + `)` +
+		`|` + globalC + `Function\s*\(\s*` + lastLitC + `\)` +
+		`|\(\s*(?:0|void\s+0)\s*,\s*` + globalC + `eval\s*\)\s*\(\s*(` + litC + `)` +
+		`|` + globalC + `eval\s*\.\s*call\s*\(\s*[^,()]*,\s*(` + litC + `)` +
+		`|` + globalC + `eval\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*(` + litC + `)\s*\]` +
+		`|` + globalC + `Function\s*\.\s*call\s*\(\s*[^,()]*,\s*` + lastLitC + `\)` +
+		`|` + globalC + `Function\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*` + lastLitC + `\]` +
+		`|Reflect\s*\.\s*construct\s*\(\s*` + globalC + `Function\s*,\s*\[\s*` + lastLitC + `\]` +
+		`|Reflect\s*\.\s*apply\s*\(\s*` + globalC + `(?:eval|setTimeout|setInterval)\s*,\s*[^,()]*,\s*\[\s*(` + litC + `)` +
+		`|Reflect\s*\.\s*apply\s*\(\s*` + globalC + `Function\s*,\s*[^,()]*,\s*\[\s*` + lastLitC + `\]` +
+		`|` + parenOpenC + globalC + `eval` + parenShutC + `\s*\(\s*(` + litC + `)` +
+		`|` + parenOpenC + globalC + `Function` + parenShutC + `\s*\(\s*` + lastLitC + `\))`)
 
 var stringEvalPlaceholderReC = regexp.MustCompile("\x01([0-9]+)\x02")
 
@@ -31,6 +55,12 @@ func lexJSStringEvalC(snippet string) (string, []string) {
 
 func lexJSStringEvalDepthC(snippet string, depth int) (string, []string) {
 	code, literals := lexJS(snippet)
+	return expandStringEvalC(code, literals, depth)
+}
+
+// expandStringEvalC appends the lexed body of each
+// string-eval call already present in lexed code.
+func expandStringEvalC(code string, literals []string, depth int) (string, []string) {
 	if depth >= 3 {
 		return code, literals
 	}

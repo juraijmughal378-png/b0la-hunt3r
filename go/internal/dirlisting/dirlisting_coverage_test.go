@@ -276,9 +276,10 @@ func TestCovDetailVariants(t *testing.T) {
 	if d := unknown.Detail(); !strings.Contains(d, "unrecognised directory-listing verdict") {
 		t.Fatalf("unknown verdict detail = %s", d)
 	}
-	// Empty identities/markers still render a sentence.
+	// Empty evidence renders an honest not-judged
+	// sentence, never a fabricated listing claim (wave5).
 	empty := Entry{Verdict: VerdictServed}
-	if d := empty.Detail(); !strings.Contains(d, "serves a directory listing ()") {
+	if d := empty.Detail(); !strings.Contains(d, "does not support") {
 		t.Fatalf("empty detail = %s", d)
 	}
 }

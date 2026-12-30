@@ -188,8 +188,17 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			!strings.Contains(lower, "settimeout") && !strings.Contains(lower, "setinterval") {
 			continue
 		}
-		code, literals := lexJSStringEvalC(snippet)
+		code, literals := lexJS(snippet)
+		// Normalise before string-eval expansion so an
+		// eval alias (incl. comma-declarator chains) is
+		// already spelled eval when its string is lexed;
+		// expansion still runs once, then normalise again
+		// for the appended inner code.
 		code = normalize20261229b(code, literals)
+		code = wave7MotionRewrite(code, literals)
+		code, literals = expandStringEvalC(code, literals, 0)
+		code = normalize20261229b(code, literals)
+		code = wave7MotionRewrite(code, literals)
 		for _, m := range motionPermRe.FindAllStringIndex(code, -1) {
 			// A feature-check reference counts; a lookalike
 			// member (requestPermission2) does not.

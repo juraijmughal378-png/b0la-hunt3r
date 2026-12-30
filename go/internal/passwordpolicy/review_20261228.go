@@ -170,7 +170,6 @@ func stripLeadingLookaheads(pattern string) (string, []lookahead, bool) {
 	return rest, out, true
 }
 
-
 // jsPatternForRE2 rewrites JS-only escape spellings a
 // browser pattern accepts (compiled with the v flag)
 // into RE2 spellings of the same constraint

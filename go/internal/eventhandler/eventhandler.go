@@ -506,12 +506,14 @@ var (
 			`location\s*\.\s*(?:assign|replace)\s*\(`)
 	placeholderRe  = regexp.MustCompile(`^\x01([0-9]+)\x02`)
 	functionCtorRe = regexp.MustCompile(sinkQualifier +
-		`Function\s*(?:\(|\x01)`)
+		`Function\s*(?:\.\s*(?:call|apply)\s*)?(?:\(|\x01)`)
 	// Review 2026-12-28b: a string literal first
 	// argument to a timer is compiled like eval; a
-	// function reference (no placeholder) is not.
+	// function reference (no placeholder) is not. The
+	// .call/.apply spellings carry the string as the
+	// second argument (lane BP 2026-12-30).
 	timerStringRe = regexp.MustCompile(sinkQualifier +
-		`(?:setTimeout|setInterval)\s*\(\s*(?:\(\s*)*\x01`)
+		`(?:setTimeout|setInterval)\s*(?:\(\s*(?:\(\s*)*|\.\s*call\s*\(\s*[^,()]+,\s*(?:\(\s*)*|\.\s*apply\s*\(\s*[^,()]+,\s*\[\s*)\x01`)
 )
 
 // dangerousSink classifies a handler body by the first

@@ -13,6 +13,7 @@ package jsonx
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -444,8 +445,9 @@ func normalizeTyped(value any, depth int) (any, bool) {
 
 // structToObject renders a hand-built struct as an
 // ordered Object by its json tags (field order kept,
-// "-" skipped, omitempty honoured, embedded structs
-// flattened), converting field values recursively so a
+// "-" skipped, omitempty and ",string" honoured with
+// encoding/json semantics, embedded structs flattened),
+// converting field values recursively so a
 // nested Object stays an object instead of its exported
 // Keys/Values fields (2026-12-29 second pass). Depth
 // bounds cyclic hand-built values.
@@ -465,6 +467,7 @@ func structToObject(rv reflect.Value, depth int) *Object {
 		value  any
 		depth  int
 		tagged bool
+		omit   bool // omitempty and empty: judged after dominance
 	}
 	var cands []candidate
 	var collect func(rv reflect.Value, embedDepth int)
@@ -520,20 +523,33 @@ func structToObject(rv reflect.Value, depth int) *Object {
 			if name == "" {
 				name = field.Name
 			}
-			omitEmpty := false
+			omitEmpty, quoted := false, false
 			for _, opt := range splitComma(opts) {
-				if opt == "omitempty" {
+				switch opt {
+				case "omitempty":
 					omitEmpty = true
+				case "string":
+					quoted = true
 				}
 			}
-			if omitEmpty && fv.IsZero() {
-				continue
-			}
+			// Omitempty is not applied here: dominance
+			// resolves first, and an omitted winner
+			// must not resurrect the losing duplicate
+			// (2026-12-30). Emptiness is encoding/json's
+			// isEmptyValue, not IsZero: an empty slice
+			// omits, a zero array/struct does not.
+			omit := omitEmpty && isEmptyJSONValue(fv)
 			value := fv.Interface()
-			if norm, ok := normalizeTyped(value, depth+1); ok {
+			if quoted {
+				if text, ok := quotedStringValue(fv); ok {
+					value = text
+				} else if norm, ok := normalizeTyped(value, depth+1); ok {
+					value = norm
+				}
+			} else if norm, ok := normalizeTyped(value, depth+1); ok {
 				value = norm
 			}
-			cands = append(cands, candidate{name, value, embedDepth, tagged})
+			cands = append(cands, candidate{name, value, embedDepth, tagged, omit})
 		}
 	}
 	collect(rv, 0)
@@ -575,10 +591,88 @@ func structToObject(rv reflect.Value, depth int) *Object {
 		if len(shallow) != 1 {
 			continue // ambiguous duplicate: dropped
 		}
+		if shallow[0].omit {
+			continue // dominant field omitted as empty
+		}
 		obj.Keys = append(obj.Keys, name)
 		obj.Values[name] = shallow[0].value
 	}
 	return obj
+}
+
+// isEmptyJSONValue mirrors encoding/json's omitempty
+// emptiness: false, 0, a nil pointer/interface, or an
+// empty array/slice/map/string. A zero struct or array
+// of zeroes is not empty.
+func isEmptyJSONValue(fv reflect.Value) bool {
+	switch fv.Kind() {
+	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
+		return fv.Len() == 0
+	case reflect.Bool:
+		return !fv.Bool()
+	case reflect.Complex64, reflect.Complex128:
+		return fv.Complex() == 0
+	case reflect.Int, reflect.Int8, reflect.Int16,
+		reflect.Int32, reflect.Int64:
+		return fv.Int() == 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16,
+		reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return fv.Uint() == 0
+	case reflect.Float32, reflect.Float64:
+		return fv.Float() == 0
+	case reflect.Interface, reflect.Pointer:
+		return fv.IsNil()
+	}
+	return false
+}
+
+// quotedStringValue applies the ",string" tag option:
+// a string/bool/number field (behind a pointer or
+// interface) renders as a JSON string carrying its
+// literal form, so 3 becomes "3" and "x" becomes
+// "\"x\"", exactly as encoding/json marshals it. A
+// Marshaler/TextMarshaler field renders by its own
+// marshaling and the option does not apply; ok is
+// false then, and for kinds the option ignores.
+func quotedStringValue(fv reflect.Value) (string, bool) {
+	value := fv
+	for value.Kind() == reflect.Pointer ||
+		value.Kind() == reflect.Interface {
+		if value.IsNil() {
+			return "", false
+		}
+		if _, isMarshaler := value.Interface().(json.Marshaler); isMarshaler {
+			return "", false
+		}
+		if _, isText := value.Interface().(encoding.TextMarshaler); isText {
+			return "", false
+		}
+		value = value.Elem()
+	}
+	switch value.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16,
+		reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16,
+		reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+	default:
+		return "", false
+	}
+	if !value.CanInterface() {
+		return "", false
+	}
+	if _, isMarshaler := value.Interface().(json.Marshaler); isMarshaler {
+		return "", false
+	}
+	if _, isText := value.Interface().(encoding.TextMarshaler); isText {
+		return "", false
+	}
+	raw, err := json.Marshal(value.Interface())
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
 }
 
 func splitComma(s string) []string {

@@ -1014,9 +1014,13 @@ func callbackNameOf(key string) string {
 func originOf(u *url.URL) string {
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(foldLookalikes(u.Hostname()))
-	host = strings.TrimRight(host, ".")
+	// One trailing dot folds; two are a distinct host.
+	// Only a numeric 127.* IPv4 spelling is loopback:
+	// 127.evil.example.test is an ordinary DNS name and
+	// must not pool with localhost (wave9 BQ).
+	host = strings.TrimSuffix(host, ".")
 	if host == "localhost" || host == "::1" ||
-		strings.HasPrefix(host, "127.") {
+		isNumericLoopback(host) {
 		host = "localhost"
 	}
 	port := u.Port()
@@ -1034,6 +1038,22 @@ func originOf(u *url.URL) string {
 		host += ":" + port
 	}
 	return scheme + "://" + host
+}
+
+// isNumericLoopback reports a dotted-numeric 127.*
+// IPv4 spelling (127.0.0.1, 127.1); every label must be
+// decimal digits, so 127.evil… never qualifies.
+func isNumericLoopback(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 || len(parts) > 4 || parts[0] != "127" {
+		return false
+	}
+	for _, part := range parts {
+		if !isAllDigits(part) {
+			return false
+		}
+	}
+	return true
 }
 
 // scrubTemplate scrubs each segment of a rendered

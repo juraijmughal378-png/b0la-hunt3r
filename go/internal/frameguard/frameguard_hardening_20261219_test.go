@@ -180,7 +180,9 @@ func TestH19HostAndTemplateHygiene(t *testing.T) {
 	same := []struct{ pageURL, body string }{
 		{"https://app.example.test/dashboard", `<iframe src="https://app。example。test/panel"></iframe>`},
 		{"https://app.example.test/dashboard", `<iframe src="https://ａpp.example.test/panel"></iframe>`},
-		{"https://app.example.test/dashboard", `<iframe src="https://app.example.test../panel"></iframe>`},
+		// A double trailing dot is NOT here: it is an
+		// invalid host, not the page origin (lane AX
+		// 2026-12-30; see laneax_wave7_test.go).
 		{"https://bücher.example.test/dashboard", `<iframe src="https://xn--bcher-kva.example.test/panel"></iframe>`},
 		{"https://127.0.0.1/dashboard", `<iframe src="https://[::ffff:127.0.0.1]/panel"></iframe>`},
 	}

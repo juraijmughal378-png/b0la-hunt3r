@@ -309,7 +309,7 @@ func hexDigit(c byte) (int, bool) {
 
 // scan inventories one body. add records one hit.
 func scan(rawBody string, page *url.URL, add func(verdict string, loud bool, shape string)) {
-	body := normalize20261229b(normalize20261229(codeView(rawBody)))
+	body := normalize20261230(normalize20261229b(normalize20261229(codeView(rawBody))))
 	emit := func(kind, literal string) {
 		target := targetKind(page, literal)
 		shape := kind + ":" + target
@@ -449,9 +449,15 @@ func normalizeBackslashes(s string) string {
 
 // originHost is the lower-cased host with a default port
 // stripped (leading zeros fold: :0443 is :443), so
-// app.test and app.test:443 compare equal.
+// app.test and app.test:443 compare equal. One trailing
+// root dot folds (app.test. is app.test to a browser); a
+// double dot is an invalid host and stays distinct
+// (lane AX 2026-12-30).
 func originHost(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, "..") {
+		host = strings.TrimSuffix(host, ".")
+	}
 	port := u.Port()
 	if port == "" {
 		return host

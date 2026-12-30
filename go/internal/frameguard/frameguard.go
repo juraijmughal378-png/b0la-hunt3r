@@ -1417,7 +1417,9 @@ func isLoopbackHost(host string) bool {
 // foldHost applies the browser IDNA-ish folds origin
 // comparison needs: case, fullwidth/lookalike letters,
 // unicode full stops as label separators, format
-// characters dropped, trailing dots dropped.
+// characters dropped, one trailing root dot dropped (a
+// double dot is an invalid host, not the valid host:
+// lane AX 2026-12-30, cspguard 2026-12-28b parity).
 func foldHost(host string) string {
 	host = strings.Map(func(r rune) rune {
 		switch r {
@@ -1435,7 +1437,11 @@ func foldHost(host string) string {
 		}
 		return r
 	}, host)
-	return strings.TrimRight(strings.ToLower(host), ".")
+	host = strings.ToLower(host)
+	if !strings.HasSuffix(host, "..") {
+		host = strings.TrimSuffix(host, ".")
+	}
+	return host
 }
 
 // decodePunycodeLabel decodes one xn-- label body

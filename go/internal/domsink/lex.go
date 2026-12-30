@@ -26,7 +26,7 @@ var (
 	// Reflect.set(el, "innerHTML", v) is the innerHTML
 	// sink spelled reflectively (2026-12-29); the
 	// property literal is the second argument.
-	reflectSetRe = regexp.MustCompile("\\bReflect\\s*\\.\\s*set\\s*\\([^,]*,\\s*\x01([0-9]+)\x02\\s*,")
+	reflectSetRe = regexp.MustCompile("\\bReflect\\s*\\.\\s*set\\s*\\([^,]*,\\s*\x01([0-9]+)\x02((?:\\s*\\+\\s*\x01[0-9]+\x02)*)\\s*,")
 )
 
 func executableScriptType(typ string) bool {
@@ -69,12 +69,23 @@ func lexJS(src string) (string, []string) {
 	})
 	code = reflectSetRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := reflectSetRe.FindStringSubmatch(m)
-		switch literalValue(literals, sub[1]) {
+		// A concatenated property name ("inner"+"HTML")
+		// is the same sink (lane BP 2026-12-30).
+		prop := literalValue(literals, sub[1])
+		for _, idx := range literalIndexRe.FindAllStringSubmatch(sub[2], -1) {
+			prop += literalValue(literals, idx[1])
+		}
+		switch prop {
 		case "innerHTML", "outerHTML", "srcdoc":
-			return m + " ." + literalValue(literals, sub[1]) + " = "
+			return m + " ." + prop + " = "
 		}
 		return m
 	})
+	// Alias/Reflect normalisation runs before bracket
+	// folding (Reflect.construct(Function, ["x"]) would
+	// lose its array to .x) and again after it
+	// (const e = window['eval'] only folds then).
+	code = normalizeAliasReflect(code, literals)
 	code = bracketMemberRe.ReplaceAllStringFunc(code, func(m string) string {
 		sub := bracketMemberRe.FindStringSubmatch(m)
 		n, err := strconv.Atoi(sub[1])
@@ -83,6 +94,7 @@ func lexJS(src string) (string, []string) {
 		}
 		return "." + literals[n]
 	})
+	code = normalizeAliasReflect(code, literals)
 	return code, literals
 }
 

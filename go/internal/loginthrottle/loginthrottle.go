@@ -265,14 +265,28 @@ var methodHomoglyphs = map[rune]rune{
 // template: a hand-built query/fragment suffix carries
 // values and never prints, credential-pair and
 // oversized segments redact, the rest folds by the
-// shared models rule. Scheme and host pass through.
+// shared models rule. The authority renders normalised
+// (userinfo stripped, secret-shaped host redacted).
 func scrubEndpoint(endpoint string) string {
 	if i := strings.IndexAny(endpoint, "?#"); i >= 0 {
 		endpoint = endpoint[:i]
 	}
 	prefix := ""
 	rest := endpoint
-	if i := strings.Index(endpoint, "://"); i >= 0 {
+	if strings.HasPrefix(endpoint, "//") {
+		authority := endpoint[2:]
+		rest = ""
+		if j := strings.Index(authority, "/"); j >= 0 {
+			authority, rest = authority[:j], authority[j:]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			authority = authority[at+1:]
+		}
+		prefix = "//" + normaliseHost("", authority)
+		if rest == "" {
+			return prefix
+		}
+	} else if i := strings.Index(endpoint, "://"); i >= 0 {
 		if j := strings.Index(endpoint[i+3:], "/"); j >= 0 {
 			prefix, rest = endpoint[:i+3+j], endpoint[i+3+j:]
 		} else {
@@ -285,6 +299,12 @@ func scrubEndpoint(endpoint string) string {
 		if at := strings.LastIndex(prefix, "@"); at >= i+3 {
 			prefix = prefix[:i+3] + prefix[at+1:]
 		}
+		// Secret-shaped / disguised hosts never print
+		// verbatim either (2026-12-30): the authority
+		// renders through the same normalisation
+		// Analyze applies.
+		prefix = prefix[:i] + "://" +
+			normaliseHost(prefix[:i], prefix[i+3:])
 		if rest == "" {
 			return prefix
 		}
@@ -810,11 +830,13 @@ func authSegmentName(seg string) string {
 }
 
 // normaliseHost folds host spellings of one endpoint:
-// case, trailing dot, the scheme's own default port
-// (only that scheme's — http://h:443 is a different
-// endpoint from http://h) and IPv6 literal spellings.
+// case, fullwidth spelling, trailing dot, the scheme's
+// own default port (only that scheme's — http://h:443
+// is a different endpoint from http://h) and IPv6
+// literal spellings. A secret-shaped host redacts to
+// {redacted}~hash (2026-12-30).
 func normaliseHost(scheme, host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.ToLower(strings.TrimSpace(hostFold(host)))
 	name, port := host, ""
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		name, port = h, p
@@ -826,7 +848,9 @@ func normaliseHost(scheme, host string) string {
 	if ip := net.ParseIP(name); ip != nil {
 		name = ip.String()
 	}
-	if strings.Contains(name, ":") {
+	if secretHostName(name) {
+		name = "{redacted}~" + hostHash(name)
+	} else if strings.Contains(name, ":") {
 		name = "[" + name + "]"
 	}
 	defaultPort := map[string]string{"http": "80", "https": "443"}[strings.ToLower(scheme)]

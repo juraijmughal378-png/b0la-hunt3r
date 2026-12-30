@@ -169,7 +169,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			groups[key] = g
 		}
 		g.entry.Hits++
-		g.identities[normalizeLabel(ex.IdentityLabel)] = true
+		if label := normalizeLabel(ex.IdentityLabel); label != "" {
+			g.identities[label] = true
+		}
 		g.statuses[ex.Status] = true
 		if shape != "" {
 			g.shapes[shape] = true
@@ -189,22 +191,33 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Response side: judgeable only when headers
 		// were captured (nil = not captured).
 		if ex.ResponseHeaders != nil {
-			ct, hasCT := models.HeaderValue(ex.ResponseHeaders, "content-type")
-			category := ""
-			if hasCT {
-				category = attachmentLikeTypes[mediaTypeOf(ct)]
+			// Duplicate Content-Type records are judged
+			// each, as in the sibling guards (wave 9,
+			// 2026-12-30): which duplicate a stack reads
+			// is stack-dependent, so a clean first must
+			// not hide an attachment-like second.
+			// Distinct categories only; identical
+			// duplicates count once.
+			var categories []string
+			seenCategory := map[string]bool{}
+			for _, ct := range models.HeaderValues(ex.ResponseHeaders, "content-type") {
+				if category := attachmentLikeTypes[mediaTypeOf(ct)]; category != "" &&
+					!seenCategory[category] {
+					seenCategory[category] = true
+					categories = append(categories, category)
+				}
 			}
-			disposition := models.HasHeader(ex.ResponseHeaders, "content-disposition")
-			switch {
-			case disposition:
+			if models.HasHeader(ex.ResponseHeaders, "content-disposition") {
 				shape := "disposition:present"
-				if category != "" {
-					shape += "+" + category
+				if len(categories) > 0 {
+					shape += "+" + categories[0]
 				}
 				add(ex, template, VerdictDispositionPresent, false, shape)
-			case category != "":
-				add(ex, template, VerdictAttachmentNoDisposition, true,
-					"content-type:"+category)
+			} else {
+				for _, category := range categories {
+					add(ex, template, VerdictAttachmentNoDisposition, true,
+						"content-type:"+category)
+				}
 			}
 		}
 

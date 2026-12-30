@@ -32,7 +32,15 @@
 // judged, loudest first:
 //
 //   - host_param_served: a host-shaped parameter with a
-//     non-empty value was served 2xx at least once.
+//     non-empty value naming a foreign host was served
+//     2xx at least once. A value that merely names the
+//     recorded origin itself (host=app.example.test on
+//     app.example.test, base_url=https://app.example.test/)
+//     is a legitimate echo no absolute URL can leave the
+//     origin through, and is not flagged — the analogue
+//     of hpp's same-value duplicates (Lane AE,
+//     2026-12-30). Header presence is unaffected: its
+//     value is redacted, so it cannot be compared.
 //   - userinfo_url_served: an absolute-form URL carrying
 //     userinfo was served 2xx at least once.
 //   - host_param_refused: a host-shaped parameter was sent
@@ -548,7 +556,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			record(method, endpoint, ParamUserinfo, ex.IdentityLabel, ex.Status, true)
 		}
 		for _, param := range queryParams(parsed) {
-			if isHostParam(param.name) && strings.TrimSpace(param.value) != "" {
+			if isHostParam(param.name) && strings.TrimSpace(param.value) != "" &&
+				!suppliedOwnHost(parsed, param.value) {
 				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, false)
 			}
 		}
@@ -564,7 +573,8 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 		}
 		for _, param := range bodyParams(ex.RequestBody) {
-			if isHostParam(param.name) && strings.TrimSpace(param.value) != "" {
+			if isHostParam(param.name) && strings.TrimSpace(param.value) != "" &&
+				!suppliedOwnHost(parsed, param.value) {
 				record(method, endpoint, param.name, ex.IdentityLabel, ex.Status, false)
 			}
 		}
@@ -602,6 +612,63 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		return out[i].Param < out[j].Param
 	})
 	return out
+}
+
+// suppliedOwnHost reports whether a host-shaped
+// parameter value merely names the recorded URL's own
+// authority: a bare host[:port], or a URL (or
+// protocol-relative //host) on the same scheme and
+// authority with no userinfo, query, fragment or
+// non-root path. Case, trailing dots, fullwidth
+// spellings and default ports fold through
+// normaliseHost, so APP.example.test.:443 on an https
+// recording is the own host, while app.example.test:8443
+// and app.example.test@evil.example.test are foreign.
+// The value is compared in memory only, never recorded.
+// A redacted (token-shaped) label never proves sameness:
+// two distinct secret labels both render {redacted}, so
+// only an exact spelling match suppresses there.
+func suppliedOwnHost(parsed *url.URL, value string) bool {
+	if parsed.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	own := normaliseHost(scheme, parsed.Host)
+	sameAuthority := func(authority string) bool {
+		if authority == "" || strings.ContainsAny(authority, " \t\r\n\\@") {
+			return false
+		}
+		supplied := normaliseHost(scheme, authority)
+		if strings.Contains(supplied, "{redacted}") ||
+			strings.Contains(own, "{redacted}") {
+			return strings.EqualFold(
+				strings.TrimRight(authority, "."), parsed.Host)
+		}
+		return supplied == own
+	}
+	v := strings.TrimSpace(foldFullwidth(value))
+	if strings.Contains(v, "://") || strings.HasPrefix(v, "//") {
+		supplied, err := parseRecordedURL(v)
+		if err != nil || supplied.User != nil ||
+			supplied.RawQuery != "" || supplied.Fragment != "" ||
+			(supplied.Path != "" && supplied.Path != "/") {
+			return false
+		}
+		if supplied.Scheme != "" &&
+			!strings.EqualFold(supplied.Scheme, scheme) {
+			return false
+		}
+		return sameAuthority(supplied.Host)
+	}
+	// Bare authority, optionally followed by a root path.
+	authority := v
+	if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+		if authority[i:] != "/" {
+			return false
+		}
+		authority = authority[:i]
+	}
+	return sameAuthority(authority)
 }
 
 func rank(verdict string) int {

@@ -99,7 +99,7 @@ func TestAggregationDetailTemplate(t *testing.T) {
 	for _, verdict := range []string{VerdictServed, VerdictParentLink} {
 		e := Entry{Template: "/backups", Method: "GET", Verdict: verdict,
 			Identities: []string{"alice"}, Hits: 1, Statuses: []int{200},
-			Markers: []string{"title-index-of"}}
+			Markers: []string{"title-index-of", "parent-directory-link", "file-listing-links"}}
 		d := e.Detail()
 		if !strings.Contains(d, "/backups") || !strings.Contains(d, "signal only") ||
 			!strings.Contains(d, "fix") {

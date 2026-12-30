@@ -259,7 +259,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if strings.TrimSpace(e.ResponseBody) == "" {
 			continue
 		}
-		v, err := jsonx.Parse([]byte(stripXSSIPrefix(e.ResponseBody)))
+		v, err := parseDupJSON([]byte(stripXSSIPrefix(e.ResponseBody)))
 		if err != nil {
 			continue
 		}
@@ -279,9 +279,21 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			// sentinels and stay loud.
 			quietSecret := meta || secretDescriptorField(field) ||
 				emptyOrMasked(value)
+			// A shaped value under a metadata/descriptor
+			// name is the data itself, whatever the name
+			// claims: apiKeyId carrying a full key, or
+			// passwordChangedAt carrying one, is not
+			// quiet inventory (2026-12-30 lane AV).
+			suppressed := meta || secretDescriptorField(field)
+			shape, shapeLoud := "", false
+			if suppressed && !(isSecret && !quietSecret) {
+				shape, shapeLoud = valueShape(value)
+			}
 			switch {
 			case isSecret && !quietSecret:
 				add(method, template, VerdictSecretField, displayField(field, secretName), "", true, e)
+			case shape != "":
+				add(method, template, VerdictPIIValue, "", shape, shapeLoud, e)
 			case isSecret && quietSecret:
 				// Metadata about a secret (passwordChangedAt,
 				// hasPassword, secretQuestion) is inventory,
@@ -336,10 +348,12 @@ func walk(v any, depth int, nodes *int, fn func(field, value string)) {
 	}
 	*nodes++
 	switch t := v.(type) {
+	case *dupObject:
+		walkObject(t, depth, nodes, fn)
 	case *jsonx.Object:
-		walkObject(t.Keys, t.Values, depth, nodes, fn)
+		walkObject(dupFromJSONX(t.Keys, t.Values), depth, nodes, fn)
 	case jsonx.Object:
-		walkObject(t.Keys, t.Values, depth, nodes, fn)
+		walkObject(dupFromJSONX(t.Keys, t.Values), depth, nodes, fn)
 	case []any:
 		for _, item := range t {
 			if *nodes > maxWalkNodes {
@@ -360,23 +374,6 @@ func walk(v any, depth int, nodes *int, fn func(field, value string)) {
 	}
 }
 
-// walkObject visits each distinct key once (duplicate
-// JSON keys are one field) and stops at the node cap,
-// so a flat 100k-key object cannot walk past it.
-func walkObject(keys []string, values map[string]any, depth int, nodes *int, fn func(field, value string)) {
-	seen := map[string]bool{}
-	for _, k := range keys {
-		if *nodes > maxWalkNodes {
-			return
-		}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		walkField(values[k], k, depth, nodes, fn)
-	}
-}
-
 func walkField(v any, field string, depth int, nodes *int, fn func(field, value string)) {
 	if *nodes > maxWalkNodes {
 		return
@@ -386,7 +383,7 @@ func walkField(v any, field string, depth int, nodes *int, fn func(field, value 
 	case string:
 		fn(field, t)
 		walkEncodedJSON(t, depth, nodes, fn)
-	case *jsonx.Object, jsonx.Object, []any:
+	case *dupObject, *jsonx.Object, jsonx.Object, []any:
 		if field != "" && (fieldMatches(field, secretFields) || fieldMatches(field, piiFields)) {
 			// A sensitive field holding a container is
 			// still serialised: {"password":{"hash":...}}
@@ -437,10 +434,12 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 	}
 	*nodes++
 	switch t := v.(type) {
+	case *dupObject:
+		walkObject(t, depth, nodes, fn)
 	case *jsonx.Object:
-		walkObject(t.Keys, t.Values, depth, nodes, fn)
+		walkObject(dupFromJSONX(t.Keys, t.Values), depth, nodes, fn)
 	case jsonx.Object:
-		walkObject(t.Keys, t.Values, depth, nodes, fn)
+		walkObject(dupFromJSONX(t.Keys, t.Values), depth, nodes, fn)
 	case []any:
 		for _, item := range t {
 			if *nodes > maxWalkNodes {
@@ -462,16 +461,51 @@ func walkNamed(v any, field string, depth int, nodes *int, fn func(field, value 
 
 // stripXSSIPrefix removes an anti-hijacking guard prefix
 // ()]}', or for(;;); / while(1);) a client strips before
-// parsing the JSON behind it (2026-12-29 third pass), and
-// surrounding whitespace. Anything else is returned as-is.
+// parsing the JSON behind it (2026-12-29 third pass), a
+// JSONP callback wrapper (cb({...});, optionally behind
+// the /**/ anti-hijacking comment) whose argument the
+// client reads the same way (2026-12-30 wave4), and
+// surrounding whitespace. Anything else is returned as-is:
+// a call whose argument is not a JSON container, or with
+// trailing content after the closing paren, is not a
+// wrapper and stays unjudged.
 func stripXSSIPrefix(s string) string {
-	trimmed := strings.TrimSpace(s)
+	// A BOM before the JSON is encoding dressing a
+	// client strips the same way (2026-12-30 lane AV).
+	trimmed := strings.TrimSpace(strings.TrimPrefix(
+		strings.TrimSpace(s), "\ufeff"))
 	for _, prefix := range []string{")]}',", "for(;;);", "while(1);"} {
 		if strings.HasPrefix(trimmed, prefix) {
 			return strings.TrimSpace(trimmed[len(prefix):])
 		}
 	}
-	return trimmed
+	body := strings.TrimSpace(strings.TrimPrefix(trimmed, "/**/"))
+	// Callback name: dotted JS identifiers (app.cb,
+	// jQuery3510_123), then '(' opening the argument.
+	i := 0
+	for i < len(body) && (body[i] == '_' || body[i] == '$' || body[i] == '.' ||
+		body[i] >= 'a' && body[i] <= 'z' ||
+		body[i] >= 'A' && body[i] <= 'Z' ||
+		body[i] >= '0' && body[i] <= '9') {
+		i++
+	}
+	if i == 0 || i >= len(body) || body[i] != '(' ||
+		body[0] == '.' || body[i-1] == '.' ||
+		body[0] >= '0' && body[0] <= '9' ||
+		strings.Contains(body[:i], "..") {
+		return trimmed
+	}
+	rest := strings.TrimSpace(body[i+1:])
+	if len(rest) < 2 || rest[0] != '{' && rest[0] != '[' {
+		return trimmed
+	}
+	// The wrapper must close the body: ')' with an
+	// optional ';' after it, nothing else.
+	end := strings.TrimSpace(strings.TrimSuffix(rest, ";"))
+	if !strings.HasSuffix(end, ")") {
+		return trimmed
+	}
+	return strings.TrimSpace(end[:len(end)-1])
 }
 
 // walkEncodedJSON walks a JSON object/array serialised
@@ -487,7 +521,7 @@ func walkEncodedJSON(value string, depth int, nodes *int, fn func(field, value s
 		(trimmed[0] != '{' && trimmed[0] != '[') {
 		return
 	}
-	parsed, err := jsonx.Parse([]byte(trimmed))
+	parsed, err := parseDupJSON([]byte(trimmed))
 	if err != nil {
 		return
 	}

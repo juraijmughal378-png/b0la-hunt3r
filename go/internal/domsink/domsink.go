@@ -147,15 +147,19 @@ var (
 	jqueryHTMLRe = regexp.MustCompile(`\.html\s*\(\s*[^)\s]`)
 	// Tagged-template calls (eval`...`) lex to the name
 	// directly followed by a literal placeholder.
-	evalRe     = regexp.MustCompile(`\beval\s*(?:\(|\)\s*\(|\x01)`)
-	functionRe = regexp.MustCompile(`\bFunction\s*(?:\(|\x01)`)
+	// .call/.apply forms execute the same code
+	// (lane BP 2026-12-30).
+	evalRe     = regexp.MustCompile(`\beval\s*(?:\.\s*(?:call|apply)\s*)?(?:\(|\)\s*\(|\x01)`)
+	functionRe = regexp.MustCompile(`\bFunction\s*(?:\.\s*(?:call|apply)\s*)?(?:\(|\x01)`)
 	// A parenthesised string is still a string timer:
-	// setTimeout(("tick()")) (wave45).
-	timerRe = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*(?:\\(\\s*(?:\\(\\s*)*)?\x01")
+	// setTimeout(("tick()")) (wave45). The .call/.apply
+	// spellings carry the string as the second argument
+	// (or first array element).
+	timerRe = regexp.MustCompile("\\b(setTimeout|setInterval)\\s*(?:\\(\\s*(?:\\(\\s*)*|\\.\\s*call\\s*\\(\\s*[^,()]+,\\s*(?:\\(\\s*)*|\\.\\s*apply\\s*\\(\\s*[^,()]+,\\s*\\[\\s*)?\x01")
 	// Review 2026-12-28: a timer whose first argument
 	// is a source expression executes that string.
-	timerSourceRe = regexp.MustCompile(`\b(setTimeout|setInterval)\s*\(\s*(?:location\s*\.|document\s*\.|window\s*\.\s*name\b|localStorage\b|sessionStorage\b|(?:event|e|msg|evt)\s*\.\s*data\b)`)
-	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*\(`)
+	timerSourceRe = regexp.MustCompile(`\b(setTimeout|setInterval)\s*(?:\(\s*|\.\s*call\s*\(\s*[^,()]+,\s*|\.\s*apply\s*\(\s*[^,()]+,\s*\[\s*)(?:location\s*\.|document\s*\.|window\s*\.\s*name\b|localStorage\b|sessionStorage\b|(?:event|e|msg|evt)\s*\.\s*data\b)`)
+	docWriteRe    = regexp.MustCompile(`\bdocument\s*\.\s*(write|writeln)\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 	locationRe    = regexp.MustCompile(`\blocation\s*\.\s*(hash|search|href|pathname)\b`)
 	documentSrcRe = regexp.MustCompile(`\bdocument\s*\.\s*(URL|referrer|documentURI|cookie)\b`)
 	windowNameRe  = regexp.MustCompile(`\bwindow\s*\.\s*name\b`)

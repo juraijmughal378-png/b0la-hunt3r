@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -691,7 +692,24 @@ var credentialPrefixes = []string{
 	"aiza", "ya29.",
 }
 
+// distinctiveCredentialPrefixes match anywhere in the
+// string, even glued after other text ("alice:sk_live_…",
+// "xsk_live_…"): no ordinary word contains them, so the
+// separator boundary below only guards the ambiguous
+// short prefixes ("sk-" inside "task-force", "akia"
+// inside a longer word) (2026-12-30).
+var distinctiveCredentialPrefixes = []string{
+	"sk_live", "sk_test", "ghp_", "gho_", "ghu_",
+	"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
+	"xoxa-", "xoxp-", "xoxr-", "xoxs-", "ya29.",
+}
+
 func credentialPrefix(lower string) bool {
+	for _, prefix := range distinctiveCredentialPrefixes {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
 	for _, prefix := range credentialPrefixes {
 		// A credential prefix buried after a short stem
 		// (x-sk_live_...) is still credential material;
@@ -890,6 +908,21 @@ func normaliseAlg(value any) string {
 // dropped, so padding spellings aggregate and a label
 // cannot inject report lines (wave 43, sibling pattern).
 func normalizeLabel(label string) string {
+	// Encoded spellings (alice%40…, sk%5Flive_…) decode
+	// before judging, as headerpolicy labels already do,
+	// so the encoded form cannot print what the plain
+	// form redacts (2026-12-30b).
+	for i := 0; i < 3; i++ {
+		decoded := label
+		if unescaped, err := url.PathUnescape(decoded); err == nil {
+			decoded = unescaped
+		}
+		decoded = html.UnescapeString(decoded)
+		if decoded == label {
+			break
+		}
+		label = decoded
+	}
 	label = strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
 			return ' '
@@ -905,13 +938,62 @@ func normalizeLabel(label string) string {
 	}
 	// A token- or email-shaped label is credential/PII
 	// material, not an identity name (2026-12-19).
+	lower := strings.ToLower(fields[0])
 	if strings.Contains(fields[0], "@") ||
-		credentialPrefix(strings.ToLower(fields[0])) ||
+		credentialPrefix(lower) ||
+		// A password/secret-bearing label
+		// ("bob:password-…", "bob:secret-…") carries
+		// the value after the word, as a claim name
+		// already judges it (2026-12-30/30b), and a
+		// credential pair (token=…, api_key:…) carries
+		// it after the separator.
+		strings.Contains(lower, "password") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "s3cr3t") ||
+		credentialPairLabel(lower) ||
 		tokenShapedName(fields[0]) ||
 		jwtShaped(fields[0]) {
 		return "{redacted}"
 	}
 	return fields[0]
+}
+
+// credentialPairLabel reports a name=value / name:value
+// label whose name names a credential (2026-12-30b,
+// exposure/headerpolicy parity).
+func credentialPairLabel(lower string) bool {
+	i := strings.IndexAny(lower, "=:")
+	if i <= 0 || i == len(lower)-1 {
+		return false
+	}
+	name := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, lower[:i])
+	switch name {
+	case "key", "token", "secret", "password", "passwd", "pwd",
+		"auth", "session", "sessionid", "sid", "apikey",
+		"credential", "credentials", "privatekey", "bearer",
+		"cookie", "otp", "pin", "user", "username", "root":
+		return true
+	}
+	for _, suffix := range []string{"token", "secret", "password",
+		"passwd", "credential", "credentials", "apikey",
+		"privatekey", "sessionid"} {
+		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+			return true
+		}
+	}
+	if strings.HasSuffix(name, "key") && len(name) > 3 {
+		switch name {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // arrayClaimEntries expands objects inside an array claim

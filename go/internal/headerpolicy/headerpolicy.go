@@ -439,7 +439,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		// Cache privacy: judged only when the value was
 		// recorded, the response succeeded, and the
 		// request/response carries authentication evidence.
+		// A value-dropped CC duplicate could carry
+		// no-store/private, so the combined list is
+		// unjudgeable while any record is unrecorded
+		// (2026-12-30b).
 		if ccs := headerValuesFolded(ex.ResponseHeaders, "cache-control"); len(ccs) > 0 &&
+			presentCount(ex.ResponseHeaders, "cache-control") == len(ccs) &&
 			success && (method == "GET" || method == "HEAD") && authenticated(ex) {
 			// Cache-Control is a list header: duplicate
 			// records combine before judging.
@@ -508,7 +513,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			case strings.EqualFold(acao, "null"):
 				add(VerdictCORSNullOriginCreds, method, endpoint, ex.IdentityLabel)
 			default:
+				// A duplicate Origin is judged by
+				// neither record: browsers send
+				// exactly one, so reflecting the
+				// first of two recorded values
+				// claims an allowance that never
+				// took effect, as with duplicate
+				// ACAO/ACAC above (2026-12-30).
 				if origin, ok := headerValueFolded(ex.RequestHeaders, "origin"); ok &&
+					presentCount(ex.RequestHeaders, "origin") == 1 &&
 					sameOrigin(origin, acao) &&
 					externalOrigin(acao, ex.URL) {
 					add(VerdictCORSCredentialedExt, method, endpoint, ex.IdentityLabel)
@@ -627,6 +640,18 @@ func presentCount(headers []models.HeaderRecord, name string) int {
 	return n
 }
 
+// lastHeaderValueRecorded reports whether the last present
+// record for name carries a recorded, safe value.
+func lastHeaderValueRecorded(headers []models.HeaderRecord, name string) bool {
+	recorded := false
+	for _, h := range headers {
+		if h.Present && foldHeaderName(h.Name) == name {
+			recorded = h.Value != "" && headerValueSafeLocal(h.Value)
+		}
+	}
+	return recorded
+}
+
 // cookieFlagsOf returns every recorded Set-Cookie flag set.
 func cookieFlagsOf(ex models.Exchange) []models.CookieFlags {
 	var out []models.CookieFlags
@@ -640,7 +665,11 @@ func cookieFlagsOf(ex models.Exchange) []models.CookieFlags {
 
 func frameStrong(ex models.Exchange) bool {
 	vs := headerValuesFolded(ex.ResponseHeaders, "x-frame-options")
-	if len(vs) == 0 {
+	// A value-dropped duplicate is still a list element:
+	// "unknown, DENY" is neither DENY nor SAMEORIGIN
+	// (2026-12-30b).
+	if len(vs) == 0 ||
+		presentCount(ex.ResponseHeaders, "x-frame-options") != len(vs) {
 		return false
 	}
 	// Duplicate records combine into one list value,
@@ -761,14 +790,22 @@ func hardeningVerdicts(ex models.Exchange) []string {
 		strings.EqualFold(u.Scheme, "https") {
 		if !hasHeaderFolded(resp, "strict-transport-security") {
 			add(VerdictHSTSMissing)
-		} else if v, ok := headerValueFolded(resp, "strict-transport-security"); ok && hstsWeak(v) {
+		} else if v, ok := firstHeaderValueFolded(resp, "strict-transport-security"); ok && hstsWeak(v) {
+			// Browsers process only the first STS
+			// header (RFC 6797), so a value-dropped
+			// first record makes the posture
+			// unjudgeable — a weak second record
+			// must not claim hsts_weak (2026-12-30).
 			add(VerdictHSTSWeak)
 		}
 	}
 	if !hasHeaderFolded(resp, "x-content-type-options") {
 		add(VerdictXCTOMissing)
 	} else if vs := headerValuesFolded(resp, "x-content-type-options"); len(vs) > 0 &&
-		!strings.EqualFold(strings.TrimSpace(strings.Join(vs, ", ")), "nosniff") {
+		// A value-dropped duplicate makes the combined
+		// list value not exactly nosniff (2026-12-30b).
+		(presentCount(resp, "x-content-type-options") != len(vs) ||
+			!strings.EqualFold(strings.TrimSpace(strings.Join(vs, ", ")), "nosniff")) {
 		add(VerdictXCTOInvalid)
 	}
 	// Frame: a recorded CSP suppresses the verdict only
@@ -784,6 +821,10 @@ func hardeningVerdicts(ex models.Exchange) []string {
 	if !hasHeaderFolded(resp, "referrer-policy") {
 		add(VerdictReferrerMissing)
 	} else if vs := headerValuesFolded(resp, "referrer-policy"); len(vs) > 0 &&
+		// Fallback-list semantics: a value-dropped LAST
+		// record could carry the overriding strict token,
+		// so weak is unjudgeable then (2026-12-30b).
+		lastHeaderValueRecorded(resp, "referrer-policy") &&
 		referrerWeak(strings.Join(vs, ", ")) {
 		add(VerdictReferrerWeak)
 	}
