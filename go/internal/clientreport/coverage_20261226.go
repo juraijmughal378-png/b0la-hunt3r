@@ -158,6 +158,8 @@ func renderCoverageMD(c *CoverageSummary) string {
 	fmt.Fprintf(&b, "- Untestable-by-swap operations (outside the plan): %d\n", c.UntestableOps)
 	if c.Complete {
 		b.WriteString("- Complete: every planned row was executed and accounted.\n")
+	} else if c.Planned == 0 {
+		b.WriteString("- Complete: **no** — no planned rows were recorded.\n")
 	} else {
 		b.WriteString("- Complete: **no** — untested, conflicting or unknown rows remain.\n")
 	}
@@ -191,6 +193,8 @@ func renderCoverageHTML(c *CoverageSummary) string {
 	fmt.Fprintf(&b, "<li>Untestable-by-swap operations (outside the plan): %d</li>\n", c.UntestableOps)
 	if c.Complete {
 		b.WriteString("<li>Complete: every planned row was executed and accounted.</li>\n")
+	} else if c.Planned == 0 {
+		b.WriteString("<li>Complete: <strong>no</strong> — no planned rows were recorded.</li>\n")
 	} else {
 		b.WriteString("<li>Complete: <strong>no</strong> — untested, conflicting or unknown rows remain.</li>\n")
 	}

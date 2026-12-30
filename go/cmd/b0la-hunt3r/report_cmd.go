@@ -10,6 +10,7 @@ import (
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/clientreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/evidenceindex"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/fptriage"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
@@ -64,8 +65,57 @@ func cmdPlanLint(argv []string, stdout, stderr io.Writer) int {
 	return exit
 }
 
+// normalizeValueFlags rewrites --name=value into
+// --name value for the named value flags and refuses
+// duplicate flags plus empty or flag-like values, so a
+// repeated flag never silently overwrites the first and
+// a missing value never swallows the next flag (wave 8;
+// parseFlags gained the same rules in wave 12, but this
+// normaliser stays stricter on glued flag-like values).
+// Unknown arguments pass
+// through untouched for parseFlags to refuse with usage;
+// their values are never echoed.
+func normalizeValueFlags(argv, valueFlags []string, usage string, stderr io.Writer) ([]string, bool) {
+	known := map[string]bool{}
+	for _, f := range valueFlags {
+		known[f] = true
+	}
+	seen := map[string]bool{}
+	var out []string
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		name, value, glued := strings.Cut(arg, "=")
+		switch {
+		case glued && known[name]:
+			if seen[name] || value == "" || strings.HasPrefix(value, "--") {
+				fmt.Fprintln(stderr, usage)
+				return nil, false
+			}
+			seen[name] = true
+			out = append(out, name, value)
+		case known[arg]:
+			if seen[arg] || i+1 >= len(argv) ||
+				argv[i+1] == "" || strings.HasPrefix(argv[i+1], "--") {
+				fmt.Fprintln(stderr, usage)
+				return nil, false
+			}
+			seen[arg] = true
+			out = append(out, arg, argv[i+1])
+			i++
+		default:
+			out = append(out, arg)
+		}
+	}
+	return out, true
+}
+
 func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]"
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--owner", "--as", "--in", "--out", "--format"}, usage, stderr)
+	if !ok {
+		return 2
+	}
 	fs, ok := parseFlags(argv, []string{"--owner", "--as", "--in", "--out", "--format"}, nil, usage, stderr)
 	if !ok {
 		return 2
@@ -371,7 +421,13 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--owner", "--as", "--format", "--out"},
+		usage, stderr)
+	if !ok {
+		return 2
+	}
 	values := map[string]string{}
 	includeTaxonomy := false
 	var packPaths []string
@@ -383,7 +439,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -474,6 +530,19 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		in.Telemetry = tel
+	}
+	if values["--fp-triage"] != "" {
+		raw, err := os.ReadFile(values["--fp-triage"])
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read fp-triage input: %s\n", errNoEcho(err, values["--fp-triage"]))
+			return 2
+		}
+		fp, err := fpTriageSummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.FPTriage = fp
 	}
 	if values["--matrix"] != "" {
 		raw, err := os.ReadFile(values["--matrix"])
@@ -687,6 +756,28 @@ func telemetrySummaryFromJSON(raw []byte) (*clientreport.TelemetrySummary, error
 		if r.Verdict == "violation" && len(sum.ViolationLines) < 50 {
 			sum.ViolationLines = append(sum.ViolationLines, fmt.Sprintf("#%d %s %s object %s reader %s owner %s status %d state_changing=%v",
 				r.Index, r.Method, r.Path, r.ObjectID, r.Reader, r.Owner, r.Status, r.StateChanging))
+		}
+	}
+	return sum, nil
+}
+
+// fpTriageSummaryFromJSON converts fp-triage --json
+// after strict ParseReport recount (CLI 204).
+func fpTriageSummaryFromJSON(raw []byte) (*clientreport.FPTriageSummary, error) {
+	rep, err := fptriage.ParseReport(raw)
+	if err != nil {
+		return nil, fmt.Errorf("fp-triage input refused: %w", err)
+	}
+	sum := &clientreport.FPTriageSummary{
+		Total: rep.Total, Confirmed: rep.Confirmed, StateChanging: rep.StateChanging,
+		Public: rep.Public, EmptyRedacted: rep.EmptyRedacted, SessionAlias: rep.SessionAlias,
+		Enforced: rep.Enforced, Inconclusive: rep.Inconclusive,
+		GateTripped: rep.Gate.Tripped, GateReasons: rep.Gate.Reasons,
+	}
+	for _, r := range rep.Rows {
+		if r.Verdict == "confirmed_leak" && len(sum.ConfirmedLines) < 50 {
+			sum.ConfirmedLines = append(sum.ConfirmedLines, fmt.Sprintf("#%d %s %s owner %s attacker %s markers %d/%d state_changing=%v",
+				r.Index, r.Method, r.Path, r.Owner, r.Attacker, r.MarkersInAtk, r.MarkersTotal, r.StateChanging))
 		}
 	}
 	return sum, nil

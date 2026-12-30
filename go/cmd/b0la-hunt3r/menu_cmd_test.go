@@ -94,12 +94,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"14\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"15\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 13 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 14 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -362,5 +362,16 @@ func TestMenu13TelemetryBola(t *testing.T) {
 	}
 	if !strings.Contains(out, "[13] Telemetry BOLA join (telemetry-bola)") || !strings.Contains(out, "passive telemetry BOLA join") {
 		t.Fatalf("[13] output:\n%s", out)
+	}
+}
+
+// [14] routes to fp-triage (CLI 204).
+func TestMenu14FPTriage(t *testing.T) {
+	code, out, errOut := runMenu("14\n../../../examples/fp-triage.json\n")
+	if code != 0 {
+		t.Fatalf("[14] exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	if !strings.Contains(out, "[14] False-positive triage (fp-triage)") || !strings.Contains(out, "false-positive triage") {
+		t.Fatalf("[14] output:\n%s", out)
 	}
 }

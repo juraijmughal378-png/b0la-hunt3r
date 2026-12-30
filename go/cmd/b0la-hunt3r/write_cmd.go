@@ -49,8 +49,15 @@ type flagSet struct {
 	stderr  io.Writer
 }
 
-// parseFlags parses --name value / --bool flags. Unknown
-// flags and positionals are usage errors.
+// parseFlags parses --name value, --name=value and
+// --bool flags. Unknown flags and positionals are usage
+// errors, as are duplicate flags (except the repeatable
+// --allow and --header), a glued value on a bool flag,
+// and an empty or (spaced) flag-like value: a missing
+// value never silently swallows the next flag. A glued
+// value may itself start with "--" (e.g. --body=--x),
+// since the "=" form is unambiguous and bodies and
+// expectations are free-form (wave 12).
 func parseFlags(argv []string, valueFlags, boolFlags []string, usage string, stderr io.Writer) (*flagSet, bool) {
 	fs := &flagSet{values: map[string]string{}, bools: map[string]bool{}, usage: usage, stderr: stderr}
 	valueOK := map[string]bool{}
@@ -61,23 +68,41 @@ func parseFlags(argv []string, valueFlags, boolFlags []string, usage string, std
 	for _, f := range boolFlags {
 		boolOK[f] = true
 	}
+	seen := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
-		name := argv[i]
+		name, value, glued := strings.Cut(argv[i], "=")
 		switch {
-		case boolOK[name]:
-			fs.bools[name] = true
-		case valueOK[name]:
-			if i+1 >= len(argv) {
+		case boolOK[name] && !glued:
+			if seen[name] {
 				fmt.Fprintln(stderr, usage)
 				return nil, false
 			}
-			i++
+			seen[name] = true
+			fs.bools[name] = true
+		case valueOK[name]:
+			if seen[name] && name != "--allow" && name != "--header" {
+				fmt.Fprintln(stderr, usage)
+				return nil, false
+			}
+			seen[name] = true
+			if !glued {
+				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, usage)
+					return nil, false
+				}
+				i++
+				value = argv[i]
+			}
+			if value == "" {
+				fmt.Fprintln(stderr, usage)
+				return nil, false
+			}
 			if name == "--allow" {
-				fs.allow = append(fs.allow, strings.Split(argv[i], ",")...)
+				fs.allow = append(fs.allow, strings.Split(value, ",")...)
 			} else if name == "--header" {
-				fs.headers = append(fs.headers, argv[i])
+				fs.headers = append(fs.headers, value)
 			} else {
-				fs.values[name] = argv[i]
+				fs.values[name] = value
 			}
 		default:
 			fmt.Fprintln(stderr, usage)

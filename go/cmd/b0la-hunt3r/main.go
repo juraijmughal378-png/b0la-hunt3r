@@ -156,7 +156,7 @@
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
 //	matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
 //	                           matrix JSON to client Markdown report
-//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
+//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
 //	                           evidence packs + matrix JSON to one client report (confirmed only)
 //	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
 //	                           batch write/delete authorization matrix
@@ -468,12 +468,13 @@
 //	verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--baseline <file> ...] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
-//	menu  interactive launcher [1]-[13] (CLI 198, 2026-12-23)
+//	menu  interactive launcher [1]-[14] (CLI 198, 2026-12-23)
 //	permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]  spec-driven role-pair permutation plan, planning only, no traffic sent (CLI 199, 2026-12-25)
 //	perm-coverage [--json] [--require-complete] [--emit-untested] <plan.json> <executed.json>  permutation plan execution-coverage accounting, untested rows explicit, offline (CLI 200, 2026-12-26)
 //	perm-diff [--json] [--fail-on-regression] [--fail-on-new-untested] [--fail-on-new-confirmed] [--min-coverage <pct>] [--max-change-percent <pct>] [--emit-worklist] <baseline-coverage.json> <current-coverage.json>  baseline-vs-current coverage diff, regression gate, offline (CLI 201, 2026-12-27)
 //	perm-trend [--json] [--fail-on-flap] [--fail-on-any-regression] [--fail-on-coverage-drop] [--fail-on-final-confirmed] [--min-final-coverage <pct>] <coverage1.json> <coverage2.json> <coverage3.json> [...]  multi-snapshot coverage trend, flapping rows, offline (CLI 202, 2026-12-28)
 //	telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>  passive access+auth+ownership join, violation labels, offline (CLI 203, 2026-12-29)
+//	fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>  false-positive triage: owner/attacker/unauthenticated marker proof, offline (CLI 204, 2026-12-30)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -715,6 +716,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdPermTrend(argv[1:], stdout, stderr)
 		case "telemetry-bola":
 			return cmdTelemetryBola(argv[1:], stdout, stderr)
+		case "fp-triage":
+			return cmdFPTriage(argv[1:], stdout, stderr)
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
@@ -1196,7 +1199,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]")
@@ -1344,6 +1347,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r perm-diff [--json] [--fail-on-regression] [--fail-on-new-untested] [--fail-on-new-confirmed] [--min-coverage <pct>] [--max-change-percent <pct>] [--emit-worklist] <baseline-coverage.json> <current-coverage.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r perm-trend [--json] [--fail-on-flap] [--fail-on-any-regression] [--fail-on-coverage-drop] [--fail-on-final-confirmed] [--min-final-coverage <pct>] <coverage1.json> <coverage2.json> <coverage3.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1378,18 +1382,32 @@ func loadExports(paths []string, stderr io.Writer) []models.Exchange {
 // parseSpecFlag extracts a required --spec <path> flag and the
 // remaining positional arguments; it prints a usage line and
 // returns false when the flag is missing or a positional looks
-// like a flag.
+// like a flag. Wave 12: --spec=<path> is accepted, a duplicate
+// --spec is a usage error, and an empty or spaced flag-like
+// value is a missing value.
 func parseSpecFlag(argv []string, usage string, stderr io.Writer) (string, []string, bool) {
 	var spec string
 	var positional []string
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--spec" {
-			if i+1 >= len(argv) {
+		if name, value, glued := strings.Cut(argv[i], "="); name == "--spec" {
+			if spec != "" {
 				fmt.Fprintln(stderr, usage)
 				return "", nil, false
 			}
-			i++
-			spec = argv[i]
+			if !glued {
+				if i+1 >= len(argv) || argv[i+1] == "" ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, usage)
+					return "", nil, false
+				}
+				i++
+				value = argv[i]
+			}
+			if value == "" {
+				fmt.Fprintln(stderr, usage)
+				return "", nil, false
+			}
+			spec = value
 			continue
 		}
 		if strings.HasPrefix(argv[i], "-") {
@@ -1422,18 +1440,39 @@ func loadSpec(path string, stderr io.Writer) map[string]any {
 // flag additionally writes the flagged verdicts as a SARIF
 // 2.1.0 log (internal/sarif) for CI / Code Scanning ingestion.
 func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
-	// --sarif <path> may appear anywhere among the export paths.
+	// --sarif <path> may appear anywhere among the export
+	// paths. Wave 12: --sarif=<path> is accepted, a
+	// duplicate --sarif or an unknown flag is a usage
+	// error (its value is never echoed), and an empty or
+	// spaced flag-like value is a missing value. The
+	// caller's argv is not mutated.
 	sarifPath := ""
-	paths := argv[:0]
+	var paths []string
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--sarif" {
-			if i+1 >= len(argv) {
+		if name, value, glued := strings.Cut(argv[i], "="); name == "--sarif" {
+			if sarifPath != "" {
 				fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
 				return 2
 			}
-			sarifPath = argv[i+1]
-			i++
+			if !glued {
+				if i+1 >= len(argv) || argv[i+1] == "" ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
+					return 2
+				}
+				i++
+				value = argv[i]
+			}
+			if value == "" {
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
+				return 2
+			}
+			sarifPath = value
 			continue
+		}
+		if strings.HasPrefix(argv[i], "--") {
+			fmt.Fprintln(stderr, "usage: b0la-hunt3r analyze [--sarif <report.sarif>] <export.json> [...]")
+			return 2
 		}
 		paths = append(paths, argv[i])
 	}
@@ -4006,13 +4045,24 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 	var allowed []string
 	var exports []string
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--allow" {
-			if i+1 >= len(argv) {
+		// Wave 12: --allow=<host,host> is accepted (the
+		// flag stays repeatable); an empty or spaced
+		// flag-like value is a missing value.
+		if name, value, glued := strings.Cut(argv[i], "="); name == "--allow" {
+			if !glued {
+				if i+1 >= len(argv) || argv[i+1] == "" ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, usage)
+					return 2
+				}
+				i++
+				value = argv[i]
+			}
+			if value == "" {
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			i++
-			for _, h := range strings.Split(argv[i], ",") {
+			for _, h := range strings.Split(value, ",") {
 				if h = strings.TrimSpace(h); h != "" {
 					allowed = append(allowed, h)
 				}
@@ -4089,61 +4139,59 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 	var calibrationSpecs []string
 	var jsonOut bool
 	var exports []string
+	// Wave 12: --name=value is accepted, duplicate flags
+	// are usage errors (--calibration stays repeatable),
+	// a glued value on --json is refused, and an empty or
+	// spaced flag-like value is a missing value.
+	seen := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--json" {
+		name, value, glued := strings.Cut(argv[i], "=")
+		switch name {
+		case "--json":
+			if glued || seen[name] {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			seen[name] = true
 			jsonOut = true
-			continue
-		}
-		if argv[i] == "--spec" {
-			if i+1 >= len(argv) {
+		case "--spec", "--md", "--html", "--calibration", "--sarif":
+			if seen[name] && name != "--calibration" {
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			i++
-			specPath = argv[i]
-			continue
-		}
-		if argv[i] == "--md" {
-			if i+1 >= len(argv) {
+			seen[name] = true
+			if !glued {
+				if i+1 >= len(argv) || argv[i+1] == "" ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, usage)
+					return 2
+				}
+				i++
+				value = argv[i]
+			}
+			if value == "" {
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			i++
-			mdPath = argv[i]
-			continue
-		}
-		if argv[i] == "--html" {
-			if i+1 >= len(argv) {
+			switch name {
+			case "--spec":
+				specPath = value
+			case "--md":
+				mdPath = value
+			case "--html":
+				htmlPath = value
+			case "--calibration":
+				calibrationSpecs = append(calibrationSpecs, value)
+			case "--sarif":
+				sarifPath = value
+			}
+		default:
+			if strings.HasPrefix(argv[i], "-") {
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			i++
-			htmlPath = argv[i]
-			continue
+			exports = append(exports, argv[i])
 		}
-		if argv[i] == "--calibration" {
-			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, usage)
-				return 2
-			}
-			i++
-			calibrationSpecs = append(calibrationSpecs, argv[i])
-			continue
-		}
-		if argv[i] == "--sarif" {
-			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, usage)
-				return 2
-			}
-			i++
-			sarifPath = argv[i]
-			continue
-		}
-		if strings.HasPrefix(argv[i], "-") {
-			fmt.Fprintln(stderr, usage)
-			return 2
-		}
-		exports = append(exports, argv[i])
 	}
 	if len(exports) == 0 {
 		fmt.Fprintln(stderr, usage)

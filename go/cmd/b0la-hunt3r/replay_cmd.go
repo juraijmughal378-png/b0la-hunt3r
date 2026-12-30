@@ -47,9 +47,31 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 	var allowHosts []string
 	allowWrites := false
 	var exports, baselineExports []string
+	seen := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
+		// Wave 12: --name=value is accepted, duplicates are
+		// usage errors (except repeatable --allow and
+		// --baseline-export), and an empty or spaced
+		// flag-like value is a missing value.
+		name, gluedValue, glued := strings.Cut(argv[i], "=")
+		if strings.HasPrefix(name, "--") && name != "--allow" &&
+			name != "--baseline-export" {
+			if seen[name] {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			seen[name] = true
+		}
 		next := func() (string, bool) {
-			if i+1 >= len(argv) {
+			if glued {
+				if gluedValue == "" {
+					fmt.Fprintln(stderr, usage)
+					return "", false
+				}
+				return gluedValue, true
+			}
+			if i+1 >= len(argv) || argv[i+1] == "" ||
+				strings.HasPrefix(argv[i+1], "--") {
 				fmt.Fprintln(stderr, usage)
 				return "", false
 			}
@@ -57,7 +79,7 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 			return argv[i], true
 		}
 		var ok bool
-		switch argv[i] {
+		switch name {
 		case "--identities":
 			identitiesPath, ok = next()
 		case "--owner":
@@ -81,6 +103,10 @@ func cmdReplay(argv []string, stdout, stderr io.Writer) int {
 				baselineExports = append(baselineExports, v)
 			}
 		case "--allow-writes":
+			if glued {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			allowWrites, ok = true, true
 		default:
 			if strings.HasPrefix(argv[i], "-") {

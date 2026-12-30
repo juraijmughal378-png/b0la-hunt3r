@@ -28,21 +28,47 @@ func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
 	rows, seed := 20000, int64(20261217)
 	out, exportPath, owner, other := "", "", "", ""
 	v2 := false
+	seen := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--v2" {
+			if v2 {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			v2 = true
 			continue
 		}
 		name, value, hasEq := strings.Cut(arg, "=")
+		// Wave 12: duplicates, empty values and a spaced
+		// flag-like value are usage errors; an unknown
+		// argument is refused without consuming the next
+		// token (its value is never echoed).
+		switch name {
+		case "--rows", "--seed", "--out", "--export", "--owner", "--other":
+		default:
+			fmt.Fprintln(stderr, "ERROR: unknown argument")
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		if seen[name] {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		seen[name] = true
 		if !hasEq {
-			if i+1 >= len(argv) {
+			if i+1 >= len(argv) || argv[i+1] == "" ||
+				strings.HasPrefix(argv[i+1], "--") {
 				fmt.Fprintln(stderr, "ERROR: a flag needs a value")
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
 			i++
 			value = argv[i]
+		}
+		if value == "" {
+			fmt.Fprintln(stderr, usage)
+			return 2
 		}
 		switch name {
 		case "--rows":

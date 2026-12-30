@@ -24,14 +24,34 @@ func cmdPermTrend(argv []string, stdout, stderr io.Writer) int {
 		arg := argv[i]
 		switch {
 		case arg == "--json":
+			if jsonOut {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			jsonOut = true
 		case arg == "--fail-on-flap":
+			if opts.FailOnFlap {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnFlap = true
 		case arg == "--fail-on-any-regression":
+			if opts.FailOnAnyRegression {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnAnyRegression = true
 		case arg == "--fail-on-coverage-drop":
+			if opts.FailOnCoverageDrop {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnCoverageDrop = true
 		case arg == "--fail-on-final-confirmed":
+			if opts.FailOnFinalConfirmed {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnFinalConfirmed = true
 		case arg == "--min-final-coverage" || strings.HasPrefix(arg, "--min-final-coverage="):
 			if opts.MinFinalSet {

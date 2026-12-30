@@ -125,7 +125,12 @@ func CompleteTaxonomyDescriptor(f Finding, d bolataxonomy.Descriptor) bolataxono
 			d.Method = firstMethod
 		}
 	}
-	class := classOf(f)
+	// Canonical class, not the supplied label verbatim
+	// (wave 12): an empty class completes from the class
+	// the pack proves and a disguised spelling folds, as
+	// documented above; classOf alone read both as
+	// generic access_control.
+	class := canonicalFindingClass(f)
 	if strings.TrimSpace(d.ActionKind) == "" {
 		switch class {
 		case "object_read", "cache_leak":

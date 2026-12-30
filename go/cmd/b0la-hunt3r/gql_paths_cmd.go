@@ -24,47 +24,61 @@ func cmdGQLPaths(argv []string, stdout, stderr io.Writer) int {
 	var tested map[string]bool
 	var fields []string
 	var files []string
+	// Wave 12: --name=value is accepted, a duplicate
+	// --type is a usage error (--fields/--tested stay
+	// repeatable), and an empty or spaced flag-like value
+	// is a missing value. Usage strings are unchanged.
+	seenType := false
+	usageFor := map[string]string{
+		"--fields": "usage: b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] <export.json> [...]",
+		"--tested": "usage: b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <'query user /graphql;...'>] <export.json> [...]",
+		"--type":   "usage: b0la-hunt3r gql-paths [--type <Type>] <export.json> [...]",
+	}
 	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--fields" {
-			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] <export.json> [...]")
+		name, value, glued := strings.Cut(argv[i], "=")
+		if usage, isFlag := usageFor[name]; isFlag {
+			if name == "--type" && seenType {
+				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			for _, f := range strings.Split(argv[i+1], ",") {
-				if f = strings.TrimSpace(f); f != "" {
-					fields = append(fields, f)
+			if !glued {
+				if i+1 >= len(argv) || argv[i+1] == "" ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, usage)
+					return 2
 				}
+				i++
+				value = argv[i]
 			}
-			i++
-			continue
-		}
-		if argv[i] == "--tested" {
-			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r gql-paths [--type <Type>] [--fields <a,b>] [--tested <'query user /graphql;...'>] <export.json> [...]")
+			if value == "" {
+				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			if tested == nil {
-				tested = map[string]bool{}
-			}
-			for _, key := range strings.Split(argv[i+1], ";") {
-				if key = strings.TrimSpace(key); key != "" {
-					tested[key] = true
+			switch name {
+			case "--fields":
+				for _, f := range strings.Split(value, ",") {
+					if f = strings.TrimSpace(f); f != "" {
+						fields = append(fields, f)
+					}
 				}
+			case "--tested":
+				if tested == nil {
+					tested = map[string]bool{}
+				}
+				for _, key := range strings.Split(value, ";") {
+					if key = strings.TrimSpace(key); key != "" {
+						tested[key] = true
+					}
+				}
+			case "--type":
+				seenType = true
+				typeName = value
 			}
-			i++
-			continue
-		}
-		if argv[i] == "--type" {
-			if i+1 >= len(argv) {
-				fmt.Fprintln(stderr, "usage: b0la-hunt3r gql-paths [--type <Type>] <export.json> [...]")
-				return 2
-			}
-			typeName = argv[i+1]
-			i++
 			continue
 		}
 		if len(argv[i]) > 2 && argv[i][:2] == "--" {
 			fmt.Fprintln(stderr, "ERROR: unknown flag (name withheld)")
+			fmt.Fprintln(stderr, usageFor["--tested"])
 			return 2
 		}
 		files = append(files, argv[i])

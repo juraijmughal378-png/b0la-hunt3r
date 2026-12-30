@@ -168,7 +168,7 @@ func (c *CoverageTrendSummary) validate() error {
 	if confirmedLines > c.ConfirmedFlaps || coverageLines > c.CoverageFlaps {
 		return fmt.Errorf("coverage trend summary flap lines exceed their flap kind")
 	}
-	return nil
+	return c.validateGateReasons()
 }
 func copyCoverageTrend(in *CoverageTrendSummary) *CoverageTrendSummary {
 	if in == nil {

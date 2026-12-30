@@ -35,10 +35,22 @@ func cmdPermCoverage(argv []string, stdout, stderr io.Writer) int {
 	for _, arg := range argv {
 		switch arg {
 		case "--json":
+			if jsonOut {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			jsonOut = true
 		case "--require-complete":
+			if requireComplete {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			requireComplete = true
 		case "--emit-untested":
+			if emitUntested {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			emitUntested = true
 		default:
 			if strings.HasPrefix(arg, "-") {

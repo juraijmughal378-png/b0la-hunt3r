@@ -24,12 +24,28 @@ func cmdTelemetryBola(argv []string, stdout, stderr io.Writer) int {
 		arg := argv[i]
 		switch {
 		case arg == "--json":
+			if jsonOut {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			jsonOut = true
 		case arg == "--fail-on-violation":
+			if opts.FailOnViolation {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnViolation = true
 		case arg == "--fail-on-state-changing":
+			if opts.FailOnStateChanging {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnStateChanging = true
 		case arg == "--fail-on-enumeration":
+			if opts.FailOnEnumeration {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnEnumeration = true
 		case arg == "--max-violations" || strings.HasPrefix(arg, "--max-violations="):
 			if opts.MaxSet {

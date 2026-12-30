@@ -40,14 +40,34 @@ func cmdPermDiff(argv []string, stdout, stderr io.Writer) int {
 		arg := argv[i]
 		switch {
 		case arg == "--json":
+			if jsonOut {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			jsonOut = true
 		case arg == "--emit-worklist":
+			if emitWorklist {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			emitWorklist = true
 		case arg == "--fail-on-regression":
+			if opts.FailOnRegression {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnRegression = true
 		case arg == "--fail-on-new-untested":
+			if opts.FailOnNewUntested {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnNewUntested = true
 		case arg == "--fail-on-new-confirmed":
+			if opts.FailOnNewConfirmed {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			opts.FailOnNewConfirmed = true
 		case arg == "--max-change-percent":
 			if opts.MaxChangeSet || i+1 >= len(argv) {

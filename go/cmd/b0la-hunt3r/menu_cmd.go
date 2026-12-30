@@ -20,7 +20,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[13] menu, reads one choice from stdin, and routes it. It is
+// [1]-[14] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -50,6 +50,7 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[11] Permutation diff (perm-diff)"+reset)
 	fmt.Fprintln(stdout, cyan+"[12] Permutation trend (perm-trend)"+reset)
 	fmt.Fprintln(stdout, cyan+"[13] Telemetry BOLA join (telemetry-bola)"+reset)
+	fmt.Fprintln(stdout, cyan+"[14] False-positive triage (fp-triage)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
@@ -105,10 +106,13 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	case "13":
 		// telemetry-bola (CLI 203): passive join file.
 		return cmdTelemetryBola([]string{ask("Telemetry file (access+auth+ownership JSON): ")}, stdout, stderr)
+	case "14":
+		// fp-triage (CLI 204): recorded cases file.
+		return cmdFPTriage([]string{ask("FP triage cases file: ")}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 13 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 14 (0 to exit)."+reset)
 		return 1
 	}
 }

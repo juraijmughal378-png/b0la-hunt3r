@@ -2041,9 +2041,9 @@ func TestSSRFCommand(t *testing.T) {
 // dispatch table in main.go, the printed usage, the
 // package header comment, docs/cli-catalogue.md and the
 // docs/architecture.md command-group table: all five
-// must name exactly the same subcommands (203 named
+// must name exactly the same subcommands (204 named
 // subcommands plus the bare <target-url> usage line,
-// counted 2026-12-29; telemetry-bola is CLI 203). The catalogue usage block
+// counted 2026-12-30; fp-triage is CLI 204). The catalogue usage block
 // must equal the printed usage line for line, in order,
 // so a flag added to a parser but not to the usage (or
 // vice versa) fails here instead of drifting in docs.
@@ -2080,8 +2080,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	dispatch := collect(
 		regexp.MustCompile(`case "([a-z][a-z0-9-]*)":\s*\n\s*return cmd`),
 		string(mainSrc))
-	if len(dispatch) != 203 {
-		t.Errorf("dispatch table has %d named subcommands, want 203: %v",
+	if len(dispatch) != 204 {
+		t.Errorf("dispatch table has %d named subcommands, want 204: %v",
 			len(dispatch), dispatch)
 	}
 	usageRe := regexp.MustCompile(`(?m)^  b0la-hunt3r ([a-z][a-z0-9-]*)`)
@@ -2098,7 +2098,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		}
 	}
 	// Catalogue usage block == printed usage, line for
-	// line and in order (204 lines incl. <target-url>).
+	// line and in order (205 lines incl. <target-url>).
 	usageLines := func(text string) []string {
 		var lines []string
 		for _, line := range strings.Split(text, "\n") {
@@ -2109,8 +2109,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		return lines
 	}
 	printed, listed := usageLines(out), usageLines(string(catalogue))
-	if len(printed) != 204 || len(listed) != 204 {
-		t.Errorf("usage lines printed=%d catalogue=%d, want 204 each",
+	if len(printed) != 205 || len(listed) != 205 {
+		t.Errorf("usage lines printed=%d catalogue=%d, want 205 each",
 			len(printed), len(listed))
 	}
 	for i := range printed {
@@ -2121,7 +2121,7 @@ func TestUsageListsEveryCommand(t *testing.T) {
 	}
 	// Architecture command-group table: each row's count
 	// cell equals the commands it lists, the rows cover
-	// exactly the dispatch set, and the total is 203.
+	// exactly the dispatch set, and the total is 204.
 	arch, err := os.ReadFile("../../../docs/architecture.md")
 	if err != nil {
 		t.Fatal(err)
@@ -2147,8 +2147,8 @@ func TestUsageListsEveryCommand(t *testing.T) {
 		total += want
 	}
 	sort.Strings(archCmds)
-	if total != 203 || strings.Join(archCmds, ",") != strings.Join(dispatch, ",") {
-		t.Errorf("architecture groups total=%d cmds=%v, want 203 = dispatch",
+	if total != 204 || strings.Join(archCmds, ",") != strings.Join(dispatch, ",") {
+		t.Errorf("architecture groups total=%d cmds=%v, want 204 = dispatch",
 			total, archCmds)
 	}
 	// Docs index lists every docs/*.md page.

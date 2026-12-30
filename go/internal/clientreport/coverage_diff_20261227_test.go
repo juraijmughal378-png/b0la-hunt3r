@@ -15,7 +15,7 @@ func coverageDiffFixture() *CoverageDiffSummary {
 		Regressions: 1, Improvements: 3, NewConfirmed: 1,
 		GateEvaluated: []string{"fail-on-regression"},
 		GateTripped:   true,
-		GateReasons:   []string{"fail-on-regression: 1 regression row(s)"},
+		GateReasons:   []string{"fail-on-regression: 1 new confirmed row(s); 1 regression row(s)"},
 		ChangeLines: []string{
 			"[regression] GET /api/notes/{noteId} owner=bob accessed-as=alice untested -> confirmed",
 		},

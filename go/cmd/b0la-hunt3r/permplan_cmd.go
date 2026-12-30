@@ -27,28 +27,51 @@ func cmdPermplan(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]"
 	jsonOut := false
 	specPath := ""
+	specGiven := false
 	var identities []permplan.Identity
 	var positional []string
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch {
 		case arg == "--json":
-			jsonOut = true
-		case arg == "--spec" && i+1 < len(argv):
-			i++
-			specPath = argv[i]
-		case strings.HasPrefix(arg, "--spec="):
-			specPath = strings.TrimPrefix(arg, "--spec=")
-		case arg == "--identity" && i+1 < len(argv):
-			i++
-			id, ok := parsePermplanIdentity(argv[i])
-			if !ok {
+			if jsonOut {
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
-			identities = append(identities, id)
-		case strings.HasPrefix(arg, "--identity="):
-			id, ok := parsePermplanIdentity(strings.TrimPrefix(arg, "--identity="))
+			jsonOut = true
+		case arg == "--spec" || strings.HasPrefix(arg, "--spec="):
+			// Duplicate, empty or flag-like values are
+			// usage errors, never silently overwritten
+			// or swallowed (wave 8).
+			v := strings.TrimPrefix(arg, "--spec=")
+			if arg == "--spec" {
+				if i+1 >= len(argv) {
+					fmt.Fprintln(stderr, usage)
+					return 2
+				}
+				i++
+				v = argv[i]
+			}
+			if specGiven || v == "" || strings.HasPrefix(v, "--") {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			specPath, specGiven = v, true
+		case arg == "--identity" || strings.HasPrefix(arg, "--identity="):
+			v := strings.TrimPrefix(arg, "--identity=")
+			if arg == "--identity" {
+				if i+1 >= len(argv) {
+					fmt.Fprintln(stderr, usage)
+					return 2
+				}
+				i++
+				v = argv[i]
+			}
+			if strings.HasPrefix(v, "--") {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			id, ok := parsePermplanIdentity(v)
 			if !ok {
 				fmt.Fprintln(stderr, usage)
 				return 2

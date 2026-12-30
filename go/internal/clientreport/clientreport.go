@@ -104,6 +104,8 @@ type Input struct {
 	CoverageTrend *CoverageTrendSummary
 	// Telemetry renders telemetry-bola CLI 203 section.
 	Telemetry *TelemetrySummary
+	// FPTriage renders fp-triage CLI 204 section.
+	FPTriage *FPTriageSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -286,6 +288,7 @@ type Report struct {
 	CoverageDiff    *CoverageDiffSummary
 	CoverageTrend   *CoverageTrendSummary
 	Telemetry       *TelemetrySummary
+	FPTriage        *FPTriageSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -341,6 +344,7 @@ func Build(in Input) (Report, error) {
 		CoverageDiff:    copyCoverageDiff(in.CoverageDiff),
 		CoverageTrend:   copyCoverageTrend(in.CoverageTrend),
 		Telemetry:       copyTelemetry(in.Telemetry),
+		FPTriage:        copyFPTriage(in.FPTriage),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -363,6 +367,9 @@ func Build(in Input) (Report, error) {
 		return Report{}, err
 	}
 	if err := r.Telemetry.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.FPTriage.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -1593,6 +1600,9 @@ func Markdown(r Report) string {
 	}
 	if r.Telemetry != nil {
 		b.WriteString(renderTelemetryMD(r.Telemetry))
+	}
+	if r.FPTriage != nil {
+		b.WriteString(renderFPTriageMD(r.FPTriage))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

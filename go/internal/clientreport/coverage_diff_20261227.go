@@ -109,7 +109,9 @@ func (c *CoverageDiffSummary) validate() error {
 		if !c.GateTripped {
 			if name == "fail-on-regression" && (c.Regressions > 0 || c.NewConfirmed > 0 ||
 				c.Removed > 0 || c.Drift > 0 || c.CurrentPlanned == 0 ||
-				c.CurrentCoverage < c.BaselineCoverage-1e-9) ||
+				c.CurrentCoverage < c.BaselineCoverage-1e-9 ||
+				(c.CurrentPlanned-c.CurrentExecuted)-
+					(c.BaselinePlanned-c.BaselineExecuted) > 0) ||
 				name == "fail-on-new-confirmed" && c.NewConfirmed > 0 ||
 				name == "fail-on-new-untested" && c.AddedUntested > 0 {
 				return fmt.Errorf("coverage diff summary gate claims pass beside counts that trip it")
@@ -171,7 +173,7 @@ func (c *CoverageDiffSummary) validate() error {
 		}
 		seen[key] = true
 	}
-	return nil
+	return c.validateGateReasons()
 }
 
 func copyCoverageDiff(in *CoverageDiffSummary) *CoverageDiffSummary {

@@ -23,6 +23,7 @@ func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
 		"--owner <label> --other <label> <export.json> [...]"
 	weightsPath, owner, other := "", "", ""
 	var files []string
+	seen := map[string]bool{}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if !strings.HasPrefix(arg, "--") {
@@ -30,14 +31,35 @@ func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
 			continue
 		}
 		name, value, hasEq := strings.Cut(arg, "=")
+		// Wave 12: duplicates, empty values and a spaced
+		// flag-like value are usage errors; an unknown
+		// flag is refused without consuming the next
+		// token (its value is never echoed).
+		switch name {
+		case "--weights", "--owner", "--other":
+		default:
+			fmt.Fprintln(stderr, "ERROR: unknown argument")
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		if seen[name] {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		seen[name] = true
 		if !hasEq {
-			if i+1 >= len(argv) {
+			if i+1 >= len(argv) || argv[i+1] == "" ||
+				strings.HasPrefix(argv[i+1], "--") {
 				fmt.Fprintln(stderr, "ERROR: a flag needs a value")
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
 			i++
 			value = argv[i]
+		}
+		if value == "" {
+			fmt.Fprintln(stderr, usage)
+			return 2
 		}
 		switch name {
 		case "--weights":

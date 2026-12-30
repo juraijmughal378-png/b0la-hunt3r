@@ -160,20 +160,23 @@ var mlNegationPrefixRe = regexp.MustCompile(
 // scrubbed (zero-width/bidi/format characters stripped,
 // so "mo<ZWSP>del" is seen as "model"), HTML entities
 // decoded (Markdown renders "&#99;onfirmed" as
-// "confirmed"), fullwidth ASCII folded, and Markdown
-// emphasis punctuation removed.
+// "confirmed"), Markdown emphasis punctuation removed,
+// and every rune folded the way identifier checks fold
+// (foldIdentRune: fullwidth, circled, mathematical and
+// Cyrillic/Greek homoglyph spellings read as the ASCII a
+// reader sees, combining marks dropped) — wave 12: a
+// homoglyph "model"/"not"/"production" otherwise walked
+// past every guard below while printing plainly.
 func normalizeMLText(s string) string {
 	s = scrub(html.UnescapeString(scrub(s)))
 	s = strings.Map(func(r rune) rune {
 		switch {
-		case r >= 0xff01 && r <= 0xff5e:
-			return r - 0xfee0
 		case r == 0x3000:
 			return ' '
 		case r == '*' || r == '`' || r == '~' || r == '\\':
 			return -1
 		}
-		return r
+		return foldIdentRune(r)
 	}, s)
 	return s
 }
@@ -281,7 +284,10 @@ func (s MLRankingSummary) Validate() error {
 	if label == "" {
 		return fmt.Errorf("ml ranking summary: synthetic-data label is mandatory")
 	}
-	if syntheticNegationRe.MatchString(label) || !syntheticLabelRe.MatchString(label) {
+	// Judge the label folded, like the claim guards: a
+	// homoglyph "not" must not hide the negation (wave 12).
+	if folded := normalizeMLText(label); syntheticNegationRe.MatchString(folded) ||
+		!syntheticLabelRe.MatchString(folded) {
 		return fmt.Errorf("ml ranking summary: data label %q must identify the data as synthetic",
 			scrub(label))
 	}

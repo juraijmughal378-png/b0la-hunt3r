@@ -57,6 +57,7 @@ func TestReview20261228bTrendImpossibleCountsRefused(t *testing.T) {
 	// count with one line per flapping row, still render.
 	union := trendFixture()
 	union.FlappingRows, union.CoverageFlaps = 2, 1
+	union.GateReasons = []string{"2 flapping row(s) recorded"}
 	union.FlapLines = append(union.FlapLines,
 		"[coverage] GET /api/other/{id} owner=alice as=bob states=confirmed -> absent -> confirmed")
 	for name, trend := range map[string]*CoverageTrendSummary{

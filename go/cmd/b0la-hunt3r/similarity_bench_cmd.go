@@ -24,9 +24,16 @@ import (
 func cmdSimilarityBench(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r similarity-bench [--iterations N]"
 	iterations := verdictbench.DefaultIterations
+	seen := false // wave 12: duplicate --iterations is a usage error
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		var value string
+		if seen && (arg == "--iterations" ||
+			strings.HasPrefix(arg, "--iterations=")) {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		seen = true
 		switch {
 		case arg == "--iterations":
 			if i+1 >= len(argv) {
