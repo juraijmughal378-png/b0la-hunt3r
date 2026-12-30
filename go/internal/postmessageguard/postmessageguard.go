@@ -371,6 +371,7 @@ func scanBody(body string) bodyScan {
 			continue
 		}
 		code, literals := lexJS(snippet)
+		code = normalizeIndirect20261230(code, literals)
 		for _, m := range findAllIf(code, "addEventListener", listenerRe) {
 			if !boundaryBefore(code, m[0]) || precededByNew(code, m[0]) {
 				continue
@@ -568,6 +569,7 @@ func precedingWord(code string, i int) string {
 // another non-event origin) is not an event-origin check
 // and does not count.
 func hasOriginCheck(code string) bool {
+	code = stripDeadCode20261230(code)
 	if strings.Contains(code, ".origin") {
 		for _, re := range []*regexp.Regexp{
 			originCompareRe, originReversedRe,

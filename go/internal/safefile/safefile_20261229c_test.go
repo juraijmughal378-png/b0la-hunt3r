@@ -17,7 +17,7 @@ func TestReview29cUnicodeAliasEntryNamesRefused(t *testing.T) {
 		"manifest\u202ejson.txt", // bidi override
 		"manifest\u200b.json",    // zero-width space
 		"cafe\u0301.txt",         // decomposed e-acute
-		"ｍanifest.json",           // fullwidth m
+		"ｍanifest.json",          // fullwidth m
 	} {
 		if err := d.WriteFileAtomic(name, []byte("x"), 0o600); err == nil {
 			t.Errorf("alias entry name %q accepted", name)

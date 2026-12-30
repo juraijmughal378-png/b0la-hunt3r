@@ -49,6 +49,7 @@ func scanTags(body string, fn func(htmlTag)) {
 	inSelect := false
 	framesetDepth := 0
 	framesetDone := false
+	var stack []foreignCtx
 	for i := 0; i < len(body); {
 		j := strings.IndexByte(body[i:], '<')
 		if j < 0 {
@@ -71,6 +72,15 @@ func scanTags(body string, fn func(htmlTag)) {
 				return // unterminated comment: rest is inert
 			}
 			i += 4 + end + term
+			continue
+		}
+		if foreignRootOf(stack) != "" &&
+			strings.HasPrefix(body[i:], "<![CDATA[") {
+			end := strings.Index(body[i+9:], "]]>")
+			if end < 0 {
+				return
+			}
+			i += 9 + end + 3
 			continue
 		}
 		k := i + 1
@@ -116,6 +126,7 @@ func scanTags(body string, fn func(htmlTag)) {
 		if end < 0 {
 			return // unterminated tag
 		}
+		selfClosing := end >= 2 && body[end-2] == '/'
 		i = end
 		if closing {
 			if name == "template" && templateDepth > 0 {
@@ -134,13 +145,48 @@ func scanTags(body string, fn func(htmlTag)) {
 					}
 				}
 			}
+			stack = popForeign(stack, name)
 			continue
 		}
 		if name == "plaintext" {
-			if inSelect || framesetDepth > 0 || framesetDone {
+			if inSelect || framesetDepth > 0 || framesetDone ||
+				foreignRootOf(stack) != "" {
 				continue
 			}
 			return
+		}
+		if foreignRootOf(stack) != "" {
+			switch {
+			case isBreakout(name, attrs):
+				stack = nil // HTML again; fall through
+			case name == "svg" || name == "math":
+				if !selfClosing {
+					stack = append(stack, foreignCtx{name: name})
+				}
+				continue
+			case isIntegrationPoint(name, attrs):
+				if !selfClosing {
+					stack = append(stack,
+						foreignCtx{name: name, integration: true})
+				}
+				continue
+			case name == "template":
+				templateDepth++
+				continue
+			default:
+				if rawTextElements[name] && !selfClosing {
+					close := rawTextClose(lower, name, i)
+					if close < 0 {
+						i = len(body)
+					} else if gt := strings.IndexByte(
+						body[close:], '>'); gt >= 0 {
+						i = close + gt + 1
+					} else {
+						i = len(body)
+					}
+				}
+				continue
+			}
 		}
 		if templateDepth == 0 && rawTextElements[name] &&
 			(inSelect || framesetDepth > 0 || framesetDone) &&
@@ -208,6 +254,9 @@ func scanTags(body string, fn func(htmlTag)) {
 		}
 		if name == "frameset" {
 			framesetDepth = 1
+		}
+		if (name == "svg" || name == "math") && !selfClosing {
+			stack = append(stack, foreignCtx{name: name})
 		}
 		fn(htmlTag{name: name, attrs: attrs, content: content})
 	}
@@ -505,4 +554,75 @@ func asciiLower(s string) string {
 		}
 	}
 	return string(b)
+}
+
+// Foreign-content (svg/math) handling, wave9 BQ,
+// mirroring basetag: elements inside svg/math are not
+// HTML elements (an SVG <script src> / <link> / MathML
+// <a> loads nothing), while integration-point and
+// breakout descendants are HTML again. An SVG <a> is a
+// real link and an SVG <script> loads via href.
+type foreignCtx struct {
+	name        string
+	integration bool
+}
+
+func foreignRootOf(stack []foreignCtx) string {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].integration {
+			return ""
+		}
+		if stack[i].name == "svg" || stack[i].name == "math" {
+			return stack[i].name
+		}
+	}
+	return ""
+}
+
+var breakoutElements = map[string]bool{
+	"b": true, "big": true, "blockquote": true, "body": true,
+	"br": true, "center": true, "code": true, "dd": true,
+	"div": true, "dl": true, "dt": true, "em": true,
+	"embed": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "head": true,
+	"hr": true, "i": true, "img": true, "li": true,
+	"listing": true, "menu": true, "meta": true, "nobr": true,
+	"ol": true, "p": true, "pre": true, "ruby": true,
+	"s": true, "small": true, "span": true, "strong": true,
+	"strike": true, "sub": true, "sup": true, "table": true,
+	"tt": true, "u": true, "ul": true, "var": true,
+}
+
+func isIntegrationPoint(name string, attrs map[string]string) bool {
+	switch name {
+	case "foreignobject", "desc", "title",
+		"mi", "mo", "mn", "ms", "mtext":
+		return true
+	case "annotation-xml":
+		enc := strings.ToLower(strings.Trim(attrs["encoding"], " \t\n\f\r"))
+		return enc == "text/html" || enc == "application/xhtml+xml"
+	}
+	return false
+}
+
+func isBreakout(name string, attrs map[string]string) bool {
+	if breakoutElements[name] {
+		return true
+	}
+	if name == "font" {
+		_, color := attrs["color"]
+		_, face := attrs["face"]
+		_, size := attrs["size"]
+		return color || face || size
+	}
+	return false
+}
+
+func popForeign(stack []foreignCtx, name string) []foreignCtx {
+	for k := len(stack) - 1; k >= 0; k-- {
+		if stack[k].name == name {
+			return stack[:k]
+		}
+	}
+	return stack
 }

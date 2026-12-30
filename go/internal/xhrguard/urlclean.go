@@ -140,7 +140,11 @@ func urlSchemeOf(raw string) string {
 // canonicalHostname folds a hostname the way WHATWG URL
 // parsing does for origin comparison: percent-decoded,
 // unicode full-stop variants read as dots, lower case,
-// one trailing dot dropped, IPv4 spellings (127.1,
+// one trailing dot dropped, fullwidth ASCII folded to
+// ASCII and punycode (xn--) labels decoded, as IDNA
+// processing does (so a fullwidth or punycode spelling
+// of the page host is the same origin, not a loud
+// cross-origin call), IPv4 spellings (127.1,
 // 0x7f000001, 0177.0.0.1, 2130706433) in dotted decimal,
 // and IPv6 spellings in expanded hextets (so [::1] equals
 // [0:0:0:0:0:0:0:1], while the IPv4-mapped [::ffff:127.0.0.1]
@@ -157,10 +161,122 @@ func canonicalHostname(host string) string {
 		}
 		return host
 	}
+	host = foldIDNAHost(host)
 	if ip, ok := parseWHATWGIPv4(host); ok {
 		return ip
 	}
 	return host
+}
+
+// foldIDNAHost folds fullwidth ASCII to ASCII and decodes
+// each xn-- label; a label that does not decode cleanly
+// is kept as spelled.
+func foldIDNAHost(host string) string {
+	labels := strings.Split(host, ".")
+	for i, label := range labels {
+		label = strings.Map(func(r rune) rune {
+			if r >= 0xFF01 && r <= 0xFF5E {
+				return r - 0xFEE0
+			}
+			return r
+		}, label)
+		if strings.HasPrefix(label, "xn--") {
+			if decoded, ok := decodePunycodeLabel(label[4:]); ok {
+				label = strings.ToLower(decoded)
+			}
+		}
+		labels[i] = label
+	}
+	return strings.Join(labels, ".")
+}
+
+// decodePunycodeLabel decodes one RFC 3492 punycode
+// label (the part after xn--), reporting false on any
+// malformed or out-of-range input.
+func decodePunycodeLabel(s string) (string, bool) {
+	const base, tmin, tmax, skew, damp = 36, 1, 26, 38, 700
+	const initialBias, initialN = 72, 128
+	adapt := func(delta, numPoints int, first bool) int {
+		if first {
+			delta /= damp
+		} else {
+			delta /= 2
+		}
+		delta += delta / numPoints
+		k := 0
+		for delta > (base-tmin)*tmax/2 {
+			delta /= base - tmin
+			k += base
+		}
+		return k + (base-tmin+1)*delta/(delta+skew)
+	}
+	digit := func(c byte) (int, bool) {
+		switch {
+		case c >= 'a' && c <= 'z':
+			return int(c - 'a'), true
+		case c >= '0' && c <= '9':
+			return int(c-'0') + 26, true
+		}
+		return 0, false
+	}
+	var out []rune
+	rest := s
+	if i := strings.LastIndex(s, "-"); i >= 0 {
+		for _, r := range s[:i] {
+			if r >= 0x80 {
+				return "", false
+			}
+			out = append(out, r)
+		}
+		rest = s[i+1:]
+	}
+	n, idx, bias := initialN, 0, initialBias
+	for pos := 0; pos < len(rest); {
+		oldIdx, w := idx, 1
+		for k := base; ; k += base {
+			if pos >= len(rest) {
+				return "", false
+			}
+			d, ok := digit(rest[pos])
+			pos++
+			if !ok || d > (1<<31-idx)/w {
+				return "", false
+			}
+			idx += d * w
+			t := tmin
+			if k > bias {
+				t = k - bias
+				if t > tmax {
+					t = tmax
+				}
+			}
+			if d < t {
+				break
+			}
+			if w > (1<<31)/(base-t) {
+				return "", false
+			}
+			w *= base - t
+		}
+		outLen := len(out) + 1
+		bias = adapt(idx-oldIdx, outLen, oldIdx == 0)
+		if idx/outLen > 0x10FFFF-n {
+			return "", false
+		}
+		n += idx / outLen
+		idx %= outLen
+		if n < 0x80 || n > 0x10FFFF || n >= 0xD800 && n <= 0xDFFF {
+			return "", false
+		}
+		out = append(out, 0)
+		copy(out[idx+1:], out[idx:])
+		out[idx] = rune(n)
+		idx++
+	}
+	if len(out) == 0 {
+		return "", false
+	}
+	return string(out), true
 }
 
 // canonicalIPv6 expands an IPv6 host to eight hextets

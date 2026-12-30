@@ -243,8 +243,13 @@ var httpMethods = map[string]bool{
 // literal concatenation are the same call.
 func scan(body string, page *url.URL, add func(verdict string, loud bool, shape string)) {
 	for _, snippet := range extractJS(body) {
-		code, literals := lexJS(rewrite20261229c(snippet))
+		// 29c, then the 2026-12-30 Reflect.apply/set and
+		// eval .call/.apply pass, then 29c again so code
+		// spliced by either pass is canonicalised too.
+		code, literals := lexJS(rewrite20261229c(
+			rewrite20261230(rewrite20261229c(snippet))))
 		code = normalizeParenOpen29b(code)
+		code = wave7XhrRewrite(code, literals)
 		aliases := receiverAliases(code)
 		credentialed := credentialedReceivers(code, literals, aliases)
 		record := func(receiver string, pos int, apply bool, presetMethod string) {

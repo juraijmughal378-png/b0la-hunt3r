@@ -88,6 +88,15 @@ func normalizeEntry(h string) string {
 	return h
 }
 
+// denyKey folds a normalised host for deny comparison
+// only: one trailing root dot names the same DNS host,
+// so a deny spelled "localhost." must veto the plain
+// allow and vice versa (wave3 2026-12-30). Allow
+// matching stays exact-spelling (pinned 2026-12-26).
+func denyKey(h string) string {
+	return strings.TrimSuffix(h, ".")
+}
+
 // DefaultScope returns a Scope with the default local-lab allowlist.
 func DefaultScope() *Scope {
 	s := &Scope{AllowedHosts: make(map[string]bool, len(DefaultAllowedHosts))}
@@ -131,7 +140,7 @@ func (s *Scope) Clone() *Scope {
 	for host, allowed := range s.AllowedHosts {
 		if !allowed {
 			if host = normalizeEntry(host); host != "" {
-				denied[host] = true
+				denied[denyKey(host)] = true
 			}
 		}
 	}
@@ -146,7 +155,7 @@ func (s *Scope) Clone() *Scope {
 		if !allowed {
 			continue
 		}
-		if host = normalizeEntry(host); host != "" && !denied[host] {
+		if host = normalizeEntry(host); host != "" && !denied[denyKey(host)] {
 			hosts[host] = true
 		}
 	}
@@ -256,8 +265,11 @@ func (s *Scope) Check(target string) (string, error) {
 	// false} approved. A normalised deny vetoes here
 	// too, snapshot or not.
 	for entry, allowed := range s.AllowedHosts {
-		if !allowed && normalizeEntry(entry) == host {
-			return "", &OutOfScopeError{Host: host}
+		if !allowed {
+			if e := normalizeEntry(entry); e != "" &&
+				denyKey(e) == denyKey(host) {
+				return "", &OutOfScopeError{Host: host}
+			}
 		}
 	}
 	return target, nil

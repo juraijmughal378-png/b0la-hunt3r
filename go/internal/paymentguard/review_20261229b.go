@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // 2026-12-29 second-pass normalisation: spellings a
@@ -53,9 +55,27 @@ var canonicalNames29b = map[string]bool{
 	"top": true, "opener": true,
 }
 
+// declaredReCache29b caches the per-name declaration
+// regexp: compiling it on every call dominated the
+// signals stress profile (2026-12-30). Names are JS
+// identifiers from the scanned code; the cache is
+// capped so hostile input cannot grow it without bound.
+var declaredReCache29b sync.Map // string -> *regexp.Regexp
+
+var declaredReCacheSize29b atomic.Int64
+
 func declared29b(code, name string) bool {
-	return regexp.MustCompile(
-		`\b(?:const|let|var|function|class)\s+` + name + `\b`).MatchString(code)
+	if v, ok := declaredReCache29b.Load(name); ok {
+		return v.(*regexp.Regexp).MatchString(code)
+	}
+	re := regexp.MustCompile(
+		`\b(?:const|let|var|function|class)\s+` + name + `\b`)
+	if declaredReCacheSize29b.Add(1) <= 512 {
+		declaredReCache29b.Store(name, re)
+	} else {
+		declaredReCacheSize29b.Add(-1)
+	}
+	return re.MatchString(code)
 }
 
 func rewrite29b(code string, re *regexp.Regexp,

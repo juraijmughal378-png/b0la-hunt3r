@@ -124,6 +124,9 @@ var reviewSecretPrefixes = []string{
 // (password=…, token:…, alice:hunter2x).
 func reviewSecretShape(s string) bool {
 	lowered := strings.ToLower(foldDisguisedLetters(s))
+	if reviewJWTShape(lowered) {
+		return true
+	}
 	for _, prefix := range reviewSecretPrefixes {
 		if strings.Contains(lowered, prefix) {
 			return true
@@ -383,4 +386,48 @@ func reviewTemplateSegment(seg string) (string, bool) {
 		return "{id}", true
 	}
 	return "", false
+}
+
+// reviewJWTShape reports a JWT-shaped value
+// (eyJ<header>.<payload>.<signature>, base64url
+// segments) anywhere in s (wave9 BQ): a token recorded
+// as an identity/library/shape must redact like the
+// provider-prefixed secrets, not print.
+func reviewJWTShape(s string) bool {
+	lower := strings.ToLower(s)
+	for at := 0; ; {
+		i := strings.Index(lower[at:], "eyj")
+		if i < 0 {
+			return false
+		}
+		i += at
+		at = i + 1
+		rest := lower[i:]
+		parts := strings.SplitN(rest, ".", 4)
+		if len(parts) < 3 {
+			continue
+		}
+		ok := len(parts[0]) >= 10 && len(parts[1]) >= 3
+		sig := 0
+		for sig < len(parts[2]) {
+			c := parts[2][sig]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+				c == '-' || c == '_') {
+				break
+			}
+			sig++
+		}
+		for _, seg := range parts[:2] {
+			for j := 0; j < len(seg); j++ {
+				c := seg[j]
+				if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+					c == '-' || c == '_') {
+					ok = false
+				}
+			}
+		}
+		if ok && sig >= 3 {
+			return true
+		}
+	}
 }

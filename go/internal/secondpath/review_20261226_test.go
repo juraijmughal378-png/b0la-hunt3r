@@ -56,7 +56,7 @@ func TestReviewHandBuiltFamilyDetail(t *testing.T) {
 		t.Errorf("genuine unchecked Detail lost: %s", d)
 	}
 	d = Family{ObjectID: "42", Primary: "GET /documents/{id}", Verdict: VerdictChecked,
-		Paths: []SecondPath{{Template: "GET /export/{id}", Kind: KindExport}}}.Detail()
+		Paths: []SecondPath{{Template: "GET /export/{id}", Kind: KindExport, CheckEvidence: true}}}.Detail()
 	if !strings.Contains(d, "every second path showed") {
 		t.Errorf("genuine checked Detail lost: %s", d)
 	}

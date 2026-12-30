@@ -172,6 +172,35 @@ func isSensitiveParam(normalised string) bool {
 		(strings.HasSuffix(normalised, "password") && len(normalised) > len("password"))
 }
 
+// recordedTokenParam is the name kept for a sensitive
+// parameter: curated names and short letter-only
+// compounds (reset_token) whole, anything else collapsed
+// to the credential suffix it matched. A secret glued
+// into the name itself (<secret>_token) must not ride
+// into the entry: normalisation strips the separators
+// secret-shape checks key on (2026-12-30).
+func recordedTokenParam(normalised string) string {
+	if sensitiveParams[normalised] {
+		return normalised
+	}
+	for _, suffix := range []string{"token", "secret", "password"} {
+		if strings.HasSuffix(normalised, suffix) {
+			prefix := strings.TrimSuffix(normalised, suffix)
+			nameShaped := len(prefix) <= 16
+			for _, r := range prefix {
+				if r < 'a' || r > 'z' {
+					nameShaped = false
+				}
+			}
+			if nameShaped && !containsSecretShape(normalised) {
+				return normalised
+			}
+			return suffix
+		}
+	}
+	return normalised
+}
+
 // unescapeName percent-decodes a parameter name up to
 // three times, so a double-encoded credential name
 // (%2574oken) judges as the name a twice-decoding
@@ -361,7 +390,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				name, value, _ := strings.Cut(pair, "=")
 				if isSensitiveParam(normaliseParam(unescapeName(name))) &&
 					strings.TrimSpace(value) != "" {
-					agg.tokenParams[normaliseParam(unescapeName(name))] = true
+					agg.tokenParams[recordedTokenParam(normaliseParam(unescapeName(name)))] = true
 				}
 			}
 		}
@@ -372,7 +401,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		pathSegs := strings.Split(parsed.Path, "/")
 		for i := 0; i+1 < len(pathSegs); i++ {
 			if credentialValueSegment(pathSegs[i], pathSegs[i+1]) {
-				agg.tokenParams[normaliseParam(pathSegs[i])] = true
+				agg.tokenParams[recordedTokenParam(normaliseParam(pathSegs[i]))] = true
 			}
 		}
 		// A credential in the fragment (#access_token=…,
@@ -396,7 +425,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			}
 			if isSensitiveParam(normaliseParam(name)) &&
 				strings.TrimSpace(value) != "" {
-				agg.tokenParams[normaliseParam(name)] = true
+				agg.tokenParams[recordedTokenParam(normaliseParam(name))] = true
 			}
 		}
 		query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
@@ -414,7 +443,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				}
 				for _, value := range list {
 					if strings.TrimSpace(value) != "" {
-						agg.tokenParams[normaliseParam(name)] = true
+						agg.tokenParams[recordedTokenParam(normaliseParam(name))] = true
 					}
 				}
 			}

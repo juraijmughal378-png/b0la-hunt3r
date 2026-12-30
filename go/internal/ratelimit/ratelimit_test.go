@@ -65,7 +65,7 @@ func TestNoEvidenceManyHitsBoundary(t *testing.T) {
 		t.Fatalf("identities/statuses wrong: %+v", e)
 	}
 	d := e.Detail()
-	for _, want := range []string{"POST /v1/otp/verify", "20 served", "no timestamps", "Retry-After"} {
+	for _, want := range []string{"POST https://api.example.test/v1/otp/verify", "20 served", "no timestamps", "Retry-After"} {
 		if !strings.Contains(d, want) {
 			t.Fatalf("detail missing %q: %s", want, d)
 		}

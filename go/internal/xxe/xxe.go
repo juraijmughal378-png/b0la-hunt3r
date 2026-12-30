@@ -119,7 +119,10 @@ var (
 	// its external identifier, are declarations no parser
 	// reads. An unparsed entity's NDATA tail and a comment
 	// or PI trailing the external identifier still count.
-	externalEntityRe = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]+)?(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+NDATA[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)?[ \t\r\n]*>`)
+	// The system identifier is captured (groups 1-4): an
+	// empty or fragment-only literal names the current
+	// document and fetches nothing (wave 7, 2026-12-30).
+	externalEntityRe = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+(?:%[ \t\r\n]+)?(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"([^"]*)\\?"|\\?'([^']*)\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"([^"]*)\\?"|\\?'([^']*)\\?'))(?:[ \t\r\n]+NDATA[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)?[ \t\r\n]*>`)
 	// An internal parameter-entity declaration whose
 	// literal is itself markup: <!ENTITY % a "<!ENTITY
 	// x SYSTEM '…'>">. The literal is inert until a
@@ -127,7 +130,7 @@ var (
 	// (wave 6A) — hasExternalEntity tracks both halves.
 	peInternalRe  = regexp.MustCompile(`(?i)^<!ENTITY[ \t\r\n]+%[ \t\r\n]+((?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*)[ \t\r\n]+(?:"([^"]*)"|'([^']*)')[ \t\r\n]*>`)
 	peRefRe       = regexp.MustCompile(`^%((?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*);`)
-	externalDTDRe = regexp.MustCompile(`(?i)^[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?'))(?:[ \t\r\n]+(?:<!--(?:[^-]|-[^-])*-->|<\?[^?]*\?>))*[ \t\r\n]*$`)
+	externalDTDRe = regexp.MustCompile(`(?i)^[ \t\r\n]+(?:\p{L}|_|:)(?:\p{L}|\p{N}|[_.:-])*[ \t\r\n]+(?:SYSTEM[ \t\r\n]+(?:\\?"([^"]*)\\?"|\\?'([^']*)\\?')|PUBLIC[ \t\r\n]+(?:\\?"[^"]*\\?"|\\?'[^']*\\?')[ \t\r\n]+(?:\\?"([^"]*)\\?"|\\?'([^']*)\\?'))(?:[ \t\r\n]+(?:<!--(?:[^-]|-[^-])*-->|<\?[^?]*\?>))*[ \t\r\n]*$`)
 )
 
 // Entry is one (method, endpoint template, marker kind)
@@ -409,7 +412,7 @@ func scanBody(body string, found map[string]bool) {
 		case strings.HasPrefix(lower[i:], "<!doctype") &&
 			i+9 < len(body) && isXMLSpace(body[i+9]):
 			head, subset, next := parseDoctype(body, i+9)
-			if externalDTDRe.MatchString(head) {
+			if externalIDNamesDocument(externalDTDRe, head) {
 				found[MarkerXMLExternalDTD] = true
 			}
 			if subset != "" && hasExternalEntity(subset) {
@@ -547,6 +550,31 @@ func parseDoctype(body string, i int) (head, subset string, next int) {
 	return head, subset, len(body)
 }
 
+// externalIDNamesDocument reports whether an external
+// entity/DTD declaration's system identifier (capture
+// groups 1-4 of externalEntityRe/externalDTDRe) names a
+// document other than the current one. An empty or
+// fragment-only literal fetches nothing, so it is not an
+// external reference (wave 7, 2026-12-30, href sibling);
+// a percent-encoded '#' is path data, not a fragment
+// delimiter, and still names a document. Character
+// references are not decoded: a system literal is not an
+// attribute value, so "&#35;frag" is the literal it
+// spells.
+func externalIDNamesDocument(re *regexp.Regexp, s string) bool {
+	m := re.FindStringSubmatchIndex(s)
+	if m == nil {
+		return false
+	}
+	for g := 1; g <= 4; g++ {
+		if m[2*g] >= 0 {
+			value := strings.TrimSpace(s[m[2*g]:m[2*g+1]])
+			return value != "" && !strings.HasPrefix(value, "#")
+		}
+	}
+	return false
+}
+
 // hasExternalEntity reports whether the internal subset
 // carries an external entity declaration a parser reads:
 // a <!ENTITY … SYSTEM/PUBLIC …> at declaration level, not
@@ -601,7 +629,7 @@ func hasExternalEntityDepth(subset string, depth int) bool {
 			i += end + 2
 		case strings.HasPrefix(lower[i:], "<!entity") &&
 			i+8 < len(subset) && isXMLSpace(subset[i+8]):
-			if externalEntityRe.MatchString(subset[i:]) {
+			if externalIDNamesDocument(externalEntityRe, subset[i:]) {
 				return true
 			}
 			if m := peInternalRe.FindStringSubmatchIndex(subset[i:]); m != nil {

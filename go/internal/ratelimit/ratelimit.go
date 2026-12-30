@@ -46,8 +46,8 @@
 // for the phrases and never recorded. The request body
 // is never read.
 //
-// Verdicts, per (method, template, verdict) — several
-// can coexist on one endpoint:
+// Verdicts, per (method, origin, template, verdict) —
+// several can coexist on one endpoint:
 //
 //   - ratelimit_no_evidence_many_hits (LOUD): at least
 //     ServedThreshold (20) served 2xx hits, zero throttle
@@ -82,8 +82,10 @@
 // served hits may span a month, a limit may key on
 // source IP or a CAPTCHA the recording does not carry,
 // and the recording may stop before a limit trips. The
-// template is path-only (pageable convention), so the
-// same path on two hosts collapses into one entry. A
+// trips. The template is path-only (pageable convention);
+// grouping and Entry.Origin carry the scheme://host, so
+// the same path on two hosts never pools its hits,
+// throttle evidence or header-capture (2026-12-30). A
 // verdict is a pure, offline signal, never a finding:
 // confirmation needs a live, authorised probe and the
 // oracle.
@@ -173,11 +175,15 @@ var bodyPhrases = []string{
 }
 
 // Entry is one rate-limit posture signal for one
-// (method, template) pair. Hits, Served, Throttled,
+// (method, origin, template) endpoint. Hits, Served, Throttled,
 // Identities and Statuses describe the whole endpoint
 // group, not only the exchanges behind this verdict, so
 // coexisting verdicts on one endpoint stay comparable.
 type Entry struct {
+	// Origin is the normalised scheme://host the hits
+	// were recorded on ("" for a relative recording);
+	// Template stays path-only.
+	Origin     string
 	Template   string
 	Method     string // uppercased; "" when none recorded
 	Verdict    string
@@ -195,6 +201,9 @@ func (e Entry) subject() string {
 	// or riding in its template.
 	method := normalizeMethod(e.Method)
 	template := scrubTemplate(e.Template)
+	if origin := scrubOrigin(e.Origin); origin != "" {
+		template = origin + template
+	}
 	if method == "" {
 		return template
 	}
@@ -521,8 +530,9 @@ func joinStatuses(statuses []int) string {
 	return strings.Join(parts, ",")
 }
 
-// group accumulates one (method, template) endpoint.
+// group accumulates one (method, origin, template) endpoint.
 type group struct {
+	origin           string
 	template, method string
 	identities       map[string]bool
 	statuses         map[int]bool
@@ -539,7 +549,7 @@ type group struct {
 }
 
 // Analyze inventories rate-limit posture in exchanges,
-// loud entries first, then template, method, verdict.
+// loud entries first, then template, method, origin, verdict.
 // Non-sensitive and login/signin exchanges are ignored.
 func Analyze(exchanges []models.Exchange) []Entry {
 	groups := map[string]*group{}
@@ -551,10 +561,12 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		method := effectiveMethod(ex, parsed)
 		identity := normalizeLabel(ex.IdentityLabel)
 		template := templateOf(parsed)
-		key := method + "\x00" + template
+		origin := originOf(parsed)
+		key := method + "\x00" + origin + "\x00" + template
 		g, ok := groups[key]
 		if !ok {
 			g = &group{
+				origin:   origin,
 				template: template, method: method,
 				identities:       map[string]bool{},
 				statuses:         map[int]bool{},
@@ -602,6 +614,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 	out := []Entry{}
 	for _, g := range groups {
 		base := Entry{
+			Origin:     g.origin,
 			Template:   g.template,
 			Method:     g.method,
 			Identities: sortedKeys(g.identities),
@@ -651,6 +664,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if out[i].Method != out[j].Method {
 			return out[i].Method < out[j].Method
 		}
+		if out[i].Origin != out[j].Origin {
+			return out[i].Origin < out[j].Origin
+		}
 		return out[i].Verdict < out[j].Verdict
 	})
 	return out
@@ -663,7 +679,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 // The query string never makes an endpoint sensitive:
 // matching is by path token only.
 func parseSensitive(ex models.Exchange) (*url.URL, bool) {
-	parsed, err := url.Parse(ex.URL)
+	parsed, err := url.Parse(decodePercentHost(ex.URL))
 	if err != nil {
 		return nil, false
 	}
@@ -834,7 +850,8 @@ var (
 // covers every object of an endpoint. Segments carrying
 // a sensitive token are lowercased so spellings of one
 // endpoint (/OTP/Verify, /otp/verify) group together.
-// Query, fragment, userinfo and host are dropped.
+// Query, fragment and userinfo are dropped; the host
+// is carried separately as the group origin.
 func templateOf(parsed *url.URL) string {
 	decoded := decodedSegments(parsed)
 	segments := make([]string, 0, len(decoded))

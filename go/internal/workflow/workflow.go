@@ -448,7 +448,7 @@ func canonicalHost(parsed *url.URL) (display, key string) {
 	if !strings.Contains(hostname, ":") {
 		labels := strings.Split(hostname, ".")
 		for i, label := range labels {
-			if models.IsTokenPathSegment(label) ||
+			if secretPrefixValue(label) || models.IsTokenPathSegment(label) ||
 				(len(label) >= 16 && models.FoldPathSegment(label) != label) {
 				labels[i] = "{redacted}"
 			}
@@ -585,6 +585,33 @@ func decodePercentHost(rawURL string) string {
 	return rawURL[:prefix] + hostport[:at+1] + rebuilt + rest[end:]
 }
 
+// secretPrefixValue reports a short provider key by its
+// known prefix (wave5 2026-12-30): the length/token rules
+// let gsk_…/SG.…/hvs.… print verbatim as identity, host
+// label and template segment.
+func secretPrefixValue(s string) bool {
+	lower := strings.ToLower(strings.TrimLeft(s, "([{<\"'"))
+	for _, prefix := range []string{
+		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_",
+		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "glrt-", "xoxb-", "xoxp-", "xoxa-",
+		"xoxr-", "xoxs-", "xapp-", "gsk_", "xai-", "sg.", "shpat_",
+		"shpca_", "shppa_", "shpss_", "ya29.", "dop_v1_", "doo_v1_",
+		"dor_v1_", "r8_", "pplx-", "sq0atp-", "sq0csp-", "hvs.",
+		"hvb.", "gocspx-", "akia", "asia", "aiza",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+		for _, sep := range []string{"-", "_", ".", "=", ":", "|", ","} {
+			if strings.Contains(lower, sep+prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // displayIdentity renders an identity label for reports:
 // email-shaped and token-shaped labels are identifiers,
 // not names, and fold to {redacted}. The internal identity
@@ -595,7 +622,7 @@ func displayIdentity(identity string) string {
 		strings.Contains(identity[i:], ".") {
 		redact = true
 	}
-	if models.IsTokenPathSegment(identity) ||
+	if secretPrefixValue(identity) || models.IsTokenPathSegment(identity) ||
 		(len(identity) >= 16 && models.FoldPathSegment(identity) != identity) {
 		redact = true
 	}
@@ -986,7 +1013,7 @@ func parseRoute(rawURL string) (template, transition, objectID, host, hostKey st
 				if transition == "" {
 					transition = lower
 				}
-			case models.IsTokenPathSegment(part):
+			case secretPrefixValue(part) || models.IsTokenPathSegment(part):
 				rendered.WriteString("{redacted}")
 			default:
 				if lowerAll {
@@ -1177,11 +1204,45 @@ func (e Entry) Detail() string {
 		}
 		return strings.Join(out, ",")
 	}
-	transitions := cleanList(e.Transitions)
-	servedBy := cleanList(e.ServedBy)
-	where := escapeControls(e.Template)
+	// Hand-built fields scrub like recorded ones (wave5):
+	// a secret-shaped transition, identity, host label or
+	// template segment must not print through Detail.
+	transitionsIn := make([]string, 0, len(e.Transitions))
+	for _, tr := range e.Transitions {
+		if secretPrefixValue(tr) {
+			tr = "{redacted}"
+		}
+		transitionsIn = append(transitionsIn, tr)
+	}
+	servedIn := make([]string, 0, len(e.ServedBy))
+	for _, id := range e.ServedBy {
+		servedIn = append(servedIn, displayIdentity(id))
+	}
+	transitions := cleanList(transitionsIn)
+	servedBy := cleanList(servedIn)
+	template := e.Template
+	if i := strings.IndexAny(template, "?#"); i >= 0 {
+		template = template[:i]
+	}
+	segments := strings.Split(template, "/")
+	for i, seg := range segments {
+		if secretPrefixValue(seg) {
+			segments[i] = "{redacted}"
+		}
+	}
+	where := escapeControls(strings.Join(segments, "/"))
 	if e.Host != "" {
-		where = escapeControls(e.Host) + where
+		host := e.Host
+		if at := strings.LastIndex(host, "@"); at >= 0 {
+			host = host[at+1:]
+		}
+		labels := strings.Split(host, ".")
+		for i, label := range labels {
+			if secretPrefixValue(label) {
+				labels[i] = "{redacted}"
+			}
+		}
+		where = escapeControls(strings.Join(labels, ".")) + where
 	}
 	return fmt.Sprintf("%s (%s): %d hit(s), %d served to %s, %d refused, %d distinct object(s), %d crossed identities — a shared workspace looks identical, so ownership decides",
 		where, transitions, e.Hits, e.Served,

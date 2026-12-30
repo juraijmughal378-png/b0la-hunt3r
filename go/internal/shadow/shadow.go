@@ -60,6 +60,8 @@
 package shadow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -1114,6 +1116,17 @@ func Analyze(spec map[string]any, exchanges []models.Exchange) Report {
 			len(ex.RequestBody) <= maxOverrideBodyBytes {
 			methodKey += fmt.Sprintf("\x00%d:%s",
 				len(ex.RequestBody), ex.RequestBody)
+		} else if ex.RequestBody != "" {
+			// A body over the form bound can still carry
+			// a multipart override (scanned unbounded),
+			// so it must still distinguish the cache
+			// entry — by hash, so the key stays small
+			// (lane X 2026-12-30: two large multipart
+			// POSTs shared an entry and the first lent
+			// its effective method to the second).
+			sum := sha256.Sum256([]byte(ex.RequestBody))
+			methodKey += fmt.Sprintf("\x00%d:%s",
+				len(ex.RequestBody), hex.EncodeToString(sum[:]))
 		}
 		for _, h := range ex.RequestHeaders {
 			if h.Present && strings.Contains(strings.ToLower(h.Name), "method") {

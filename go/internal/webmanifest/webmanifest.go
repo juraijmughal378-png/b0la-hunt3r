@@ -321,14 +321,23 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// URLs as app scope (review 2026-12-28d):
 				// judge each origin entry like scope.
 				if raw, present := fields["scope_extensions"]; present {
-					var exts []struct {
-						Type   string `json:"type"`
-						Origin string `json:"origin"`
-					}
+					// Exact member names only (lane BR
+					// wave9): decoding into a struct folds
+					// key case, so a capitalised "Origin"
+					// duplicate invented or erased a claim
+					// a browser never sees. A map keeps
+					// names exact; duplicate exact keys
+					// keep the last value, as in JSON.
+					var exts []map[string]json.RawMessage
 					if json.Unmarshal(raw, &exts) == nil {
 						for _, ext := range exts {
-							origin := strings.TrimSpace(ext.Origin)
-							if ext.Type != "origin" || origin == "" {
+							var typ, origin string
+							if json.Unmarshal(ext["type"], &typ) != nil ||
+								json.Unmarshal(ext["origin"], &origin) != nil {
+								continue
+							}
+							origin = strings.TrimSpace(origin)
+							if typ != "origin" || origin == "" {
 								continue
 							}
 							// A wildcard host (*.example) is

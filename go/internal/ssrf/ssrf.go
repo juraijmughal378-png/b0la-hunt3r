@@ -310,7 +310,10 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 	}
 	for _, ex := range exchanges {
-		method := normaliseMethod(ex.Method)
+		// Stored method judges like the displayed one:
+		// a secret-shaped verb (fullwidth spelling
+		// included, wave 8) never lands in Entry.Method.
+		method := displayMethod(ex.Method)
 		if method == "" {
 			continue
 		}
@@ -1220,6 +1223,9 @@ func foldFullwidth(s string) string {
 }
 
 func displayMethod(method string) string {
+	if method == "{redacted}" {
+		return method
+	}
 	method = normaliseMethod(method)
 	if len(method) > 16 || containsSecretPrefix(method) {
 		return "{redacted}"
@@ -1270,14 +1276,79 @@ func cleanIdentity(label string) string {
 	if fields := strings.Fields(label); len(fields) > 0 {
 		name := strings.Trim(fields[0], ",;")
 		// An email address or credential-shaped label
-		// is a value, not a name (2026-12-23).
-		if containsSecretPrefix(name) || len(name) > 64 ||
-			identityLeakShaped(name) {
+		// is a value, not a name (2026-12-23). The
+		// percent-decoded spelling judges the same:
+		// %73k-… is a secret with one escape, not a
+		// name (wave 6, 2026-12-30). So does the
+		// fullwidth spelling: ｓｋ－… folds to the
+		// secret it renders as (wave 7, 2026-12-30);
+		// a benign fullwidth name still prints as
+		// spelled.
+		folded := foldDisguisedLetters(name)
+		if containsSecretPrefix(folded) || len(name) > 64 ||
+			identityLeakShaped(folded) ||
+			percentEncodedLeakShaped(name) {
 			return "{redacted}"
 		}
 		return name
 	}
 	return ""
+}
+
+// percentEncodedLeakShaped reports whether percent-
+// decoding a label (up to four passes, tolerant of a
+// stray invalid escape) reveals a secret, email,
+// credential pair or field/list separator the raw
+// spelling hid. A harmless escape (alice%2Dbob) decodes
+// to an ordinary name and stays.
+func percentEncodedLeakShaped(name string) bool {
+	decoded := name
+	for pass := 0; pass < 4 && strings.Contains(decoded, "%"); pass++ {
+		next := tolerantPercentDecode(decoded)
+		if next == decoded {
+			break
+		}
+		decoded = next
+		folded := foldDisguisedLetters(decoded)
+		if containsSecretPrefix(folded) ||
+			identityLeakShaped(folded) ||
+			strings.ContainsAny(decoded, " \t\r\n;|") {
+			return true
+		}
+	}
+	return false
+}
+
+// tolerantPercentDecode decodes valid %XX escapes and
+// leaves invalid ones as spelled, so one bad escape
+// does not blind the check.
+func tolerantPercentDecode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexDigit(s[i+1]); ok1 {
+				if lo, ok2 := hexDigit(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexDigit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 func shortIDSegment(seg string) bool {

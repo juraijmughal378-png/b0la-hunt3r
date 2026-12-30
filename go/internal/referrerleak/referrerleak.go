@@ -88,6 +88,11 @@ var sensitiveParams = map[string]bool{
 	// 2026-12-28b: magic-link / recovery / backup.
 	"magiclink": true, "recoverycode": true,
 	"backupcode": true,
+	// 2026-12-30 lane AV: AWS key pair, ssh key, PKCE
+	// verifier and SAML/OAuth assertion parameters.
+	"accesskeyid": true, "secretaccesskey": true,
+	"sshkey": true, "codeverifier": true,
+	"samlassertion": true, "clientassertion": true,
 }
 
 func isSensitiveParam(name string) bool {
@@ -110,8 +115,21 @@ func isSensitiveParam(name string) bool {
 		if sensitiveParams[norm] {
 			return true
 		}
-		if len(norm) > len("token") && strings.HasSuffix(norm, "token") {
-			return true
+		// A credential word carried as a suffix names
+		// the same material as the exact spelling
+		// (webhook_secret, db_password, x-api-key);
+		// lookalikes carrying it as a prefix
+		// (tokenizer, secretary, passwordless) do not
+		// end in it and stay quiet (2026-12-30 lane AV).
+		for _, suffix := range []string{
+			"token", "secret", "password", "passwd",
+			"apikey", "accesskey", "privatekey",
+			"credential", "credentials",
+		} {
+			if len(norm) > len(suffix) &&
+				strings.HasSuffix(norm, suffix) {
+				return true
+			}
 		}
 	}
 	return false
@@ -458,6 +476,11 @@ func crossOriginHosts(page *url.URL, body, headerDocPolicy string) (unprotected,
 			addLoad(tag.attrs["src"], tag.attrs["referrerpolicy"])
 		case "object":
 			addLoad(tag.attrs["data"], tag.attrs["referrerpolicy"])
+		case "body", "table", "td", "th":
+			// The legacy background attribute still
+			// fetches cross-origin as a presentational
+			// hint (2026-12-30 lane AV).
+			addLoad(tag.attrs["background"], "")
 		case "form":
 			addLoad(tag.attrs["action"], "")
 		case "button":

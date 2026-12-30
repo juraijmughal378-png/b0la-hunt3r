@@ -195,6 +195,9 @@ func normalizeLabel(label string) string {
 			"sk-", "sk_live", "rk_live", "ghp_", "gho_", "ghu_",
 			"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 			"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "npm_", "pypi-", "whsec_", "hf_",
+			"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+			"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+			"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 			"-----begin",
 		} {
 			if strings.Contains(lower, prefix) {
@@ -229,6 +232,9 @@ func isSecretShapedValue(v string) bool {
 		"ghs_", "ghr_", "github_pat_", "glpat-", "xoxb-",
 		"xoxp-", "xoxa-", "xoxr-", "xoxs-", "xoxe-", "npm_", "pypi-", "whsec_", "hf_",
 		"dop_v1_", "hf_", "-----begin", "akia", "asia", "aiza",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true
@@ -1428,16 +1434,45 @@ type Family struct {
 func (f Family) Detail() string {
 	f.ObjectID = displayObjectID(f.ObjectID)
 	f.Primary = scrubMethodTemplate(f.Primary)
+	// Duplicate paths are one route (wave5): counting a
+	// repeated template twice inflated the route count,
+	// and a checked/unchecked claim needs paths whose
+	// CheckEvidence actually supports it.
+	seenPath := map[string]bool{}
+	paths := []SecondPath{}
+	for _, p := range f.Paths {
+		key := scrubMethodTemplate(p.Template) + "\x00" + p.Kind
+		if seenPath[key] {
+			continue
+		}
+		seenPath[key] = true
+		paths = append(paths, p)
+	}
+	routes := len(paths) + 1
 	switch f.Verdict {
 	case VerdictChecked:
-		if len(f.Paths) == 0 {
-			return fmt.Sprintf("object %s is named on %d routes (primary %s); no second path recorded, so no checked claim", f.ObjectID, len(f.Paths)+1, f.Primary)
+		if len(paths) == 0 {
+			return fmt.Sprintf("object %s is named on %d routes (primary %s); no second path recorded, so no checked claim", f.ObjectID, routes, f.Primary)
 		}
-		return fmt.Sprintf("object %s is named on %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, len(f.Paths)+1, f.Primary)
+		for _, p := range paths {
+			if !p.CheckEvidence {
+				return fmt.Sprintf("object %s is named on %d routes (primary %s); the recorded paths do not all show a 401/403/404, so no checked claim", f.ObjectID, routes, f.Primary)
+			}
+		}
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); every second path showed a 401/403/404 at least once, so some check exists on each", f.ObjectID, routes, f.Primary)
 	case VerdictUnchecked:
-		return fmt.Sprintf("object %s is named on %d routes (primary %s); at least one second path never showed a 401/403/404 in the recordings — no evidence its ownership check matches the primary route", f.ObjectID, len(f.Paths)+1, f.Primary)
+		unchecked := false
+		for _, p := range paths {
+			if !p.CheckEvidence {
+				unchecked = true
+			}
+		}
+		if !unchecked {
+			return fmt.Sprintf("object %s is named on %d routes (primary %s); no unchecked second path is recorded, so no unchecked claim", f.ObjectID, routes, f.Primary)
+		}
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); at least one second path never showed a 401/403/404 in the recordings — no evidence its ownership check matches the primary route", f.ObjectID, routes, f.Primary)
 	default:
-		return fmt.Sprintf("object %s is named on %d routes (primary %s); unjudged second-path signal, no verdict claim", f.ObjectID, len(f.Paths)+1, f.Primary)
+		return fmt.Sprintf("object %s is named on %d routes (primary %s); unjudged second-path signal, no verdict claim", f.ObjectID, routes, f.Primary)
 	}
 }
 

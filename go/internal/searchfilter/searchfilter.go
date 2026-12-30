@@ -368,7 +368,12 @@ func foldParam(name string) string {
 				return b.String()
 			}
 			inner := stripControls(rest[1:j])
-			if inner != "" {
+			if inner != "" && reviewContainsSecret(inner) {
+				// A short provider key as a filter key
+				// (filter[sk-…][b][c]) is credential
+				// material, not schema (lane AL wave5).
+				inner = "{redacted}"
+			} else if inner != "" {
 				inner = models.FoldPathSegment(inner)
 			}
 			b.WriteString("[" + inner + "]")
@@ -382,7 +387,9 @@ func foldParam(name string) string {
 				i = len(rest)
 			}
 			chunk := stripControls(rest[:i])
-			if chunk != "" && (!first ||
+			if chunk != "" && reviewContainsSecret(chunk) {
+				chunk = "{redacted}"
+			} else if chunk != "" && (!first ||
 				models.FoldPathSegment(chunk) != chunk) {
 				// Later chunks are caller-chosen keys;
 				// the first chunk is schema only when it

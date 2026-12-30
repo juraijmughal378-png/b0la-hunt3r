@@ -39,7 +39,7 @@ func TestDetailEveryKind(t *testing.T) {
 		}
 	}
 	checked := Family{ObjectID: "123", Collection: "documents", Primary: "GET /api/documents/{id}",
-		Paths: []SecondPath{{Kind: KindNested, Template: "GET /api/documents/{id}/comments"}}, Verdict: VerdictChecked}
+		Paths: []SecondPath{{Kind: KindNested, Template: "GET /api/documents/{id}/comments", CheckEvidence: true}}, Verdict: VerdictChecked}
 	if got := checked.Detail(); !strings.Contains(got, "every second path showed a 401/403/404") {
 		t.Fatalf("checked family detail = %q", got)
 	}

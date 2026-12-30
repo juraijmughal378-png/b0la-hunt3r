@@ -99,6 +99,9 @@ func reviewContainsSecret(s string) bool {
 		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_",
 		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
+		"gsk_", "xai-", "sg.", "shpat_", "shpca_", "shppa_", "shpss_",
+		"ya29.", "dop_v1_", "doo_v1_", "dor_v1_", "r8_", "pplx-",
+		"sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-", "glrt-", "xapp-",
 		"passwd=", "token=", "secret=", "api_key=", "apikey=",
 		"access_token=", "otp:", "sid=",
 	} {

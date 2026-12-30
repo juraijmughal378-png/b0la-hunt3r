@@ -108,10 +108,68 @@ func normalizeLabel(label string) string {
 	if len(fields) == 0 {
 		return ""
 	}
-	if len(fields[0]) > 64 || valueShaped(fields[0]) {
+	// The percent-decoded spelling judges the same:
+	// %73k-… is a secret with one escape, not a name
+	// (wave 6, 2026-12-30).
+	if len(fields[0]) > 64 || valueShaped(fields[0]) ||
+		percentEncodedValueShaped(fields[0]) {
 		return "{redacted}"
 	}
 	return fields[0]
+}
+
+// percentEncodedValueShaped reports whether percent-
+// decoding a label (up to four passes, tolerant of a
+// stray invalid escape) reveals a value shape or a
+// field/list separator the raw spelling hid. A harmless
+// escape (alice%2Dbob) decodes to an ordinary name and
+// stays.
+func percentEncodedValueShaped(name string) bool {
+	decoded := name
+	for pass := 0; pass < 4 && strings.Contains(decoded, "%"); pass++ {
+		next := tolerantPercentDecode(decoded)
+		if next == decoded {
+			break
+		}
+		decoded = next
+		if valueShaped(decoded) ||
+			strings.ContainsAny(decoded, " \t\r\n,;|") {
+			return true
+		}
+	}
+	return false
+}
+
+// tolerantPercentDecode decodes valid %XX escapes and
+// leaves invalid ones as spelled, so one bad escape
+// does not blind the check.
+func tolerantPercentDecode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexDigit(s[i+1]); ok1 {
+				if lo, ok2 := hexDigit(s[i+2]); ok2 {
+					b.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexDigit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 // normalizeMethod drops whitespace/control/format
@@ -133,7 +191,11 @@ func normalizeMethod(method string) string {
 		return foldExtraLetter(foldFullwidth(r))
 	}, method)
 	method = strings.ToUpper(method)
-	if len(method) > 32 || valueShaped(method) {
+	// The percent-decoded spelling judges the same:
+	// %73K-… is a secret with one escape, not a verb
+	// (wave 7, 2026-12-30).
+	if len(method) > 32 || valueShaped(method) ||
+		percentEncodedValueShaped(method) {
 		return "{redacted}"
 	}
 	return method

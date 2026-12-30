@@ -780,6 +780,14 @@ func scrubHeaderLabel(label string) string {
 	if label == "http2-settings" {
 		return label
 	}
+	// Percent-encoded name variants append this suffix per
+	// encoding layer (2026-12-29c); judge the base label
+	// so the module's own fixed labels render instead of
+	// redacting (lane AK 2026-12-30).
+	base := label
+	for strings.HasSuffix(base, " (percent-encoded name)") {
+		base = strings.TrimSuffix(base, " (percent-encoded name)")
+	}
 	for _, canonical := range []string{
 		"content-length", "transfer-encoding",
 	} {
@@ -796,7 +804,7 @@ func scrubHeaderLabel(label string) string {
 			canonical + " (duplicate)",
 		}
 		for _, k := range known {
-			if label == k {
+			if base == k {
 				return label
 			}
 		}

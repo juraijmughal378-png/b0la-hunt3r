@@ -91,7 +91,64 @@ func reviewFoldString(s string) string {
 	return strings.Map(reviewFoldRune, s)
 }
 
+// reviewContainsSecret also reads the percent-decoded
+// spellings (two passes, tolerant of an invalid escape
+// elsewhere): "%67hp_…" is the same credential one decode
+// away and must not print where the plain form redacts
+// (2026-12-30).
 func reviewContainsSecret(s string) bool {
+	if reviewSecretShaped(s) {
+		return true
+	}
+	for pass := 0; pass < 2; pass++ {
+		decoded := reviewPercentDecode(s)
+		if decoded == s {
+			return false
+		}
+		s = decoded
+		if reviewSecretShaped(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// reviewPercentDecode decodes valid %XX escapes and
+// leaves invalid ones literal, so one bad escape does
+// not blind the secret check.
+func reviewPercentDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	hexVal := func(c byte) (byte, bool) {
+		switch {
+		case c >= '0' && c <= '9':
+			return c - '0', true
+		case c >= 'a' && c <= 'f':
+			return c - 'a' + 10, true
+		case c >= 'A' && c <= 'F':
+			return c - 'A' + 10, true
+		}
+		return 0, false
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := hexVal(s[i+1]); ok1 {
+				if lo, ok2 := hexVal(s[i+2]); ok2 {
+					out.WriteByte(hi<<4 | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+func reviewSecretShaped(s string) bool {
 	s = reviewFoldString(s)
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{

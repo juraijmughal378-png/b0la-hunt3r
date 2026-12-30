@@ -1,6 +1,7 @@
 package xxe
 
 import (
+	"html"
 	"regexp"
 	"strings"
 )
@@ -124,6 +125,86 @@ func tagNamespaces(tag string) map[string]string {
 // away from XInclude, which a whole-body binding search
 // flagged on the outer declaration (2026-12-29b).
 func isExternalInclude(tag string, own map[string]string, frames []nsFrame) bool {
+	if !isExternalIncludeElement(tag, own, frames) {
+		return false
+	}
+	// An empty or fragment-only href names the current
+	// document; no external document is fetched, so it
+	// is not an external reference (wave 6, 2026-12-30).
+	return hrefNamesDocument(tag)
+}
+
+// hrefNamesDocument reads the tag's href attribute value
+// (first href wins, as in tagNamespaces) and reports
+// whether it names a document other than the current
+// one. Character references are decoded first, so
+// href="&#35;frag" judges as the fragment it is; a
+// percent-encoded '#' is path data, not a delimiter,
+// and still names a document.
+func hrefNamesDocument(tag string) bool {
+	value, ok := tagHref(tag)
+	if !ok {
+		return false
+	}
+	value = strings.TrimSpace(html.UnescapeString(value))
+	return value != "" && !strings.HasPrefix(value, "#")
+}
+
+// tagHref reads the first href attribute value one start
+// tag carries, walking attributes quote-aware like
+// tagNamespaces so an href spelled inside another
+// attribute's value is not the element's href.
+func tagHref(tag string) (string, bool) {
+	i := 1 + len(tagName(tag))
+	for i < len(tag) {
+		for i < len(tag) && (isXMLSpace(tag[i]) || tag[i] == '/') {
+			i++
+		}
+		if i >= len(tag) || tag[i] == '>' {
+			break
+		}
+		start := i
+		for i < len(tag) && !isXMLSpace(tag[i]) && tag[i] != '=' &&
+			tag[i] != '/' && tag[i] != '>' {
+			i++
+		}
+		name := asciiLower(tag[start:i])
+		for i < len(tag) && isXMLSpace(tag[i]) {
+			i++
+		}
+		value := ""
+		if i < len(tag) && tag[i] == '=' {
+			i++
+			for i < len(tag) && isXMLSpace(tag[i]) {
+				i++
+			}
+			if i < len(tag) && (tag[i] == '"' || tag[i] == '\'') {
+				quote := tag[i]
+				i++
+				start = i
+				for i < len(tag) && tag[i] != quote {
+					i++
+				}
+				value = tag[start:i]
+				if i < len(tag) {
+					i++
+				}
+			} else {
+				start = i
+				for i < len(tag) && !isXMLSpace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = tag[start:i]
+			}
+		}
+		if name == "href" {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func isExternalIncludeElement(tag string, own map[string]string, frames []nsFrame) bool {
 	m := externalIncludeRe.FindStringSubmatch(tag)
 	if m == nil {
 		// Unprefixed: only a default-namespace binding

@@ -334,9 +334,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// (review 2026-12-28b). A logout that sets
 				// no session cookie clears nothing and
 				// leaves the supply in place.
-				if isLogout(ex, template) {
+				// A rotating login consumes the pre-auth
+				// supply the same way: the session kept
+				// afterwards is the post-auth one it
+				// issued, so a later cookie-less login
+				// must not be convicted on the stale
+				// pre-auth cookie (lane AK 2026-12-30).
+				if isLogout(ex, template) || isLoginSuccess(ex, template) {
 					delete(preAuthHosts, host)
-				} else if !isLoginSuccess(ex, template) {
+				} else {
 					preAuthHosts[host] = true
 				}
 			}

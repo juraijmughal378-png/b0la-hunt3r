@@ -97,6 +97,7 @@ func reviewContainsSecret(s string) bool {
 	lower := strings.ToLower(s)
 	for _, prefix := range []string{
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_",
+		"dop_v1_", "shpat_",
 		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_",
 		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
@@ -113,7 +114,40 @@ func reviewContainsSecret(s string) bool {
 	for _, field := range strings.FieldsFunc(s, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(`/:\\|,;`, r)
 	}) {
-		if models.IsTokenPathSegment(field) || strings.Contains(field, "@") {
+		if models.IsTokenPathSegment(field) || strings.Contains(field, "@") ||
+			reviewAWSKeyShaped(field) {
+			return true
+		}
+	}
+	return false
+}
+
+// reviewAWSKeyShaped reports a full-length AWS/Google
+// key id (AKIA/ASIA + 16, AIza + 31) at a field start,
+// length- and boundary-bound so asia-team and
+// asia-pacific stay ordinary labels (lane AL wave5).
+func reviewAWSKeyShaped(field string) bool {
+	lower := strings.ToLower(field)
+	for _, spec := range []struct {
+		prefix string
+		total  int
+	}{{"akia", 20}, {"asia", 20}, {"aiza", 35}} {
+		if !strings.HasPrefix(lower, spec.prefix) ||
+			len(lower) < spec.total {
+			continue
+		}
+		ok := true
+		for i := 0; i < spec.total; i++ {
+			c := lower[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+				spec.prefix == "aiza" && (c == '-' || c == '_')) {
+				ok = false
+				break
+			}
+		}
+		if ok && (len(lower) == spec.total ||
+			!(lower[spec.total] >= 'a' && lower[spec.total] <= 'z' ||
+				lower[spec.total] >= '0' && lower[spec.total] <= '9')) {
 			return true
 		}
 	}

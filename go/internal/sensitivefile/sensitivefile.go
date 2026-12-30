@@ -179,7 +179,8 @@ func (e Entry) Detail() string {
 	}
 	served := false
 	for _, status := range e.Statuses {
-		if status >= 200 && status < 300 {
+		if normalizeMethod(e.Method) != "OPTIONS" &&
+			status >= 200 && status < 300 {
 			served = true
 		}
 	}
@@ -273,7 +274,11 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			agg.identities[label] = true
 		}
 		agg.statuses[ex.Status] = true
-		if ex.Status >= 200 && ex.Status < 300 {
+		// An OPTIONS preflight 2xx is protocol machinery
+		// that never returns the file (lane AL wave5):
+		// inventoried, but never a serve. HEAD still
+		// counts — it discloses existence and headers.
+		if method != "OPTIONS" && ex.Status >= 200 && ex.Status < 300 {
 			agg.served = true
 		}
 	}
@@ -882,6 +887,7 @@ func secretSegment(seg string) bool {
 		"sk-", "sk_live", "rk_live", "whsec_", "npm_", "hf_", "pypi-", "xoxe-",
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
 		"glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
+		"dop_v1_", "shpat_",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return true
@@ -962,6 +968,7 @@ func secretShapedLabel(label string) bool {
 		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
 		"github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-",
 		"xoxr-", "xoxs-", "akia", "asia", "aiza",
+		"dop_v1_", "shpat_",
 	} {
 		if strings.Contains(lower, prefix) {
 			return true

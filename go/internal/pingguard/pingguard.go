@@ -770,6 +770,11 @@ func canonicalHost(host string) string {
 // bounds on each part.
 func atonIP(host string) (net.IP, bool) {
 	parts := strings.Split(host, ".")
+	// WHATWG IPv4 parsing drops a single trailing empty
+	// part: 127.0.0.1. is 127.0.0.1 (lane BX 2026-12-30).
+	if len(parts) > 1 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
 	if len(parts) > 4 {
 		return nil, false
 	}

@@ -1008,7 +1008,10 @@ func redactedWithHash(s string) string {
 // labels display redacted with a hash suffix so distinct
 // labels stay distinct (2026-12-19).
 func cleanIdentity(label string) string {
-	if strings.HasPrefix(label, "{redacted}") {
+	// Only the exact generated form passes through: a
+	// credential glued behind a "{redacted}" prefix is a
+	// secret, not a redaction (lane AK 2026-12-30).
+	if isGeneratedRedactedLabel(label) {
 		return label
 	}
 	cleaned := strings.Join(strings.Fields(foldStrip(label)), " ")
@@ -1021,6 +1024,22 @@ func cleanIdentity(label string) string {
 		return redactedWithHash(cleaned)
 	}
 	return cleaned
+}
+
+// isGeneratedRedactedLabel reports the exact label shape
+// redactedWithHash generates ({redacted}~ + 8 hex digits).
+func isGeneratedRedactedLabel(label string) bool {
+	const prefix = "{redacted}~"
+	if !strings.HasPrefix(label, prefix) ||
+		len(label) != len(prefix)+8 {
+		return false
+	}
+	for _, c := range label[len(prefix):] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func displayIdentities(identities []string) []string {
@@ -1491,24 +1510,22 @@ func cloudFrontPolicyWindow(value string) (start, end int64, ok bool) {
 	if err := json.Unmarshal(decoded, &doc); err != nil {
 		return 0, 0, false
 	}
+	// Bounds pair within one Condition object: combining
+	// the earliest start of one statement with the latest
+	// end of another invents a window no statement grants
+	// (lane AK 2026-12-30). The longest single-condition
+	// window wins.
 	var walk func(node any)
 	walk = func(node any) {
 		switch typed := node.(type) {
 		case map[string]any:
-			for key, child := range typed {
-				if epoch, isNum := epochBound(child); isNum {
-					switch key {
-					case "DateGreaterThan":
-						if !ok || epoch < start {
-							start = epoch
-						}
-						ok = true
-					case "DateLessThan":
-						if end == 0 || epoch > end {
-							end = epoch
-						}
-					}
-				}
+			condStart, hasStart := epochBound(typed["DateGreaterThan"])
+			condEnd, hasEnd := epochBound(typed["DateLessThan"])
+			if hasStart && hasEnd && condEnd >= condStart &&
+				(!ok || condEnd-condStart > end-start) {
+				start, end, ok = condStart, condEnd, true
+			}
+			for _, child := range typed {
 				walk(child)
 			}
 		case []any:
@@ -1518,7 +1535,7 @@ func cloudFrontPolicyWindow(value string) (start, end int64, ok bool) {
 		}
 	}
 	walk(doc)
-	return start, end, ok && end != 0
+	return start, end, ok
 }
 
 func epochBound(node any) (int64, bool) {
