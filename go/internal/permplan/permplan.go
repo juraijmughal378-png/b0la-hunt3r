@@ -1031,6 +1031,16 @@ func (p Plan) Verify() error {
 			}
 		}
 	}
+	// The Build bounds are plan invariants (review
+	// 2026-12-30): without them the pair equation below
+	// can be satisfied by overflowed arithmetic
+	// (2^62 testable x 2 identities wraps to 0) or by an
+	// inflated summary over an empty plan body.
+	if s.Operations > MaxOperations || s.TestableOperations > MaxOperations ||
+		s.Identities > MaxIdentities || s.Rows > MaxRowsCap ||
+		s.UnknownPrivilege > s.Identities {
+		return fmt.Errorf("permplan: summary counts exceed the plan bounds")
+	}
 	if s.Rows != len(p.Rows) {
 		return fmt.Errorf("permplan: summary rows %d != %d rows present", s.Rows, len(p.Rows))
 	}
@@ -1048,28 +1058,96 @@ func (p Plan) Verify() error {
 	// (review 2026-12-28): an invented reason is a
 	// hand-edited accounting line, not a stated outcome.
 	invalid, duplicates := 0, 0
+	seenUntestable := map[string]bool{}
 	for _, u := range p.Untestable {
 		switch u.Reason {
 		case ReasonNoObjectRef, ReasonOptions, ReasonUnsupportedMethod:
+			// One entry per deduplicated operation: a
+			// repeated entry has replaced a distinct
+			// operation in the accounting. (Invalid
+			// entries are redacted and may legitimately
+			// repeat; their count is the accounting.)
+			key := u.Method + "\x00" + u.Path + "\x00" + u.Reason
+			if seenUntestable[key] {
+				return fmt.Errorf("permplan: duplicate untestable entry")
+			}
+			seenUntestable[key] = true
 		case ReasonInvalidOperation:
 			invalid++
 		default:
 			return fmt.Errorf("permplan: untestable entry carries an unknown reason")
 		}
 	}
+	skippedPairs, selfPairLines := 0, 0
+	seenPairSkip := map[string]bool{}
+	// Pairs recount per operation and distinct identity
+	// label, not only in aggregate (review 2026-12-30b):
+	// aggregate totals alone let a dropped testable
+	// operation be compensated by invented identities
+	// on a remaining operation.
+	pairsPerOp := map[string]int{}
+	identityLabels := map[string]bool{}
 	for _, sk := range p.Skipped {
 		switch sk.Reason {
-		case ReasonSelfPair, ReasonSharedBaseline, ReasonAnonymousOwner, ReasonSharedNoMatch:
+		case ReasonSelfPair:
+			selfPairLines++
+		case ReasonSharedBaseline, ReasonAnonymousOwner:
+			skippedPairs++
+			if !validLabel(sk.Owner) || !validLabel(sk.AccessedAs) {
+				return fmt.Errorf("permplan: skipped pair carries an invalid identity label")
+			}
+			if normalizeMethod(sk.Method) != sk.Method {
+				return fmt.Errorf("permplan: skipped pair method is not normalised")
+			}
+			if path, ok := normalizePath(sk.Path); !ok || path != sk.Path {
+				return fmt.Errorf("permplan: skipped pair path is not a normalised template")
+			}
+			if _, _, supported := classify(sk.Method, sk.Path); !supported {
+				return fmt.Errorf("permplan: skipped pair operation is not a testable method")
+			}
+			if foldLabel(sk.Owner) == foldLabel(sk.AccessedAs) {
+				return fmt.Errorf("permplan: skipped pair is a self-pair")
+			}
+			key := sk.Method + "\x00" + sk.Path + "\x00" +
+				foldLabel(sk.Owner) + "\x00" + foldLabel(sk.AccessedAs)
+			if seenPairSkip[key] {
+				return fmt.Errorf("permplan: duplicate skipped pair")
+			}
+			seenPairSkip[key] = true
+			pairsPerOp[sk.Method+"\x00"+sk.Path]++
+			identityLabels[foldLabel(sk.Owner)] = true
+			identityLabels[foldLabel(sk.AccessedAs)] = true
+		case ReasonSharedNoMatch:
 		case ReasonDuplicateRoute:
 			duplicates++
 		default:
 			return fmt.Errorf("permplan: skipped entry carries an unknown reason")
 		}
 	}
+	// The summary recounts from the lists (review
+	// 2026-12-30): baselines are exactly one self-pair
+	// per testable operation per identity, and
+	// skipped_pairs is exactly the shared/anonymous
+	// entries present — neither may be traded against
+	// the other to relabel an accounting line.
+	if s.Baselines != s.TestableOperations*s.Identities {
+		return fmt.Errorf("permplan: summary baselines %d != testable operations x identities %d", s.Baselines, s.TestableOperations*s.Identities)
+	}
+	if s.SkippedPairs != skippedPairs {
+		return fmt.Errorf("permplan: summary skipped pairs %d != %d present", s.SkippedPairs, skippedPairs)
+	}
+	wantSelfLines := 0
+	if s.Baselines > 0 {
+		wantSelfLines = 1
+	}
+	if selfPairLines != wantSelfLines {
+		return fmt.Errorf("permplan: skipped list carries %d self-pair accounting lines, want %d", selfPairLines, wantSelfLines)
+	}
 	for _, label := range p.UnknownPrivilege {
 		if !validLabel(label) {
 			return fmt.Errorf("permplan: unknown-privilege list carries an invalid identity label")
 		}
+		identityLabels[foldLabel(label)] = true
 	}
 	if s.InvalidOperations != invalid {
 		return fmt.Errorf("permplan: summary invalid operations %d != %d present", s.InvalidOperations, invalid)
@@ -1181,6 +1259,9 @@ func (p Plan) Verify() error {
 		tuple := row.Method + "\x00" + row.Path + "\x00" + foldLabel(row.Owner) + "\x00" + foldLabel(row.AccessedAs)
 		if seenTuple[tuple] {
 			return fmt.Errorf("permplan: duplicate row for %s %s owner/accessed-as pair", row.Method, row.Path)
+		}
+		if seenPairSkip[tuple] {
+			return fmt.Errorf("permplan: row %s is also listed as a skipped pair", row.ID)
 		}
 		seenTuple[tuple] = true
 		if len(row.ObjectRefs) == 0 {
@@ -1302,9 +1383,36 @@ func (p Plan) Verify() error {
 		byClass[row.Class]++
 		byRelation[row.Relation]++
 		byTier[row.Tier]++
+		pairsPerOp[row.Method+"\x00"+row.Path]++
+		identityLabels[foldLabel(row.Owner)] = true
+		identityLabels[foldLabel(row.AccessedAs)] = true
 	}
 	if !countsEqual(byClass, s.ByClass) || !countsEqual(byRelation, s.ByRelation) || !countsEqual(byTier, s.ByTier) {
 		return fmt.Errorf("permplan: summary by-class/by-relation/by-tier counts do not recount from the rows present")
+	}
+	// The distinct labels named across rows, pair-skips
+	// and the unknown-privilege list are identities the
+	// plan accounts for; they cannot outnumber the
+	// summary's identity count.
+	if len(identityLabels) > s.Identities {
+		return fmt.Errorf("permplan: plan names %d distinct identity labels, summary identities %d", len(identityLabels), s.Identities)
+	}
+	// With two or more identities every testable
+	// operation carries exactly identities x
+	// (identities-1) ordered non-self pairs across rows
+	// and pair-skips, so the operations present recount
+	// to the testable count. (One identity plans
+	// baselines only; zero testable operations plan no
+	// pairs — both already forced by the pair equation.)
+	if s.Identities >= 2 {
+		if len(pairsPerOp) != s.TestableOperations {
+			return fmt.Errorf("permplan: rows and skipped pairs cover %d operations, summary testable operations %d", len(pairsPerOp), s.TestableOperations)
+		}
+		for _, pairs := range pairsPerOp {
+			if pairs != s.Identities*(s.Identities-1) {
+				return fmt.Errorf("permplan: an operation carries %d rows and skipped pairs, want %d (identities x identities-1)", pairs, s.Identities*(s.Identities-1))
+			}
+		}
 	}
 	return nil
 }
@@ -2242,6 +2350,15 @@ func classify(method, path string) (class, reason string, supported bool) {
 	}
 }
 
+// Classify is classify for downstream gates
+// (permcoverage): a row's class must recompute from its
+// method and path, so a delete-action GET relabelled
+// "read" is refused there exactly as Verify refuses it
+// here (review 2026-12-30).
+func Classify(method, path string) (class, reason string, supported bool) {
+	return classify(method, path)
+}
+
 var deleteWords = map[string]bool{
 	"delete": true, "remove": true, "destroy": true,
 	"wipe": true, "purge": true, "erase": true,
@@ -2290,6 +2407,12 @@ var mutatingWords = map[string]bool{
 	// deprovision; neither named logout/run/deploy.
 	"unpublish": true, "deprovision": true,
 	"logout": true, "run": true, "deploy": true,
+	// Review 2026-12-30: common mutating GET actions
+	// that planned as harmless reads.
+	"trash": true, "mute": true, "unmute": true,
+	"hide": true, "unhide": true, "flag": true,
+	"recharge": true, "topup": true, "refill": true,
+	"buy": true, "purchase": true, "renew": true,
 }
 
 // destructiveSegment returns the most destructive action
@@ -2354,6 +2477,7 @@ func destructiveSegment(path string) string {
 			} else {
 				collect(exactActionWord(segment))
 				collect(colonActionWord(segment))
+				collect(verbNounActionWord(segment))
 			}
 		}
 	} else {
@@ -2366,6 +2490,7 @@ func destructiveSegment(path string) string {
 		for i := 0; i < firstParam; i++ {
 			collect(exactActionWord(segments[i]))
 			collect(colonActionWord(segments[i]))
+			collect(verbNounActionWord(segments[i]))
 		}
 		for i := firstParam; i < len(segments); i++ {
 			words := actionWords(decodeSegment(stripParams(segments[i])))
@@ -2409,6 +2534,30 @@ func actionWordIn(segment string) string {
 		if deleteWords[word] || mutatingWords[word] {
 			return word
 		}
+	}
+	return ""
+}
+
+// verbNounActionWord returns the action word of a
+// legacy verb-noun segment before the parameter
+// (/delete-user/{id}, /approve-order/{id},
+// /admin/deleteUser/{id}, /notes/delete.json/{id} —
+// review 2026-12-30). A plural final word is a noun
+// compound naming a collection (/delete-requests/{id},
+// /merge-requests/{id}), not an action. A trailing
+// action word counts too (/user-delete/{id}).
+func verbNounActionWord(segment string) string {
+	words := actionWords(decodeSegment(segment))
+	if len(words) < 2 {
+		return ""
+	}
+	first, last := words[0], words[len(words)-1]
+	if (deleteWords[first] || mutatingWords[first]) &&
+		!strings.HasSuffix(last, "s") {
+		return first
+	}
+	if deleteWords[last] || mutatingWords[last] {
+		return last
 	}
 	return ""
 }

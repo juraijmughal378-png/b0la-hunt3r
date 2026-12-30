@@ -39,7 +39,7 @@ func ParseTrend(raw []byte) (Trend, error) {
 		return Trend{}, err
 	}
 	if duplicateKey(raw) {
-		return Trend{}, fmt.Errorf("permtrend: trend has a duplicate JSON key")
+		return Trend{}, fmt.Errorf("permtrend: trend has a duplicate or case-variant JSON key")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -154,7 +154,8 @@ func ValidateTrend(t Trend) error {
 		if st.From != i || st.To != i+1 {
 			return fmt.Errorf("permtrend: step %d indices invalid", i)
 		}
-		if math.Abs(st.CoverageDelta-(t.Snapshots[i+1].Coverage-t.Snapshots[i].Coverage)) > 1e-9 {
+		if math.IsNaN(st.CoverageDelta) || math.IsInf(st.CoverageDelta, 0) ||
+			math.Abs(st.CoverageDelta-(t.Snapshots[i+1].Coverage-t.Snapshots[i].Coverage)) > 1e-9 {
 			return fmt.Errorf("permtrend: step %d coverage delta disagrees", i)
 		}
 		if st.Regressions < 0 || st.Improvements < 0 || st.Ambiguous < 0 || st.Drift < 0 ||
@@ -169,6 +170,13 @@ func ValidateTrend(t Trend) error {
 			if -st.CoverageDelta > largest {
 				largest = -st.CoverageDelta
 			}
+		}
+	}
+	// NaN percents pass every > tolerance comparison, so
+	// finiteness is checked explicitly (lane G).
+	for _, pct := range []float64{t.LargestDrop, t.MinCoverage, t.MaxCoverage, t.FinalCoverage} {
+		if math.IsNaN(pct) || math.IsInf(pct, 0) {
+			return fmt.Errorf("permtrend: headline coverage percent is not finite")
 		}
 	}
 	if reg != t.TotalRegressions || imp != t.TotalImprovements || nc != t.TotalNewConfirmed || drops != t.CoverageDrops || math.Abs(largest-t.LargestDrop) > 1e-9 {
@@ -316,7 +324,11 @@ func ValidateTrend(t Trend) error {
 				case "candidate", "demoted", "inconclusive", "expected_access":
 					bd.ambFixed++
 				}
-				if b == "confirmed" {
+				// Added candidate/demoted/expected_access rows
+				// carry a CONFIRMED verdict too (permdiff counts
+				// the leg, lane BU wave10 2026-12-30), so the
+				// fixed bound is every certain-carrying state.
+				if carriesCertain(b) {
 					bd.ncFixed++
 				} else if b == "conflicting" {
 					bd.ncPossible++
@@ -417,13 +429,28 @@ func ValidateTrend(t Trend) error {
 		// histories (review 2026-12-29, see stepBounds).
 		bd := bounds[i]
 		kindSum := st.Regressions + st.Improvements + st.Ambiguous + st.Drift
+		// Joint allocation (review 2026-12-30b): the
+		// per-kind bounds alone let a matched regression
+		// be relabelled ambiguous on same-state slack.
+		// Some split of ambiguous between changed rows
+		// (aDiff) and same-state rows must leave the
+		// remaining changed rows exactly the drift count
+		// allows: changed rows not scored regression /
+		// improvement / ambiguous drifted, so drift must
+		// cover them before any same-state drift.
+		ambMatched := st.Ambiguous - bd.ambFixed
+		lo := max(0, ambMatched-bd.sameState,
+			bd.matchedDiff-(st.Regressions-bd.regFixed)-st.Improvements-st.Drift)
+		hi := min(bd.ambPossible, ambMatched,
+			bd.matchedDiff-(st.Regressions-bd.regFixed)-st.Improvements)
 		if st.Regressions < bd.regFixed || st.Regressions > bd.regFixed+bd.regPossible ||
 			st.Improvements > bd.impPossible ||
 			st.Ambiguous < bd.ambFixed || st.Ambiguous > bd.ambFixed+bd.ambPossible+bd.sameState ||
 			st.Drift > bd.matchedDiff+bd.sameState ||
 			st.NewConfirmed < bd.ncFixed || st.NewConfirmed > bd.ncFixed+bd.ncPossible ||
 			kindSum < bd.regFixed+bd.ambFixed+bd.matchedDiff ||
-			kindSum > bd.regFixed+bd.ambFixed+bd.matchedDiff+bd.sameState {
+			kindSum > bd.regFixed+bd.ambFixed+bd.matchedDiff+bd.sameState ||
+			lo > hi {
 			return fmt.Errorf("permtrend: step %d counts disagree with row histories — refusing a hand-edited trend", i)
 		}
 	}
@@ -454,6 +481,9 @@ func ValidateTrend(t Trend) error {
 		return fmt.Errorf("permtrend: final coverage disagrees")
 	}
 	evaluated := map[string]bool{}
+	gateRank := map[string]int{"fail-on-flap": 0, "fail-on-any-regression": 1,
+		"fail-on-coverage-drop": 2, "fail-on-final-confirmed": 3, "min-final-coverage": 4}
+	lastRank := -1
 	for _, name := range t.Gate.Evaluated {
 		switch name {
 		case "fail-on-flap", "fail-on-any-regression", "fail-on-coverage-drop", "fail-on-final-confirmed", "min-final-coverage":
@@ -463,6 +493,11 @@ func ValidateTrend(t Trend) error {
 		if evaluated[name] {
 			return fmt.Errorf("permtrend: gate name repeated")
 		}
+		// evaluate emits names in one fixed order.
+		if gateRank[name] <= lastRank {
+			return fmt.Errorf("permtrend: gate evaluated order is not canonical")
+		}
+		lastRank = gateRank[name]
 		evaluated[name] = true
 	}
 	// Reasons must be exactly the strings evaluate emits
@@ -504,13 +539,33 @@ func ValidateTrend(t Trend) error {
 			if n, err := fmt.Sscanf(reason, "final coverage %f%% below %f%%", &finalPct, &minPct); err == nil && n == 2 &&
 				reason == fmt.Sprintf("final coverage %.2f%% below %.2f%%", finalPct, minPct) &&
 				fmt.Sprintf("%.2f", finalPct) == fmt.Sprintf("%.2f", t.FinalCoverage) &&
-				minPct > t.FinalCoverage && minPct <= 100 {
+				// The reason rounds both figures to two
+				// decimals: a threshold just above final
+				// coverage renders equal to it (50.001 vs
+				// 50 -> "50.00% below 50.00%"), so the
+				// parsed threshold may sit up to half a
+				// cent below the true one (lane G).
+				minPct+0.005 > t.FinalCoverage && minPct <= 100 {
 				matched = true
 			}
 		}
 		if !matched {
 			return fmt.Errorf("permtrend: gate reason does not match the counts carried — refusing a hand-edited trend")
 		}
+	}
+	// Reasons follow the same fixed gate order.
+	lastReasonRank := -1
+	for _, reason := range t.Gate.Reasons {
+		rank := 4 // min-final-coverage reason
+		for name, want := range wantReason {
+			if reason == want {
+				rank = gateRank[name]
+			}
+		}
+		if rank <= lastReasonRank {
+			return fmt.Errorf("permtrend: gate reason order is not canonical")
+		}
+		lastReasonRank = rank
 	}
 	for name, want := range wantReason {
 		if evaluated[name] && !seenReason[want] {
@@ -532,6 +587,41 @@ func ValidateTrend(t Trend) error {
 		}
 	}
 	return nil
+}
+
+// exactTrendKeys is every key the trend schema spells,
+// at any nesting depth.
+var exactTrendKeys = map[string]bool{
+	"schema_version": true, "notice": true, "snapshots": true,
+	"steps": true, "row_histories": true,
+	"total_regressions_never_netted":   true,
+	"total_improvements_never_netted":  true,
+	"total_new_confirmed_never_netted": true,
+	"coverage_drops":                   true, "largest_coverage_drop_percent": true,
+	"coverage_sawtooth": true, "min_coverage_percent": true,
+	"max_coverage_percent": true, "final_coverage_percent": true,
+	"flapping_rows": true, "confirmed_flap_rows": true,
+	"coverage_flap_rows": true, "ever_confirmed_rows": true,
+	"final_confirmed_rows":                true,
+	"state_changing_ever_confirmed_rows":  true,
+	"state_changing_final_confirmed_rows": true,
+	"unstable_rows_3plus_transitions":     true, "gate": true,
+	"index": true, "planned": true, "executed_rows": true,
+	"untested": true, "coverage_percent": true, "confirmed": true,
+	"candidate": true, "conflicting": true,
+	"unknown_executions": true, "untestable_operations": true,
+	"complete": true, "from_index": true, "to_index": true,
+	"coverage_delta_percent": true, "regressions": true,
+	"improvements": true, "ambiguous": true, "drift": true,
+	"added_rows": true, "removed_rows": true,
+	"new_confirmed_rows": true, "row_id": true, "method": true,
+	"path": true, "owner": true, "accessed_as": true,
+	"class": true, "relation": true, "tier": true,
+	"priority": true, "state_changing": true, "states": true,
+	"transitions": true, "confirmed_flap": true,
+	"coverage_flap": true, "ever_confirmed": true,
+	"final_state": true, "evaluated": true, "tripped": true,
+	"reasons": true,
 }
 
 // duplicateKey scans object keys case-folded, mirroring
@@ -588,6 +678,13 @@ func duplicateKey(raw []byte) bool {
 					return unicode.ToLower(r)
 				}, tok)
 				if stack[n-1].keys[folded] {
+					return true
+				}
+				// A lone case-variant spelling of a schema
+				// key fills the field in Go but names a
+				// different member to other readers, at any
+				// nesting depth (lane G, 2026-12-30).
+				if exactTrendKeys[folded] && tok != folded {
 					return true
 				}
 				stack[n-1].keys[folded] = true

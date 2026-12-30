@@ -365,6 +365,18 @@ func validatePlan(plan permplan.Plan) error {
 		default:
 			return fmt.Errorf("permcoverage: plan row %d has an unknown class", i)
 		}
+		// The class must recompute from method and path
+		// (review 2026-12-30): a GET delete-action row or
+		// a DELETE row relabelled "read" would otherwise
+		// account as a read and emit a read skeleton
+		// check with no restore leg.
+		if class, _, supported := permplan.Classify(row.Method, row.Path); !supported ||
+			normalizeClass(row.Class) != class {
+			return fmt.Errorf("permcoverage: plan row %d class does not recompute from its method and path", i)
+		}
+		if duplicateRef(row) {
+			return fmt.Errorf("permcoverage: plan row %d duplicates an object ref", i)
+		}
 		switch row.Relation {
 		case "equal_privilege", "lower_privilege_access",
 			"higher_privilege_access", "unknown_privilege":

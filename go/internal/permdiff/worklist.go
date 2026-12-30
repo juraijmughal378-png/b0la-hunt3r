@@ -27,7 +27,12 @@ func EmitWorkList(current permcoverage.Report, d Diff) permcoverage.UntestedPlan
 		// snapshots stay on the baseline work list only.
 		if ch.Kind == KindAdded ||
 			ch.BaselineState != "" && ch.BaselineState != permcoverage.StateUntested {
-			want[ch.Method+"\x00"+ch.Path+"\x00"+ch.Owner+"\x00"+ch.AccessedAs] = true
+			// RowID is part of the match: rows differing
+			// only in scrubbed material (a path query)
+			// share a scrubbed tuple, and matching on
+			// the tuple alone repeated a row untested in
+			// both snapshots (lane G, 2026-12-30).
+			want[ch.RowID+"\x00"+ch.Method+"\x00"+ch.Path+"\x00"+ch.Owner+"\x00"+ch.AccessedAs] = true
 		}
 	}
 	rep := permcoverage.Report{}
@@ -35,7 +40,7 @@ func EmitWorkList(current permcoverage.Report, d Diff) permcoverage.UntestedPlan
 		if r.State != permcoverage.StateUntested {
 			continue
 		}
-		key := r.Row.Method + "\x00" + clean(r.Row.Path) + "\x00" +
+		key := clean(r.Row.ID) + "\x00" + clean(r.Row.Method) + "\x00" + clean(r.Row.Path) + "\x00" +
 			clean(r.Row.Owner) + "\x00" + clean(r.Row.AccessedAs)
 		// Change fields are scrubbed; match on the
 		// scrubbed tuple so a secret-shaped label still

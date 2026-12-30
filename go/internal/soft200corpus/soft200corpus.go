@@ -677,9 +677,10 @@ var knownFamilies = map[Family]bool{
 
 // Validate checks the structural invariants ScoreCases
 // relies on (wave8B, mirroring differcorpus.Validate):
-// unique non-empty IDs (compared after trimming, so IDs
-// differing only by surrounding space collide, and free
-// of control/format characters), no duplicated
+// unique non-empty IDs (compared folded, so IDs differing
+// only by surrounding space, letter case or NFC/NFD
+// spelling collide, and free of control/format
+// characters), no duplicated
 // owner/cross/canary input under a second ID, a known
 // family, an expected verdict inside the judge
 // vocabulary, and an expected rule inside the judge's
@@ -697,7 +698,13 @@ func Validate(cases []Case) error {
 	}
 	seenInputs := map[inputKey]string{}
 	for _, c := range cases {
-		id := strings.TrimSpace(c.ID)
+		// IDs compare folded (2026-12-30, as in
+		// differcorpus): case variants and NFC/NFD
+		// spellings render as one mismatch-report
+		// identity, so they duplicate like exact repeats.
+		// A combining-mark-only ID folds to empty and is
+		// rejected with the empty IDs.
+		id := foldCaseID(strings.TrimSpace(c.ID))
 		// JudgeEnforcement trims the canary, so the
 		// duplicate key does too (2026-12-28): a
 		// space-padded copy is the same input twice.
@@ -708,6 +715,7 @@ func Validate(cases []Case) error {
 		case seen[id]:
 			return fmt.Errorf("soft200corpus: duplicate case ID %q", c.ID)
 		case !utf8.ValidString(c.ID) ||
+			strings.ContainsRune(c.ID, '\uFFFD') ||
 			strings.ContainsFunc(c.ID, invisibleIDChar):
 			// Invisible characters outside Cf (variation
 			// selectors, grapheme joiner, inherent marks,
@@ -743,6 +751,36 @@ func Validate(cases []Case) error {
 		seenInputs[key] = c.ID
 	}
 	return nil
+}
+
+// foldCaseID folds an ID to the identity a mismatch
+// report reader sees: lower-cased, combining marks
+// dropped, and precomposed Latin letters decomposed to
+// the base letters their NFD spelling folds to, so
+// "josé" and "jose\u0301" are one ID (2026-12-30,
+// mirroring differcorpus.foldPairID).
+func foldCaseID(id string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(id) {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			continue
+		}
+		if base, ok := latinBase[r]; ok {
+			b.WriteString(base)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+var latinBase = map[rune]string{
+	'à': "a", 'á': "a", 'â': "a", 'ã': "a", 'ä': "a", 'å': "a",
+	'æ': "ae", 'ç': "c", 'è': "e", 'é': "e", 'ê': "e", 'ë': "e",
+	'ì': "i", 'í': "i", 'î': "i", 'ï': "i", 'ð': "d", 'ñ': "n",
+	'ò': "o", 'ó': "o", 'ô': "o", 'õ': "o", 'ö': "o", 'ø': "o",
+	'œ': "oe", 'ù': "u", 'ú': "u", 'û': "u", 'ü': "u",
+	'ý': "y", 'þ': "th", 'ÿ': "y", 'ß': "ss", 'ł': "l", 'đ': "d",
 }
 
 // canaryDuplicateKey is the canary as JudgeEnforcement

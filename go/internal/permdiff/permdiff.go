@@ -274,9 +274,21 @@ func Compare(baseline, current permcoverage.Report, opts Options) (Diff, error) 
 			case permcoverage.StateCandidate, permcoverage.StateDemoted, permcoverage.StateInconclusive:
 				ch.Kind = KindAmbiguous
 				ch.Reason = "new planned row executed but verdict is not clean — judgement not settled"
+				// Candidate/demoted carry a CONFIRMED
+				// verdict: a new confirmed leg on new
+				// surface counts exactly as the same leg
+				// gained on a matched row (lane BU
+				// wave10 second pass, 2026-12-30), or
+				// shipping it passed both confirmed gates.
+				if carriesConfirmed(cur) {
+					d.NewConfirmed++
+				}
 			case permcoverage.StateExpectedAccess:
 				ch.Kind = KindAmbiguous
 				ch.Reason = "new planned row recorded as expected access — policy-dependent, not scored"
+				if carriesConfirmed(cur) {
+					d.NewConfirmed++
+				}
 			default:
 				ch.Reason = "new planned row, executed in current"
 			}

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -127,37 +128,92 @@ func secretSegment(s string) bool {
 			return true
 		}
 	}
+	// Start-anchored shapes (2026-12-30q): AWS access
+	// key IDs, sk- API keys and JWTs leaked verbatim
+	// from non-final path segments. Anchored so words
+	// merely containing them ("task-force") stay.
+	upper := strings.ToUpper(s)
+	if strings.HasPrefix(lower, "sk-") ||
+		(strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".")) ||
+		(len(s) >= 20 && (strings.HasPrefix(upper, "AKIA") ||
+			strings.HasPrefix(upper, "ASIA"))) {
+		return true
+	}
 	return false
 }
 
+// keySet streams the JSON token by token instead of
+// truncating then unmarshalling (2026-12-30az): the old
+// 1MiB truncation made every valid body over 1MiB fail
+// to parse, reporting zero keys. Streaming keeps memory
+// at the key set plus the nesting stack; keys are only
+// collected to depth 32 and collection stops past 4096
+// keys (adversarial nesting/key flood guard — the old
+// walk only checked on entry, so one flat object could
+// return unbounded keys). Any syntax error, trailing
+// value or empty body yields no keys, never partial ones
+// (unless the key cap already stopped collection).
 func keySet(body string) map[string]bool {
 	keys := map[string]bool{}
-	if len(body) > 1<<20 {
-		body = body[:1<<20] // cap: structure only, huge bodies truncated
+	decoder := json.NewDecoder(strings.NewReader(body))
+	type frame struct {
+		object    bool
+		expectKey bool
 	}
-	var v any
-	if json.Unmarshal([]byte(body), &v) != nil {
-		return keys
-	}
-	var walk func(any, int)
-	walk = func(x any, depth int) {
-		if depth > 32 || len(keys) > 4096 {
-			return // adversarial nesting/key flood guard
-		}
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				keys[proofcontract.FoldIdentityLabel(k)] = true
-				walk(val, depth+1)
-			}
-		case []any:
-			for _, e := range t {
-				walk(e, depth+1)
-			}
+	var stack []frame
+	rootDone := false
+	// complete marks one finished value in its parent:
+	// an object then expects its next key.
+	complete := func() {
+		if len(stack) == 0 {
+			rootDone = true
+		} else if top := &stack[len(stack)-1]; top.object {
+			top.expectKey = true
 		}
 	}
-	walk(v, 0)
-	return keys
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			if rootDone {
+				return keys
+			}
+			return map[string]bool{}
+		}
+		if err != nil || rootDone {
+			return map[string]bool{} // invalid or trailing value
+		}
+		switch t := token.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				stack = append(stack, frame{object: true, expectKey: true})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return map[string]bool{}
+				}
+				stack = stack[:len(stack)-1]
+				complete()
+			}
+		case string:
+			if len(stack) > 0 {
+				if top := &stack[len(stack)-1]; top.object && top.expectKey {
+					if len(stack)-1 <= 32 {
+						keys[proofcontract.FoldIdentityLabel(t)] = true
+						if len(keys) > 4096 {
+							return keys
+						}
+					}
+					top.expectKey = false
+					continue
+				}
+			}
+			complete()
+		default: // number, bool, nil
+			complete()
+		}
+	}
 }
 
 func privateCount(keys map[string]bool) int {
@@ -213,6 +269,11 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 		id               IDType
 		segs             []string
 		views            map[string]Exchange
+		// seen tracks every role+path recorded, not
+		// just the kept first view per role, so a
+		// conflicting repeat of a later object is
+		// refused too (2026-12-30q).
+		seen map[string]Exchange
 	}
 	groups := map[string]*group{}
 	var order []string
@@ -227,7 +288,8 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 		if !ok {
 			g = &group{method: foldMethod(ex.Method),
 				template: tmpl, id: id, segs: segs,
-				views: map[string]Exchange{}}
+				views: map[string]Exchange{},
+				seen:  map[string]Exchange{}}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -242,21 +304,33 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 		default:
 			continue // third identities not in schema v1
 		}
-		if prev, dup := g.views[role]; dup {
-			// Conflicting duplicate views (2026-12-29d):
-			// keeping the first silently ranked on
-			// whichever copy arrived first. Identical
-			// re-emissions stay harmless.
-			// A different object id under the same
-			// template is a different object, not a
-			// conflicting re-emission: the first
-			// object stays the template's view.
-			if prev.URL == ex.URL && (prev.Status != ex.Status ||
-				prev.ResponseBody != ex.ResponseBody) {
+		// Conflicting duplicate views (2026-12-29d,
+		// scope widened 2026-12-30q): keeping the
+		// first silently ranked on whichever copy
+		// arrived first. Identical re-emissions stay
+		// harmless. A different object id under the
+		// same template is a different object, not a
+		// conflicting re-emission: the first object
+		// stays the template's view — but repeats of
+		// that later object are still checked against
+		// each other, and the same path respelled
+		// (trailing slash, query, fragment) is the
+		// same object, not a new one.
+		path := strings.TrimRight(u.Path, "/")
+		if path == "" {
+			path = "/"
+		}
+		seenKey := role + "\x00" + path
+		if prev, dup := g.seen[seenKey]; dup {
+			if prev.Status != ex.Status ||
+				prev.ResponseBody != ex.ResponseBody {
 				return nil, fmt.Errorf(
 					"mlrank: conflicting duplicate %s view for one template", role)
 			}
 		} else {
+			g.seen[seenKey] = ex
+		}
+		if _, ok := g.views[role]; !ok {
 			g.views[role] = ex
 		}
 	}
@@ -282,7 +356,10 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 			g.method == "PATCH" || g.method == "POST"))
 		set("method_delete", boolF(g.method == "DELETE"))
 		set("id_type", float64(g.id))
-		set("path_depth", float64(len(g.segs)))
+		// Saturate at the schema cap (2026-12-30az),
+		// like length_ratio: over 10000 segments used
+		// to emit a row Validate itself rejected.
+		set("path_depth", clamp(float64(len(g.segs)), 0, maxPathDepth))
 		lower := strings.ToLower(g.template)
 		set("path_user_token", boolF(strings.Contains(lower, "user") ||
 			strings.Contains(lower, "account") ||
@@ -315,6 +392,13 @@ func Extract(exchanges []Exchange, owner, other string) ([]Row, error) {
 				set("length_ratio_"+suffix, clamp(
 					float64(len(ex.ResponseBody))/
 						float64(len(own.ResponseBody)), 0, 2))
+			} else if len(ex.ResponseBody) > 0 {
+				// Empty owner, non-empty other/anon:
+				// the ratio is unbounded, so it takes
+				// the schema cap — encoding 0 read as
+				// "other got nothing" (2026-12-30q).
+				// Both empty stays 0.
+				set("length_ratio_"+suffix, 2)
 			}
 			set("key_overlap_"+suffix, jaccard(ownKeys, keys))
 			set("private_keys_"+suffix, float64(privateCount(keys)))

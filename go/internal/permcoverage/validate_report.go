@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 )
 
 // ValidateReport checks a coverage report against every
@@ -96,6 +98,12 @@ func ValidateReport(rep Report) error {
 		default:
 			return fmt.Errorf("permcoverage: coverage row %d has a non-canonical class", i)
 		}
+		// The class must recompute from method and path
+		// (review 2026-12-30), as in Account's plan gate.
+		if class, _, supported := permplan.Classify(row.Method, row.Path); !supported ||
+			row.Class != class {
+			return fmt.Errorf("permcoverage: coverage row %d class does not recompute from its method and path", i)
+		}
 		switch row.Relation {
 		case "equal_privilege", "lower_privilege_access",
 			"higher_privilege_access", "unknown_privilege":
@@ -143,13 +151,8 @@ func ValidateReport(rep Report) error {
 				return fmt.Errorf("permcoverage: coverage row %d method is not a canonical verb token", i)
 			}
 		}
-		seenRefs := map[string]bool{}
-		for _, ref := range row.ObjectRefs {
-			k := ref.Location + "\x00" + ref.Name
-			if seenRefs[k] {
-				return fmt.Errorf("permcoverage: coverage row %d duplicates an object ref", i)
-			}
-			seenRefs[k] = true
+		if duplicateRef(row) {
+			return fmt.Errorf("permcoverage: coverage row %d duplicates an object ref", i)
 		}
 		if row.OwnerLevel != nil && row.AccessedLevel != nil {
 			wantRelation := "equal_privilege"
@@ -249,11 +252,17 @@ func ValidateReport(rep Report) error {
 	seenUntested := map[string]bool{}
 	for i, r := range rep.Untested {
 		row, ok := byID[r.Row.ID]
-		// Exact copy, in Account's priority order (review
-		// 2026-12-29): tuple-only matching let the copy's
+		// Exact copy of an actually-untested row, in
+		// Account's priority order (review 2026-12-29;
+		// membership added 2026-12-30 second pass):
+		// tuple-only matching let the copy's
 		// class/tier/priority be forged, turning a DELETE
-		// skeleton check into a read check.
-		if !ok || seenUntested[r.Row.ID] || !reflect.DeepEqual(r, row) {
+		// skeleton check into a read check, and without
+		// the membership check an executed row's exact
+		// copy could replace a genuinely untested row at
+		// the same list length, hiding it from the
+		// untested list and the skeleton plan.
+		if !ok || !untestedIDs[r.Row.ID] || seenUntested[r.Row.ID] || !reflect.DeepEqual(r, row) {
 			return fmt.Errorf("permcoverage: coverage untested entry %d does not match its row in this report", i)
 		}
 		if i > 0 {
@@ -343,6 +352,22 @@ func validateVerdicts(i int, r RowResult) error {
 		}
 	}
 	return nil
+}
+
+// duplicateRef reports whether a row repeats an object
+// ref under the folded spelling permplan.Verify uses
+// (review 2026-12-30): {path,Id} and {path,id} are one
+// ref, not two.
+func duplicateRef(row permplan.Row) bool {
+	seen := map[string]bool{}
+	for _, ref := range row.ObjectRefs {
+		k := strings.ToLower(ref.Location) + "\x00" + strings.ToLower(ref.Name)
+		if seen[k] {
+			return true
+		}
+		seen[k] = true
+	}
+	return false
 }
 
 func breakdownsEqual(a, b map[string]Breakdown) bool {

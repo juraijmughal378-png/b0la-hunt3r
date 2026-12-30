@@ -80,6 +80,11 @@ const (
 	IDHash
 )
 
+// maxPathDepth is the schema cap for path_depth;
+// Extract saturates at it instead of emitting a row
+// Validate would reject.
+const maxPathDepth = 10000
+
 // FeatureNames is the frozen schema order. Training
 // (Kaggle notebook) and Go inference must agree exactly;
 // append-only changes, never reorder.
@@ -153,12 +158,12 @@ func validSource(s string) bool {
 		return false
 	}
 	// A provenance token shaped like a credential is a
-	// planted secret, not provenance.
-	for _, prefix := range []string{"whsec_", "sk_live_", "rk_live_",
-		"ghp_", "github_pat_", "npm_", "hf_", "glpat_"} {
-		if strings.HasPrefix(s, prefix) {
-			return false
-		}
+	// planted secret, not provenance. Same shapes as
+	// path segments (2026-12-30q): this list was a
+	// subset, so xoxb-/token-/secret-/sk- provenance
+	// validated and leaked into CSV/Summarise.
+	if secretSegment(s) {
+		return false
 	}
 	for _, c := range s {
 		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
@@ -187,7 +192,7 @@ func checkFeatureRange(name string, v float64) error {
 			return bad()
 		}
 	case "path_depth":
-		if !integral || v < 0 || v > 10000 {
+		if !integral || v < 0 || v > maxPathDepth {
 			return bad()
 		}
 	case "length_ratio_other", "length_ratio_anon":
@@ -217,6 +222,14 @@ func CSVHeader() string {
 func (r Row) CSV() string {
 	parts := make([]string, 0, len(r.Features)+3)
 	for _, v := range r.Features {
+		// Non-finite values must fail loudly like an
+		// invalid label (2026-12-30az): "NaN"/"+Inf"
+		// parse back as missing/poisoned dataset
+		// values instead of an obvious error.
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			parts = append(parts, "{invalid-feature}")
+			continue
+		}
 		parts = append(parts, fmt.Sprintf("%.6g", v))
 	}
 	// Hand-built rows: an invalid/disguised label or

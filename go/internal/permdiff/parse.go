@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -34,7 +35,7 @@ func ParseDiff(raw []byte) (Diff, error) {
 		return Diff{}, err
 	}
 	if key, dup := duplicateKey(raw); dup {
-		return Diff{}, fmt.Errorf("permdiff: diff has duplicate JSON key %s", fieldEcho(key))
+		return Diff{}, fmt.Errorf("permdiff: diff has duplicate or case-variant JSON key %s", fieldEcho(key))
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -378,16 +379,54 @@ func ValidateDiff(d Diff) error {
 		if ch.CurrentState != "" {
 			stateDelta[ch.CurrentState]++
 		}
-		if ch.CurrentState == "confirmed" && ch.BaselineState != "confirmed" {
-			newConfirmed++
+		// New-confirmed recount mirrors Compare's
+		// carriesConfirmed arithmetic (lane G,
+		// 2026-12-30): candidate/demoted/expected_access
+		// rows already carry a CONFIRMED verdict, so
+		// candidate -> confirmed gains nothing while
+		// not_confirmed -> candidate gains a leg. The
+		// old recount (current confirmed, plus any
+		// current conflicting as possible) refused both
+		// genuine shapes and accepted their hand edits.
+		carriesCertain := func(st string) bool {
+			switch st {
+			case "confirmed", "candidate", "demoted", "expected_access":
+				return true
+			}
+			return false
 		}
-		if ch.CurrentState == "conflicting" {
-			// A conflicting row may carry a CONFIRMED leg
-			// gained since baseline — including a row that
-			// was already conflicting and gained the leg
-			// (review 2026-12-28). The change list does
-			// not store verdicts, so new_confirmed may
-			// include any of these.
+		carriesNever := func(st string) bool {
+			switch st {
+			case "untested", "not_confirmed", "inconclusive":
+				return true
+			}
+			return false
+		}
+		switch {
+		case ch.BaselineState == "":
+			// Added rows: Compare counts every added row
+			// carrying a CONFIRMED verdict fixed
+			// (confirmed/candidate/demoted/
+			// expected_access, lane BU wave10 second
+			// pass) and added conflicting only when it
+			// carries the leg (possible here).
+			if carriesCertain(ch.CurrentState) {
+				newConfirmed++
+			} else if ch.CurrentState == "conflicting" {
+				conflictingNew++
+			}
+		case ch.CurrentState == "":
+			// Removed rows gain nothing.
+		case carriesCertain(ch.CurrentState) && carriesNever(ch.BaselineState):
+			newConfirmed++
+		case ch.CurrentState == "conflicting" && carriesNever(ch.BaselineState),
+			carriesCertain(ch.CurrentState) && ch.BaselineState == "conflicting",
+			ch.CurrentState == "conflicting" && ch.BaselineState == "conflicting" &&
+				ch.Kind != KindNeutral:
+			// A conflicting side may or may not carry the
+			// leg; the change list does not store
+			// verdicts. Neutral same-state rows keep
+			// their verdict set, so they gain nothing.
 			conflictingNew++
 		}
 		if ch.Kind == KindAdded && ch.CurrentState == "untested" {
@@ -535,45 +574,151 @@ func ValidateDiff(d Diff) error {
 			return fmt.Errorf("permdiff: diff gate evaluates %s twice", name)
 		}
 		seenGate[name] = true
-		if !d.Gate.Tripped {
-			// Every trip condition evaluateGate applies
-			// must be rechecked here (review 2026-12-27):
-			// a pass beside removed/drift/coverage-drop/
-			// growth counts is hand-edited.
-			becameUntested := 0
+	}
+	// Gate reasons are canonical (lane G, 2026-12-30):
+	// evaluateGate emits evaluated names and reasons in
+	// one fixed order, with reason text derived from
+	// the counts carried. An invented, omitted or
+	// count-mismatched reason is a hand edit. The
+	// min-coverage/max-change thresholds are not
+	// stored, so those two reasons are parsed and
+	// checked against the figures they cite, allowing
+	// the one-decimal rounding evaluateGate applies.
+	canonicalOrder := []string{"fail-on-regression", "fail-on-new-untested",
+		"fail-on-new-confirmed", "max-change-percent", "min-coverage"}
+	var wantEvaluated []string
+	for _, name := range canonicalOrder {
+		if seenGate[name] {
+			wantEvaluated = append(wantEvaluated, name)
+		}
+	}
+	if strings.Join(wantEvaluated, "\x00") != strings.Join(d.Gate.Evaluated, "\x00") {
+		return fmt.Errorf("permdiff: diff gate evaluated order is not canonical — refusing a hand-edited diff")
+	}
+	type reasonMatcher struct {
+		optional bool
+		match    func(string) bool
+	}
+	exact := func(want string) reasonMatcher {
+		return reasonMatcher{match: func(got string) bool { return got == want }}
+	}
+	var matchers []reasonMatcher
+	for _, name := range d.Gate.Evaluated {
+		switch name {
+		case "fail-on-regression":
+			var sub []string
+			if d.Regressions > 0 {
+				sub = append(sub, fmt.Sprintf("%d regression row(s)", d.Regressions))
+			}
+			if d.NewConfirmed > 0 {
+				sub = append(sub, fmt.Sprintf("%d new confirmed row(s)", d.NewConfirmed))
+			}
+			if d.Delta.CoveragePercent < -1e-9 {
+				sub = append(sub, "coverage percent dropped")
+			}
+			if d.Delta.Untested > 0 {
+				sub = append(sub, fmt.Sprintf("untested rows grew by %d", d.Delta.Untested))
+			}
+			if d.Delta.UnknownExecs > 0 {
+				sub = append(sub, fmt.Sprintf("unknown executions grew by %d", d.Delta.UnknownExecs))
+			}
+			if d.Delta.UntestableOps > 0 {
+				sub = append(sub, fmt.Sprintf("untestable operations grew by %d", d.Delta.UntestableOps))
+			}
+			if d.UntestableListedCurrent > d.UntestableListedBaseline {
+				sub = append(sub, "listed untestable operations grew")
+			}
+			if len(d.UntestableAdded) > 0 {
+				sub = append(sub, fmt.Sprintf("%d operation(s) entered the untestable set", len(d.UntestableAdded)))
+			}
+			for reason, delta := range d.UnknownReasonDelta {
+				if delta > 0 {
+					sub = append(sub, fmt.Sprintf("unknown executions of reason %s grew by %d", reason, delta))
+				}
+			}
+			if d.BaselineComplete && !d.CurrentComplete {
+				sub = append(sub, "complete coverage was lost")
+			}
+			if d.Removed > 0 {
+				sub = append(sub, fmt.Sprintf("%d row(s) left the plan — denominator shrink is not a pass", d.Removed))
+			}
+			if d.Drift > 0 {
+				sub = append(sub, fmt.Sprintf("%d row(s) drifted in plan meaning — incomparable rows cannot pass a regression gate", d.Drift))
+			}
+			if d.CurrentPlanned == 0 {
+				sub = append(sub, "current plan is empty — an empty denominator is not a pass")
+			}
+			if len(sub) > 0 {
+				sort.Strings(sub)
+				matchers = append(matchers, exact("fail-on-regression: "+strings.Join(sub, "; ")))
+			}
+		case "fail-on-new-untested":
+			newUntested := d.AddedUntested
 			for _, ch := range d.Changes {
 				if ch.CurrentState == "untested" && ch.BaselineState != "" &&
 					ch.BaselineState != "untested" {
-					becameUntested++
+					newUntested++
 				}
 			}
-			regressionTrips := d.Regressions > 0 || d.NewConfirmed > 0 ||
-				d.Removed > 0 || d.Drift > 0 || d.CurrentPlanned == 0 ||
-				d.Delta.CoveragePercent < -1e-9 || d.Delta.Untested > 0 ||
-				d.Delta.UnknownExecs > 0 || d.Delta.UntestableOps > 0 ||
-				d.UntestableListedCurrent > d.UntestableListedBaseline ||
-				len(d.UntestableAdded) > 0 ||
-				(d.BaselineComplete && !d.CurrentComplete)
-			for _, delta := range d.UnknownReasonDelta {
-				if delta > 0 {
-					regressionTrips = true
+			if newUntested > 0 {
+				matchers = append(matchers, exact(fmt.Sprintf(
+					"fail-on-new-untested: %d row(s) newly untested (added or coverage lost)", newUntested)))
+			}
+		case "fail-on-new-confirmed":
+			if d.NewConfirmed > 0 {
+				matchers = append(matchers, exact(fmt.Sprintf(
+					"fail-on-new-confirmed: %d new confirmed row(s)", d.NewConfirmed)))
+			}
+		case "max-change-percent":
+			changed := 0
+			for _, ch := range d.Changes {
+				if ch.Kind != KindNeutral {
+					changed++
 				}
 			}
-			if name == "fail-on-regression" && regressionTrips ||
-				name == "fail-on-new-confirmed" && d.NewConfirmed > 0 ||
-				name == "fail-on-new-untested" && (d.AddedUntested > 0 || becameUntested > 0) {
-				return fmt.Errorf("permdiff: diff gate claims pass beside counts that trip it — refusing a hand-edited diff")
+			denom := d.BaselinePlanned
+			if d.CurrentPlanned > denom {
+				denom = d.CurrentPlanned
 			}
+			var pct float64
+			if denom > 0 {
+				pct = float64(changed) * 100 / float64(denom)
+			}
+			matchers = append(matchers, reasonMatcher{optional: true, match: func(got string) bool {
+				var gotPct, ceiling float64
+				if n, err := fmt.Sscanf(got, "max-change-percent: %f%% of planned rows changed, above the %f%% volatility ceiling", &gotPct, &ceiling); err != nil || n != 2 {
+					return false
+				}
+				return got == fmt.Sprintf("max-change-percent: %.1f%% of planned rows changed, above the %.1f%% volatility ceiling", gotPct, ceiling) &&
+					fmt.Sprintf("%.1f", gotPct) == fmt.Sprintf("%.1f", pct) &&
+					ceiling >= 0 && ceiling <= 100 && pct > 0 && ceiling-0.05 < pct
+			}})
+		case "min-coverage":
+			matchers = append(matchers, reasonMatcher{optional: true, match: func(got string) bool {
+				var gotCurrent, floor float64
+				if n, err := fmt.Sscanf(got, "min-coverage: current coverage %f%% is below the %f%% floor", &gotCurrent, &floor); err != nil || n != 2 {
+					return false
+				}
+				return got == fmt.Sprintf("min-coverage: current coverage %.1f%% is below the %.1f%% floor", gotCurrent, floor) &&
+					fmt.Sprintf("%.1f", gotCurrent) == fmt.Sprintf("%.1f", d.CurrentCoverage) &&
+					floor >= 0 && floor <= 100 && d.CurrentCoverage < 100 &&
+					floor+0.05 > d.CurrentCoverage
+			}})
 		}
 	}
-	if d.Gate.Tripped && len(d.Gate.Evaluated) == 0 {
-		return fmt.Errorf("permdiff: diff gate tripped without an evaluated gate")
+	consumed := 0
+	for _, m := range matchers {
+		if consumed < len(d.Gate.Reasons) && m.match(d.Gate.Reasons[consumed]) {
+			consumed++
+		} else if !m.optional {
+			return fmt.Errorf("permdiff: diff gate reason does not match the counts carried — refusing a hand-edited diff")
+		}
 	}
-	if d.Gate.Tripped && len(d.Gate.Reasons) == 0 {
-		return fmt.Errorf("permdiff: diff gate tripped without reasons")
+	if consumed != len(d.Gate.Reasons) {
+		return fmt.Errorf("permdiff: diff gate carries a reason no evaluated gate emits — refusing a hand-edited diff")
 	}
-	if !d.Gate.Tripped && len(d.Gate.Reasons) > 0 {
-		return fmt.Errorf("permdiff: diff gate carries reasons but did not trip")
+	if d.Gate.Tripped != (len(d.Gate.Reasons) > 0) {
+		return fmt.Errorf("permdiff: diff gate tripped flag disagrees with its reasons")
 	}
 	return nil
 }
@@ -614,6 +759,41 @@ func fieldEcho(name string) string {
 		return "(redacted)"
 	}
 	return fmt.Sprintf("%q", name)
+}
+
+// exactDiffKeys is every key the diff schema spells,
+// at any nesting depth.
+var exactDiffKeys = map[string]bool{
+	"schema_version": true, "notice": true,
+	"baseline_planned": true, "current_planned": true,
+	"baseline_executed_rows": true, "current_executed_rows": true,
+	"baseline_coverage_percent": true, "current_coverage_percent": true,
+	"baseline_complete": true, "current_complete": true,
+	"delta": true, "matched_rows": true, "regressions": true,
+	"improvements": true, "ambiguous": true, "drift": true,
+	"added_rows": true, "added_untested_rows": true,
+	"removed_rows": true, "new_confirmed_rows": true,
+	"changes": true, "by_class": true, "by_relation": true,
+	"by_tier": true, "unknown_executions_baseline": true,
+	"unknown_executions_current": true, "untestable_baseline": true,
+	"untestable_current": true, "untestable_listed_baseline": true,
+	"untestable_listed_current": true, "unknown_reason_delta": true,
+	"untestable_added": true, "untestable_removed": true,
+	"gate": true, "planned": true, "executed_rows": true,
+	"untested": true, "coverage_percent": true, "confirmed": true,
+	"candidate": true, "not_confirmed": true, "inconclusive": true,
+	"demoted": true, "conflicting": true, "expected_access": true,
+	"duplicate_rows": true, "unknown_executions": true,
+	"untestable_operations": true, "complete_changed": true,
+	"evaluated": true, "tripped": true, "reasons": true,
+	"kind": true, "reason": true, "row_id": true,
+	"baseline_row_id": true, "method": true, "path": true,
+	"owner": true, "accessed_as": true, "class": true,
+	"relation": true, "tier": true, "priority": true,
+	"baseline_state": true, "current_state": true,
+	"drift_fields": true, "key": true, "baseline_executed": true,
+	"current_executed": true, "baseline_untested": true,
+	"current_untested": true,
 }
 
 // duplicateKey mirrors permcoverage's iterative scan:
@@ -668,6 +848,13 @@ func duplicateKey(raw []byte) (string, bool) {
 					return unicode.ToLower(r)
 				}, tok)
 				if stack[n-1].keys[folded] {
+					return tok, true
+				}
+				// A lone case-variant spelling of a schema
+				// key fills the field in Go but names a
+				// different member to other readers, at any
+				// nesting depth (lane G, 2026-12-30).
+				if exactDiffKeys[folded] && tok != folded {
 					return tok, true
 				}
 				stack[n-1].keys[folded] = true

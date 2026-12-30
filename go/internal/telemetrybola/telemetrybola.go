@@ -627,7 +627,7 @@ func ParseReport(raw []byte) (Report, error) {
 	if rep.SchemaVersion != 1 || rep.Notice != Notice {
 		return Report{}, fmt.Errorf("telemetrybola: report schema or notice mismatch — refusing a hand-edited report")
 	}
-	if rep.Total != len(rep.Rows) || len(rep.Rows) > MaxAccess {
+	if rep.Total != len(rep.Rows) || len(rep.Rows) == 0 || len(rep.Rows) > MaxAccess {
 		return Report{}, fmt.Errorf("telemetrybola: report total disagrees with rows")
 	}
 	var v, sc, rd, ownN, sh, pub, ref, inc int
@@ -703,16 +703,23 @@ func ParseReport(raw []byte) (Report, error) {
 			}
 		case "refused":
 			ref++
+			// Build labels an unknown-join row
+			// inconclusive before refused, so a refused
+			// row always names both identities.
+			if r.Reader == "" || r.Owner == "" {
+				return Report{}, fmt.Errorf("telemetrybola: report row %d refused beside an unknown identity", i)
+			}
 			if r.Status != 401 && r.Status != 403 && r.Status != 404 {
 				return Report{}, fmt.Errorf("telemetrybola: report row %d refused verdict on a non-refusal status", i)
 			}
 		case "inconclusive":
 			inc++
 			// Build labels a known reader/owner pair at
-			// 2xx with a definite verdict; inconclusive
-			// there is hand-edited.
-			if success && r.Reader != "" && r.Owner != "" {
-				return Report{}, fmt.Errorf("telemetrybola: report row %d inconclusive beside a known successful access", i)
+			// 2xx or a refusal status with a definite
+			// verdict; inconclusive there is hand-edited.
+			if r.Reader != "" && r.Owner != "" &&
+				(success || r.Status == 401 || r.Status == 403 || r.Status == 404) {
+				return Report{}, fmt.Errorf("telemetrybola: report row %d inconclusive beside a known labelled access", i)
 			}
 		}
 	}
@@ -724,7 +731,15 @@ func ParseReport(raw []byte) (Report, error) {
 	if len(rep.Enumeration) != len(enumWants) {
 		return Report{}, fmt.Errorf("telemetrybola: report enumeration disagrees with rows — refusing a hand-edited report")
 	}
+	seenEnum := map[string]bool{}
 	for i, e := range rep.Enumeration {
+		// One entry per folded reader: two spellings of
+		// one reader must not stand in for a deleted
+		// second reader (lane G, 2026-12-30).
+		if seenEnum[proofcontract.FoldIdentityLabel(e.Reader)] {
+			return Report{}, fmt.Errorf("telemetrybola: report enumeration %d duplicates a folded reader", i)
+		}
+		seenEnum[proofcontract.FoldIdentityLabel(e.Reader)] = true
 		if e.Reader == "" || e.Reader != strings.TrimSpace(e.Reader) || !clean(e.Reader) ||
 			e.DistinctIDs < 0 || e.LongestRun < 0 || e.LongestRun > e.DistinctIDs ||
 			e.Flagged != (e.LongestRun >= EnumRunMin) || (i > 0 && rep.Enumeration[i-1].Reader >= e.Reader) {
@@ -758,11 +773,38 @@ func ParseReport(raw []byte) (Report, error) {
 		return Report{}, fmt.Errorf("telemetrybola: report gate disagrees with its reasons")
 	}
 	seenReasons := map[string]bool{}
+	lastRank, lastEnum := -1, -1
+	enumReasons := 0
 	for _, reason := range rep.Gate.Reasons {
 		if seenReasons[reason] || !canonicalGateReason(reason, rep) {
 			return Report{}, fmt.Errorf("telemetrybola: report gate reason is not canonical — refusing a hand-edited report")
 		}
+		// gate emits reasons in one fixed order:
+		// violations, state-changing, enumeration (in
+		// enumeration order), max-violations.
+		rank, enumIdx := gateReasonRank(reason, rep)
+		if rank < lastRank || (rank == 2 && enumIdx <= lastEnum) ||
+			(rank == lastRank && rank != 2) {
+			return Report{}, fmt.Errorf("telemetrybola: report gate reason order is not canonical — refusing a hand-edited report")
+		}
+		lastRank, lastEnum = rank, enumIdx
+		if rank == 2 {
+			enumReasons++
+		}
 		seenReasons[reason] = true
+	}
+	// gate emits enumeration reasons all-or-nothing:
+	// one per flagged reader, or none when the option
+	// is off. A proper subset is hand-edited
+	// (lane BU wave10 second pass, 2026-12-30).
+	flagged := 0
+	for _, e := range rep.Enumeration {
+		if e.Flagged {
+			flagged++
+		}
+	}
+	if enumReasons != 0 && enumReasons != flagged {
+		return Report{}, fmt.Errorf("telemetrybola: report gate enumeration reasons are incomplete — refusing a hand-edited report")
 	}
 	return rep, nil
 }
@@ -787,6 +829,23 @@ func canonicalGateReason(reason string, rep Report) bool {
 		return violations == rep.Violations && max >= 0 && violations > max
 	}
 	return false
+}
+
+// gateReasonRank orders canonical gate reasons as
+// gate emits them; -1 for a non-canonical reason.
+func gateReasonRank(reason string, rep Report) (int, int) {
+	switch reason {
+	case fmt.Sprintf("%d violation row(s) recorded", rep.Violations):
+		return 0, -1
+	case fmt.Sprintf("%d state-changing violation row(s) recorded", rep.StateChanging):
+		return 1, -1
+	}
+	for i, e := range rep.Enumeration {
+		if e.Flagged && reason == fmt.Sprintf("reader %s shows a sequential run of %d object ids", e.Reader, e.LongestRun) {
+			return 2, i
+		}
+	}
+	return 3, -1 // max-violations reason (canonicality checked by caller)
 }
 
 func RenderText(rep Report) string {

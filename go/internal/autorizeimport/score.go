@@ -379,8 +379,12 @@ func (s BenchmarkScore) validateMarshal() error {
 	// beside them (benchmanifest 2026-12-29c rule), for
 	// the overall score and every per-class row.
 	consistent := func(c Confusion, m Metrics) bool {
+		// 2026-12-30 wave2: a stated ratio with a zero
+		// denominator is undefined dressed as a value
+		// (metricsFor leaves it nil there); refuse it
+		// rather than skipping the check.
 		close := func(v *float64, num, den int) bool {
-			return v == nil || den == 0 ||
+			return v == nil || den > 0 &&
 				math.Abs(*v-float64(num)/float64(den)) <= 1e-9
 		}
 		if !close(m.Precision, c.TP, c.TP+c.FP) ||
@@ -391,6 +395,9 @@ func (s BenchmarkScore) validateMarshal() error {
 			!close(m.UncertainRate, c.Uncertain, c.Matched) ||
 			!close(m.Coverage, c.Matched, c.Total) {
 			return false
+		}
+		if m.F1 != nil && c.TP+c.FP == 0 {
+			return false // F1 is undefined with no positive claims
 		}
 		if m.F1 != nil && c.TP+c.FP > 0 {
 			p := float64(c.TP) / float64(c.TP+c.FP)
@@ -407,8 +414,11 @@ func (s BenchmarkScore) validateMarshal() error {
 			got *Interval
 			den int
 		}{{m.PrecisionWilson95, c.TP + c.FP}, {m.RecallWilson95, c.Vulnerable}} {
-			if iv.got == nil || iv.den == 0 {
+			if iv.got == nil {
 				continue
+			}
+			if iv.den == 0 {
+				return false // interval of an undefined ratio
 			}
 			want := wilson95(c.TP, iv.den)
 			if want == nil || math.Abs(iv.got.Low-want.Low) > 1e-9 ||
@@ -427,9 +437,43 @@ func (s BenchmarkScore) validateMarshal() error {
 		}
 	}
 	for _, r := range s.UncertainSensitivity {
-		if r.Precision != nil && r.TP+r.FP > 0 &&
-			math.Abs(*r.Precision-float64(r.TP)/float64(r.TP+r.FP)) > 1e-9 {
+		if r.Precision != nil && (r.TP+r.FP == 0 ||
+			math.Abs(*r.Precision-float64(r.TP)/float64(r.TP+r.FP)) > 1e-9) {
 			return fmt.Errorf("autorizeimport: sensitivity precision contradicts its counts; refusing to serialise")
+		}
+		if r.F1 != nil && r.TP+r.FP == 0 {
+			return fmt.Errorf("autorizeimport: sensitivity F1 is undefined with no positive claims; refusing to serialise")
+		}
+		// Wave10 2026-12-30: recall and F1 recount too,
+		// as precision already did. Recall's denominator
+		// is at least TP+FN under every treatment
+		// (excluded exactly; the others add uncertain/
+		// missing vulnerable), and is positive exactly
+		// when TP is. F1 is the harmonic mean of the
+		// precision the counts imply and the stated
+		// recall; with recall unstated it cannot exceed
+		// the recall=1 maximum for that precision.
+		if r.Recall != nil && ((r.TP == 0) != (*r.Recall <= 1e-9) ||
+			r.TP+r.FN > 0 && *r.Recall > float64(r.TP)/float64(r.TP+r.FN)+1e-9) {
+			return fmt.Errorf("autorizeimport: sensitivity recall contradicts its counts; refusing to serialise")
+		}
+		if r.F1 != nil && r.TP+r.FP > 0 {
+			p := float64(r.TP) / float64(r.TP+r.FP)
+			switch {
+			case r.Recall != nil:
+				want := 0.0
+				if p+*r.Recall > 0 {
+					want = 2 * p * *r.Recall / (p + *r.Recall)
+				}
+				if math.Abs(*r.F1-want) > 1e-9 {
+					return fmt.Errorf("autorizeimport: sensitivity F1 contradicts its counts; refusing to serialise")
+				}
+			case *r.F1 > 2*p/(p+1)+1e-9 || (r.TP > 0 && *r.F1 <= 1e-9):
+				return fmt.Errorf("autorizeimport: sensitivity F1 contradicts its counts; refusing to serialise")
+			}
+		}
+		if r.TriageFlags > r.TP+r.FP+r.Uncertain {
+			return fmt.Errorf("autorizeimport: sensitivity triage flags exceed its counts; refusing to serialise")
 		}
 		if r.FlagsPerTP != nil && (r.TP == 0 ||
 			math.Abs(*r.FlagsPerTP-float64(r.TriageFlags)/float64(r.TP)) > 1e-9) {

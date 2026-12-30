@@ -619,8 +619,12 @@ func (s Score) MarshalJSON() ([]byte, error) {
 	// 2026-12-29c: a stated ratio must agree with the
 	// counts beside it (partial scores with no ratio, or
 	// no denominator, stay serialisable).
+	// 2026-12-30 wave2: a stated ratio with a zero
+	// denominator is undefined dressed as a value
+	// (ScoreExternal leaves it nil there); refuse it
+	// rather than skipping the check.
 	close := func(v *float64, num, den int) bool {
-		return v == nil || den == 0 ||
+		return v == nil || den > 0 &&
 			math.Abs(*v-float64(num)/float64(den)) <= 1e-9
 	}
 	if !close(s.Precision, s.TP, s.TP+s.FP) ||
@@ -639,6 +643,9 @@ func (s Score) MarshalJSON() ([]byte, error) {
 	// 2026-12-29d: F1 against the counts alone, Wilson
 	// intervals exact for their denominator, and
 	// flags-per-TP against flags/TP beside it.
+	if s.F1 != nil && s.TP+s.FP == 0 {
+		return nil, fmt.Errorf("benchmanifest: score F1 is undefined with no positive claims; refusing to serialise")
+	}
 	if s.F1 != nil && s.TP+s.FP > 0 {
 		p := float64(s.TP) / float64(s.TP+s.FP)
 		want := 0.0
@@ -654,14 +661,20 @@ func (s Score) MarshalJSON() ([]byte, error) {
 		got *Interval
 		den int
 	}{{s.PrecisionWilson95, s.TP + s.FP}, {s.RecallWilson95, s.TP + s.FN}} {
-		if iv.got == nil || iv.den == 0 {
+		if iv.got == nil {
 			continue
+		}
+		if iv.den == 0 {
+			return nil, fmt.Errorf("benchmanifest: score Wilson interval is undefined for its counts; refusing to serialise")
 		}
 		want := wilson95(s.TP, iv.den)
 		if want == nil || math.Abs(iv.got.Low-want.Low) > 1e-9 ||
 			math.Abs(iv.got.High-want.High) > 1e-9 {
 			return nil, fmt.Errorf("benchmanifest: score Wilson interval contradicts its counts; refusing to serialise")
 		}
+	}
+	if s.Flags > s.TP+s.FP+s.Indeterminate {
+		return nil, fmt.Errorf("benchmanifest: score flags exceed its counts; refusing to serialise")
 	}
 	if s.FlagsPerTP != nil && (s.TP == 0 ||
 		math.Abs(*s.FlagsPerTP-float64(s.Flags)/float64(s.TP)) > 1e-9) {

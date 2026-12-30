@@ -82,6 +82,9 @@ func strictDecode(raw []byte, dst any, what string) error {
 	if key, dup := duplicateKey(raw); dup {
 		return fmt.Errorf("permcoverage: %s has duplicate JSON key %s", what, fieldEcho(key))
 	}
+	if key, bad := nonExactKey(raw); bad {
+		return fmt.Errorf("permcoverage: %s has non-canonical JSON key %s (field names are exact)", what, fieldEcho(key))
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -191,6 +194,108 @@ func duplicateKey(raw []byte) (string, bool) {
 					return tok, true
 				}
 				stack[n-1].keys[folded] = true
+				stack[n-1].expectingKey = false
+			} else {
+				valueDone()
+			}
+		default:
+			valueDone()
+		}
+	}
+}
+
+// exactFieldNames is every JSON field name the plan,
+// executed-record and report structs declare, plus the
+// breakdown map keys genuine output carries. A key
+// outside the set is either unknown (strictDecode's
+// DisallowUnknownFields also refuses it) or a
+// case-variant spelling encoding/json would silently
+// fold onto a field ("ROWS", "VERDICT" — review
+// 2026-12-30); field names are exact on every surface,
+// as in the permplan request parser.
+var exactFieldNames = map[string]bool{
+	// permplan.Plan / Row / Ref / Untestable / Skipped /
+	// Summary / ObjectRef
+	"notice": true, "rows": true, "untestable": true,
+	"unknown_privilege": true, "skipped": true,
+	"orphan_object_refs": true, "summary": true,
+	"id": true, "method": true, "path": true,
+	"operation_id": true, "owner": true, "accessed_as": true,
+	"owner_privilege": true, "accessed_as_privilege": true,
+	"relation": true, "expectation": true, "class": true,
+	"class_reason": true, "object_refs": true,
+	"authz_matrix_kind": true, "requires_restore": true,
+	"priority": true, "tier": true, "notes": true,
+	"location": true, "name": true, "inferred": true,
+	"reason": true, "detail": true,
+	"operations": true, "testable_operations": true,
+	"untestable_operations": true, "duplicate_routes": true,
+	"invalid_operations": true, "identities": true,
+	"unknown_privilege_identities": true,
+	"baseline_self_pairs":          true, "skipped_pairs": true,
+	"by_class": true, "by_relation": true, "by_tier": true,
+	// Executed (+ wrapper)
+	"results": true, "row_id": true, "verdict": true,
+	"rule": true, "reportable": true, "candidate": true,
+	"cleanup_verified": true,
+	// Report / coverage Summary / RowResult / Unknown /
+	// Breakdown
+	"untested_rows": true, "unknown_executions": true,
+	"planned": true, "executed_rows": true, "untested": true,
+	"coverage_percent": true, "confirmed": true,
+	"not_confirmed": true, "inconclusive": true,
+	"demoted": true, "conflicting": true,
+	"expected_access": true, "duplicate_rows": true,
+	"complete": true, "row": true, "state": true,
+	"executions": true, "verdicts": true, "index": true,
+	"record": true, "matched_row_id": true, "executed": true,
+	// Breakdown map keys genuine output carries.
+	"read": true, "write": true, "delete": true,
+	"equal_privilege": true, "lower_privilege_access": true,
+	"higher_privilege_access": true,
+	"P1":                      true, "P2": true, "P3": true, "P4": true,
+}
+
+// nonExactKey scans raw JSON iteratively and reports
+// the first object key outside exactFieldNames. A
+// syntax error reports no key; Decode then judges.
+func nonExactKey(raw []byte) (string, bool) {
+	type frame struct {
+		object       bool
+		expectingKey bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var stack []frame
+	valueDone := func() {
+		if n := len(stack); n > 0 && stack[n-1].object {
+			stack[n-1].expectingKey = true
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return "", false
+		}
+		switch tok := tok.(type) {
+		case json.Delim:
+			switch tok {
+			case '{', '[':
+				if len(stack) >= 10000 {
+					return "", false
+				}
+				stack = append(stack, frame{object: tok == '{', expectingKey: tok == '{'})
+			case '}', ']':
+				if len(stack) == 0 {
+					return "", false
+				}
+				stack = stack[:len(stack)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].object && stack[n-1].expectingKey {
+				if !exactFieldNames[tok] {
+					return tok, true
+				}
 				stack[n-1].expectingKey = false
 			} else {
 				valueDone()
