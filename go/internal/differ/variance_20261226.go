@@ -241,6 +241,17 @@ var privateKeyHints = []string{
 	"title", "body", "content", "note", "description",
 	"message", "text", "comment", "bio", "summary",
 	"author", "assignee", "recipient", "sender",
+	// Private identity/financial/health/location and
+	// credential fields (2026-12-30): memo is note's
+	// synonym, and a varying dob/income/iban/passport/
+	// diagnosis/latitude baseline must not teach the
+	// profile to call a foreign value equivalent.
+	"memo", "dob", "birth", "income", "iban",
+	"passport", "diagnosis", "medical", "health",
+	"prescription", "insurance", "latitude",
+	"longitude", "coordinate", "location", "bank",
+	"hidden", "credential", "pin", "otp",
+	"recovery", "vault", "signature", "fingerprint",
 }
 
 func varianceRefused(path string, vals map[string]bool) bool {

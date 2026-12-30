@@ -88,7 +88,7 @@ func signalSensitiveLabel(label string) bool {
 		if n >= 2 && (parts[n-1] == "value" || parts[n-1] == "val") {
 			n--
 		}
-		if n < 2 || parts[n-1] != "key" {
+		if n < 2 || (parts[n-1] != "key" && parts[n-1] != "keys") {
 			return false
 		}
 		switch parts[n-2] {
@@ -96,7 +96,22 @@ func signalSensitiveLabel(label string) bool {
 			"shared", "private", "secret", "api", "session",
 			"auth", "credential", "hmac",
 			// 2026-12-29d key compounds.
-			"derived", "root", "backup", "vault":
+			"derived", "root", "backup", "vault",
+			// 2026-12-30 key compounds.
+			"ssh", "gpg", "pgp", "tls", "ssl",
+			// 2026-12-30b key compounds: service/storage
+			// account keys, consumer/decryption/cipher/
+			// AES/security keys; plural keys name their
+			// values too (recoveryKeys, accessKeys).
+			"account", "consumer", "decryption", "cipher",
+			"aes", "security", "recovery",
+			// 2026-12-30c key compounds: product and
+			// network keys (license/wifi/preshared…),
+			// while primary/foreign/sort/cache keys
+			// stay prose.
+			"license", "product", "activation",
+			"registration", "wifi", "wpa", "preshared",
+			"network":
 			return true
 		}
 		return false
@@ -137,6 +152,16 @@ func signalSensitiveLabel(label string) bool {
 			}
 		}
 	}
+	// New label families (2026-12-30b): segment-sequence
+	// suffix match over camel/separator parts, so
+	// authorizationCode, magic-link and passport_number
+	// name their values while syntaxId (syntax/id, not
+	// tax/id), internationalId and count tails
+	// (authorizationCodeCount) stay prose. An optional
+	// value/val tail and a plural head are allowed.
+	if signalLabelFamily(splitSignalCamel(trimmed)) {
+		return true
+	}
 	if strings.Contains(label, "api-key") ||
 		strings.Contains(label, "api_key") ||
 		strings.Contains(label, "apikey") {
@@ -165,6 +190,23 @@ func signalSensitiveLabel(label string) bool {
 			return true
 		}
 	}
+	// Seed/phrase/answer compounds (2026-12-30): the
+	// sensitive word is the modifier, not the head noun,
+	// so the camel last-segment rule missed them while
+	// snake_case spellings redacted. Suffix-matched (with
+	// an optional value/val tail) so seedPhraseCount and
+	// answerCount stay prose.
+	for _, marker := range []string{
+		"seedphrase", "recoveryphrase", "walletseed",
+		"masterseed", "privateseed", "secretanswer",
+		"securityanswer",
+	} {
+		if strings.HasSuffix(compact, marker) ||
+			strings.HasSuffix(compact, marker+"value") ||
+			strings.HasSuffix(compact, marker+"val") {
+			return true
+		}
+	}
 	if strings.Contains(compact, "code") ||
 		strings.Contains(compact, "mnemonic") ||
 		strings.Contains(compact, "exponent") ||
@@ -179,10 +221,116 @@ func signalSensitiveLabel(label string) bool {
 			"invitecode", "pairingcode", "totpcode",
 			"authenticatorcode", "derivedkey", "rootkey",
 			"backupkey", "vaultkey",
+			// 2026-12-30 code compounds.
+			"verificationcode", "confirmationcode",
+			"authcode", "mfacode", "passcode",
 		} {
 			if strings.Contains(compact, marker) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// signalLabelFamilies are the 2026-12-30b label
+// families as segment sequences: OAuth/device/login
+// codes, magic/reset links, OTP seeds, credential
+// headers/data, connection and webhook URIs, assertions
+// and tickets, and PII labels. Matching is by whole
+// segments, never substring, so lookalike suffixes
+// (syntaxId, internationalId) do not match.
+var signalLabelFamilies = [][]string{
+	{"authorization", "code"}, {"device", "code"},
+	{"user", "code"}, {"login", "code"}, {"sms", "code"},
+	{"email", "code"}, {"one", "time", "code"},
+	{"otp", "code"},
+	{"magic", "link"}, {"login", "link"},
+	{"reset", "link"}, {"invite", "link"},
+	{"activation", "link"}, {"verification", "link"},
+	{"key", "material"}, {"otp", "seed"},
+	{"totp", "seed"}, {"mfa", "seed"},
+	{"authorization", "header"}, {"auth", "header"},
+	{"token", "header"}, {"cookie", "header"},
+	{"secret", "header"}, {"secret", "data"},
+	{"token", "data"}, {"credential", "hash"},
+	{"credential", "data"},
+	{"database", "url"}, {"db", "url"},
+	{"connection", "uri"}, {"mongo", "uri"},
+	{"redis", "url"}, {"totp", "uri"},
+	{"otp", "auth", "url"}, {"webhook", "url"},
+	{"slack", "webhook"}, {"discord", "webhook"},
+	{"client", "assertion"}, {"saml", "assertion"},
+	{"kerberos", "ticket"}, {"biometric", "template"},
+	{"security", "question", "answer"},
+	{"challenge", "answer"},
+	{"passport", "number"}, {"tax", "id"},
+	{"national", "id"}, {"account", "number"},
+	{"routing", "number"}, {"card", "number"},
+	{"credit", "card"}, {"debit", "card"},
+	{"date", "of", "birth"}, {"birth", "date"},
+	{"maiden", "name"}, {"social", "security", "number"},
+	{"drivers", "license"}, {"driver", "license"},
+	{"bank", "account"}, {"phone", "number"},
+	{"mobile", "number"}, {"dsn"},
+	// 2026-12-30c families: PKCE verifier, secret
+	// code / PIN number, seed and phrase variants,
+	// bare jwt/ssn/iban labels, sort code, NTLM hash
+	// and national-identity numbers. Count tails
+	// (jwtCount, ssnCount) and the public PKCE
+	// codeChallenge stay prose.
+	{"code", "verifier"}, {"secret", "code"},
+	{"pin", "number"}, {"recovery", "seed"},
+	{"backup", "seed"}, {"seed", "word"},
+	{"recovery", "word"}, {"secret", "phrase"},
+	{"security", "phrase"}, {"jwt"}, {"ssn"},
+	{"iban"}, {"sort", "code"}, {"ntlm", "hash"},
+	{"cnic", "number"}, {"national", "insurance", "number"},
+}
+
+// signalLabelFamily reports whether the camel-split
+// label ends in a family sequence (optional value/val
+// tail, plural head allowed).
+func signalLabelFamily(camel string) bool {
+	parts := strings.FieldsFunc(foldSignalWord(camel),
+		func(r rune) bool {
+			return r == '-' || r == '_' || r == '.' || r == '/'
+		})
+	n := len(parts)
+	if n >= 2 && (parts[n-1] == "value" || parts[n-1] == "val") {
+		n--
+	}
+	if n == 0 {
+		return false
+	}
+	// Cheap head gate: most labels never reach the scan.
+	switch strings.TrimSuffix(parts[n-1], "s") {
+	case "code", "link", "material", "seed", "header",
+		"data", "hash", "url", "uri", "webhook",
+		"assertion", "ticket", "template", "answer",
+		"number", "id", "card", "birth", "date", "name",
+		"license", "account", "dsn", "verifier", "word",
+		"phrase", "jwt", "ssn", "iban":
+	default:
+		return false
+	}
+	for _, family := range signalLabelFamilies {
+		if len(family) > n {
+			continue
+		}
+		match := true
+		for j, want := range family {
+			got := parts[n-len(family)+j]
+			if j == len(family)-1 {
+				got = strings.TrimSuffix(got, "s")
+			}
+			if got != want {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
 		}
 	}
 	return false
@@ -395,7 +543,10 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 		switch modifier {
 		case "private", "secret", "signing", "encryption",
 			"master", "access", "api", "session", "auth",
-			"credential", "shared", "evidence", "canary":
+			"credential", "shared", "evidence", "canary",
+			"license", "product", "activation",
+			"registration", "wifi", "wpa", "preshared",
+			"network":
 			if signalLabelledValue(bare, word, true) {
 				return true
 			}
@@ -403,6 +554,37 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 		if signalLabelledValue(bare, word, false) &&
 			signalValueShape(word) {
 			return true
+		}
+	}
+	// Spaced compound labels (2026-12-30b):
+	// "authorization code: …", "magic link …",
+	// "date of birth: …", "service account key: …".
+	// Only a value-bearing head noun combines with the
+	// word(s) before it, so "token count: 123456" and
+	// "status code: 200" stay prose.
+	switch bare {
+	case "code", "link", "key", "keys", "material",
+		"seed", "header", "data", "hash", "url", "uri",
+		"webhook", "assertion", "ticket", "template",
+		"answer", "number", "id", "card", "birth",
+		"date", "name", "license", "account", "phrase",
+		"verifier", "word", "words":
+		strongHead := strings.HasSuffix(folded, ":") ||
+			strings.HasSuffix(folded, "=")
+		if prev2 != "" {
+			combined := strings.Trim(prev2, "\"'([{<") + "-" + bare
+			if signalSensitiveLabel(combined) &&
+				signalLabelledValue(combined, word, strongHead) {
+				return true
+			}
+			if prev3 != "" {
+				combined3 := strings.Trim(prev3, "\"'([{<") + "-" +
+					strings.Trim(prev2, "\"'([{<") + "-" + bare
+				if signalSensitiveLabel(combined3) &&
+					signalLabelledValue(combined3, word, strongHead) {
+					return true
+				}
+			}
 		}
 	}
 	// Separator word or copula between label and value:
@@ -429,7 +611,9 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 			switch modifier {
 			case "private", "secret", "signing", "encryption",
 				"master", "access", "api", "session", "auth",
-				"credential", "shared":
+				"credential", "shared", "license", "product",
+				"activation", "registration", "wifi", "wpa",
+				"preshared", "network":
 				if signalLabelledValue(label2, word, true) {
 					return true
 				}
@@ -448,6 +632,45 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 func gluedLabelWord(word string) bool {
 	if !strings.ContainsAny(word, ":=>") {
 		return false
+	}
+	// Generic labelled spelling (2026-12-30b): any
+	// sensitive label before a separator names its
+	// value — {"authorizationCode":"…"},
+	// <magicLink>…</…>, passportNumber=… — not only
+	// the marker substrings below. Ordinary assignments
+	// (verdict=…, status:200, https://…) name no
+	// sensitive label and stay.
+	for i := 0; i < len(word); i++ {
+		if word[i] != ':' && word[i] != '=' && word[i] != '>' {
+			continue
+		}
+		end := i
+		for end > 0 && (word[end-1] == '"' || word[end-1] == '\'') {
+			end--
+		}
+		start := end
+		for start > 0 {
+			c := word[start-1]
+			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' || c == '-' || c == '_' ||
+				c == '.' || c >= 0x80 {
+				start--
+			} else {
+				break
+			}
+		}
+		if start == end {
+			continue
+		}
+		label := word[start:end]
+		value := strings.TrimLeft(word[i+1:], "\"'([{<")
+		if j := strings.IndexAny(value, "\"'<>{}[](),;"); j >= 0 {
+			value = value[:j]
+		}
+		if signalSensitiveLabel(label) &&
+			signalLabelledValue(label, value, true) {
+			return true
+		}
 	}
 	lower := strings.ToLower(word)
 	for _, marker := range []string{

@@ -111,7 +111,7 @@ func parseSingleCSPShape(raw string) CSPShape {
 			shape.ScriptUnsafeInline = true
 		case src == "'unsafe-eval'":
 			shape.ScriptUnsafeEval = true
-		case src == "*":
+		case isWildcardSource(src):
 			shape.ScriptWildcard = true
 		case src == "data:" || src == "blob:":
 			shape.ScriptDataBlob = true
@@ -135,15 +135,27 @@ func parseSingleCSPShape(raw string) CSPShape {
 	// script-src-elem governs script elements directly:
 	// its 'unsafe-inline'/wildcard/data: grants count
 	// even when script-src itself is strict.
+	elemWildcard := false
 	for _, src := range directives["script-src-elem"] {
-		switch src {
-		case "'unsafe-inline'":
+		switch {
+		case src == "'unsafe-inline'":
 			shape.ScriptUnsafeInline = true
-		case "*":
-			shape.ScriptWildcard = true
-		case "data:", "blob:":
+		case src == "data:" || src == "blob:":
 			shape.ScriptDataBlob = true
+		case isWildcardSource(src):
+			elemWildcard = true
 		}
+	}
+	// CSP3: 'strict-dynamic' with a nonce/hash makes
+	// browsers ignore the host/scheme allowlist, so a
+	// scheme-source like https: in the same directive is
+	// only a legacy fallback, not a wildcard hole. A
+	// wildcard in script-src-elem still counts: that
+	// directive governs elements directly.
+	if shape.ScriptStrictDynamic && shape.ScriptNonceOrHash {
+		shape.ScriptWildcard = elemWildcard
+	} else if elemWildcard {
+		shape.ScriptWildcard = true
 	}
 	style, styleSet := directives["style-src"]
 	if !styleSet {
@@ -187,6 +199,28 @@ func firstDirective(directives map[string][]string, names ...string) ([]string, 
 		}
 	}
 	return nil, false
+}
+
+// isWildcardSource reports whether a source allows
+// scripts from any host: the bare *, a bare scheme-source
+// (https:/http:, wave8), or a host-source whose host is
+// the wildcard (https://*, *:8080, wave12). A subdomain
+// wildcard (*.example.com) or a specific host on any
+// port (cdn.example.com:*) is not a wildcard.
+func isWildcardSource(src string) bool {
+	if src == "*" || src == "https:" || src == "http:" {
+		return true
+	}
+	host := src
+	for _, scheme := range []string{"https://", "http://"} {
+		host = strings.TrimPrefix(host, scheme)
+	}
+	if !strings.HasPrefix(host, "*") {
+		return false
+	}
+	rest := host[1:]
+	return rest == "" || strings.HasPrefix(rest, ":") ||
+		strings.HasPrefix(rest, "/")
 }
 
 // isNonceOrHashSource requires a well-formed quoted value:

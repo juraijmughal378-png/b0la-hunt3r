@@ -3135,16 +3135,20 @@ func declaredTextScan(body string) bool {
 	lower := strings.ToLower(body)
 	return declaredVisibilityRe.MatchString(lower) ||
 		declaredPublicRe.MatchString(lower) ||
-		declaredSharedRe.MatchString(lower)
+		declaredSharedRe.MatchString(lower) ||
+		declaredGrantRe.MatchString(lower)
 }
 
 var (
 	declaredVisibilityRe = regexp.MustCompile(
-		`"(?:visibility|access|audience|access_level|accesslevel|privacy)"\s*:\s*"(?:public|shared|anyone|everyone|organization|organisation|team|internal|members|authenticated|anyone_with_link|anyone-with-link|world|all|global|registered|logged_in|logged-in)"`)
+		`"(?:visibility|access|audience|access_level|accesslevel|privacy|privacy_level|privacylevel|access_type|accesstype|share_type|sharetype)"\s*:\s*"(?:public|shared|anyone|everyone|organization|organisation|team|internal|members|authenticated|anyone_with_link|anyone-with-link|anyone[ _-]with[ _-](?:the[ _-])?link|world|all|global|registered|logged_in|logged-in|open|link|unlisted|company|friends|followers|published)"|"(?:state|status)"\s*:\s*"(?:public|published|shared)"`)
 	declaredPublicRe = regexp.MustCompile(
-		`"(?:is_public|ispublic|public|is_shared|isshared|shared)"\s*:\s*(?:true\b|1(?:\.0+)?(?:e\+?0)?\b|"(?:true|yes|on|1)")`)
+		`"(?:is_public|ispublic|public|is_shared|isshared|shared|public_access|publicaccess|allow_public_access|allowpublicaccess|anonymous_access|anonymousaccess|allow_anonymous|allowanonymous|guest_access|guestaccess|world_readable|worldreadable|publicly_visible|publiclyvisible|is_publicly_accessible|ispubliclyaccessible|published|is_published|ispublished|is_shared_with_everyone|issharedwitheveryone)"\s*:\s*(?:true\b|1(?:\.0+)?(?:e\+?0)?\b|"(?:true|yes|on|1)")`)
 	declaredSharedRe = regexp.MustCompile(
 		`"(?:shared_with|sharedwith|sharees)"\s*:\s*(?:\[\s*[^\]\s]|"[^"]+")`)
+	// A permission/ACL grant to everyone (2026-12-30).
+	declaredGrantRe = regexp.MustCompile(
+		`"(?:principal|grantee|subject)"\s*:\s*"(?:\*|everyone|anyone|public|allusers|all_users|authenticatedusers)"`)
 )
 
 // declaredFieldValue reports whether one folded field
@@ -3152,9 +3156,28 @@ var (
 func declaredFieldValue(foldedKey string, val any) bool {
 	switch foldedKey {
 	case "visibility", "access", "audience", "sharing",
-		"accesslevel", "privacy": // 2026-12-29d field names
+		"accesslevel", "privacy", // 2026-12-29d field names
+		"privacylevel", "accesstype", "sharetype":
 		return visibilityWordDeclared(val)
-	case "ispublic", "public", "isshared", "shared":
+	case "state", "status":
+		// Only a public/published/shared state declares
+		// an audience; status "open"/"active" is
+		// workflow state, not sharing (2026-12-30).
+		if str, isStr := val.(string); isStr {
+			switch foldKey(str) {
+			case "public", "published", "shared":
+				return true
+			}
+		}
+		return false
+	case "ispublic", "public", "isshared", "shared",
+		// Public-access truthy fields (2026-12-30).
+		"publicaccess", "allowpublicaccess",
+		"anonymousaccess", "allowanonymous",
+		"guestaccess", "worldreadable",
+		"publiclyvisible", "ispubliclyaccessible",
+		"published", "ispublished",
+		"issharedwitheveryone":
 		if b, isBool := val.(bool); isBool && b {
 			return true
 		}
@@ -3176,6 +3199,8 @@ func declaredFieldValue(foldedKey string, val any) bool {
 				return true
 			}
 		}
+	case "permissions", "acl":
+		return grantToEveryone(val, 0)
 	case "sharedwith", "sharees":
 		if arr, isArr := val.([]any); isArr && len(arr) > 0 {
 			return true
@@ -3245,12 +3270,8 @@ func declaredPublicServedValue(v any, depth int) bool {
 	}
 	switch t := v.(type) {
 	case map[string]any:
-		folded := make(map[string]any, len(t))
-		for k, val := range t {
-			folded[foldKey(k)] = val
-		}
-		if !errorEnvelopeObject(folded) {
-			// Judge every original key, not the folded
+		if !errorEnvelopeObject(t) {
+			// Judge every original key, not a folded
 			// map: folded duplicates (is_public true
 			// beside isPublic false) must not overwrite
 			// each other nondeterministically
@@ -3261,10 +3282,17 @@ func declaredPublicServedValue(v any, depth int) bool {
 				}
 			}
 		}
-		for _, wk := range wrapperKeys {
-			if payload, present := folded[wk]; present &&
-				declaredPublicServedValue(payload, depth+1) {
-				return true
+		// Every wrapper spelling is a served payload:
+		// picking one from a folded map flipped the
+		// verdict on map order when data/DATA disagreed
+		// (lane CE, 2026-12-30).
+		for k, val := range t {
+			fk := foldKey(k)
+			for _, wk := range wrapperKeys {
+				if fk == wk &&
+					declaredPublicServedValue(val, depth+1) {
+					return true
+				}
 			}
 		}
 	case []any:
@@ -3280,19 +3308,76 @@ func declaredPublicServedValue(v any, depth int) bool {
 // errorEnvelopeObject reports an object carrying an error
 // signal (a non-empty error/errors/err value, or
 // success/ok explicitly false): its fields describe a
-// refusal, not a served object.
-func errorEnvelopeObject(folded map[string]any) bool {
-	for _, k := range []string{"error", "errors", "err"} {
-		if v, present := folded[k]; present && nonEmptyValue(v) {
+// refusal, not a served object. Judged per original key:
+// folded spellings that conflict (error "forbidden" beside
+// Error null, success false beside Success true) cannot
+// be called a refusal envelope — which spelling a reader
+// sees is ambiguous, so the object is treated as served
+// and a public declaration on it downgrades (lane CE,
+// 2026-12-30; a folded map flipped this on map order).
+func errorEnvelopeObject(obj map[string]any) bool {
+	signal := map[string]bool{}
+	conflict := map[string]bool{}
+	for k, v := range obj {
+		switch fk := foldKey(k); fk {
+		case "error", "errors", "err":
 			if b, isBool := v.(bool); isBool && !b {
-				continue
+				conflict[fk] = true
+			} else if nonEmptyValue(v) {
+				signal[fk] = true
+			} else {
+				conflict[fk] = true
 			}
+		case "success", "ok":
+			if b, isBool := v.(bool); isBool {
+				if b {
+					conflict[fk] = true
+				} else {
+					signal[fk] = true
+				}
+			}
+		}
+	}
+	for fk := range signal {
+		if !conflict[fk] {
 			return true
 		}
 	}
-	for _, k := range []string{"success", "ok"} {
-		if b, isBool := folded[k].(bool); isBool && !b {
-			return true
+	return false
+}
+
+// grantToEveryone reports a permissions/ACL value
+// granting a principal everyone may act as (2026-12-30):
+// "*", everyone, anyone, public, AllUsers. A grant to a
+// named principal is ordinary sharing metadata and does
+// not declare the object public.
+func grantToEveryone(v any, depth int) bool {
+	if depth > maxDepth {
+		return true // undecidable: cannot exclude a grant
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		for k, val := range t {
+			switch foldKey(k) {
+			case "principal", "grantee", "subject":
+				if str, isStr := val.(string); isStr {
+					switch foldKey(str) {
+					case "*", "everyone", "anyone",
+						"public", "allusers",
+						"authenticatedusers":
+						return true
+					}
+				}
+			}
+			if grantToEveryone(val, depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, el := range t {
+			if grantToEveryone(el, depth+1) {
+				return true
+			}
 		}
 	}
 	return false
@@ -3310,7 +3395,15 @@ func visibilityWordDeclared(v any) bool {
 			"team", "internal", "members", "authenticated",
 			// 2026-12-29d audience spellings.
 			"anyonewithlink", "world", "all", "global",
-			"registered", "loggedin":
+			"registered", "loggedin",
+			// Audience spellings (2026-12-30):
+			// open/link/unlisted sharing, and
+			// company/friends/followers audiences
+			// a cross identity may legitimately
+			// belong to.
+			"open", "link", "unlisted", "company",
+			"friends", "followers", "published",
+			"anyonewiththelink":
 			return true
 		}
 	case []any:

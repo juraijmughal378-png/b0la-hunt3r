@@ -80,25 +80,147 @@ func scrubSecretValues(s string, secrets ...string) string {
 // "token": "abc123", Authorization: Bearer abc123 —
 // the space-separated shape the run scanner below
 // judged in isolation and leaked (review 2026-12-28).
+// A separator/camelCase suffix after the noun
+// (aws_secret_access_key, secretAccessKey, passwordHash)
+// still names the value (wave12 2026-12-30); a lowercase
+// glued tail is a different word (tokenizer, secretary)
+// and earns no match — hence (?-i:…) for the camel arm.
 var credentialPhrase = regexp.MustCompile(
-	`(?i)(\b(?:password|passwd|pwd|passcode|passphrase|secret|token|api[_-]?key|authorization|auth|session|cookie|bearer|credential|confirmation[_-]?code|verification[_-]?code|recovery[_-]?code|backup[_-]?code|one[_-]?time[_-]?code|security[_-]?answer|key[_-]?material|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|wallet[_-]?seed|private[_-]?seed|gpg[_-]?key|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|pre[_-]?shared[_-]?key)s?[0-9]*"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})`)
+	"(?i)((?:[A-Za-z][A-Za-z0-9_-]*?)?(?:connect\\.sid|api[ _-]?key|session[ _-]?id|private[ _-]?key|password|passwd|pwd|passcode|passphrase|secret|token|otp|totp|pin|sid|authorization|auth|session|cookie|bearer|credential|confirmation[ _-]?code|verification[ _-]?code|recovery[ _-]?code|backup[ _-]?code|one[ _-]?time[ _-]?code|security[ _-]?answer|key[_-]?material|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|wallet[_-]?seed|private[_-]?seed|gpg[_-]?key|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|pre[_-]?shared[_-]?key)s?[0-9]*(?:[_-][A-Za-z0-9]+|(?-i:[A-Z][A-Za-z0-9]*))*[\"'`]?\\s*[:=]\\s*[\"'`]?)([^\\s\"'`,;}\\]]{6,})")
+
+// userinfoPhrase matches URL userinfo in plain text —
+// postgres://user:pass@localhost/db, amqp://guest:guest@mq/vh.
+// The run scanner masked a dotted host by accident of
+// email shape; a dotless host (localhost, db, mq) or a
+// symbol in the password leaked (wave6 2026-12-30).
+// The password half is greedy up to the last @ before
+// the path, so an unencoded @ inside it cannot leave
+// its tail behind. A host:port with no @ never matches.
+var userinfoPhrase = regexp.MustCompile(
+	`(?i)([a-z][a-z0-9+.-]*://)[^\s/@:]+(?::[^\s/]*)?@`)
+
+// prosePhrase matches a credential noun naming its
+// value in prose — "the password is hunter2xyz",
+// "otp is 483920", "password hunter2xyz" — the copula
+// and bare shapes credentialPhrase (key: value) never
+// saw (wave6 2026-12-30). The value is judged by
+// proseValueIsCredential: a plain alpha predicate
+// ("password is required", "token is expired") is
+// English, not a value, and stays readable.
+var prosePhrase = regexp.MustCompile(
+	"(?i)\\b(connect\\.sid|api[ _-]?key|session[ _-]?id|session[ _-]?cookie|session[ _-]?token|access[ _-]?token|refresh[ _-]?token|verification[ _-]?code|confirmation[ _-]?code|recovery[ _-]?code|backup[ _-]?code|one[ _-]?time[ _-]?code|security[ _-]?answer|private[ _-]?key|password|passwd|passcode|passphrase|secret|token|otp|totp|pin|sid|credential)s?(\\s+value)?(\\s+for\\s+(?:[A-Za-z]+\\s+){0,2}[A-Za-z]+)?(\\s+(?:is|was|are|were|equals)\\s+|\\s+-\\s+|\\s*[:=]\\s*|\\s+)('[^'\\s]{4,}'|\"[^\"\\s]{4,}\"|`[^`\\s]{4,}`|[^\\s\"'`,;}\\]]{4,})")
+
+// proseBenignValues are predicate words that follow a
+// credential noun in ordinary English; even a long or
+// hyphenated one is a status, not a value.
+var proseBenignValues = map[string]bool{
+	"required": true, "incorrect": true, "wrong": true,
+	"expired": true, "invalid": true, "missing": true,
+	"enabled": true, "disabled": true, "active": true,
+	"inactive": true, "set": true, "unset": true,
+	"safe": true, "strict": true, "available": true,
+	"unavailable": true, "revoked": true, "terminated": true,
+	"compromised": true, "forgotten": true, "changed": true,
+	"reset": true, "confidential": true, "mandatory": true,
+	"optional": true, "present": true, "absent": true,
+	"empty": true, "none": true, "verified": true,
+	"unverified": true, "authenticated": true,
+	"unauthorized": true, "unauthorised": true,
+	"case-sensitive": true, "base64-encoded": true,
+	"top-secret": true, "well-known": true,
+}
+
+// proseValueIsCredential judges a prose value: quoted
+// after a copula/dash/colon is a literal; unquoted must
+// look like a credential (digit+letter, mixed case, a
+// symbol-bearing run, a long alpha passphrase, or a
+// numeric code for a code key). A short plain alpha
+// word is indistinguishable from a predicate and is
+// kept — the deliberate residual of this shape.
+func proseValueIsCredential(key, sep, value string) bool {
+	if c := value[0]; c == '\'' || c == '"' || c == '`' {
+		// Bare juxtaposition with a quoted word is a
+		// noun phrase ("password 'required' field");
+		// a copula, dash or colon names a literal.
+		return strings.TrimSpace(sep) != ""
+	}
+	v := strings.TrimRight(value, ".!?)")
+	if proseBenignValues[strings.ToLower(v)] {
+		return false
+	}
+	if isNumeric(v) {
+		k := strings.ToLower(key)
+		codeKey := strings.Contains(k, "otp") ||
+			strings.Contains(k, "totp") ||
+			strings.Contains(k, "pin") ||
+			strings.Contains(k, "code")
+		return len(v) >= 6 || (codeKey && len(v) >= 4)
+	}
+	switch {
+	case hasDigit(v) && (hasUpper(v) || hasLower(v)):
+		return true
+	case hasUpper(v) && hasLower(v):
+		return true
+	case len(v) >= 8 && strings.ContainsAny(v, "_./+=@#$%*~"):
+		return true
+	case len(v) >= 16 && !strings.ContainsAny(v, "-_"):
+		return true
+	}
+	return false
+}
 
 var bearerPhrase = regexp.MustCompile(
 	`(?i)(\bbearer\s+)([^\s"',;}\]]{6,})`)
 
+// basicPhrase matches a Basic-auth credential: the
+// scheme word plus a base64-shaped value. The value
+// must look encoded (digit, +/=, or mixed case) so
+// prose like "basic authentication" stays readable
+// (wave3 2026-12-30: Basic leaked where Bearer masked).
+var basicPhrase = regexp.MustCompile(
+	`(?i)(\bbasic\s+)([A-Za-z0-9+/=_-]{8,})`)
+
 // scrubCredentialPhrases masks key: value credential
-// phrases and Bearer tokens. Bearer runs first so
-// "Authorization: Bearer <token>" masks the token,
-// not the scheme word.
+// phrases and Bearer/Basic tokens. The scheme phrases
+// run first so "Authorization: Bearer <token>" masks
+// the token, not the scheme word. The key may carry a
+// camelCase/underscore prefix (accessToken:,
+// auth_token:) and the value may be single-quoted
+// (YAML shape) — both leaked before wave3.
 func scrubCredentialPhrases(s string) string {
+	s = userinfoPhrase.ReplaceAllString(s, "${1}<redacted>@")
 	s = bearerPhrase.ReplaceAllString(s, "${1}<redacted>")
-	return credentialPhrase.ReplaceAllStringFunc(s, func(m string) string {
+	s = basicPhrase.ReplaceAllStringFunc(s, func(m string) string {
+		sub := basicPhrase.FindStringSubmatch(m)
+		v := sub[2]
+		if hasDigit(v) || strings.ContainsAny(v, "+/=") ||
+			(hasUpper(v) && hasLower(v)) {
+			return sub[1] + "<redacted>"
+		}
+		return m
+	})
+	s = credentialPhrase.ReplaceAllStringFunc(s, func(m string) string {
 		sub := credentialPhrase.FindStringSubmatch(m)
 		if strings.EqualFold(sub[2], "bearer") ||
 			strings.EqualFold(sub[2], "basic") {
 			return m
 		}
 		return sub[1] + "<redacted>"
+	})
+	return prosePhrase.ReplaceAllStringFunc(s, func(m string) string {
+		sub := prosePhrase.FindStringSubmatch(m)
+		key, sep, value := sub[1], sub[4], sub[5]
+		if !proseValueIsCredential(key, sep, value) {
+			return m
+		}
+		// Preserve sentence punctuation the value
+		// capture glued on ("… is hunter2xyz.").
+		suffix := ""
+		if c := value[0]; c != '\'' && c != '"' && c != '`' {
+			trimmed := strings.TrimRight(value, ".!?)")
+			suffix = value[len(trimmed):]
+		}
+		return m[:len(m)-len(value)] + "<redacted>" + suffix
 	})
 }
 

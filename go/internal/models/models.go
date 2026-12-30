@@ -624,7 +624,10 @@ func sensitiveHeaderName(name string) bool {
 			"pin", "verification", "code",
 			// Review 2026-12-28: passcode/totp/nonce
 			// headers leaked verbatim.
-			"passcode", "passkey", "totp", "mfa", "nonce":
+			"passcode", "passkey", "totp", "mfa", "nonce",
+			// Wave6 2026-12-30: connect.sid / sid is a
+			// session id under its Express name.
+			"sid":
 			return true
 		}
 	}
@@ -665,6 +668,10 @@ func sensitiveHeaderName(name string) bool {
 		// so the joined form must carry the family.
 		"token", "secret", "cookie", "session",
 		"credential", "bearer", "csrf", "xsrf", "jwt",
+		// Wave6 2026-12-30: concatenated connectsid.
+		// Bare "sid" is not a joined marker: it is a
+		// substring of consider/inside.
+		"connectsid",
 	} {
 		if strings.Contains(joined, marker) {
 			return true

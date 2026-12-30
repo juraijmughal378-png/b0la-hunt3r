@@ -179,7 +179,17 @@ func maskUnitSpelling(s, target, repl string) string {
 	if !spelled {
 		return s
 	}
-	units := decodeMarkerUnits(s)
+	// CSS-escape reading first (wave3): the octal
+	// reading can mask a CSS spelling under a wrong span.
+	if hasCSSEscape(s) {
+		s = maskUnitUnits(s, decodeMarkerUnitsMode(s, true), want, repl)
+	}
+	return maskUnitUnits(s, decodeMarkerUnits(s), want, repl)
+}
+
+// maskUnitUnits is one maskUnitSpelling pass over
+// pre-decoded units.
+func maskUnitUnits(s string, units []markerUnit, want []byte, repl string) string {
 	var out strings.Builder
 	last, changed := 0, false
 	for i := 0; i < len(units); {
@@ -237,7 +247,27 @@ func maskCanonicalMarkers(s string) string {
 		!containsFoldASCII(s, "canary") {
 		return s
 	}
-	units := decodeMarkerUnits(s)
+	if hasCSSEscape(s) {
+		s = maskCanonicalUnits(s, decodeMarkerUnitsMode(s, true))
+	}
+	return maskCanonicalUnits(s, decodeMarkerUnits(s))
+}
+
+// hasCSSEscape reports whether s carries a backslash
+// before an alphanumeric byte, the only shape a CSS
+// identifier escape can take.
+func hasCSSEscape(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '\\' && isAlphanumericByte(s[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskCanonicalUnits is one maskCanonicalMarkers pass
+// over pre-decoded units.
+func maskCanonicalUnits(s string, units []markerUnit) string {
 	var out strings.Builder
 	last := 0
 	changed := false
@@ -339,9 +369,16 @@ func matchCanonicalMarker(units []markerUnit, i int) (string, int, bool) {
 // them is contiguous in the unit stream and its span
 // covers the split characters.
 func decodeMarkerUnits(s string) []markerUnit {
+	return decodeMarkerUnitsMode(s, false)
+}
+
+// decodeMarkerUnitsMode is decodeMarkerUnits with an
+// optional CSS-escape reading of backslash escapes
+// (wave3 2026-12-30; see decodeEscapeTail).
+func decodeMarkerUnitsMode(s string, css bool) []markerUnit {
 	units := make([]markerUnit, 0, len(s))
 	for i := 0; i < len(s); {
-		r, end, ok := decodeMarkerRune(s, i)
+		r, end, ok := decodeMarkerRune(s, i, css)
 		if !ok {
 			// Invalid UTF-8 byte: a separator unit.
 			units = append(units, markerUnit{0, i, i + 1})
@@ -462,7 +499,7 @@ func markerLetterform(r rune) (byte, bool) {
 // percent-encoded hyphen, &bsol;u002d a JS escape). It
 // returns the rune and the offset just past its original
 // spelling.
-func decodeMarkerRune(s string, i int) (rune, int, bool) {
+func decodeMarkerRune(s string, i int, css bool) (rune, int, bool) {
 	switch s[i] {
 	case '%':
 		if r, end, ok := decodePercent(s, i); ok {
@@ -478,14 +515,14 @@ func decodeMarkerRune(s string, i int) (rune, int, bool) {
 				}
 			}
 			if r == '\\' {
-				if r2, end2, ok := decodeEscapeTail(s, end); ok {
+				if r2, end2, ok := decodeEscapeTail(s, end, css); ok {
 					return r2, end2, true
 				}
 			}
 			return r, end, true
 		}
 	case '\\':
-		if r, end, ok := decodeEscape(s, i); ok {
+		if r, end, ok := decodeEscape(s, i, css); ok {
 			return r, end, true
 		}
 	}
@@ -630,19 +667,57 @@ func decodeEntity(s string, i int) (rune, int, bool) {
 
 // decodeEscape decodes a backslash escape at s[i:]:
 // \uXXXX, \xXX, \ooo, \n-style, or an escaped literal.
-func decodeEscape(s string, i int) (rune, int, bool) {
+func decodeEscape(s string, i int, css bool) (rune, int, bool) {
 	if i >= len(s) || s[i] != '\\' {
 		return 0, i, false
 	}
-	return decodeEscapeTail(s, i+1)
+	return decodeEscapeTail(s, i+1, css)
 }
 
 // decodeEscapeTail decodes the body of a backslash
 // escape whose '\' has already been consumed (possibly
-// as an entity), at s[i:].
-func decodeEscapeTail(s string, i int) (rune, int, bool) {
+// as an entity), at s[i:]. In css mode it decodes a CSS
+// identifier escape instead (wave3 2026-12-30): 1-6 hex
+// digits naming a code point (\62 = 'b', \000062 = 'b')
+// plus one optional whitespace terminator, or an escaped
+// literal letter (\n = 'n'). The CSS and octal readings
+// of \62-style spellings conflict, so CSS runs as a
+// separate pass, never replacing the octal reading.
+func decodeEscapeTail(s string, i int, css bool) (rune, int, bool) {
 	if i >= len(s) {
 		return 0, i, false
+	}
+	if css {
+		if _, ok := hexValue(s[i]); ok {
+			value, end := 0, i
+			for end < len(s) && end < i+6 {
+				d, ok := hexValue(s[end])
+				if !ok {
+					break
+				}
+				value = value<<4 | int(d)
+				end++
+			}
+			if end < len(s) {
+				switch s[end] {
+				case ' ', '\t', '\n', '\f':
+					end++
+				case '\r':
+					end++
+					if end < len(s) && s[end] == '\n' {
+						end++
+					}
+				}
+			}
+			if value == 0 || value > 0x10ffff ||
+				(value >= 0xd800 && value <= 0xdfff) {
+				value = 0xfffd
+			}
+			return rune(value), end, true
+		}
+		if s[i] < 0x80 && isAlphanumericByte(s[i]) {
+			return rune(s[i]), i + 1, true
+		}
 	}
 	switch c := s[i]; {
 	case c == 'u' || c == 'U':

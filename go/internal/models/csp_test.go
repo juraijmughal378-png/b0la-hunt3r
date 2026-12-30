@@ -13,7 +13,24 @@ func TestParseCSPShapeCategories(t *testing.T) {
 		!shape.FormActionSet || !shape.UpgradeInsecure || !shape.TrustedTypes {
 		t.Fatalf("shape = %+v", shape)
 	}
-	if shape.ScriptUnsafeEval || shape.ScriptWildcard || shape.ScriptDataBlob {
+	// https: is a scheme-source wildcard (wave8), but
+	// 'strict-dynamic' + nonce makes CSP3 browsers ignore
+	// the host/scheme allowlist: legacy fallback only.
+	if shape.ScriptWildcard {
+		t.Fatalf("shape = %+v", shape)
+	}
+	// Without strict-dynamic/nonce the scheme-source
+	// wildcard stands.
+	if shape = ParseCSPShape("script-src https:"); !shape.ScriptWildcard {
+		t.Fatalf("shape = %+v", shape)
+	}
+	// A wildcard in script-src-elem still counts even
+	// under a strict script-src.
+	if shape = ParseCSPShape("script-src 'nonce-x' 'strict-dynamic'; " +
+		"script-src-elem *"); !shape.ScriptWildcard {
+		t.Fatalf("shape = %+v", shape)
+	}
+	if shape.ScriptUnsafeEval || shape.ScriptDataBlob {
 		t.Fatalf("shape = %+v", shape)
 	}
 }

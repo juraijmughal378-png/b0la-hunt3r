@@ -337,6 +337,14 @@ func isRequestIDKey(snake, compact string) bool {
 		// compound matches none of these and stays content.
 		"xamzid2", "xamzcfid", "xazureref", "sentrytrace",
 		"xcloudtracecontext", "apigwrequestid", "xvercelid",
+		// Trace/span vendor headers (lane BB 2026-12-30),
+		// exact names on the same terms: Datadog parent,
+		// B3 parent span, OpenTracing tracer IDs, Instana
+		// trace/span, Elastic APM traceparent. A -notes
+		// compound matches none and stays content.
+		"xdatadogparentid", "xb3parentspanid",
+		"ottracertraceid", "ottracerspanid",
+		"xinstanat", "xinstanas", "elasticapmtraceparent",
 		// Fastly x-timer is a per-request timing header
 		// whose S…,VS…,VE… value is not a plain number, so
 		// it masks here rather than under the numeric-only
@@ -421,13 +429,47 @@ func isTimingKey(snake, compact string) bool {
 		"latencyms", "tookms", "timetaken", "servedatms",
 		// Seconds spellings and Fastly's x-timer
 		// (2026-12-25), on the same numeric-only terms.
-		"durationseconds", "elapsedseconds", "latencyseconds":
+		"durationseconds", "elapsedseconds", "latencyseconds",
+		// Bare millis/micros/nanos spellings (lane BB
+		// 2026-12-30); prefixed forms take the suffix
+		// list below.
+		"elapsedmillis", "durationmillis", "latencymillis",
+		"tookmillis", "elapsedmilliseconds",
+		"durationmilliseconds", "latencymilliseconds",
+		"tookmilliseconds", "elapsedmicros",
+		"durationmicros", "latencymicros", "tookmicros",
+		"elapsedmicroseconds", "durationmicroseconds",
+		"latencymicroseconds", "tookmicroseconds",
+		"elapsednanos", "durationnanos", "latencynanos",
+		"tooknanos", "elapsednanoseconds",
+		"durationnanoseconds", "latencynanoseconds",
+		"tooknanoseconds":
 		return true
 	}
 	for _, suffix := range []string{
 		"_duration_ms", "_elapsed_ms", "_latency_ms", "_took_ms",
 		"_duration_seconds", "_elapsed_seconds",
 		"_latency_seconds", "_time_ms",
+		// Millis/micros/nanos spellings (lane BB
+		// 2026-12-30): elapsedMillis and friends. Stem
+		// required, so timeout_millis (configuration)
+		// stays; media/schedule token guard above
+		// still refuses video_elapsed_millis.
+		"_elapsed_millis", "_duration_millis",
+		"_latency_millis", "_took_millis",
+		"_elapsed_milliseconds", "_duration_milliseconds",
+		"_latency_milliseconds", "_took_milliseconds",
+		"_elapsed_micros", "_duration_micros",
+		"_latency_micros", "_took_micros",
+		"_elapsed_microseconds", "_duration_microseconds",
+		"_latency_microseconds", "_took_microseconds",
+		"_elapsed_nanos", "_duration_nanos",
+		"_latency_nanos", "_took_nanos",
+		"_elapsed_nanoseconds", "_duration_nanoseconds",
+		"_latency_nanoseconds", "_took_nanoseconds",
+		"_time_millis", "_time_milliseconds",
+		"_time_micros", "_time_microseconds",
+		"_time_nanos", "_time_nanoseconds",
 		// generated_in_ms / rendered_in_seconds
 		// (2026-12-26); the media/schedule token guard
 		// above still refuses video_in_ms and friends.
@@ -791,6 +833,12 @@ var (
 		`(?i)\b(generated|rendered|completed|processed|took|elapsed|duration|response\s+time|server\s+time)(\s*(?:in|of|:|=)?\s*)\d+(?:\.\d+)?\s*(?:ms|milliseconds?|s|secs?|seconds?)\b`)
 	// request_id=…, "trace-id": "…", x-request-id: … in prose,
 	// headers-as-text and data attributes.
+	// elapsedMs=12 / duration_millis: 87 in prose: the
+	// unit-suffixed (or bare elapsed) label plus a plain
+	// number is the safety property; a bare duration=
+	// assignment can be media/config and stays.
+	timingAssignRe = regexp.MustCompile(
+		`(?i)\b((?:elapsed(?:[_-]?(?:ms|millis|milliseconds|micros|microseconds|nanos|nanoseconds|seconds?))?|(?:duration|latency|took)[_-]?(?:ms|millis|milliseconds|micros|microseconds|nanos|nanoseconds|seconds?))\s*[:=]\s*)\d+(?:\.\d+)?(?:\s*(?:ms|millis|milliseconds|s|secs?|seconds?))?\b`)
 	requestIDAssignRe = regexp.MustCompile(
 		`(?i)(["']?(?:x-)?(?:request|trace|span|correlation)[_-]?id["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+)`)
 	traceparentRe = regexp.MustCompile(
@@ -803,7 +851,7 @@ var (
 		`(?i)(\b["']?(?:[a-z]+[_-])?e[_-]?tag["']?\s*[:=]\s*)((?:W/)?(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+))`)
 	// Cache-buster query parameters anywhere in a URL-ish run.
 	cacheBustRe = regexp.MustCompile(
-		`(?i)([?&](?:cb|cachebuster|cache_buster|cache-buster|rnd|random|timestamp|ts|_)=)[^&\s"'<>#]*`)
+		`(?i)([?&](?:cb|cachebuster|cache_buster|cache-buster|cachebust|cache_bust|cache-bust|_cb|rnd|random|timestamp|ts|_)=)[^&\s"'<>#]*`)
 	// utm_* tracking parameters in a URL query (HTML hrefs
 	// and text URLs; held-out probing 2026-12-24). The
 	// query-position anchor (? or &, including the &amp; /
@@ -983,6 +1031,7 @@ func maskDynamicText(s string) string {
 			return MaskElapsed
 		})
 		out = durationRe.ReplaceAllString(out, "${1}${2}"+MaskElapsed)
+		out = timingAssignRe.ReplaceAllString(out, "${1}"+MaskElapsed)
 		out = replaceCacheBusters(out)
 		out = maskHeldoutText(out)
 		out = utmParamRe.ReplaceAllStringFunc(out, func(match string) string {
@@ -1332,10 +1381,10 @@ var (
 	// Closing name captured and checked in code (no RE2
 	// backreferences), as with adElementRe.
 	xmlLeafRe = regexp.MustCompile(
-		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid|sentry[_-]?trace|x[_-]?azure[_-]?ref|apigw[_-]?requestid|x[_-]?vercel[_-]?id|g[_-]?recaptcha[_-]?response|h[_-]?captcha[_-]?response|cf[_-]?turnstile[_-]?response|duration[_-]?seconds|elapsed[_-]?seconds|latency[_-]?seconds|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?))(\s[^>]*)?>([^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
+		`(?is)<((?:[a-z0-9_.-]+:)?(?:request[_-]?id|trace[_-]?id|parent[_-]?span[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|response[_-]?time|duration[_-]?ms|elapsed[_-]?ms|(?:elapsed|duration|latency|took)[_-]?(?:millis|milliseconds|micros|microseconds|nanos|nanoseconds)|ad|advertisement|sponsored[_-]?content|utm_[a-z]+|gclid|fbclid|sentry[_-]?trace|x[_-]?azure[_-]?ref|apigw[_-]?requestid|x[_-]?vercel[_-]?id|g[_-]?recaptcha[_-]?response|h[_-]?captcha[_-]?response|cf[_-]?turnstile[_-]?response|duration[_-]?seconds|elapsed[_-]?seconds|latency[_-]?seconds|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?))(\s[^>]*)?>([^<]*)</\s*([a-z0-9_.-]+(?::[a-z0-9_.-]+)?)\s*>`)
 	// Attributes named for a rotating class.
 	xmlAttrRe = regexp.MustCompile(
-		`(?i)(\b(request[_-]?id|trace[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|sentry[_-]?trace|x[_-]?azure[_-]?ref|data-ad-[a-z0-9-]+|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?)\s*=\s*["'])([^"']*)(["'])`)
+		`(?i)(\b(request[_-]?id|trace[_-]?id|parent[_-]?span[_-]?id|span[_-]?id|correlation[_-]?id|csrf[_-]?token|xsrf[_-]?token|nonce|timestamp|server[_-]?time|sentry[_-]?trace|x[_-]?azure[_-]?ref|data-ad-[a-z0-9-]+|(?:[a-z]+[_-])?e[_-]?tag|(?:[a-z]+[_-])?cursor(?:[_-][a-z]+)?)\s*=\s*["'])([^"']*)(["'])`)
 )
 
 func normalizeXMLProfile(body string) string {

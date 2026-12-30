@@ -157,7 +157,7 @@ var (
 	// covers protocol-relative //user:pass@host URLs.
 	userinfoRe    = regexp.MustCompile(`://[^\s/]*@`)
 	userinfoRelRe = regexp.MustCompile(`(^|[\s"'(=\[])//[^\s/]*@`)
-	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|mfa[_-]?code|verification[_-]?code|confirmation[_-]?code|gpg[_-]?key|wallet[_-]?seed|private[_-]?seed|security[_-]?answer|key[_-]?material|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|client[_-]?assertion|saml[_-]?response|magic[_-]?link|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|reset[_-]?code|two[_-]?factor[_-]?code|private[_-]?exponent|mnemonic[_-]?phrase|pin[_-]?code|set[_-]?cookie|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|passcode|pass|mnemonic|assertion|pin|authorization|auth[_-]?header|auth[_-]?value|session[_-]?cookie|cf[_-]?clearance|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp[_-]?code|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)[0-9]*["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
+	secretKeyRe   = regexp.MustCompile(`(?i)(["']?(?:password[_-]?hash|password[_-]?value|password[_-]?digest|password[_-]?salt|password[_-]?plain|password[_-]?bcrypt|client[_-]?secret[_-]?value|auth[_-]?token[_-]?value|access[_-]?token[_-]?value|refresh[_-]?token[_-]?value|session[_-]?token[_-]?value|credential[_-]?value|credentials[_-]?value|nonce[_-]?value|private[_-]?key[_-]?pem|mnemonic[_-]?seed|recovery[_-]?seed|aws[_-]?secret[_-]?access[_-]?key|passwords?|pass[_-]?word|passwd|passphrase|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|encryption[_-]?key|signing[_-]?key|master[_-]?key|access[_-]?key|session[_-]?key|auth[_-]?key|ssh[_-]?key|account[_-]?key|client[_-]?key|recovery[_-]?key|decryption[_-]?key|license[_-]?key|licence[_-]?key|consumer[_-]?key|app[_-]?key|application[_-]?key|activation[_-]?key|product[_-]?key|shared[_-]?key|webhook[_-]?key|mfa[_-]?code|verification[_-]?code|confirmation[_-]?code|gpg[_-]?key|wallet[_-]?seed|private[_-]?seed|security[_-]?answer|key[_-]?material|one[_-]?time[_-]?code|security[_-]?code|auth[_-]?code|login[_-]?code|card[_-]?number|remember[_-]?me|x[_-]amz[_-]date|x[_-]goog[_-]date|code[_-]?verifier|device[_-]?code|user[_-]?code|recovery[_-]?codes?|backup[_-]?codes?|seed[_-]?phrase|client[_-]?assertion|saml[_-]?response|magic[_-]?link|recovery[_-]?phrase|backup[_-]?phrase|master[_-]?seed|backup[_-]?seed|seed[_-]?words|hmac[_-]?key|aes[_-]?key|pgp[_-]?key|deploy[_-]?key|reset[_-]?code|two[_-]?factor[_-]?code|private[_-]?exponent|mnemonic[_-]?phrase|pin[_-]?code|set[_-]?cookie|access[_-]?code|activation[_-]?code|unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|authenticator[_-]?code|derived[_-]?key|root[_-]?key|backup[_-]?key|vault[_-]?key|connection[_-]?string|passcode|pass|mnemonic|assertion|pin|authorization|auth[_-]?header|auth[_-]?value|session[_-]?cookie|cf[_-]?clearance|session[_-]?id|csrf[_-]?token|xsrf[_-]?token|csrf|xsrf|nonce|connect\.sid|phpsessid|jsessionid|session|sid|otp[_-]?code|otp|totp|cvv|cvc|signature|sig|credentials?|auth|tokens?|secrets?|jwt|viewstate|eventvalidation)[0-9]*["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}\]<]+)`)
 
 	// Authorization schemes beyond Bearer/Basic (Token, ApiKey,
 	// Digest, Hawk, AWS SigV4): mask scheme + first credential
@@ -850,6 +850,7 @@ func isSecretSnake(snake string) bool {
 			// Secret compounds with no trigger word
 			// (2026-12-29b).
 			"recovery_phrase", "backup_phrase", "master_seed",
+			"recovery_seed", "mnemonic_seed",
 			"backup_seed", "seed_words", "hmac_key", "aes_key",
 			"pgp_key", "deploy_key",
 			// 2026-12-29c kin.
@@ -892,6 +893,7 @@ func isSecretSnake(snake string) bool {
 		"cfclearance", "awssecretaccesskey",
 		"confirmationcode", "gpgkey", "walletseed",
 		"recoveryphrase", "backupphrase", "masterseed",
+		"recoveryseed", "mnemonicseed",
 		"backupseed", "seedwords", "hmackey", "aeskey",
 		"pgpkey", "deploykey",
 		"privateseed", "securityanswer", "keymaterial",
@@ -1481,6 +1483,7 @@ func maskXMLSecretElements(s string) string {
 		if j == p+1 {
 			continue
 		}
+		compound := false
 		if !nonASCII {
 			name := s[p+1 : j]
 			if k := strings.IndexByte(name, ':'); k >= 0 {
@@ -1504,19 +1507,44 @@ func maskXMLSecretElements(s string) string {
 				trimmed[len(trimmed)-1] <= '9' {
 				trimmed = trimmed[:len(trimmed)-1]
 			}
-			if !ok || !xmlSecretNames[string(trimmed)] {
+			if !ok {
 				continue
 			}
+			if !xmlSecretNames[string(trimmed)] {
+				// Compound secret names
+				// (<masterPassword>, <otpSecret>,
+				// <passwordResetToken>) are masked
+				// as JSON fields by segment, so the
+				// same name as an XML element must
+				// not republish the credential
+				// (2026-12-30). Metadata compounds
+				// (<secretQuestion>, <tokenType>)
+				// stay content via isSecretSnake.
+				if !xmlCompoundSecretName(name, string(lower)) {
+					continue
+				}
+				compound = true
+			}
 		}
-		loc := xmlSecretElementAnchoredRe.FindStringSubmatchIndex(s[p:])
-		if loc == nil {
-			continue
-		}
-		match := s[p : p+loc[1]]
-		groups := make([]string, 5)
-		for g := 0; g < 5; g++ {
-			if loc[2*g] >= 0 {
-				groups[g] = match[loc[2*g]:loc[2*g+1]]
+		var match string
+		var groups []string
+		if compound {
+			end, g, ok := parseCompoundXMLElement(s, p, j)
+			if !ok {
+				continue
+			}
+			match, groups = s[p:end], g
+		} else {
+			loc := xmlSecretElementAnchoredRe.FindStringSubmatchIndex(s[p:])
+			if loc == nil {
+				continue
+			}
+			match = s[p : p+loc[1]]
+			groups = make([]string, 5)
+			for g := 0; g < 5; g++ {
+				if loc[2*g] >= 0 {
+					groups[g] = match[loc[2*g]:loc[2*g+1]]
+				}
 			}
 		}
 		if replacement := xmlSecretReplacement(match, groups); replacement != match {
@@ -1526,15 +1554,78 @@ func maskXMLSecretElements(s string) string {
 			}
 			out.WriteString(s[written:p])
 			out.WriteString(replacement)
-			written = p + loc[1]
+			written = p + len(match)
 		}
-		pos = p + loc[1]
+		pos = p + len(match)
 	}
 	if !changed {
 		return s
 	}
 	out.WriteString(s[written:])
 	return out.String()
+}
+
+// xmlCompoundSecretName reports whether an element name
+// outside the exact xmlSecretNames list is still a secret
+// compound by the JSON field rule (2026-12-30). The
+// substring prefilter keeps snakeKey off ordinary tags.
+func xmlCompoundSecretName(name, lower string) bool {
+	for _, trigger := range []string{
+		"password", "passwd", "passphrase", "passcode",
+		"secret", "token", "credential", "private",
+		"mnemonic", "seed", "otp", "totp", "pin", "cvv",
+		"cvc", "signature", "bearer", "jwt", "cookie",
+		"authorization", "assertion", "key", "code",
+		"pwd", "auth", "link", "salt", "hash",
+	} {
+		if strings.Contains(lower, trigger) {
+			return isSecretSnake(snakeKey(name))
+		}
+	}
+	return false
+}
+
+// parseCompoundXMLElement parses <name attrs>inner</name>
+// at s[p] (name ends at nameEnd) for a compound secret
+// element the exact-name regex cannot spell. Leaf text
+// or CDATA only, closing name must repeat the opening
+// name — the same shape xmlSecretElementRe accepts.
+func parseCompoundXMLElement(s string, p, nameEnd int) (int, []string, bool) {
+	gt := strings.IndexByte(s[nameEnd:], '>')
+	if gt < 0 {
+		return 0, nil, false
+	}
+	gt += nameEnd
+	attrs := s[nameEnd:gt]
+	if strings.HasSuffix(strings.TrimSpace(attrs), "/") {
+		return 0, nil, false // self-closing: no text
+	}
+	innerStart := gt + 1
+	close := strings.Index(s[innerStart:], "</")
+	if close < 0 {
+		return 0, nil, false
+	}
+	close += innerStart
+	inner := s[innerStart:close]
+	if strings.Contains(inner, "<") &&
+		!(strings.HasPrefix(inner, "<![CDATA[") &&
+			strings.HasSuffix(inner, "]]>")) {
+		return 0, nil, false
+	}
+	rest := s[close+2:]
+	end := strings.IndexByte(rest, '>')
+	if end < 0 {
+		return 0, nil, false
+	}
+	closing := strings.TrimSpace(rest[:end])
+	fullName := s[p+1 : nameEnd]
+	if !strings.EqualFold(closing, fullName) {
+		return 0, nil, false
+	}
+	matchEnd := close + 2 + end + 1
+	return matchEnd, []string{
+		s[p:matchEnd], fullName, attrs, inner, closing,
+	}, true
 }
 
 // xmlSecretReplacement is the original xmlSecretElementRe

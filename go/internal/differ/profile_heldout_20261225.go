@@ -184,7 +184,27 @@ func volatileNameRefused(snake string) bool {
 				// state, not engagement noise.
 				"unread", "session", "sessions", "credits",
 				"points", "coins", "balance", "quota",
-				"seats", "devices":
+				"seats", "devices",
+				// Private/account-state counters
+				// (2026-12-30): salary, admin/
+				// permission/role/owner and
+				// order/transaction/payment/
+				// invoice/document/notification
+				// counts name the account's
+				// state, not engagement noise.
+				"salary", "admin", "permission",
+				"permissions", "role", "roles", "owner",
+				"private", "secret", "order", "orders",
+				"transaction", "transactions",
+				"payment", "payments", "invoice",
+				"invoices", "document", "documents",
+				"notification", "notifications",
+				// Usage counters (lane BB 2026-12-30):
+				// request/trace/span counts are the
+				// account's metered usage, not
+				// engagement noise like view_count.
+				"request", "requests", "trace",
+				"traces", "span", "spans":
 				return true
 			}
 			if end == len(snake) {
@@ -348,10 +368,33 @@ func numericString(s string) bool {
 func timingValueMasks(child any) bool {
 	switch v := child.(type) {
 	case string:
-		return numericString(v)
+		// A unit-suffixed measurement string ("12ms"
+		// under elapsedMs, lane BB 2026-12-30) masks on
+		// the same numeric-only terms; prose stays.
+		return numericString(v) || timingUnitString(v)
 	default:
 		return isMaskableScalar(child)
 	}
+}
+
+// timingUnitString reports whether s is a plain number
+// carrying a time-unit suffix (12ms, 1.5 seconds, 900us).
+func timingUnitString(s string) bool {
+	s = strings.TrimSpace(s)
+	for _, unit := range []string{
+		"milliseconds", "millisecond", "millis",
+		"microseconds", "microsecond", "micros",
+		"nanoseconds", "nanosecond", "nanos",
+		"seconds", "second", "secs", "sec",
+		"ms", "us", "µs", "ns", "s",
+	} {
+		if len(s) > len(unit) &&
+			strings.EqualFold(s[len(s)-len(unit):], unit) {
+			return numericString(
+				strings.TrimSpace(s[:len(s)-len(unit)]))
+		}
+	}
+	return false
 }
 
 // cacheBusterValueMasks reports whether a cache-buster
@@ -423,7 +466,7 @@ var (
 	// Exact names only; a -notes suffix cannot match because
 	// the separator must follow the name directly.
 	vendorRequestIDAssignRe = regexp.MustCompile(
-		`(?i)(["']?(?:x-amz-id-2|x-amz-cf-id|x-azure-ref|sentry-trace|x-cloud-trace-context|apigw-requestid|x-vercel-id)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+)`)
+		`(?i)(["']?(?:x-amz-id-2|x-amz-cf-id|x-azure-ref|sentry-trace|x-cloud-trace-context|apigw-requestid|x-vercel-id|x-datadog-parent-id|x-b3-parentspanid|ot-tracer-traceid|ot-tracer-spanid|x-instana-t|x-instana-s|elastic-apm-traceparent)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<"']+)`)
 	// Server-Timing header: only dur= numbers rotate; metric
 	// names and desc= text are content.
 	serverTimingRe    = regexp.MustCompile(`(?i)\bserver-timing\s*:[^\r\n]*`)

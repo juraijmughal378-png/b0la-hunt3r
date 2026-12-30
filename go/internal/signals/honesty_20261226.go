@@ -349,9 +349,128 @@ func passphraseWord(w string) bool {
 // variants of one signal count once. Loud is excluded —
 // the same signal at two loudnesses is one signal, and
 // the louder spelling (sorted first) is kept.
+// 2026-12-30b: dynamic content is normalised for
+// counting only (the rendered detail is unchanged) —
+// two signals differing only in a request/trace/
+// correlation ID, an ETag or an ISO timestamp are one
+// signal counted twice. Host, identity, status and hit
+// count are real distinctions and are never normalised.
+// 2026-12-30c: vendor trace headers (x-correlation-id,
+// cf-ray, traceparent, x-amzn-requestid), query-glued
+// spellings (?requestId=…, page=1&traceId=…), timing
+// values (took/elapsed/duration/latency), an epoch
+// timestamp= and a space-separated clock time join the
+// dynamic set; a bare dynamic label only swallows a
+// following value-shaped word, so "requestId hits=3"
+// and "etag observed" keep their distinctions.
 func dedupeKey(s Signal) string {
+	dynamicLabel := func(w string) (string, bool) {
+		key := foldSignalWord(strings.Trim(w, "\"'([{<)]}>.,;:=?&"))
+		key = strings.NewReplacer("-", "", "_", "", ".", "").Replace(key)
+		switch key {
+		case "requestid", "xrequestid", "traceid",
+			"correlationid", "spanid", "etag",
+			"xcorrelationid", "xtraceid", "cfray",
+			"traceparent", "tracestate", "xamznrequestid",
+			"xamzrequestid", "timestamp",
+			"took", "elapsed", "elapsedms", "duration",
+			"durationms", "latency", "latencyms":
+			return key, true
+		}
+		return "", false
+	}
+	// splitDynamicKey judges the label at the end of a
+	// glued key ("https://host/path?requestId",
+	// "?traceId"), keeping the prefix — host and route
+	// are real distinctions — in the normalised key.
+	splitDynamicKey := func(key string) (string, bool) {
+		prefix := ""
+		if idx := strings.LastIndexAny(key, "/?&#"); idx >= 0 {
+			prefix, key = key[:idx+1], key[idx+1:]
+		}
+		if normKey, dynamic := dynamicLabel(key); dynamic {
+			return prefix + normKey, true
+		}
+		return "", false
+	}
+	isTimestamp := func(w string) bool {
+		w = strings.Trim(w, "\"'([{<)]}>.,;")
+		if len(w) < 19 || w[4] != '-' || w[7] != '-' ||
+			(w[10] != 'T' && w[10] != 't') ||
+			w[13] != ':' || w[16] != ':' {
+			return false
+		}
+		for _, i := range []int{0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18} {
+			if w[i] < '0' || w[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	// isClockTime is the time half of a space-separated
+	// timestamp ("2026-12-30 10:05:31").
+	isClockTime := func(w string) bool {
+		w = strings.Trim(w, "\"'([{<)]}>.,;")
+		if len(w) < 8 || w[2] != ':' || w[5] != ':' {
+			return false
+		}
+		for _, i := range []int{0, 1, 3, 4, 6, 7} {
+			if w[i] < '0' || w[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	// dynamicValue reports whether the word after a bare
+	// dynamic label is its value, not the next field or
+	// an outcome word: a value carries a digit and no
+	// assignment glue.
+	dynamicValue := func(w string) bool {
+		if strings.ContainsAny(w, "=:") {
+			return false
+		}
+		for i := 0; i < len(w); i++ {
+			if w[i] >= '0' && w[i] <= '9' {
+				return true
+			}
+		}
+		return false
+	}
 	norm := func(v string) string {
-		return strings.Join(strings.Fields(v), " ")
+		words := strings.Fields(v)
+		for i, w := range words {
+			if isTimestamp(w) || isClockTime(w) {
+				words[i] = "{dynamic}"
+				continue
+			}
+			if strings.Contains(w, "=") {
+				parts := strings.Split(w, "&")
+				changed := false
+				for j, part := range parts {
+					if key, _, ok := strings.Cut(part, "="); ok {
+						if normKey, dynamic := splitDynamicKey(key); dynamic {
+							parts[j] = normKey + "={dynamic}"
+							changed = true
+						}
+					}
+				}
+				if changed {
+					words[i] = strings.Join(parts, "&")
+					continue
+				}
+			}
+			if key, _, ok := strings.Cut(w, ":"); ok {
+				if normKey, dynamic := dynamicLabel(key); dynamic {
+					words[i] = normKey + ":{dynamic}"
+					continue
+				}
+			}
+			if _, dynamic := dynamicLabel(w); dynamic &&
+				i+1 < len(words) && dynamicValue(words[i+1]) {
+				words[i+1] = "{dynamic}"
+			}
+		}
+		return strings.Join(words, " ")
 	}
 	return norm(s.Module) + "\x00" + norm(s.Verdict) + "\x00" +
 		norm(s.Subject) + "\x00" + norm(s.Detail)
