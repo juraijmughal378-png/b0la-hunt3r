@@ -1155,25 +1155,32 @@ var (
 	// Review 2026-12-26 (mirrors packverify): digit
 	// suffixes (password2=) and camelCase prefixes
 	// (myPassword=, oauthToken=) echoed raw and valid.
+	// Suffix/credential parity (review 2026-12-30):
+	// password_hash=/token_value=/otp_code= and
+	// credential/csrf/passphrase labels indexed raw
+	// and Valid; suffixes are an allowlist so
+	// token_count/password_policy stay vocabulary.
 	assignRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
+		`(?i)\b(password|passwd|pwd|passphrase|passcode|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
 			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
-			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session)|` +
+			`credentials?|csrf|xsrf|otp|totp|recovery[_-]?code|backup[_-]?code|` +
+			`database[_-]?url|connection[_-]?string|dsn|` +
+			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|csrf|xsrf|credentials?|passphrase|passcode|auth|signature)|` +
 			// No-separator prefixed names (DBPASSWORD=,
 			// mypassword=) are the same secret
 			// (review 2026-12-28).
 			`[a-z][a-z0-9]*(?:password|passwd|token|secret|apikey))` +
-			`(?:[_-]?[0-9]+)?` +
+			`(?:[_-](?:hash|value|code))*(?:[_-]?[0-9]+)?` +
 			// :=, => and HTML-entity = are assignment
 			// spellings too; redacting only the first
 			// punctuation left the value standing.
 			`(\s*["']?\s*(?::=|=>|:|=|%3d|&#0*61;?|&#x0*3d;?)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
-			`|(?-i:(\b[A-Za-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac|Key)(?:[_-]?[0-9]+)?))` +
+			`|(?-i:(\b[A-Za-z][a-zA-Z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac|Key|Credential|Credentials)(?:Value|Hash|Code)?(?:[_-]?[0-9]+)?))` +
 			`(\s*["']?\s*(?::=|=>|:|=|%3d|&#0*61;?|&#x0*3d;?)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	passwordIsRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
+		`(?i)\b(password|passwd|pwd|passphrase|passcode)(\s+is\s+)[^\s,;]+`)
 	jwtRe = regexp.MustCompile(
 		`eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){1,2}`)
 	knownTokenRe = regexp.MustCompile(
@@ -1238,7 +1245,7 @@ var (
 	// name (--token-count, --password-policy), not a
 	// value, because the name must end at whitespace or =.
 	flagSecretRe = regexp.MustCompile(
-		`(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key|auth|signature|sig|cookie|session|key)(?:\s+|=))[^\s,;]+`)
+		`(?i)(--(?:password|passwd|pwd|passphrase|passcode|token|secret|api[-_]?key|auth|signature|sig|cookie|session|key|csrf|xsrf|credentials?)(?:\s+|=))[^\s,;]+`)
 
 	// End-of-input fragments, applied only when the input
 	// was cut for bounded redaction: a secret straddling

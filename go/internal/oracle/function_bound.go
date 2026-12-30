@@ -114,7 +114,12 @@ type FunctionBoundRun struct {
 	// function carries its target object in the body
 	// (POST /admin/delete {"id":1} vs {"id":2} is the
 	// same method+URL acting on a different object).
-	// Optional for legacy callers — but supplied on
+	// Required on both runs for body-carrying methods
+	// (POST, PUT, PATCH, QUERY — wave 9; an empty body
+	// hashes as RequestBodyHash("")), because omitting
+	// it on both runs was exactly the swapped-body
+	// reproduction this field exists to close. For
+	// other methods it stays optional, but supplied on
 	// either run, both runs must supply and agree, or
 	// the pair downgrades. Callers whose body carries a
 	// fresh templated canary per leg hash the
@@ -212,8 +217,19 @@ func ConfirmTwiceFunction(first, second FunctionBoundRun) BoundOutcome {
 	// Request-body binding: supplied on either run,
 	// both runs must supply and agree. A swapped body
 	// object is a different target, not a reproduction.
+	// For body-carrying methods the hash is mandatory
+	// on both runs (wave 9): omitting it twice left the
+	// body target entirely unbound.
 	bodySupplied := strings.TrimSpace(first.RequestBodyHash) != "" ||
 		strings.TrimSpace(second.RequestBodyHash) != ""
+	switch firstMethod {
+	case "POST", "PUT", "PATCH", "QUERY":
+		if !bodySupplied {
+			return downgrade(RuleRequestBindingUnbound, fmt.Sprintf(
+				"confirmed twice but the %s request body is not bound by hash on either run (the body can name the target object); not reportable",
+				firstMethod))
+		}
+	}
 	if bodySupplied {
 		firstBody := strings.ToLower(strings.TrimSpace(first.RequestBodyHash))
 		secondBody := strings.ToLower(strings.TrimSpace(second.RequestBodyHash))

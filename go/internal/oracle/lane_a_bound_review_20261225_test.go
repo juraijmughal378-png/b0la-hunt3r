@@ -199,13 +199,13 @@ func TestLane25FunctionBodyAndBuster(t *testing.T) {
 	}
 	// One minted buster strips; two bind literally.
 	if out := ConfirmTwiceFunction(
-		run(url, ""), run(url+"?b0la_cache_buster=111-1", ""),
+		run(url, `{"id":1}`), run(url+"?b0la_cache_buster=111-1", `{"id":1}`),
 	); !out.Decision.Reportable {
 		t.Errorf("single minted buster must report: %+v", out.Decision)
 	}
 	if out := ConfirmTwiceFunction(
-		run(url, ""),
-		run(url+"?b0la_cache_buster=111-1&b0la_cache_buster=222-2", ""),
+		run(url, `{"id":1}`),
+		run(url+"?b0la_cache_buster=111-1&b0la_cache_buster=222-2", `{"id":1}`),
 	); out.Decision.Reportable ||
 		out.Decision.Rule != RuleFunctionBindingMismatch {
 		t.Errorf("double buster must not strip: %+v", out.Decision)

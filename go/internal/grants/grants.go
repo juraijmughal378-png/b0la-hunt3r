@@ -578,6 +578,79 @@ func purePrincipalID(key, lowered, parent string) bool {
 	return purePrincipalKeys[base]
 }
 
+// sensitiveIDParts name credential material, never the
+// granted object: a session_id/accessTokenId beside a
+// document_id stole attribution from the document and
+// printed, and a session_id in a later response
+// fabricated delivery (review 2026-12-30, mirroring
+// xloc's sensitive-name rule). Matching is by name
+// part, so author_id (auth is a substring) stays.
+var sensitiveIDParts = map[string]bool{
+	"token": true, "session": true, "csrf": true, "auth": true,
+	"password": true, "passwd": true, "pwd": true, "secret": true,
+	"credential": true, "credentials": true, "otp": true,
+	"totp": true, "passcode": true, "cookie": true,
+	"nonce": true, "bearer": true, "sid": true, "jwt": true,
+	"authorization": true, "authentication": true, "authz": true,
+	"apikey": true, "accesskey": true, "privatekey": true,
+	"secretkey": true, "sessionid": true, "authtoken": true,
+	"csrftoken": true, "accesstoken": true, "refreshtoken": true,
+	"phpsessid": true, "sessid": true, "connectsid": true,
+	"jsessionid": true,
+}
+
+// sensitiveIDName reports whether a field, parent or
+// path-segment name marks credential material, in
+// snake, camel or glued spelling, singular or plural.
+func sensitiveIDName(name string) bool {
+	parts := []string{}
+	var cur []rune
+	runes := []rune(name)
+	flush := func() {
+		if len(cur) > 0 {
+			parts = append(parts, strings.ToLower(string(cur)))
+			cur = nil
+		}
+	}
+	for i, r := range runes {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+			r >= '0' && r <= '9') {
+			flush()
+			continue
+		}
+		if len(cur) > 0 && r >= 'A' && r <= 'Z' {
+			prev := cur[len(cur)-1]
+			nextLower := i+1 < len(runes) &&
+				runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			if prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9' ||
+				prev >= 'A' && prev <= 'Z' && nextLower {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	glued := strings.Join(parts, "")
+	if sensitiveIDParts[glued] {
+		return true
+	}
+	for _, part := range parts {
+		if sensitiveIDParts[part] ||
+			sensitiveIDParts[strings.TrimSuffix(part, "s")] {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialID reports whether an ID field is credential
+// material by its own name, or a bare id under a
+// credential parent ({"session": {"id": …}}).
+func credentialID(key, lowered, parent string) bool {
+	return sensitiveIDName(key) ||
+		lowered == "id" && sensitiveIDName(parent)
+}
+
 // explicitObjectID reports whether an ID key names the
 // granted object itself (document_id, documentId,
 // document[id]) rather than the subscription record: a
@@ -630,7 +703,8 @@ func collectBodyIDs(value any, parentKey string, primary, principal, explicit *[
 		for _, key := range v.Keys {
 			item := v.Values[key]
 			lowered := strings.ToLower(key)
-			if isID, isPrincipal := idKeyKind(key, lowered); isID {
+			if isID, isPrincipal := idKeyKind(key, lowered); isID &&
+				!credentialID(key, lowered, parentKey) {
 				if s, ok := idString(item); ok {
 					if isPrincipal || principalKeys[parentKey] {
 						if !purePrincipalID(key, lowered, parentKey) {
@@ -645,14 +719,26 @@ func collectBodyIDs(value any, parentKey string, primary, principal, explicit *[
 					}
 				}
 			}
-			collectBodyIDs(item, lowered, primary, principal, explicit)
+			// A wrapper inside a credential object does
+			// not rename whose id it carries:
+			// {"session": {"data": {"id": …}}} is still
+			// the session id.
+			childParent := lowered
+			switch lowered {
+			case "data", "result", "item", "record", "object",
+				"response", "payload", "entry", "variables", "input":
+				if sensitiveIDName(parentKey) {
+					childParent = parentKey
+				}
+			}
+			collectBodyIDs(item, childParent, primary, principal, explicit)
 		}
 	case []any:
 		for _, item := range v {
 			collectBodyIDs(item, parentKey, primary, principal, explicit)
 		}
 	case string:
-		if uuidRe.MatchString(v) {
+		if uuidRe.MatchString(v) && !sensitiveIDName(parentKey) {
 			if principalKeys[parentKey] {
 				if !purePrincipalKeys[parentKey] {
 					add(principal, v)
@@ -814,7 +900,8 @@ func parseFormBody(body string) (action, override string, primary, principal, ex
 			parent = strings.ToLower(decodedName[:i])
 			key = decodedName[i+1 : len(decodedName)-1]
 		}
-		if isID, isPrincipal := idKeyKind(key, strings.ToLower(key)); isID {
+		if isID, isPrincipal := idKeyKind(key, strings.ToLower(key)); isID &&
+			!credentialID(key, strings.ToLower(key), parent) {
 			recognised = true
 			if decodedValue == "" ||
 				strings.ContainsAny(decodedValue, " \t\r\n") {
@@ -928,8 +1015,12 @@ func buildInfo(ex models.Exchange) *exchangeInfo {
 		}
 	}
 	pathIDs := []string{}
-	for _, seg := range info.segments {
-		if isIDShaped(seg) {
+	for i, seg := range info.segments {
+		// An ID under a credential resource
+		// (/sessions/{id}/share) is the session, not
+		// the granted object.
+		if isIDShaped(seg) &&
+			!(i > 0 && sensitiveIDName(info.segments[i-1])) {
 			pathIDs = append(pathIDs, seg)
 		}
 	}
@@ -1073,8 +1164,9 @@ func detectKindInfo(info *exchangeInfo) string {
 				// the body: /notifications/{id}/read
 				// names a notification, not a grant.
 				idBefore := false
-				for _, seg := range info.segments[:i] {
-					if isIDShaped(seg) {
+				for j, seg := range info.segments[:i] {
+					if isIDShaped(seg) &&
+						!(j > 0 && sensitiveIDName(info.segments[j-1])) {
 						idBefore = true
 					}
 				}
@@ -1174,8 +1266,9 @@ func responseDeliversInfo(info *exchangeInfo, objectID string) bool {
 	if strings.TrimSpace(info.ex.ResponseBody) == "" {
 		return false
 	}
-	for _, seg := range info.segments {
-		if sameID(seg, objectID) {
+	for i, seg := range info.segments {
+		if sameID(seg, objectID) &&
+			!(i > 0 && sensitiveIDName(info.segments[i-1])) {
 			return true
 		}
 	}

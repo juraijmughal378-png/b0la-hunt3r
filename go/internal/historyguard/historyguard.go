@@ -216,13 +216,20 @@ func Analyze(exchanges []models.Exchange) []Entry {
 
 // Frame qualifiers (frames, frames[0], window[0],
 // window.frames[1]) reach the same History object as
-// top/parent (review 2026-12-29).
+// top/parent (review 2026-12-29). Named frames
+// (frames.child, window.frames.child, top.child) are
+// the same access by name (lane CA 2026-12-30);
+// namedFrameOK rejects known non-frame window
+// properties spelled as a segment (window.location).
+const frameQual = `(?:window|self|globalThis|top|parent|frames)` +
+	`(?:\s*\[\s*[0-9]+\s*\]|\s*\.\s*[A-Za-z_$][\w$]*)*`
+
 var (
 	historyCallRe = regexp.MustCompile(
-		`(?:\(\s*0\s*,\s*)?(?:\(\s*)?(?:\b((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:\s*\))?\s*\.\s*(?:\(\s*)?history(?:\s*\))?|\bhistory(?:\s*\))?)` +
+		`(?:\(\s*0\s*,\s*)?(?:\(\s*)?(?:\b(` + frameQual + `)(?:\s*\))?\s*\.\s*(?:\(\s*)?history(?:\s*\))?|\bhistory(?:\s*\))?)` +
 			`\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?(?:\(|\)\s*\()`)
 	historyReflectRe = regexp.MustCompile(
-		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)\b`)
+		`Reflect\s*\.\s*apply\s*\(\s*(?:\(\s*)?(?:(` + frameQual + `)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)\b`)
 	stateKeyRe = regexp.MustCompile(
 		`(?:\x01([0-9]+)\x02|\[\s*\x01([0-9]+)\x02\s*\]|(?:^|[{,])\s*\.?\s*([A-Za-z_$][\w$]*))\s*:`)
 	shorthandKeyRe = regexp.MustCompile(
@@ -242,19 +249,19 @@ var (
 		`\{[^{}]*\bhistory\s*(?::\s*history\b)?\s*(?:=[^},]*)?(?:,|\})\s*=\s*([A-Za-z_$][\w$]*)`)
 	aliasRe = regexp.MustCompile(
 		`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*` +
-			`(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*\s*\.\s*))?history\b`)
+			`(?:(` + frameQual + `\s*\.\s*))?history\b`)
 	historyDestructureRe = regexp.MustCompile(
-		`\{[^{}]*\bhistory\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:[^\w$]|$)`)
+		`\{[^{}]*\bhistory\s*:\s*([A-Za-z_$][\w$]*)\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(` + frameQual + `)(?:[^\w$]|$)`)
 	methodAliasRe = regexp.MustCompile(
-		`([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*)?(?:((?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*\s*\.\s*))?history\s*\.\s*(pushState|replaceState)\b`)
+		`([A-Za-z_$][\w$]*)\s*=\s*(?:\(\s*)?(?:(` + frameQual + `\s*\.\s*))?history\s*\.\s*(pushState|replaceState)\b`)
 	methodDestructureRe = regexp.MustCompile(
-		`\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:((?:window|self|globalThis|top|parent)\s*\.\s*))?history\b`)
+		`\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*=\s*(?:(` + frameQual + `\s*\.\s*))?history\b`)
 	nestedMethodDestructureRe = regexp.MustCompile(
-		`\{[^{}]*\bhistory\s*:\s*\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*(?:(?:window|self|globalThis|top|parent|frames)(?:\s*\[\s*[0-9]+\s*\])?(?:\s*\.\s*frames(?:\s*\[\s*[0-9]+\s*\])?)*)(?:[^\w$]|$)`)
+		`\{[^{}]*\bhistory\s*:\s*\{[^{}]*\b(pushState|replaceState)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?:=[^},]*)?(?:,[^}]*)?\}\s*(?:,[^}]*)?\}\s*=\s*(` + frameQual + `)(?:[^\w$]|$)`)
 	chainAliasRe = regexp.MustCompile(
 		`([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)(?:\s*\.\s*(pushState|replaceState|history)\b)?`)
 	windowAliasRe = regexp.MustCompile(
-		`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*(?:window|self|globalThis)\b`)
+		`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*(` + frameQual + `)`)
 )
 
 // scan inventories one body: only executable JS (script
@@ -271,13 +278,256 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		}
 		code, literals := lexJS(snippet)
 		code = reviewCNormalize(code, literals)
-		scanCode(code, literals, page, add)
+		scanCode(code, literals, page, add, 0, nil, false)
 	}
 }
 
+// namedFrameOK rejects a frame qualifier whose named
+// segment is a known non-frame window property
+// (window.location.history is not a frame's history),
+// while frames.child / top.child / window.frames.child
+// pass (lane CA 2026-12-30).
+func namedFrameOK(qual string) bool {
+	qual = strings.Trim(strings.ReplaceAll(qual, " ", ""), ".")
+	parts := strings.Split(qual, ".")
+	for _, seg := range parts[1:] {
+		if i := strings.Index(seg, "["); i >= 0 {
+			seg = seg[:i]
+		}
+		switch seg {
+		case "", "frames", "top", "parent", "self", "window":
+		case "location", "document", "navigator", "console",
+			"opener", "localStorage", "sessionStorage",
+			"indexedDB", "crypto", "performance", "screen",
+			"event", "name", "length", "closed", "origin",
+			"history", "caches", "customElements", "visualViewport":
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	directBindRe = regexp.MustCompile(
+		`(?:\b(` + frameQual + `)\s*\.\s*)?history\s*\.\s*(pushState|replaceState)(\s*\.\s*bind\s*\()`)
+	evalSinkRe = regexp.MustCompile(
+		`(?:\b(window|self|globalThis)\s*\.\s*(eval|Function|setTimeout|setInterval)|\(\s*(eval)\s*\)|\b(eval|Function|setTimeout|setInterval))\s*\(`)
+	constDeclRe    = regexp.MustCompile(`\bconst\s+`)
+	identStartRe   = regexp.MustCompile(`^[A-Za-z_$][\w$]*`)
+	constExprRe    = regexp.MustCompile(`^\(?\s*(?:\x01[0-9]+\x02|[A-Za-z_$][\w$]*)(?:\s*\+\s*\(?\s*(?:\x01[0-9]+\x02|[A-Za-z_$][\w$]*)\s*\)?)*\s*\)?`)
+	exprTokenRe    = regexp.MustCompile(`\x01([0-9]+)\x02|([A-Za-z_$][\w$]*)`)
+	bindPartRe     = regexp.MustCompile(`^\s*\.\s*bind\s*\(`)
+	bindImmRe      = regexp.MustCompile(`^\s*\)?\s*(?:\.\s*(call|apply)\s*)?\(`)
+	bindAssignRe   = regexp.MustCompile(`(?:\b(?:const|let|var)\s+|\b)([A-Za-z_$][\w$]*)\s*=\s*\(?\s*$`)
+	windowMethodRe = regexp.MustCompile(
+		`([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\s*\.\s*history\s*\.\s*(pushState|replaceState)\b`)
+)
+
+// nameShadowed reports a local declaration/parameter of
+// name, making a bare use ambiguous for this scan.
+func nameShadowed(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	re := regexp.MustCompile(`\b(?:const|let|var|function|class)\s+` + q + `\b` +
+		`|\bcatch\s*\(\s*` + q + `\b|\([^)]*\b` + q + `\b[^)]*\)\s*=>|\b` + q + `\s*=>` +
+		`|\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\([^)]*\b` + q + `\b`)
+	return re.MatchString(code)
+}
+
+// constStrings collects const declarations whose value is
+// a string literal, a concatenation of literals, or a
+// concatenation naming earlier const strings (lane CA
+// 2026-12-30). resolve judges an expression at a
+// position: literal/concat/const-name only, declaration
+// must precede the position, a shadowed or reassigned
+// name never resolves. visibleAt snapshots the consts a
+// direct eval at pos would inherit.
+func constStrings(code string, literals []string,
+	inherited map[string]string) (func(string, int) (string, bool), func(int) map[string]string) {
+	type constDef struct {
+		name, value string
+		end         int
+	}
+	var defs []constDef
+	localNames := map[string]bool{}
+	ambiguous := map[string]bool{}
+	// Declarator walk, run twice: names first (so an
+	// inherited name a local const shadows anywhere is
+	// blocked), then values in source order.
+	walk := func(record func(name string, expr string, exprAt, end int)) {
+		for _, m := range constDeclRe.FindAllStringIndex(code, -1) {
+			pos := m[1]
+			for {
+				for pos < len(code) && (code[pos] == ' ' || code[pos] == '\t') {
+					pos++
+				}
+				name := identStartRe.FindString(code[pos:])
+				if name == "" {
+					break
+				}
+				pos += len(name)
+				for pos < len(code) && (code[pos] == ' ' || code[pos] == '\t') {
+					pos++
+				}
+				if pos >= len(code) || code[pos] != '=' ||
+					pos+1 < len(code) && (code[pos+1] == '=' || code[pos+1] == '>') {
+					break
+				}
+				pos++
+				for pos < len(code) && (code[pos] == ' ' || code[pos] == '\t') {
+					pos++
+				}
+				exprAt := pos
+				expr := constExprRe.FindString(code[pos:])
+				end := pos + len(expr)
+				rest := strings.TrimLeft(code[end:], " \t")
+				if expr == "" || rest != "" &&
+					!strings.ContainsRune(",;)]}\n\r", rune(rest[0])) {
+					// Non-string RHS: skip to the next
+					// top-level comma/semicolon.
+					depth := 0
+					end = pos
+					for end < len(code) {
+						switch code[end] {
+						case '(', '[', '{':
+							depth++
+						case ')', ']', '}':
+							if depth == 0 {
+								goto skipped
+							}
+							depth--
+						case ',', ';':
+							if depth == 0 {
+								goto skipped
+							}
+						case '\n':
+							if depth == 0 {
+								goto skipped
+							}
+						}
+						end++
+					}
+				skipped:
+					record(name, "", exprAt, end)
+				} else {
+					record(name, expr, exprAt, end)
+				}
+				pos = end
+				for pos < len(code) && (code[pos] == ' ' || code[pos] == '\t') {
+					pos++
+				}
+				if pos < len(code) && code[pos] == ',' {
+					pos++
+					continue
+				}
+				break
+			}
+		}
+	}
+	walk(func(name, expr string, exprAt, end int) { localNames[name] = true })
+	for name := range localNames {
+		// A let/var/function/parameter of the same name
+		// anywhere makes resolution ambiguous. (The
+		// const declaration itself is not a shadow.)
+		q := regexp.QuoteMeta(name)
+		re := regexp.MustCompile(`\b(?:let|var|function|class)\s+` + q + `\b` +
+			`|\bcatch\s*\(\s*` + q + `\b|\([^)]*\b` + q + `\b[^)]*\)\s*=>|\b` + q + `\s*=>` +
+			`|\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\([^)]*\b` + q + `\b`)
+		if re.MatchString(code) {
+			ambiguous[name] = true
+		}
+	}
+	var resolveName func(name string, pos int) (string, bool)
+	resolveExpr := func(expr string, pos int) (string, bool) {
+		rest := exprTokenRe.ReplaceAllString(expr, "\x03")
+		rest = strings.Map(func(r rune) rune {
+			if r == '+' || r == '(' || r == ')' || unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, rest)
+		tokens := exprTokenRe.FindAllStringSubmatch(expr, -1)
+		if rest != strings.Repeat("\x03", len(tokens)) || len(tokens) == 0 {
+			return "", false
+		}
+		var b strings.Builder
+		for _, tok := range tokens {
+			if tok[1] != "" {
+				v := literalValue(literals, tok[1])
+				if strings.HasSuffix(v, "\x00") {
+					return "", false
+				}
+				b.WriteString(v)
+				continue
+			}
+			v, ok := resolveName(tok[2], pos)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(v)
+		}
+		return b.String(), true
+	}
+	resolveName = func(name string, pos int) (string, bool) {
+		if ambiguous[name] {
+			return "", false
+		}
+		var found *constDef
+		for i := range defs {
+			if defs[i].name == name && defs[i].end <= pos {
+				found = &defs[i]
+			}
+		}
+		if found == nil {
+			if !localNames[name] {
+				if v, ok := inherited[name]; ok {
+					return v, true
+				}
+			}
+			return "", false
+		}
+		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))`)
+		if killRe.MatchString(code[found.end:pos]) {
+			return "", false
+		}
+		return found.value, true
+	}
+	walk(func(name, expr string, exprAt, end int) {
+		if expr == "" || ambiguous[name] {
+			return
+		}
+		for _, d := range defs {
+			if d.name == name {
+				ambiguous[name] = true // second scope/redeclare
+				return
+			}
+		}
+		if v, ok := resolveExpr(expr, exprAt); ok {
+			defs = append(defs, constDef{name, v, end})
+		}
+	})
+	visibleAt := func(pos int) map[string]string {
+		out := map[string]string{}
+		for name, v := range inherited {
+			if !localNames[name] && !ambiguous[name] {
+				out[name] = v
+			}
+		}
+		for _, d := range defs {
+			if d.end <= pos && !ambiguous[d.name] {
+				out[d.name] = d.value
+			}
+		}
+		return out
+	}
+	return resolveExpr, visibleAt
+}
+
 func scanCode(code string, literals []string, page *url.URL,
-	add func(verdict string, loud bool, shape string)) {
-	shadowed := shadowRe.MatchString(code)
+	add func(verdict string, loud bool, shape string),
+	depth int, inherited map[string]string, inheritedShadow bool) {
+	resolve, visibleAt := constStrings(code, literals, inherited)
+	shadowed := inheritedShadow || shadowRe.MatchString(code)
 	if !shadowed {
 		for _, m := range shadowMethodRe.FindAllStringSubmatch(code, -1) {
 			switch m[1] {
@@ -290,7 +540,7 @@ func scanCode(code string, literals []string, page *url.URL,
 	if !shadowed {
 		for _, m := range shadowDestructureRe.FindAllStringSubmatch(code, -1) {
 			switch m[1] {
-			case "window", "self", "globalThis", "top", "parent":
+			case "window", "self", "globalThis", "top", "parent", "frames":
 			default:
 				shadowed = true
 			}
@@ -301,6 +551,7 @@ func scanCode(code string, literals []string, page *url.URL,
 		method string
 		argsAt int
 		mode   string // "", "call", "apply" or "reflect"
+		preset []argVal
 	}
 	var calls []call
 	for _, m := range historyCallRe.FindAllStringSubmatchIndex(code, -1) {
@@ -310,67 +561,97 @@ func scanCode(code string, literals []string, page *url.URL,
 		if shadowed && m[2] < 0 {
 			continue
 		}
+		if m[2] >= 0 && !namedFrameOK(code[m[2]:m[3]]) {
+			continue
+		}
 		mode := ""
 		if m[6] >= 0 {
 			mode = code[m[6]:m[7]]
 		}
-		calls = append(calls, call{m[0], code[m[4]:m[5]], m[1], mode})
+		calls = append(calls, call{start: m[0], method: code[m[4]:m[5]], argsAt: m[1], mode: mode})
 	}
 	for _, m := range historyReflectRe.FindAllStringSubmatchIndex(code, -1) {
 		if precededByMember(code, m[0]) || shadowed && m[2] < 0 {
 			continue
 		}
+		if m[2] >= 0 && !namedFrameOK(code[m[2]:m[3]]) {
+			continue
+		}
 		argsAt := m[0] + strings.Index(code[m[0]:m[1]], "(") + 1
-		calls = append(calls, call{m[0], code[m[4]:m[5]], argsAt, "reflect"})
+		calls = append(calls, call{start: m[0], method: code[m[4]:m[5]], argsAt: argsAt, mode: "reflect"})
 	}
 	// Aliases: const h = history; h.pushState(...) and
 	// extracted methods: const p = history.pushState; p(...)
-	// — only between declaration and any rebinding.
+	// — only between declaration and any rebinding. A
+	// bound method carries its preset arguments (lane CA).
 	type aliasDef struct {
-		name, method string // method "" = the history object
+		name, method string // method "" = history, "window" = a frame window
 		defEnd       int
+		preset       []argVal
 	}
 	var defs []aliasDef
 	seenDef := map[string]bool{}
-	addDef := func(name, method string, defEnd int) bool {
-		key := name + "\x00" + method + "\x00" + strconv.Itoa(defEnd)
+	addDef := func(name, method string, defEnd int, preset []argVal) bool {
+		var pb strings.Builder
+		for _, a := range preset {
+			pb.WriteString(a.text)
+			pb.WriteByte(0)
+		}
+		key := name + "\x00" + method + "\x00" + strconv.Itoa(defEnd) + "\x00" + pb.String()
 		if name == "" || seenDef[key] {
 			return false
 		}
 		seenDef[key] = true
-		defs = append(defs, aliasDef{name, method, defEnd})
+		defs = append(defs, aliasDef{name, method, defEnd, preset})
 		return true
 	}
-	restBindOrEnd := func(rest string) bool {
+	restEnd := func(rest string) bool {
 		rest = strings.TrimSpace(rest)
 		return rest == "" || strings.HasPrefix(rest, ";") ||
 			strings.HasPrefix(rest, ",") || strings.HasPrefix(rest, ")") ||
-			strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
-			regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
+			strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}")
+	}
+	liveEnd := func(d aliasDef) int {
+		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))` +
+			`|(?:\+\+|--)\s*` + regexp.QuoteMeta(d.name) + `\b`)
+		if loc := killRe.FindStringIndex(code[d.defEnd:]); loc != nil {
+			return d.defEnd + loc[0]
+		}
+		return len(code)
 	}
 	for _, am := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 		name := code[am[2]:am[3]]
 		if gluedBefore(code, am[2]) || name == "history" || shadowed && am[4] < 0 {
 			continue
 		}
+		if am[4] >= 0 && !namedFrameOK(code[am[4]:am[5]]) {
+			continue
+		}
 		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
 			strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
 			continue
 		}
-		addDef(name, "", am[1])
+		addDef(name, "", am[1], nil)
 	}
 	for _, am := range historyDestructureRe.FindAllStringIndex(code, -1) {
 		m := historyDestructureRe.FindStringSubmatch(code[am[0]:am[1]])
-		addDef(m[1], "", am[1])
+		if namedFrameOK(m[2]) {
+			addDef(m[1], "", am[1], nil)
+		}
 	}
 	for _, am := range methodAliasRe.FindAllStringSubmatchIndex(code, -1) {
-		if !gluedBefore(code, am[0]) && restBindOrEnd(code[am[1]:]) &&
-			!(shadowed && am[4] < 0) {
-			addDef(code[am[2]:am[3]], code[am[6]:am[7]], am[1])
+		if !gluedBefore(code, am[0]) && restEnd(code[am[1]:]) &&
+			!(shadowed && am[4] < 0) &&
+			(am[4] < 0 || namedFrameOK(code[am[4]:am[5]])) {
+			addDef(code[am[2]:am[3]], code[am[6]:am[7]], am[1], nil)
 		}
 	}
 	for _, am := range methodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
 		if shadowed && am[6] < 0 {
+			continue
+		}
+		if am[6] >= 0 && !namedFrameOK(code[am[6]:am[7]]) {
 			continue
 		}
 		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
@@ -381,77 +662,184 @@ func scanCode(code string, literals []string, page *url.URL,
 		if am[4] >= 0 {
 			alias = code[am[4]:am[5]]
 		}
-		addDef(alias, code[am[2]:am[3]], am[1])
+		addDef(alias, code[am[2]:am[3]], am[1], nil)
 	}
 	for _, am := range nestedMethodDestructureRe.FindAllStringSubmatchIndex(code, -1) {
+		if am[6] >= 0 && !namedFrameOK(code[am[6]:am[7]]) {
+			continue
+		}
 		alias := code[am[2]:am[3]]
 		if am[4] >= 0 {
 			alias = code[am[4]:am[5]]
 		}
-		addDef(alias, code[am[2]:am[3]], am[1])
+		addDef(alias, code[am[2]:am[3]], am[1], nil)
 	}
 	for _, am := range windowAliasRe.FindAllStringSubmatchIndex(code, -1) {
 		if gluedBefore(code, am[2]) {
+			continue
+		}
+		rhs := code[am[4]:am[5]]
+		if !namedFrameOK(rhs) ||
+			strings.HasSuffix(strings.ReplaceAll(rhs, " ", ""), ".history") {
 			continue
 		}
 		if rest := strings.TrimSpace(code[am[1]:]); strings.HasPrefix(rest, ".") ||
 			strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, "[") {
 			continue
 		}
-		// method "window" marks a window-object alias
-		// (review 2026-12-29b).
-		addDef(code[am[2]:am[3]], "window", am[1])
+		addDef(code[am[2]:am[3]], "window", am[1], nil)
 	}
-	// Alias chains and methods taken off an alias:
-	// const h2 = h; const p = h.pushState; const q = p.
+	// Bind expressions (lane CA): method.bind(thisArg,
+	// preset...) either invoked at once or assigned to a
+	// name whose calls then carry the preset arguments.
+	// Chained binds accumulate presets.
+	seenBindCall := map[string]bool{}
+	handleBind := func(start int, method string, basePreset []argVal, methodEnd int) bool {
+		preset := append([]argVal{}, basePreset...)
+		pos, bound := methodEnd, false
+		for {
+			loc := bindPartRe.FindStringIndex(code[pos:])
+			if loc == nil {
+				break
+			}
+			inner, end := callArgsEnd(code, pos+loc[1])
+			if args := splitTopLevel(inner); len(args) > 0 {
+				preset = append(preset, wrapArgs(args[1:], start)...)
+			}
+			pos, bound = end, true
+		}
+		if !bound {
+			return false
+		}
+		if loc := bindImmRe.FindStringSubmatchIndex(code[pos:]); loc != nil {
+			mode := ""
+			if loc[2] >= 0 {
+				mode = code[pos+loc[2] : pos+loc[3]]
+			}
+			argsAt := pos + loc[1]
+			key := strconv.Itoa(start) + "\x00" + strconv.Itoa(argsAt) + "\x00" + method
+			if seenBindCall[key] {
+				return false
+			}
+			seenBindCall[key] = true
+			calls = append(calls, call{start: start, method: method,
+				argsAt: argsAt, mode: mode, preset: preset})
+			return true
+		}
+		prefix := code[:start]
+		loc := bindAssignRe.FindStringSubmatchIndex(prefix)
+		if loc == nil {
+			return false
+		}
+		name := prefix[loc[2]:loc[3]]
+		if name == "history" || loc[2] > 0 && prefix[loc[2]-1] == '.' {
+			return false
+		}
+		return addDef(name, method, pos, preset)
+	}
+	discoverBinds := func() bool {
+		changed := false
+		for _, m := range directBindRe.FindAllStringSubmatchIndex(code, -1) {
+			if precededByMember(code, m[0]) || shadowed && m[2] < 0 {
+				continue
+			}
+			if m[2] >= 0 && !namedFrameOK(code[m[2]:m[3]]) {
+				continue
+			}
+			changed = handleBind(m[0], code[m[4]:m[5]], nil, m[6]) || changed
+		}
+		for i := 0; i < len(defs); i++ {
+			d := defs[i]
+			end := liveEnd(d)
+			var re *regexp.Regexp
+			switch d.method {
+			case "":
+				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+					`\s*\.\s*(pushState|replaceState)(\s*\.\s*bind\s*\()`)
+			case "window":
+				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+					`\s*\.\s*history\s*\.\s*(pushState|replaceState)(\s*\.\s*bind\s*\()`)
+			default:
+				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+					`(\s*\.\s*bind\s*\()`)
+			}
+			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+				if m[0] < d.defEnd || m[0] >= end || precededByMember(code, m[0]) {
+					continue
+				}
+				if d.method == "" || d.method == "window" {
+					changed = handleBind(m[0], code[m[2]:m[3]], nil, m[4]) || changed
+				} else {
+					changed = handleBind(m[0], d.method, d.preset, m[2]) || changed
+				}
+			}
+		}
+		return changed
+	}
+	// Alias chains, methods taken off an alias, and bind
+	// definitions feed each other until stable:
+	// const h2 = h; const p = h.pushState; const q = p;
+	// const r = w.history.pushState; const s = p.bind(...).
 	for changed := true; changed; {
 		changed = false
 		for _, am := range chainAliasRe.FindAllStringSubmatchIndex(code, -1) {
-			if gluedBefore(code, am[0]) || !restBindOrEnd(code[am[1]:]) {
+			if gluedBefore(code, am[0]) || !restEnd(code[am[1]:]) {
 				continue
 			}
 			name, rhs := code[am[2]:am[3]], code[am[4]:am[5]]
 			for _, d := range defs {
-				if d.name != rhs || d.defEnd > am[0] {
+				if d.name != rhs || d.defEnd > am[0] || am[0] >= liveEnd(d) {
 					continue
 				}
 				switch {
 				case am[6] >= 0 && code[am[6]:am[7]] == "history" && d.method == "window":
-					changed = addDef(name, "", am[1]) || changed
+					changed = addDef(name, "", am[1], nil) || changed
 				case am[6] >= 0 && code[am[6]:am[7]] != "history" && d.method == "":
-					changed = addDef(name, code[am[6]:am[7]], am[1]) || changed
+					changed = addDef(name, code[am[6]:am[7]], am[1], nil) || changed
 				case am[6] < 0:
-					changed = addDef(name, d.method, am[1]) || changed
+					changed = addDef(name, d.method, am[1], d.preset) || changed
 				}
 			}
 		}
+		for _, am := range windowMethodRe.FindAllStringSubmatchIndex(code, -1) {
+			if gluedBefore(code, am[0]) || !restEnd(code[am[1]:]) {
+				continue
+			}
+			name, rhs := code[am[2]:am[3]], code[am[4]:am[5]]
+			for _, d := range defs {
+				if d.name == rhs && d.method == "window" &&
+					d.defEnd <= am[0] && am[0] < liveEnd(d) {
+					changed = addDef(name, code[am[6]:am[7]], am[1], nil) || changed
+				}
+			}
+		}
+		changed = discoverBinds() || changed
 	}
 	for _, d := range defs {
-		end := len(code)
-		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
-			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))` +
-			`|(?:\+\+|--)\s*` + regexp.QuoteMeta(d.name) + `\b`)
-		if loc := killRe.FindStringIndex(code[d.defEnd:]); loc != nil {
-			end = d.defEnd + loc[0]
-		}
+		end := liveEnd(d)
 		live := func(pos int) bool {
 			return pos >= d.defEnd && pos < end && !precededByMember(code, pos)
 		}
 		if d.method == "" || d.method == "window" {
-			recv := `\s*\.\s*`
+			var useRe *regexp.Regexp
 			if d.method == "window" {
-				recv = `\s*\.\s*history\s*\.\s*`
+				// Named child frames off a window alias:
+				// f.child.history.pushState(...).
+				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+					`((?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\.\s*history\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
+			} else {
+				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+					`()\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
 			}
-			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
-				recv + `(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
 			for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
-				if live(m[0]) {
-					mode := ""
-					if m[4] >= 0 {
-						mode = code[m[4]:m[5]]
-					}
-					calls = append(calls, call{m[0], code[m[2]:m[3]], m[1], mode})
+				if !live(m[0]) || !namedFrameOK("window"+code[m[2]:m[3]]) {
+					continue
 				}
+				mode := ""
+				if m[6] >= 0 {
+					mode = code[m[6]:m[7]]
+				}
+				calls = append(calls, call{start: m[0], method: code[m[4]:m[5]], argsAt: m[1], mode: mode})
 			}
 			continue
 		}
@@ -463,7 +851,8 @@ func scanCode(code string, literals []string, page *url.URL,
 				if m[2] >= 0 {
 					mode = code[m[2]:m[3]]
 				}
-				calls = append(calls, call{m[0], d.method, m[1], mode})
+				calls = append(calls, call{start: m[0], method: d.method,
+					argsAt: m[1], mode: mode, preset: d.preset})
 			}
 		}
 		reflectRe := regexp.MustCompile(
@@ -471,27 +860,40 @@ func scanCode(code string, literals []string, page *url.URL,
 		for _, m := range reflectRe.FindAllStringIndex(code, -1) {
 			if live(m[0]) {
 				argsAt := m[0] + strings.Index(code[m[0]:m[1]], "(") + 1
-				calls = append(calls, call{m[0], d.method, argsAt, "reflect"})
+				calls = append(calls, call{start: m[0], method: d.method,
+					argsAt: argsAt, mode: "reflect", preset: d.preset})
 			}
 		}
 	}
 	sort.Slice(calls, func(i, j int) bool { return calls[i].start < calls[j].start })
 	for _, c := range calls {
-		args := splitTopLevel(callArgs(code, c.argsAt))
+		args := wrapArgs(splitTopLevel(callArgs(code, c.argsAt)), c.start)
 		switch c.mode {
 		case "call":
 			if len(args) > 0 {
 				args = args[1:]
 			}
-		case "apply", "reflect":
-			// Effective arguments ride in the array argument.
-			if len(args) >= 3 {
-				inner := strings.TrimSpace(args[2])
-				inner = strings.TrimSuffix(strings.TrimPrefix(inner, "["), "]")
-				args = splitTopLevel(inner)
+		case "apply":
+			// fn.apply(thisArg, [args]): the effective
+			// arguments ride in the second argument.
+			if len(args) >= 2 {
+				args = argListOf(args[1])
 			} else {
 				args = nil
 			}
+		case "reflect":
+			// Reflect.apply(fn, thisArg, [args]): the
+			// effective arguments ride in the third.
+			if len(args) >= 3 {
+				args = argListOf(args[2])
+			} else {
+				args = nil
+			}
+		}
+		args = expandSpreadArgs(args)
+		if len(c.preset) > 0 {
+			args = append(expandSpreadArgs(
+				append([]argVal{}, c.preset...)), args...)
 		}
 		if len(args) > 0 {
 			seen := map[string]bool{}
@@ -502,7 +904,7 @@ func scanCode(code string, literals []string, page *url.URL,
 						c.method+":state-key:"+cat)
 				}
 			}
-			for _, km := range stateKeyRe.FindAllStringSubmatch(args[0], -1) {
+			for _, km := range stateKeyRe.FindAllStringSubmatch(args[0].text, -1) {
 				switch {
 				case km[1] != "":
 					note(literalValue(literals, km[1]))
@@ -512,13 +914,169 @@ func scanCode(code string, literals []string, page *url.URL,
 					note(km[3])
 				}
 			}
-			for _, km := range shorthandKeyRe.FindAllStringSubmatch(args[0], -1) {
+			for _, km := range shorthandKeyRe.FindAllStringSubmatch(args[0].text, -1) {
 				note(km[1])
 			}
 		}
-		verdict, loud, suffix := classifyCallLexed(args, literals, page)
+		verdict, loud, suffix := classifyCallLexed(args, literals, page, resolve)
 		add(verdict, loud, c.method+":"+suffix)
 	}
+	// Eval rescan (lane CA): a string literal / const
+	// string handed to eval, Function or a string timer
+	// is code a browser runs, so rescan it as code.
+	// Depth-bounded; a shadowed sink name never rescans;
+	// only a direct eval inherits consts/history shadow.
+	if depth >= 3 {
+		return
+	}
+	for _, m := range evalSinkRe.FindAllStringSubmatchIndex(code, -1) {
+		if precededByMember(code, m[0]) {
+			continue
+		}
+		sink := ""
+		for _, gi := range []int{4, 6, 8} {
+			if m[gi] >= 0 {
+				sink = code[m[gi]:m[gi+1]]
+			}
+		}
+		qualified := m[2] >= 0
+		direct := m[8] >= 0
+		if !qualified && nameShadowed(code, sink) {
+			continue
+		}
+		inner, end := callArgsEnd(code, m[1])
+		args := expandSpreadArgs(wrapArgs(splitTopLevel(inner), m[0]))
+		if len(args) == 0 {
+			continue
+		}
+		arg := args[0]
+		if sink == "Function" {
+			arg = args[len(args)-1]
+			// A created function runs only if invoked:
+			// immediate call, or assigned then called.
+			invoked := bindImmRe.MatchString(code[end:])
+			if !invoked {
+				if loc := bindAssignRe.FindStringSubmatchIndex(code[:m[0]]); loc != nil {
+					name := code[:m[0]][loc[2]:loc[3]]
+					invoked = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+						`\s*\(`).MatchString(code[end:])
+				}
+			}
+			if !invoked {
+				continue
+			}
+		}
+		src, ok := resolve(strings.TrimSpace(arg.text), arg.pos)
+		if !ok || len(src) > maxBodyScan {
+			continue
+		}
+		lower := strings.ToLower(src)
+		if !(strings.Contains(lower, "push") ||
+			strings.Contains(lower, "replace") ||
+			strings.Contains(lower, `\u`)) {
+			continue
+		}
+		innerCode, innerLiterals := lexJS(src)
+		innerCode = reviewCNormalize(innerCode, innerLiterals)
+		var inherit map[string]string
+		inheritShadow := false
+		if sink == "eval" && direct {
+			inherit = visibleAt(m[0])
+			inheritShadow = shadowed
+		}
+		scanCode(innerCode, innerLiterals, page, add, depth+1,
+			inherit, inheritShadow)
+	}
+}
+
+// argVal is one effective argument with the position it
+// was written at, so a const-string URL resolves only
+// when its declaration precedes that position (a bind
+// preset is judged at the bind, not the later call).
+type argVal struct {
+	text string
+	pos  int
+}
+
+// dynamicArg stands in for an argument whose value this
+// scan cannot see (a non-literal argument list or spread):
+// it classifies dynamic, never no-url and never loud.
+const dynamicArg = "__dynamic__"
+
+// argListOf resolves an apply argument list: an array
+// literal yields its elements, null/undefined yields no
+// arguments, and anything else is one dynamic list.
+func argListOf(raw argVal) []argVal {
+	trimmed := strings.TrimSpace(raw.text)
+	if trimmed == "null" || trimmed == "undefined" {
+		return nil
+	}
+	if inner, ok := arrayLiteralInner(trimmed); ok {
+		return wrapArgs(splitTopLevel(inner), raw.pos)
+	}
+	return []argVal{{dynamicArg, raw.pos}, {dynamicArg, raw.pos},
+		{dynamicArg, raw.pos}}
+}
+
+func wrapArgs(texts []string, pos int) []argVal {
+	out := make([]argVal, len(texts))
+	for i, t := range texts {
+		out[i] = argVal{t, pos}
+	}
+	return out
+}
+
+// expandSpreadArgs expands spread array literals in
+// place (...[a, b] is a, b); a spread of anything else
+// stands in as dynamic arguments, since its length and
+// values are unseen.
+func expandSpreadArgs(args []argVal) []argVal {
+	out := make([]argVal, 0, len(args))
+	for _, arg := range args {
+		trimmed := strings.TrimSpace(arg.text)
+		if !strings.HasPrefix(trimmed, "...") {
+			out = append(out, arg)
+			continue
+		}
+		if inner, ok := arrayLiteralInner(
+			strings.TrimSpace(trimmed[3:])); ok {
+			out = append(out, expandSpreadArgs(
+				wrapArgs(splitTopLevel(inner), arg.pos))...)
+			continue
+		}
+		out = append(out, argVal{dynamicArg, arg.pos},
+			argVal{dynamicArg, arg.pos}, argVal{dynamicArg, arg.pos})
+	}
+	return out
+}
+
+// arrayLiteralInner returns the element text of raw when
+// raw is exactly one array literal (the opening bracket
+// closes at the last byte, so [a][0] and [a].concat(b)
+// are not literals).
+func arrayLiteralInner(raw string) (string, bool) {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return "", false
+	}
+	depth := 0
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '[', '{', '(':
+			depth++
+		case ']', '}', ')':
+			depth--
+			if depth == 0 && i != len(raw)-1 {
+				return "", false
+			}
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	return raw[1 : len(raw)-1], true
 }
 
 // gluedBefore reports whether pos is glued to a preceding
@@ -552,15 +1110,16 @@ func precededByMember(code string, start int) bool {
 
 // classifyCall judges the URL argument (third) of one
 // history call. The returned suffix completes the shape.
-func classifyCallLexed(args []string, literals []string, page *url.URL) (string, bool, string) {
+func classifyCallLexed(args []argVal, literals []string, page *url.URL,
+	resolve func(expr string, pos int) (string, bool)) (string, bool, string) {
 	if len(args) < 3 {
 		return VerdictNoURL, false, "no-url"
 	}
-	raw := strings.TrimSpace(args[2])
+	raw := strings.TrimSpace(args[2].text)
 	if raw == "null" || raw == "undefined" {
 		return VerdictNoURL, false, "no-url"
 	}
-	literal, ok := literalConcat(raw, literals)
+	literal, ok := resolve(raw, args[2].pos)
 	if !ok {
 		return VerdictDynamicURL, false, "dynamic-url"
 	}
@@ -849,6 +1408,13 @@ func keyParts(key string) []string {
 // literals are placeholders, so nesting is all that
 // matters); unterminated calls run to the end.
 func callArgs(code string, start int) string {
+	inner, _ := callArgsEnd(code, start)
+	return inner
+}
+
+// callArgsEnd is callArgs plus the index just past the
+// closing parenthesis (len(code) when unterminated).
+func callArgsEnd(code string, start int) (string, int) {
 	depth := 1
 	var quote byte
 	for i := start; i < len(code); i++ {
@@ -871,11 +1437,11 @@ func callArgs(code string, start int) string {
 		case ')', ']', '}':
 			depth--
 			if depth == 0 {
-				return code[start:i]
+				return code[start:i], i + 1
 			}
 		}
 	}
-	return code[start:]
+	return code[start:], len(code)
 }
 
 // splitTopLevel splits an argument list on commas that

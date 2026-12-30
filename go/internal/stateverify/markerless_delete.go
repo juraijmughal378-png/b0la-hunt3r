@@ -78,6 +78,35 @@ func RunMarkerlessDelete(ctx context.Context, in MarkerlessInput) (MarkerlessRes
 			return MarkerlessResult{}, fmt.Errorf("recorded header %q carries auth material; identities supply auth, recorded requests must not", h.Name)
 		}
 	}
+	// Same bar for the read URL/body carriers (lane K
+	// wave2): a recorded credential in the owner view
+	// must not ride any leg, mirroring Run.
+	if u, err := url.Parse(in.Read.URL); err == nil {
+		if u.User != nil {
+			return MarkerlessResult{}, fmt.Errorf("recorded read URL carries userinfo credentials; identities supply auth")
+		}
+		for name, values := range u.Query() {
+			if !authShaped(queryUnescapeRepeated(name)) {
+				continue
+			}
+			for _, v := range values {
+				if v != "" {
+					return MarkerlessResult{}, fmt.Errorf("recorded read URL query parameter %q carries credential material; identities supply auth", queryUnescapeRepeated(name))
+				}
+			}
+		}
+		for _, seg := range strings.Split(u.EscapedPath(), "/") {
+			for _, param := range strings.Split(seg, ";")[1:] {
+				name, value, ok := strings.Cut(param, "=")
+				if ok && value != "" && authShaped(queryUnescapeRepeated(name)) {
+					return MarkerlessResult{}, fmt.Errorf("recorded read URL matrix parameter %q carries credential material; identities supply auth", queryUnescapeRepeated(name))
+				}
+			}
+		}
+	}
+	if bodyCarriesCredential(in.Read.RequestBody) {
+		return MarkerlessResult{}, fmt.Errorf("recorded read body carries credential material; identities supply auth")
+	}
 	// A query/fragment carrier on the DELETE URL can name
 	// a different object than the path segment binding the
 	// token (/items/12?id=99): refuse before traffic.
@@ -280,12 +309,41 @@ func writeURLBindsToken(writeURL, token string) bool {
 	// markerless shape is a peer collection item, never
 	// an admin surface.
 	for _, seg := range parts[:len(parts)-1] {
-		switch strings.ToLower(seg) {
-		case "admin", "administrator", "manage", "management":
+		if adminPathSegment(seg) {
 			return false
 		}
 	}
 	return true
+}
+
+// adminPathSegment reports whether one parent path
+// segment names an admin surface in any spelling a
+// server may route as one (lane BS wave10): matrix
+// parameters stripped (admin;), fullwidth/zero-width
+// folded (ａdmin, adm\u200bin), compound tokens split
+// (wp-admin, admin-panel, admin.), and admin-suffixed
+// compounds (sysadmin). A longer word merely containing
+// the letters (badminton) is not an admin surface.
+func adminPathSegment(seg string) bool {
+	seg, _, _ = strings.Cut(seg, ";")
+	seg = strings.ToLower(foldAuthName(seg))
+	for _, token := range strings.FieldsFunc(seg, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' ' || r == '+'
+	}) {
+		switch token {
+		case "admin", "administrator", "administration",
+			"manage", "management", "manager":
+			return true
+		}
+		if strings.HasSuffix(token, "admin") && len(token) > len("admin") {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(token, "admin"); ok && rest != "" &&
+			strings.Trim(rest, "0123456789") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // sameSoftDeleteView compares the soft-delete state of

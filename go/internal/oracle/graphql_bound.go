@@ -111,8 +111,13 @@ package oracle
 // JSON-encoded string (some clients do this) is decoded
 // and bound as the object it encodes; operationName ""
 // counts as absent; absent/null/empty variables are the
-// same. Variable definition types and directives do not
-// bind — the resolved value is what names the object —
+// same. Variable definition types do not bind — the
+// resolved value is what names the object — but
+// variable-definition directives do (wave 9): a custom
+// directive can transform or coerce the variable value
+// server-side, so discarding it could let two different
+// requests bind as one, exactly as operation, field and
+// fragment directives already bind.
 // operations other than the selected one do not bind
 // (only the selected operation executes), and an absent
 // optional variable in a non-ID position binds as
@@ -260,13 +265,16 @@ func ConfirmTwiceGraphQL(first, second GraphQLBoundRun) BoundOutcome {
 			"confirmed twice but the proof values differ (proof sha256 %s vs %s); not reportable",
 			boundShortHash(firstProof), boundShortHash(secondProof)))
 	}
-	if combined.Rule == RulePrivateValue {
-		// As in ConfirmTwiceBound: the supplied proof
-		// must be the value that actually decided each
-		// run (Judge records sha256(value) in
-		// MarkerHash). MarkerHash empty is the legacy
-		// field-only shape; the mandatory proof hash
-		// above is what now binds it.
+	if proofRequired {
+		// As in ConfirmTwiceBound (wave 12): the
+		// supplied proof must be the value that
+		// actually decided each run (Judge records
+		// sha256(value) in MarkerHash), for any rule —
+		// a volunteered proof beside a canary
+		// confirmation must be the canary. MarkerHash
+		// empty is the legacy field-only shape; the
+		// mandatory proof hash above is what now
+		// binds it.
 		for _, run := range []struct {
 			name  string
 			proof string
@@ -1166,6 +1174,7 @@ type gqlVarDef struct {
 	nonNull    bool
 	hasDefault bool
 	defaultVal *gqlValue
+	directives []gqlDirective
 }
 
 type gqlOperation struct {
@@ -1339,12 +1348,13 @@ func (p *gqlParser) parseVariableDefinitions() ([]gqlVarDef, error) {
 			def.hasDefault = true
 			def.defaultVal = value
 		}
-		// Variable-definition directives are parsed and
-		// discarded: they do not name the object (see
-		// the file header).
-		if _, err := p.parseDirectives(0); err != nil {
+		// Variable-definition directives bind (wave 9):
+		// they can transform/coerce the value.
+		directives, err := p.parseDirectives(0)
+		if err != nil {
 			return nil, err
 		}
+		def.directives = directives
 		defs = append(defs, def)
 	}
 	p.pos++
@@ -1741,6 +1751,27 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, string, error) 
 		return "", "", "", err
 	}
 
+	// Variable-definition directives bind, attached to
+	// their variable (wave 9). Only definitions carrying
+	// directives render, so a plain variable form still
+	// binds like the equivalent literal; definition
+	// order is spelling, so render sorted by name.
+	var varDefDirectives []string
+	defs := append([]gqlVarDef(nil), op.varDefs...)
+	sort.Slice(defs, func(i, j int) bool { return defs[i].name < defs[j].name })
+	for _, def := range defs {
+		if len(def.directives) == 0 {
+			continue
+		}
+		rendered, err := c.canonicalDirectives(def.directives,
+			"vardef:$"+def.name)
+		if err != nil {
+			return "", "", "", err
+		}
+		varDefDirectives = append(varDefDirectives,
+			gqlPart("vardef-directives", def.name, rendered))
+	}
+
 	// Fragment definitions the selected operation never
 	// reaches still bind as written (conservative: an
 	// unused definition cannot retarget the request, but
@@ -1809,7 +1840,7 @@ func canonicalGraphQLEnvelope(env *gqlEnvelope) (string, string, string, error) 
 	}
 
 	template := gqlPart("operation", op.opType, op.name,
-		opDirectives, rootSelections,
+		opDirectives, gqlPart(varDefDirectives...), rootSelections,
 		gqlPart(unused...), gqlPart(extraVars...),
 		gqlPart(extraEnvelope...))
 	identity := append([]string(nil), c.identity...)

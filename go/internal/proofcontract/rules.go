@@ -107,7 +107,7 @@ var (
 // normalise into a known rule name. A normalised form
 // still overlong matches nothing.
 func NormalizeRuleName(rule string) string {
-	rule = strings.ToLower(strings.TrimSpace(rule))
+	rule = composeHangul(strings.ToLower(strings.TrimSpace(rule)))
 	var b strings.Builder
 	lastUnderscore := true // also trims leading separators
 	for _, r := range rule {
@@ -224,6 +224,12 @@ func isIgnorableRune(r rune) bool {
 		r == '\u034f',                  // combining grapheme joiner
 		r == '\u17b4' || r == '\u17b5', // Khmer inherent aq/aa
 		r >= '\u180b' && r <= '\u180d', // Mongolian free variation selectors
+		// Blank fillers render as nothing (lane I
+		// 2026-12-30): a label padded with one reads
+		// as the unpadded label.
+		r == '\u115f' || r == '\u1160', // Hangul choseong/jungseong filler
+		r == '\u2800',                  // braille pattern blank
+		r == '\u3164' || r == '\uffa0', // Hangul filler, halfwidth form
 		r >= '\ufff0' && r <= '\ufff8': // specials (invisible)
 		return true
 	}
@@ -253,6 +259,14 @@ func foldDecoratedLetter(r rune) (rune, bool) {
 		return 'a' + (r - '\U0001f170'), true
 	case r >= '\U0001f1e6' && r <= '\U0001f1ff': // regional indicators
 		return 'a' + (r - '\U0001f1e6'), true
+	case r == '\u24ea': // circled zero
+		return '0', true
+	case r >= '\u2460' && r <= '\u2468': // circled 1-9
+		return '1' + (r - '\u2460'), true
+	case r >= '\u2474' && r <= '\u247c': // parenthesised 1-9
+		return '1' + (r - '\u2474'), true
+	case r >= '\u2488' && r <= '\u2490': // digit + full stop 1-9
+		return '1' + (r - '\u2488'), true
 	}
 	// Mathematical alphanumeric blocks, as (A, a) starts.
 	for _, block := range [][2]rune{
@@ -306,6 +320,11 @@ var ruleLookalikes = map[rune]rune{
 	'в': 'b', 'α': 'a', 'ο': 'o', 'ρ': 'p', 'τ': 't',
 	'υ': 'u', 'χ': 'x', 'ι': 'i', 'κ': 'k', 'ν': 'v',
 	'є': 'e', 'ї': 'i', 'ѵ': 'v', 'ω': 'w',
+	// Case-fold variants Go's ToLower leaves apart
+	// (lane I 2026-12-30): final sigma is sigma, the
+	// micro sign is mu, and the IPA alpha/script-g
+	// display as a/g.
+	'ς': 'σ', 'µ': 'μ', 'ɑ': 'a', 'ɡ': 'g',
 }
 
 // stripFormatChars removes invisible runes (format
@@ -330,7 +349,7 @@ func stripFormatChars(s string) string {
 // prefixes and suffix words keep their shape.
 func foldLabelText(s string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+	for _, r := range composeHangul(strings.ToLower(strings.TrimSpace(s))) {
 		if isIgnorableRune(r) || isCombiningMark(r) {
 			continue
 		}
@@ -447,8 +466,272 @@ func foldPrecomposed(r rune) (string, bool) {
 		return "\u0433", true
 	case 0x45e:
 		return "y", true
+	// Romanian comma below (lane BA wave7 2026-12-30):
+	// ș/ț are s/t exactly as the older cedilla ş/ţ
+	// already folded.
+	case 0x218, 0x219:
+		return "s", true
+	case 0x21a, 0x21b:
+		return "t", true
+	}
+	switch {
+	// Latin Extended Additional (lane BA wave7
+	// 2026-12-30): dot-below/dot-above/line-below
+	// letters and the Vietnamese stacked-diacritic
+	// vowels. Their decomposed spellings already
+	// folded (combining marks drop); the precomposed
+	// forms did not, so "nguyễn"/"nguyen" and
+	// "kṛṣṇa"/"krsna" passed as distinct identities.
+	// Ranges are the lower-case group for each base
+	// letter (input is already lower-cased).
+	case r == 0x1e01 || r >= 0x1ea1 && r <= 0x1eb7:
+		return "a", true
+	case r >= 0x1e03 && r <= 0x1e07:
+		return "b", true
+	case r == 0x1e09:
+		return "c", true
+	case r >= 0x1e0b && r <= 0x1e13:
+		return "d", true
+	case r >= 0x1e15 && r <= 0x1e1d || r >= 0x1eb9 && r <= 0x1ec7:
+		return "e", true
+	case r == 0x1e1f:
+		return "f", true
+	case r == 0x1e21:
+		return "g", true
+	case r >= 0x1e23 && r <= 0x1e2b || r == 0x1e96:
+		return "h", true
+	case r >= 0x1e2d && r <= 0x1e2f || r == 0x1ec9 || r == 0x1ecb:
+		return "i", true
+	case r >= 0x1e31 && r <= 0x1e35:
+		return "k", true
+	case r >= 0x1e37 && r <= 0x1e3d:
+		return "l", true
+	case r >= 0x1e3f && r <= 0x1e43:
+		return "m", true
+	case r >= 0x1e45 && r <= 0x1e4b:
+		return "n", true
+	case r >= 0x1e4d && r <= 0x1e53 || r >= 0x1ecd && r <= 0x1ee3:
+		return "o", true
+	case r >= 0x1e55 && r <= 0x1e57:
+		return "p", true
+	case r >= 0x1e59 && r <= 0x1e5f:
+		return "r", true
+	case r >= 0x1e61 && r <= 0x1e69 || r == 0x1e9b:
+		return "s", true
+	case r >= 0x1e6b && r <= 0x1e71 || r == 0x1e97:
+		return "t", true
+	case r >= 0x1e73 && r <= 0x1e7b || r >= 0x1ee5 && r <= 0x1ef1:
+		return "u", true
+	case r >= 0x1e7d && r <= 0x1e7f:
+		return "v", true
+	case r >= 0x1e81 && r <= 0x1e89 || r == 0x1e98:
+		return "w", true
+	case r >= 0x1e8b && r <= 0x1e8d:
+		return "x", true
+	case r == 0x1e8f || r == 0x1e99 || r >= 0x1ef3 && r <= 0x1ef9:
+		return "y", true
+	case r >= 0x1e91 && r <= 0x1e95:
+		return "z", true
+	// Superscript digits and modifier/superscript
+	// letters display as the plain letter/digit
+	// (lane BA wave7 2026-12-30): "user¹" is user1,
+	// "ᵃˡⁱᶜᵉ" is alice.
+	case r == 0x2070:
+		return "0", true
+	case r == 0xb9:
+		return "1", true
+	case r == 0xb2:
+		return "2", true
+	case r == 0xb3:
+		return "3", true
+	case r >= 0x2074 && r <= 0x2079:
+		return string(rune('4' + r - 0x2074)), true
+	// Circled/parenthesised/full-stop numbers >= 10
+	// display as their two digits (lane BA wave7
+	// 2026-12-30); the 1-9 forms already folded in
+	// foldDecoratedLetter, so "user⑩" passed as
+	// distinct from user10.
+	case r >= 0x2469 && r <= 0x2473:
+		return twoDigits(10 + int(r-0x2469)), true
+	case r >= 0x247d && r <= 0x2487:
+		return twoDigits(10 + int(r-0x247d)), true
+	case r >= 0x2491 && r <= 0x249b:
+		return twoDigits(10 + int(r-0x2491)), true
+	case r >= 0x3251 && r <= 0x325f:
+		return twoDigits(21 + int(r-0x3251)), true
+	case r >= 0x32b1 && r <= 0x32bf:
+		return twoDigits(36 + int(r-0x32b1)), true
+	}
+	switch r {
+	case 0x1d2c, 0x1d43:
+		return "a", true
+	case 0x1d2e, 0x1d47:
+		return "b", true
+	case 0x1d9c:
+		return "c", true
+	case 0x1d30, 0x1d48:
+		return "d", true
+	case 0x1d31, 0x1d49:
+		return "e", true
+	case 0x1da0:
+		return "f", true
+	case 0x1d33, 0x1d4d:
+		return "g", true
+	case 0x1d34, 0x2b0:
+		return "h", true
+	case 0x1d35, 0x2071:
+		return "i", true
+	case 0x1d36, 0x2b2:
+		return "j", true
+	case 0x1d37, 0x1d4f:
+		return "k", true
+	case 0x1d38, 0x2e1:
+		return "l", true
+	case 0x1d39, 0x1d50:
+		return "m", true
+	case 0x1d3a, 0x207f:
+		return "n", true
+	case 0x1d3c, 0x1d52:
+		return "o", true
+	case 0x1d3e, 0x1d56:
+		return "p", true
+	case 0x1d3f, 0x2b3:
+		return "r", true
+	case 0x2e2:
+		return "s", true
+	case 0x1d40, 0x1d57:
+		return "t", true
+	case 0x1d41, 0x1d58:
+		return "u", true
+	case 0x1d5b:
+		return "v", true
+	case 0x1d42, 0x2b7:
+		return "w", true
+	case 0x2e3:
+		return "x", true
+	case 0x2b8:
+		return "y", true
+	case 0x1dbb:
+		return "z", true
+	// Latin ligatures display as their letter sequence
+	// (lane I 2026-12-30).
+	case 0xfb00:
+		return "ff", true
+	case 0xfb01:
+		return "fi", true
+	case 0xfb02:
+		return "fl", true
+	case 0xfb03:
+		return "ffi", true
+	case 0xfb04:
+		return "ffl", true
+	case 0xfb05, 0xfb06:
+		return "st", true
 	}
 	return "", false
+}
+
+// twoDigits renders n (10-50) as its two decimal digits.
+func twoDigits(n int) string {
+	return string([]byte{'0' + byte(n/10), '0' + byte(n%10)})
+}
+
+// composeHangul composes Hangul jamo spellings into
+// syllables (lane BA wave7 2026-12-30): a syllable and
+// its conjoining-jamo spelling ("한" vs
+// "\u1112\u1161\u11ab") or compatibility-jamo spelling
+// ("ㅎㅏㄴ") are one identity to every reader, but
+// folded apart, so a jamo-spelled self-replay passed as
+// distinct. Compatibility consonants are initial
+// (choseong) before a vowel and final (jongseong)
+// after one; compound compatibility letters that only
+// exist as finals map to the final. Archaic jamo pass
+// through unchanged.
+func composeHangul(s string) string {
+	hangul := false
+	for _, r := range s {
+		if r >= 0x1100 && r <= 0x11ff ||
+			r >= 0x3131 && r <= 0x3163 ||
+			r >= 0xac00 && r <= 0xd7a3 {
+			hangul = true
+			break
+		}
+	}
+	if !hangul {
+		return s
+	}
+	runes := []rune(s)
+	// Compatibility jamo -> conjoining jamo.
+	for i, r := range runes {
+		switch {
+		case r >= 0x314f && r <= 0x3163: // vowels
+			runes[i] = 0x1161 + (r - 0x314f)
+		case r >= 0x3131 && r <= 0x314e: // consonants
+			initial, hasInitial := compatInitial[r]
+			final, hasFinal := compatFinal[r]
+			prevVowel := i > 0 && (runes[i-1] >= 0x1161 && runes[i-1] <= 0x1175 ||
+				runes[i-1] >= 0xac00 && runes[i-1] <= 0xd7a3 &&
+					(runes[i-1]-0xac00)%28 == 0)
+			nextVowel := i+1 < len(runes) &&
+				(runes[i+1] >= 0x314f && runes[i+1] <= 0x3163 ||
+					runes[i+1] >= 0x1161 && runes[i+1] <= 0x1175)
+			switch {
+			case hasFinal && prevVowel && !nextVowel:
+				runes[i] = final
+			case hasInitial:
+				runes[i] = initial
+			case hasFinal:
+				runes[i] = final
+			}
+		}
+	}
+	// Conjoining L+V(+T), and LV syllable + T, compose
+	// by the standard Hangul syllable formula.
+	out := make([]rune, 0, len(runes))
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r >= 0x1100 && r <= 0x1112 && i+1 < len(runes) &&
+			runes[i+1] >= 0x1161 && runes[i+1] <= 0x1175 {
+			syllable := 0xac00 + ((r-0x1100)*21+(runes[i+1]-0x1161))*28
+			i++
+			if i+1 < len(runes) && runes[i+1] >= 0x11a8 && runes[i+1] <= 0x11c2 {
+				syllable += runes[i+1] - 0x11a7
+				i++
+			}
+			out = append(out, syllable)
+			continue
+		}
+		if r >= 0xac00 && r <= 0xd7a3 && (r-0xac00)%28 == 0 &&
+			i+1 < len(runes) && runes[i+1] >= 0x11a8 && runes[i+1] <= 0x11c2 {
+			out = append(out, r+(runes[i+1]-0x11a7))
+			i++
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
+var compatInitial = map[rune]rune{
+	0x3131: 0x1100, 0x3132: 0x1101, 0x3134: 0x1102,
+	0x3137: 0x1103, 0x3138: 0x1104, 0x3139: 0x1105,
+	0x3140: 0x111a, 0x3141: 0x1106, 0x3142: 0x1107,
+	0x3143: 0x1108, 0x3144: 0x1121, 0x3145: 0x1109,
+	0x3146: 0x110a, 0x3147: 0x110b, 0x3148: 0x110c,
+	0x3149: 0x110d, 0x314a: 0x110e, 0x314b: 0x110f,
+	0x314c: 0x1110, 0x314d: 0x1111, 0x314e: 0x1112,
+}
+
+var compatFinal = map[rune]rune{
+	0x3131: 0x11a8, 0x3132: 0x11a9, 0x3133: 0x11aa,
+	0x3134: 0x11ab, 0x3135: 0x11ac, 0x3136: 0x11ad,
+	0x3137: 0x11ae, 0x3139: 0x11af, 0x313a: 0x11b0,
+	0x313b: 0x11b1, 0x313c: 0x11b2, 0x313d: 0x11b3,
+	0x313e: 0x11b4, 0x313f: 0x11b5, 0x3140: 0x11b6,
+	0x3141: 0x11b7, 0x3142: 0x11b8, 0x3144: 0x11b9,
+	0x3145: 0x11ba, 0x3146: 0x11bb, 0x3147: 0x11bc,
+	0x3148: 0x11bd, 0x314a: 0x11be, 0x314b: 0x11bf,
+	0x314c: 0x11c0, 0x314d: 0x11c1, 0x314e: 0x11c2,
 }
 
 // FoldIdentityLabel folds an identity label for

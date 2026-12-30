@@ -45,8 +45,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // sharingDecl is what one body declares about who may
@@ -93,7 +91,7 @@ func (s sharingDecl) grants(accessed string) (public, shared bool) {
 	if s.Ambiguous {
 		return true, false
 	}
-	accessed = proofcontract.FoldIdentityLabel(accessed)
+	accessed = foldIdentityLabel(accessed)
 	if accessed != "" && s.denied(accessed) {
 		return false, false
 	}
@@ -122,7 +120,7 @@ func (s sharingDecl) grantsWrite(accessed string) (public, shared bool) {
 	if s.Ambiguous {
 		return true, false
 	}
-	accessed = proofcontract.FoldIdentityLabel(accessed)
+	accessed = foldIdentityLabel(accessed)
 	if accessed != "" && s.denied(accessed) {
 		return false, false
 	}
@@ -190,7 +188,7 @@ const maxSharingNodes = 1 << 22
 // stripped first: some servers emit one, and the
 // declaration behind it must still be honoured.
 func jsonAmbiguousBody(body string) bool {
-	trimmed := stripJSONBOM(body)
+	trimmed := unwrapJSONPrefix(body)
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return false
 	}
@@ -264,8 +262,65 @@ func stripJSONBOM(body string) string {
 	return strings.TrimPrefix(strings.TrimSpace(body), "\ufeff")
 }
 
+// unwrapJSONPrefix strips the wrappers real APIs put
+// around a JSON document — JSONP callback(...), the
+// Angular/Google XSSI prefix )]}', and the Facebook
+// for(;;); / while(1); guards — returning the document
+// itself. Without it a public/shared declaration (or a
+// duplicate key) inside such a body was never parsed
+// and the marker confirmed (review 2026-12-30). Only
+// the sharing/ambiguity reads unwrap; a body that does
+// not match a wrapper exactly is returned unchanged.
+func unwrapJSONPrefix(body string) string {
+	trimmed := stripJSONBOM(body)
+	for _, prefix := range []string{
+		")]}',", ")]}'", "for(;;);", "for (;;);",
+		"while(1);", "while (1);", "while(true);",
+	} {
+		if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
+			rest = strings.TrimSpace(rest)
+			if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
+				return rest
+			}
+			return trimmed
+		}
+	}
+	// JSONP: identifier(.identifier)* ( JSON ) ;?
+	s := strings.TrimPrefix(trimmed, "/**/")
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if isAlnumByte(c) || c == '_' || c == '$' || c == '.' {
+			i++
+			continue
+		}
+		break
+	}
+	j := i
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	if i == 0 || j >= len(s) || s[j] != '(' ||
+		!(s[0] == '_' || s[0] == '$' ||
+			('a' <= s[0] && s[0] <= 'z') || ('A' <= s[0] && s[0] <= 'Z')) ||
+		strings.HasSuffix(s[:i], ".") {
+		return trimmed
+	}
+	inner := strings.TrimSpace(s[j+1:])
+	inner = strings.TrimSuffix(inner, ";")
+	inner = strings.TrimSpace(inner)
+	if !strings.HasSuffix(inner, ")") {
+		return trimmed
+	}
+	inner = strings.TrimSpace(inner[:len(inner)-1])
+	if strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
+		return inner
+	}
+	return trimmed
+}
+
 func parseSharingBody(body string) (any, error) {
-	dec := json.NewDecoder(strings.NewReader(stripJSONBOM(body)))
+	dec := json.NewDecoder(strings.NewReader(unwrapJSONPrefix(body)))
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
@@ -439,7 +494,7 @@ func dedupeSorted(in []string) []string {
 // let them confirm as private.
 func normaliseSharingKey(k string) string {
 	return strings.NewReplacer("_", "", "-", "", " ", "").
-		Replace(proofcontract.FoldIdentityLabel(k))
+		Replace(foldIdentityLabel(k))
 }
 
 // visibilityDecl classifies a visibility/audience word:
@@ -462,7 +517,14 @@ func visibilityDecl(word string) (public, publicWrite bool) {
 		// authenticated visibility instead of confirming.
 		"organization", "organisation", "org", "team",
 		"workspace", "internal", "members", "teammembers",
-		"organizationmembers", "organisationmembers":
+		"organizationmembers", "organisationmembers",
+		// Review 2026-12-30 spellings: anonymous/guest
+		// read, org-scoped domain/company/tenant/staff,
+		// and the explicit read-only public form.
+		"anonymous", "guest", "guests", "domain",
+		"company", "companywide", "enterprise", "tenant",
+		"staff", "employees", "allemployees",
+		"publicreadonly", "readonlypublic":
 		return true, false
 	case "public", "anyone", "everyone", "link",
 		"anyonewithlink", "anyonewiththelink",
@@ -470,19 +532,52 @@ func visibilityDecl(word string) (public, publicWrite bool) {
 		"anyonecanedit", "unlistedpublic",
 		// Review 2026-12-26 spellings.
 		"world", "global", "linksharing",
-		"sharedwitheveryone", "visibletoeveryone":
+		"sharedwitheveryone", "visibletoeveryone",
+		// Review 2026-12-30: capability unstated.
+		"unrestricted":
 		return true, true
 	}
 	return false, false
 }
 
 // truthySharingValue is truthyValue plus json.Number
-// (the sharing parse uses UseNumber).
+// (the sharing parse uses UseNumber). A numeric flag is
+// truthy when non-zero (1.0 and 2 are flags APIs emit,
+// not only 1), and the string forms include the
+// form-style "on"/"enabled" (review 2026-12-30).
 func truthySharingValue(v any) bool {
-	if n, ok := v.(json.Number); ok {
-		return n.String() == "1"
+	switch t := v.(type) {
+	case json.Number:
+		f, err := t.Float64()
+		return err == nil && f != 0
+	case string:
+		switch normaliseSharingKey(t) {
+		case "true", "yes", "1", "on", "enabled", "y", "t":
+			return true
+		}
+		return false
 	}
 	return truthyValue(v)
+}
+
+// falsySharingValue reports an explicitly false flag:
+// false, 0, "false"/"no"/"off". Absent/null is not
+// falsy — is_private must say so to declare the object
+// not private (review 2026-12-30).
+func falsySharingValue(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return !t
+	case json.Number:
+		f, err := t.Float64()
+		return err == nil && f == 0
+	case string:
+		switch normaliseSharingKey(t) {
+		case "false", "no", "0", "off", "n", "f":
+			return true
+		}
+	}
+	return false
 }
 
 // sharingDeclOf extracts the sharing declaration one
@@ -558,18 +653,42 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 		case "ispublic", "public", "publiclyvisible",
 			"sharedpublicly", "issharedpublicly",
 			"ispubliclyaccessible", "publiclyaccessible",
-			"anyonecanedit", "publicwrite", "publiceditable":
+			"anyonecanedit", "publicwrite", "publiceditable",
+			// Review 2026-12-30 boolean spellings.
+			"allowpublicaccess", "publicaccessenabled",
+			"sharedwithall", "opentoall":
 			if truthySharingValue(v) {
 				out.Public = true
 				out.PublicWrite = true
 			}
 		case "publicread", "anyonecanview", "anyonecanread",
-			"worldreadable", "publicview", "ispublicread":
+			"worldreadable", "publicview", "ispublicread",
+			"visibletoall", "visibletoeveryone":
 			// Explicitly read-only public forms as
 			// boolean keys: public-read legitimises a
 			// read, never a write/delete.
 			if truthySharingValue(v) {
 				out.Public = true
+			}
+		case "isprivate", "private", "isrestricted", "restricted":
+			// Explicitly not private/restricted is a
+			// public-read declaration (a public gist is
+			// readable by anyone, editable only by its
+			// owner), so it downgrades a read, never a
+			// delete (review 2026-12-30).
+			if falsySharingValue(v) {
+				out.Public = true
+			}
+		case "ispublished", "published":
+			if truthySharingValue(v) {
+				out.Public = true
+			}
+		case "status", "state":
+			if str, ok := v.(string); ok {
+				switch normaliseSharingKey(str) {
+				case "published", "public":
+					out.Public = true
+				}
 			}
 		case "viewers", "canview", "canread",
 			"readonlyusers", "commenters", "sharedviewers",
@@ -604,6 +723,16 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 			"accessibleto", "userswithaccess",
 			"peoplewithaccess", "participantids",
 			"sharedids":
+			// A declaration object nested under an ACL
+			// key ({"access_control":{"shared_with":
+			// ["bob"]}}, {"permissions":{"visibility":
+			// "public"}}) declares as surely as a
+			// top-level one; collectSharingNames alone
+			// invented a sharee named after the inner
+			// key (review 2026-12-30).
+			if t, ok := v.(map[string]any); ok {
+				mergeSharing(&out, sharingDeclOf(t))
+			}
 			// Capability unstated: ambiguous, counts as
 			// a write grant unless an entry bounds it.
 			collectSharingNames(v, &out, true)
@@ -961,7 +1090,7 @@ func normaliseShareeName(name string) string {
 	// characters, fullwidth or lookalikes is still that
 	// sharee (review 2026-12-29); plain ToLower let a
 	// shared object confirm as BOLA.
-	name = proofcontract.FoldIdentityLabel(name)
+	name = foldIdentityLabel(name)
 	name = strings.TrimPrefix(name, "@")
 	for _, prefix := range []string{
 		"users/", "user/", "accounts/", "principals/",
@@ -1056,6 +1185,6 @@ func sharingNeedleIn(t, needle, lowerNeedle string,
 // it: snapshots travel into evidence packs, and a
 // sharing list can carry emails.
 func sharingNameHash(name string) string {
-	sum := sha256.Sum256([]byte(proofcontract.FoldIdentityLabel(name)))
+	sum := sha256.Sum256([]byte(foldIdentityLabel(name)))
 	return hex.EncodeToString(sum[:])
 }

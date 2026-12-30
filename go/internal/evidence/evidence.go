@@ -1275,7 +1275,7 @@ func digitValue(c byte, base int) int {
 
 var (
 	credentialHeaderRe = regexp.MustCompile(
-		`(?im)^([ \t]*(?:authorization|cookie|set-cookie|x-api-key|api-key)[ \t]*:)[^\r\n]*`)
+		`(?im)^([ \t]*(?:authorization|cookie|set-cookie|x-api-key|api-key|x-auth|auth)[ \t]*:)[^\r\n]*`)
 	credentialBearerRe = regexp.MustCompile(
 		`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+`)
 	credentialJSONRe = regexp.MustCompile(
@@ -1292,13 +1292,19 @@ var (
 	credentialXMLRe = regexp.MustCompile(
 		`(?i)(<[A-Za-z0-9_.:-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.:-]*(?:\s[^>]*)?>)[^<]*(</[A-Za-z0-9_.:-]+>)`)
 	credentialXMLShortRe = regexp.MustCompile(
-		`(?i)(<(?:pin|pass|jwt|sig|otp)(?:\s[^>]*)?>)[^<]*(</(?:pin|pass|jwt|sig|otp)>)`)
+		`(?i)(<(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)(?:\s[^>]*)?>)[^<]*(</(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)>)`)
 	credentialColonRe = regexp.MustCompile(
 		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*[ \t]*:[ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;}\]<]+)`)
 	credentialFormRe = regexp.MustCompile(
 		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=(?:"[^"]*"|'[^']*'|[^&\s"']+)`)
+	// Lane I 2026-12-30: the exact-name list also
+	// carries auth/csrf/xsrf/sid/pwd/bearer/access_key/
+	// mfa_code/verification_code/phpsessid (the names
+	// sensitiveParam already binds in URLs), and the
+	// name may be quoted so a JSON snippet
+	// ({"auth":"..."}) scrubs like the plain form.
 	credentialShortRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode)[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
+		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)["']?[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
 	// Review 2026-12-28: known credential token shapes
 	// (the packverify echo sanitiser already knew them)
 	// in free text shipped verbatim in every artefact —
@@ -1336,7 +1342,7 @@ var (
 	// back to the original bytes. The view is already
 	// lowercased, so no (?i) is needed.
 	credentialDisguisedRe = regexp.MustCompile(
-		`\b(?:[a-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[a-z0-9_.\[\]-]*|pin|pass|jwt|sig|otp|authcode|passcode)` +
+		`\b(?:[a-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[a-z0-9_.\[\]-]*|pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)` +
 			`[ \t]*["']?[ \t]*[:=][ \t]*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]<&]+))` +
 			`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
 )
@@ -1477,15 +1483,19 @@ const (
 // possibly match s. Exactness argument, per regex:
 //
 //   - Every pattern requires a literal keyword substring
-//     (header: authorization/cookie/api-key — set-cookie
-//     and x-api-key contain cookie/api-key; bearer:
-//     bearer/basic; JSON/form/XML/colon: token, secret,
+//     (header: authorization/cookie/api-key/auth —
+//     set-cookie and x-api-key contain cookie/api-key,
+//     x-auth contains auth; bearer: bearer/basic;
+//     JSON/form/XML/colon: token, secret,
 //     password, passwd, authorization, cookie, apikey,
 //     api-key, api_key, session, credential, privatekey,
 //     private-key or private_key — the api[-_]?key and
 //     private[-_]?key alternatives spelled out; XML/short
 //     additionally pin, pass, jwt, sig, otp, authcode,
-//     passcode — passcode contains pass, so the short
+//     passcode, auth, csrf, xsrf, sid, pwd, bearer,
+//     access_key, accesskey, mfa_code,
+//     verification_code, phpsessid — passcode contains
+//     pass and authcode contains auth, so the short
 //     keyword set is spelled out below; known-token
 //     shapes each require one of their literal prefixes
 //     — ghp_/github_pat_/glpat-/xox/xai-/AKIA/ASIA/ABIA/
@@ -1544,20 +1554,24 @@ func credentialGates(s string) credentialGate {
 				foldHasPrefix(rest, "aiza") {
 				knownKw = true
 			}
-			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") {
+			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") ||
+				foldHasPrefix(rest, "auth") {
 				headerKw, sensitive = true, true
 			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") ||
-				foldHasPrefix(rest, "authcode") {
+				foldHasPrefix(rest, "access_key") || foldHasPrefix(rest, "accesskey") {
 				sensitive = true
 			}
 		case 'b':
-			if foldHasPrefix(rest, "bearer") || foldHasPrefix(rest, "basic") {
+			if foldHasPrefix(rest, "bearer") {
+				bearerKw, sensitive = true, true
+			} else if foldHasPrefix(rest, "basic") {
 				bearerKw = true
 			}
 		case 'c':
 			if foldHasPrefix(rest, "cookie") {
 				headerKw, sensitive = true, true
-			} else if foldHasPrefix(rest, "credential") {
+			} else if foldHasPrefix(rest, "credential") ||
+				foldHasPrefix(rest, "csrf") {
 				sensitive = true
 			}
 		case 'd':
@@ -1583,6 +1597,10 @@ func credentialGates(s string) credentialGate {
 			if foldHasPrefix(rest, "jwt") {
 				sensitive = true
 			}
+		case 'm':
+			if foldHasPrefix(rest, "mfa_code") {
+				sensitive = true
+			}
 		case 'n':
 			if foldHasPrefix(rest, "npm_") {
 				knownKw = true
@@ -1598,7 +1616,8 @@ func credentialGates(s string) credentialGate {
 			if foldHasPrefix(rest, "password") || foldHasPrefix(rest, "passwd") ||
 				foldHasPrefix(rest, "privatekey") || foldHasPrefix(rest, "private-key") ||
 				foldHasPrefix(rest, "private_key") ||
-				foldHasPrefix(rest, "pass") || foldHasPrefix(rest, "pin") {
+				foldHasPrefix(rest, "pass") || foldHasPrefix(rest, "pin") ||
+				foldHasPrefix(rest, "pwd") || foldHasPrefix(rest, "phpsessid") {
 				sensitive = true
 			}
 		case 'r':
@@ -1611,11 +1630,15 @@ func credentialGates(s string) credentialGate {
 				knownKw = true
 			}
 			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") ||
-				foldHasPrefix(rest, "sig") {
+				foldHasPrefix(rest, "sig") || foldHasPrefix(rest, "sid") {
 				sensitive = true
 			}
 		case 't':
 			if foldHasPrefix(rest, "token") {
+				sensitive = true
+			}
+		case 'v':
+			if foldHasPrefix(rest, "verification_code") {
 				sensitive = true
 			}
 		case 'w':
@@ -1623,6 +1646,11 @@ func credentialGates(s string) credentialGate {
 				knownKw = true
 			}
 		case 'x':
+			if foldHasPrefix(rest, "x-auth") {
+				headerKw, sensitive = true, true
+			} else if foldHasPrefix(rest, "xsrf") {
+				sensitive = true
+			}
 			if foldHasPrefix(rest, "xox") || foldHasPrefix(rest, "xai-") {
 				knownKw = true
 			}

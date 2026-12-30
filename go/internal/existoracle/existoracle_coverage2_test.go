@@ -49,9 +49,9 @@ func TestDetailAllVerdicts(t *testing.T) {
 		analysis TemplateAnalysis
 		contains string
 	}{
-		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictStatusSplit, CrossClassSplit: true, ErrorCount: 2}, "differ across the two classes"},
-		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictStatusSplit, CrossClassSplit: false, ErrorCount: 2}, "collapsing the statuses to one code would close it"},
-		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictBodySplit, ErrorCount: 2}, "distinguishable error bodies"},
+		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictStatusSplit, CrossClassSplit: true, ErrorCount: 2, Statuses: map[int]int{403: 1, 404: 1}}, "differ across the two classes"},
+		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictStatusSplit, CrossClassSplit: false, ErrorCount: 2, Statuses: map[int]int{403: 1, 404: 1}}, "collapsing the statuses to one code would close it"},
+		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictBodySplit, BodySplit: true, ErrorCount: 2}, "distinguishable error bodies"},
 		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictNoSplit, ErrorCount: 2}, "no split in the recorded errors"},
 		{TemplateAnalysis{Template: "GET /api/things/{id}", Verdict: VerdictInconclusive, ErrorCount: 1}, "too few to compare"},
 	}

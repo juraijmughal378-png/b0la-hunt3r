@@ -24,9 +24,11 @@ package stateverify
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -182,6 +184,19 @@ func Run(ctx context.Context, in Input) (Result, error) {
 				for _, v := range values {
 					if v != "" {
 						return Result{}, fmt.Errorf("stateverify: recorded leg URL query parameter %q carries credential material; identities supply auth", name)
+					}
+				}
+			}
+			// Matrix parameters (;token=...) ride in the
+			// path and replay the same way (mirrors bfla).
+			for _, seg := range strings.Split(u.EscapedPath(), "/") {
+				for _, param := range strings.Split(seg, ";")[1:] {
+					name, value, ok := strings.Cut(param, "=")
+					if !ok || value == "" {
+						continue
+					}
+					if authShaped(queryUnescapeRepeated(name)) {
+						return Result{}, fmt.Errorf("stateverify: recorded leg URL matrix parameter %q carries credential material; identities supply auth", queryUnescapeRepeated(name))
 					}
 				}
 			}
@@ -642,40 +657,173 @@ func relabel(ex models.Exchange, label string) models.Exchange {
 	return ex
 }
 
-// authShaped matches credential-bearing header names by
-// whole segment (mirrors bfla): "author" stays ordinary
+// foldAuthName folds a credential-bearing name to what
+// a reader (or a lenient backend) sees: invisible
+// format/combining characters dropped, fullwidth ASCII
+// folded. Review 2026-12-28: "?ｔoken=" and
+// "?tok\u200ben=" in a recorded URL carried the admin
+// credential past the recorded-URL check proofcontract
+// had already bound in pack URLs.
+func foldAuthName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			continue
+		}
+		switch {
+		case r >= 'ａ' && r <= 'ｚ':
+			r = 'a' + (r - 'ａ')
+		case r >= 'Ａ' && r <= 'Ｚ':
+			r = 'a' + (r - 'Ａ')
+		case r >= '０' && r <= '９':
+			r = '0' + (r - '０')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// authShaped matches credential-bearing names by
+// (lane K wave2, 2026-12-30: aligned with bfla's
+// fold/segment/camel rules — the weaker local copy let
+// X-JWT and fullwidth-token recorded headers and an
+// owner secret under an innocuous identity header
+// manufacture write/delete proof)
+// whole segment, so "author"/"secretary" stay ordinary
 // while x_api_key, x-password and x-credential count.
+// Bracketed/nested spellings (token[], user[password])
+// and camel-glued key compounds (AccessKey, SigningKey)
+// count too (review 2026-12-28); metadata compounds
+// (token_type, password_hint) name no credential.
 func authShaped(name string) bool {
-	n := strings.ToLower(strings.TrimSpace(name))
+	folded := foldAuthName(name)
+	n := strings.ToLower(folded)
+	switch strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(n) {
+	case "token_type", "password_hint", "auth_type",
+		"credential_type", "session_type":
+		return false
+	}
+	if parts := strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '[' || r == ']'
+	}); len(parts) > 1 || (len(parts) == 1 && parts[0] != folded) {
+		for _, part := range parts {
+			if authShaped(part) {
+				return true
+			}
+		}
+		return false
+	}
 	switch n {
 	case "authorization", "cookie", "set-cookie", "proxy-authorization", "bearer",
-		"x-forwarded-user", "x-remote-user", "x-on-behalf-of", "x-impersonate":
+		// Identity-assertion headers (mirrors the replay
+		// engine's strip list): a recorded X-Forwarded-User
+		// replayed as the low identity, or the same value
+		// supplied by both identities, manufactures proof
+		// on any backend that trusts the assertion.
+		"x-forwarded-user", "x-remote-user", "remote-user",
+		"x-user", "x-user-id", "x-user-email",
+		"x-authenticated-user", "x-original-user",
+		"x-forwarded-email", "x-forwarded-preferred-username",
+		"x-forwarded-groups", "x-forwarded-roles",
+		"x-remote-groups", "x-remote-email", "remote-groups",
+		"remote-email", "x-groups", "x-roles",
+		"x-auth-request-user", "x-auth-request-email",
+		"x-auth-request-groups", "x-on-behalf-of",
+		"x-impersonate", "x-impersonation":
 		return true
 	}
 	segments := strings.FieldsFunc(n, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.'
+		return r == '-' || r == '_' || r == '.' || r == ' '
 	})
 	for i, seg := range segments {
 		switch seg {
 		case "token", "secret", "session", "auth", "apikey",
 			"password", "passwd", "credential", "credentials",
 			"cookie", "authorization", "bearer",
-			// Identity-asserting headers: x-user-id and kin
-			// present an identity just as a token does. (A
-			// shared tenant header is not identity: two
-			// users of one tenant differ by credential.)
+			// Identity/role material replay would send
+			// verbatim: an admin recording's X-Role or
+			// X-JWT replayed as the low identity
+			// manufactures function-level proof.
+			"jwt", "signature", "otp", "private", "key",
+			"role", "roles", "identity", "principal",
+			"passphrase", "pwd", "passcode", "pass",
+			"csrf", "xsrf", "oauth", "oidc", "saml",
+			"hmac", "totp", "mfa", "digest", "assertion",
+			"authenticate", "authentication", "authorisation",
+			"sid", "sess", "sig", "impersonate", "behalf",
+			// Identity-asserting segments stateverify
+			// already refused (x-user-id kin present an
+			// identity just as a token does).
 			"user", "userid", "username", "account", "accountid",
-			"principal", "identity", "customer", "customerid",
-			"member", "memberid", "owner", "ownerid":
+			"customer", "customerid", "member", "memberid",
+			"owner", "ownerid":
 			return true
 		case "api":
 			if i+1 < len(segments) && segments[i+1] == "key" {
 				return true
 			}
 		default:
+			// Glued compounds: sessionid, accesstoken, xapikey.
 			if strings.HasPrefix(seg, "session") ||
 				strings.HasSuffix(seg, "token") ||
 				strings.Contains(seg, "apikey") {
+				return true
+			}
+			// Camel-glued compounds lower-case to one
+			// segment: secretKey, passwordHash,
+			// credentialValue, tokenValue, authHeader.
+			// The remainder must be a credential-shaped
+			// suffix word, so author/secretary/tokenizer
+			// stay ordinary. Suffix compounds
+			// (userPassword, adminRole) count too, with
+			// a narrower keyword set (obsession/monkey
+			// must not match session/key).
+			for _, kw := range []string{
+				"secret", "password", "credential", "credentials",
+				"token", "auth", "bearer", "private", "role",
+				"jwt", "otp", "passphrase", "key",
+			} {
+				if strings.HasPrefix(seg, kw) {
+					switch seg[len(kw):] {
+					case "key", "token", "value", "hash", "header",
+						"id", "code", "s", "cookie", "name":
+						return true
+					}
+				}
+			}
+			for _, kw := range []string{
+				"password", "credential", "credentials",
+				"secret", "role", "auth", "jwt", "passphrase",
+			} {
+				if len(seg) > len(kw) && strings.HasSuffix(seg, kw) {
+					return true
+				}
+			}
+		}
+	}
+	// Camel-glued compounds split into words before the
+	// segment logic lower-cases them away: AccessKey,
+	// SigningKey and awsSecretAccessKey name the key
+	// they carry, while authorId / secretaryId /
+	// tokenizerConfig / keyboard stay ordinary words.
+	for _, seg := range strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	}) {
+		words := camelWords(seg)
+		if len(words) < 2 {
+			continue
+		}
+		for _, word := range words {
+			switch strings.ToLower(word) {
+			case "token", "secret", "session", "auth", "apikey",
+				"password", "passwd", "credential", "credentials",
+				"cookie", "authorization", "bearer", "jwt",
+				"signature", "otp", "private", "key", "role",
+				"roles", "identity", "principal", "passphrase",
+				"pwd", "passcode", "csrf", "xsrf", "oauth",
+				"oidc", "saml", "hmac", "totp", "mfa", "sid",
+				"sess", "sig", "impersonate", "behalf":
 				return true
 			}
 		}
@@ -683,70 +831,142 @@ func authShaped(name string) bool {
 	return false
 }
 
+// camelWords splits one name segment on camelCase humps
+// (accessKey -> access, Key; APIKey -> API, Key).
+func camelWords(seg string) []string {
+	runes := []rune(seg)
+	var words []string
+	start := 0
+	for i := 1; i < len(runes); i++ {
+		if !unicode.IsUpper(runes[i]) {
+			continue
+		}
+		prev := runes[i-1]
+		nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+		if unicode.IsLower(prev) || unicode.IsDigit(prev) ||
+			(unicode.IsUpper(prev) && nextLower) {
+			words = append(words, string(runes[start:i]))
+			start = i
+		}
+	}
+	return append(words, string(runes[start:]))
+}
+
+// stripAuthScheme removes a leading auth scheme word
+// (Bearer/Basic/Token, any case) so the same underlying
+// credential spelled under different schemes compares
+// equal. Returns v unchanged when no scheme is present.
+func stripAuthScheme(v string) string {
+	for _, scheme := range []string{"bearer", "basic", "token"} {
+		if len(v) > len(scheme) && strings.EqualFold(v[:len(scheme)], scheme) {
+			rest := v[len(scheme):]
+			if rest[0] == ' ' || rest[0] == '\t' || rest[0] == ':' {
+				return strings.TrimSpace(strings.TrimLeft(rest, " \t:"))
+			}
+		}
+	}
+	return v
+}
+
 // credentialValues collects an identity's credential
-// values, normalised, from auth-shaped headers and
-// cookies. Spellings that present the same credential
-// collapse: Bearer/Basic scheme prefixes, quoting,
-// percent-encoding, and cookie-pair form (a session
-// cookie among others in a Cookie header is the same
-// credential as the cookie map entry).
-func credentialValues(id models.Identity) map[string]bool {
+// values, normalised (trimmed, surrounding quotes and
+// auth scheme stripped), from auth-shaped headers and
+// cookies. Both spellings are kept so an exact match
+// under any scheme still collides. With includeNonAuth
+// every header value is collected too, so a credential
+// one side declares under an auth name still collides
+// when the other side carries the same value under an
+// innocuous name (review 2026-12-23).
+func credentialValues(id models.Identity, includeNonAuth bool) map[string]bool {
 	out := map[string]bool{}
 	var add func(v string)
 	add = func(v string) {
 		v = strings.TrimSpace(v)
-		if fields := strings.Fields(v); len(fields) == 2 {
-			switch strings.ToLower(fields[0]) {
-			case "bearer", "basic", "token":
-				v = fields[1]
-			}
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = strings.TrimSpace(v[1 : len(v)-1])
 		}
-		v = strings.Trim(v, "\"")
 		if v == "" {
 			return
 		}
-		out[v] = true
-		if un, err := url.PathUnescape(v); err == nil && un != v {
-			out[un] = true
+		// Every spelling of the same credential must
+		// collide: scheme word (any whitespace), cookie
+		// attributes, name=value cookie form, percent
+		// encoding, base64 padding, and a Basic payload
+		// against its decoded user:password form.
+		variants := []string{v, stripAuthScheme(v)}
+		if i := strings.Index(variants[1], ";"); i >= 0 {
+			variants = append(variants, strings.TrimSpace(variants[1][:i]))
+		}
+		for _, base := range append([]string{}, variants...) {
+			if _, after, ok := strings.Cut(base, "="); ok && after != "" {
+				variants = append(variants, strings.TrimSpace(after))
+			}
+			if un, err := url.PathUnescape(base); err == nil && un != base {
+				variants = append(variants, un)
+			}
+			if trimmed := strings.TrimRight(base, "="); trimmed != base && trimmed != "" {
+				variants = append(variants, trimmed)
+			}
+		}
+		if len(v) > 5 && strings.EqualFold(v[:5], "basic") {
+			payload := stripAuthScheme(v)
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.RawStdEncoding,
+				base64.URLEncoding, base64.RawURLEncoding,
+			} {
+				if decoded, err := enc.DecodeString(payload); err == nil && len(decoded) > 0 {
+					variants = append(variants, string(decoded))
+				}
+			}
+		}
+		for _, variant := range variants {
+			variant = strings.TrimSpace(strings.Trim(variant, "\""))
+			if variant != "" {
+				out[variant] = true
+			}
 		}
 		// Cookie-pair spelling: "theme=dark; session=x"
-		// presents session=x among the pairs.
+		// presents session=x among the pairs (the local
+		// rule the bfla copy lacked).
 		if strings.Contains(v, ";") {
 			for _, pair := range strings.Split(v, ";") {
-				if _, value, ok := strings.Cut(strings.TrimSpace(pair), "="); ok {
+				if _, value, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && value != "" {
 					add(value)
 				}
 			}
 		}
 	}
 	for name, value := range id.AuthHeaders {
-		if authShaped(name) {
+		if includeNonAuth || authShaped(name) {
 			add(value)
 		}
 	}
-	for name, value := range id.Cookies {
+	for _, value := range id.Cookies {
 		add(value)
-		// The map entry also presents as its pair spelling,
-		// matching a Cookie header carrying the same pair.
-		if !strings.Contains(value, ";") {
-			add(name + "=" + value)
-			if _, pairValue, ok := strings.Cut(value, "="); ok {
-				add(pairValue)
-			}
-		}
 	}
 	return out
 }
 
 // sharedCredential reports whether both identities
-// present the same credential value under any
-// auth-shaped header or cookie name, in any Bearer
-// spelling: the accessed-as replay would really be
-// the owner, manufacturing proof.
+// present the same credential value, in any Bearer
+// spelling: the "low-privilege" replay would really
+// be the admin, manufacturing proof. A value one side
+// carries under an auth-shaped name (or as a cookie)
+// counts as a credential wherever the other side
+// carries it, including under an innocuous header name
+// a backend might read as auth. A value both sides
+// carry only under non-auth names (a tenant selector)
+// does not count.
 func sharedCredential(a, b models.Identity) bool {
-	bValues := credentialValues(b)
-	for v := range credentialValues(a) {
-		if bValues[v] {
+	aAuth, bAuth := credentialValues(a, false), credentialValues(b, false)
+	aAll, bAll := credentialValues(a, true), credentialValues(b, true)
+	for v := range aAuth {
+		if bAll[v] {
+			return true
+		}
+	}
+	for v := range bAuth {
+		if aAll[v] {
 			return true
 		}
 	}
@@ -1067,6 +1287,10 @@ func bodyNamesForeignID(body, want string) bool {
 	return false
 }
 
+// jsonBodyKeyRe finds every JSON object key in a
+// recorded body, duplicates included (mirrors bfla).
+var jsonBodyKeyRe = regexp.MustCompile(`"([^"\\]{1,128})"\s*:`)
+
 // bodyCarriesCredential spots credential-shaped JSON/form
 // fields with non-empty values in a recorded body.
 // Review 2026-12-28 second pass: double-encoded
@@ -1103,23 +1327,116 @@ func bodyCarriesCredential(body string) bool {
 }
 
 func bodyCarriesCredentialPlain(body string) bool {
-	lower := strings.ToLower(body)
-	for _, key := range []string{
-		`"apikey"`, `"api_key"`, `"api-key"`, `"accesstoken"`,
-		`"access_token"`, `"token"`, `"password"`, `"secret"`,
-		`"authorization"`, `"cookie"`, `"sessionid"`,
-		"api_key=", "apikey=", "access_token=", "password=",
-		"token=", "secret=", "authorization=", "cookie=",
-		"sessionid=", "session=",
-	} {
-		idx := strings.Index(lower, key)
-		if idx < 0 {
+	decoded := decodeJSONUnicodeEscapes(body)
+	for _, m := range jsonBodyKeyRe.FindAllStringSubmatchIndex(decoded, -1) {
+		if !bodyCredentialKey(decoded[m[2]:m[3]]) {
 			continue
 		}
-		rest := strings.TrimLeft(body[idx+len(key):], " \t\r\n:\"")
-		if rest != "" && !strings.HasPrefix(rest, "}") &&
-			!strings.HasPrefix(rest, "&") && !strings.HasPrefix(rest, ",") {
+		if credentialValuePresent(decoded[m[1]:]) {
 			return true
+		}
+	}
+	for _, pair := range strings.FieldsFunc(decoded, func(r rune) bool {
+		return r == '&' || r == ';'
+	}) {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		name = queryUnescapeRepeated(name)
+		if !bodyCredentialKey(strings.TrimSpace(name)) {
+			continue
+		}
+		value = queryUnescapeRepeated(value)
+		if credentialValuePresent(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// credentialValuePresent reports whether the text after
+// a credential key carries an actual value. Empty,
+// null, a {{marker}} canary plant and redacted
+// placeholders are not credentials.
+func credentialValuePresent(rest string) bool {
+	rest = strings.TrimLeft(rest, " \t\r\n:\"'")
+	if rest == "" || strings.HasPrefix(rest, "}") ||
+		strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, ",") ||
+		strings.HasPrefix(rest, "&") || strings.HasPrefix(rest, "{{marker}}") {
+		return false
+	}
+	lower := strings.ToLower(rest)
+	for _, placeholder := range []string{
+		"null", "redacted", "<redacted>", "[redacted]", "***",
+	} {
+		if strings.HasPrefix(lower, placeholder) {
+			return false
+		}
+	}
+	return true
+}
+
+// bodyCredentialKey judges a recorded-body field name.
+// It is narrower than authShaped: a role/identity/private
+// payload field is the function being invoked, not auth
+// material, and a bare "key" is an ordinary KV field —
+// but a qualified key (access_key, AccessKey,
+// signingKey) and every token/password/secret/session
+// spelling names the credential it carries. Metadata
+// compounds (token_type, grant_type) stay ordinary.
+func bodyCredentialKey(name string) bool {
+	folded := foldAuthName(name)
+	n := strings.ToLower(folded)
+	normalised := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(n)
+	switch normalised {
+	case "token_type", "password_hint", "auth_type",
+		"credential_type", "session_type", "grant_type":
+		return false
+	}
+	if parts := strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '[' || r == ']'
+	}); len(parts) > 1 || (len(parts) == 1 && parts[0] != folded) {
+		for _, part := range parts {
+			if bodyCredentialKey(part) {
+				return true
+			}
+		}
+		return false
+	}
+	words := []string{}
+	for _, seg := range strings.FieldsFunc(folded, func(r rune) bool {
+		return r == '-' || r == '_' || r == '.' || r == ' '
+	}) {
+		for _, word := range camelWords(seg) {
+			words = append(words, strings.ToLower(word))
+		}
+		// Glued lowercase compounds: accesstoken,
+		// sessionid, xapikey.
+		lower := strings.ToLower(seg)
+		if strings.HasSuffix(lower, "token") ||
+			strings.HasPrefix(lower, "session") ||
+			strings.Contains(lower, "apikey") {
+			return true
+		}
+	}
+	for i, word := range words {
+		switch word {
+		case "token", "password", "passwd", "pwd", "passcode", "pass",
+			"secret", "session", "auth", "authorization",
+			"cookie", "credential", "credentials", "jwt",
+			"bearer", "signature", "apikey", "csrf", "xsrf",
+			"otp", "passphrase", "sid", "sess", "sig":
+			return true
+		case "key":
+			if i > 0 {
+				switch words[i-1] {
+				case "api", "access", "secret", "private",
+					"signing", "master", "encryption",
+					"session", "auth", "client":
+					return true
+				}
+			}
 		}
 	}
 	return false

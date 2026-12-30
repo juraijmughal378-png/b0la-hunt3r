@@ -231,8 +231,17 @@ type RunObservation struct {
 	// declaration.
 	AdminDeclPublic bool
 	AdminDeclShared bool
-	Low             legObs
-	Unauth          legObs
+	// UnauthDeclPublic / UnauthDeclShared: the
+	// unauthenticated control body declares the served
+	// object public / shared with the low-privilege
+	// identity. That body carries no proof value, so
+	// the needle-ancestor check never ran on it; the
+	// declaration anywhere in it downgrades a response
+	// proof (lane BS wave10, 2026-12-30).
+	UnauthDeclPublic bool
+	UnauthDeclShared bool
+	Low              legObs
+	Unauth           legObs
 	// ReflectionEcho: the junk-parameter control
 	// echoed the proof value back.
 	ReflectionEcho bool
@@ -1029,7 +1038,8 @@ func stripAuthScheme(v string) string {
 // innocuous name (review 2026-12-23).
 func credentialValues(id models.Identity, includeNonAuth bool) map[string]bool {
 	out := map[string]bool{}
-	add := func(v string) {
+	var add func(v string)
+	add = func(v string) {
 		v = strings.TrimSpace(v)
 		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 			v = strings.TrimSpace(v[1 : len(v)-1])
@@ -1072,6 +1082,17 @@ func credentialValues(id models.Identity, includeNonAuth bool) map[string]bool {
 			variant = strings.TrimSpace(strings.Trim(variant, "\""))
 			if variant != "" {
 				out[variant] = true
+			}
+		}
+		// Cookie-pair spelling: "theme=dark; session=x"
+		// presents session=x among the pairs (lane K
+		// wave2, 2026-12-30: stateverify already split
+		// pairs, this copy did not).
+		if strings.Contains(v, ";") {
+			for _, pair := range strings.Split(v, ";") {
+				if _, value, ok := strings.Cut(strings.TrimSpace(pair), "="); ok && value != "" {
+					add(value)
+				}
 			}
 		}
 	}
@@ -1323,9 +1344,127 @@ func (p *probe) redact(s string) string {
 	for _, v := range values {
 		if v != "" {
 			s = strings.ReplaceAll(s, v, "proof-sha256:"+hashOf(v))
+			// Escaped spellings are the same secret: a
+			// server echoing the proof with JSON
+			// unicode escapes (admin-only\u002dprivate)
+			// or HTML entities (&#97;dmin-...) printed
+			// it raw in traces (lane K wave2,
+			// 2026-12-30). Mask any span that decodes
+			// to the value rune by rune.
+			if len(v) >= 4 {
+				s = maskEscapedValue(s, v, "proof-sha256:"+hashOf(v))
+			}
 		}
 	}
 	return s
+}
+
+// maskEscapedValue replaces every span of s that spells
+// v with any mix of literal runes, JSON escapes
+// (\uXXXX, \/, \"), and HTML entities (&#NNN;,
+// &#xHH;, common named entities).
+func maskEscapedValue(s, v, mask string) string {
+	runes := []rune(v)
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		if end, ok := matchEscapedValue(s, i, runes); ok {
+			out.WriteString(mask)
+			i = end
+			continue
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return out.String()
+}
+
+func matchEscapedValue(s string, start int, runes []rune) (int, bool) {
+	i := start
+	escaped := false
+	for _, want := range runes {
+		n, wasEscaped, ok := matchEscapedRune(s, i, want)
+		if !ok {
+			return 0, false
+		}
+		escaped = escaped || wasEscaped
+		i = n
+	}
+	// A purely literal match was already masked by the
+	// exact replacer; requiring an escape somewhere
+	// keeps this scanner from re-masking mask text.
+	if !escaped {
+		return 0, false
+	}
+	return i, true
+}
+
+var namedEntities = map[string]rune{
+	"&amp;": '&', "&lt;": '<', "&gt;": '>', "&quot;": '"',
+	"&apos;": '\'', "&sol;": '/', "&hyphen;": '-',
+	"&period;": '.', "&lowbar;": '_', "&equals;": '=',
+	"&colon;": ':', "&semi;": ';', "&commat;": '@',
+	"&plus;": '+', "&num;": '#', "&percnt;": '%',
+}
+
+func matchEscapedRune(s string, i int, want rune) (int, bool, bool) {
+	if i >= len(s) {
+		return i, false, false
+	}
+	// JSON unicode escape.
+	if s[i] == '\\' && i+6 <= len(s) && s[i+1] == 'u' {
+		if r, ok := parseHex4(s[i+2 : i+6]); ok && rune(r) == want {
+			return i + 6, true, true
+		}
+	}
+	// JSON punctuation escape (\/, \", \\).
+	if s[i] == '\\' && i+2 <= len(s) && rune(s[i+1]) == want {
+		return i + 2, true, true
+	}
+	// HTML numeric entity, decimal or hex.
+	if s[i] == '&' && i+2 < len(s) && s[i+1] == '#' {
+		j := i + 2
+		base := 10
+		if j < len(s) && (s[j] == 'x' || s[j] == 'X') {
+			base = 16
+			j++
+		}
+		start := j
+		n := 0
+		for j < len(s) {
+			c := s[j]
+			var d int
+			switch {
+			case '0' <= c && c <= '9':
+				d = int(c - '0')
+			case base == 16 && 'a' <= c && c <= 'f':
+				d = int(c-'a') + 10
+			case base == 16 && 'A' <= c && c <= 'F':
+				d = int(c-'A') + 10
+			default:
+				goto entityDone
+			}
+			n = n*base + d
+			j++
+		}
+	entityDone:
+		if j > start && j < len(s) && s[j] == ';' && rune(n) == want {
+			return j + 1, true, true
+		}
+	}
+	// HTML named entity.
+	if s[i] == '&' {
+		if semi := strings.IndexByte(s[i:min(len(s), i+12)], ';'); semi > 0 {
+			if r, ok := namedEntities[s[i:i+semi+1]]; ok && r == want {
+				return i + semi + 1, true, true
+			}
+		}
+	}
+	// Literal rune.
+	r, size := utf8.DecodeRuneInString(s[i:])
+	if r == want {
+		return i + size, false, true
+	}
+	return i, false, false
 }
 
 func (p *probe) addLeg(name, identity string, res replay.Result, proof string) {
@@ -1614,6 +1753,16 @@ func verifyPresence(res replay.Result, proof string) (present, readable bool) {
 	if res.TransportErr != "" {
 		return false, false
 	}
+	if ambiguousJSONBody(res.Exchange.ResponseBody) {
+		// Parser-ambiguous read-back (duplicate keys,
+		// trailing data, malformed JSON): the effect
+		// value may sit only under a shadowed key a
+		// last-wins parser discards, so presence in the
+		// raw text proves no state (lane K wave2,
+		// 2026-12-30: a refused low action confirmed on
+		// {"effect":<value>,"effect":null}).
+		return proof != "" && oracle.ValuePresent(res.Exchange.ResponseBody, proof), false
+	}
 	status := res.Exchange.Status
 	present = proof != "" && oracle.ValuePresent(res.Exchange.ResponseBody, proof)
 	switch {
@@ -1627,6 +1776,67 @@ func verifyPresence(res replay.Result, proof string) (present, readable bool) {
 	default:
 		return present, false
 	}
+}
+
+// ambiguousJSONBody reports whether a JSON-looking body
+// is parser-ambiguous: duplicate object keys at any
+// depth (unicode-escaped spellings decode to the same
+// key), trailing data after the first value, or
+// malformed JSON. Plain-text bodies are not JSON and
+// stay readable.
+func ambiguousJSONBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if !consumeJSONValue(dec) {
+		return true
+	}
+	// Anything but whitespace after the first value is
+	// trailing data a second parser may read instead.
+	rest := strings.TrimSpace(trimmed[dec.InputOffset():])
+	return rest != ""
+}
+
+func consumeJSONValue(dec *json.Decoder) bool {
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return true // scalar
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			key, ok := keyTok.(string)
+			if !ok || seen[key] {
+				return false
+			}
+			seen[key] = true
+			if !consumeJSONValue(dec) {
+				return false
+			}
+		}
+		_, err := dec.Token() // closing }
+		return err == nil
+	case '[':
+		for dec.More() {
+			if !consumeJSONValue(dec) {
+				return false
+			}
+		}
+		_, err := dec.Token() // closing ]
+		return err == nil
+	}
+	return false
 }
 
 // restore resets/cleans up after an effected leg and
@@ -1788,6 +1998,16 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		oracle.ContainsControlValue(unauthRes.Exchange.ResponseBody, proof) {
 		unauthObs.ProofPresent = true
 	}
+	// A public/shared declaration in the unauthenticated
+	// control body counts even though that body carries
+	// no proof value to anchor a needle check to: the
+	// same function URL just declared its object public
+	// or shared with the low identity (lane BS wave10).
+	unauthDeclPublic, unauthDeclShared := false, false
+	if unauthRes.TransportErr == "" {
+		unauthDeclPublic, unauthDeclShared = oracle.SharingGrants(
+			unauthRes.Exchange.ResponseBody, in.Low.Label)
+	}
 
 	reflEcho, reflFailed, reflRes, err := p.reflection(ctx)
 	if err != nil {
@@ -1811,6 +2031,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		Method: in.method(), ProofKind: p.res.ProofKind,
 		ProofHash: p.res.ProofHash, BaselineOK: true,
 		AdminDeclPublic: adminObs.DeclPublic, AdminDeclShared: adminObs.DeclShared,
+		UnauthDeclPublic: unauthDeclPublic, UnauthDeclShared: unauthDeclShared,
 		Unauth: unauthObs, ReflectionEcho: reflEcho, ReflectionFailed: reflFailed,
 	}
 	first := obs
@@ -1861,6 +2082,25 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		},
 	)
 	decision := outcome.Decision
+	// Response-object binding (lane BS wave10): the
+	// binder binds the request both runs sent, but a
+	// response proof served on a different object each
+	// run (id 1, then id 2) is not one reproduced
+	// finding — the same conservative rule the binder
+	// applies to a different request object. Only a
+	// named id on both low responses can disagree; a
+	// list/unnamed body binds nothing either way.
+	if decision.Verdict == oracle.Confirmed && !in.stateMode() {
+		id1 := oracle.SnapshotFrom(lowRes, in.fixedProof()).ObjectID
+		id2 := oracle.SnapshotFrom(low2Res, in.fixedProof()).ObjectID
+		if id1 != "" && id2 != "" && id1 != id2 {
+			decision.Verdict = oracle.Inconclusive
+			decision.Rule = oracle.RuleFunctionBindingMismatch
+			decision.Reportable = false
+			decision.Reproductions = 1
+			decision.Reason = "confirmed twice but the proof was served on a different response object each run; not one reproduced finding, not reportable"
+		}
+	}
 	if decision.Verdict == oracle.Inconclusive && decision.Reproductions == 1 &&
 		decision.Rule != oracle.RuleFunctionBindingMismatch &&
 		decision.Rule != oracle.RuleFunctionBindingUnbound &&
@@ -2120,12 +2360,12 @@ func JudgeRun(obs RunObservation) oracle.Decision {
 			// oracle.Judge on the read paths. State
 			// proof is unaffected: sharing an object
 			// does not grant the privileged function.
-			if obs.AdminDeclPublic || low.DeclPublic {
+			if obs.AdminDeclPublic || low.DeclPublic || obs.UnauthDeclPublic {
 				d.Verdict, d.Rule = oracle.Inconclusive, RulePublicAccess
 				d.Reason = "proof object declares itself public in the response (or the response is parser-ambiguous JSON: duplicate keys/trailing data); public access, not function-level authorization bypass"
 				return d
 			}
-			if obs.AdminDeclShared || low.DeclShared {
+			if obs.AdminDeclShared || low.DeclShared || obs.UnauthDeclShared {
 				d.Verdict, d.Rule = oracle.Inconclusive, oracle.RuleSharedBaseline
 				d.Reason = fmt.Sprintf("proof object declares itself shared with %s in the response; a sharee receiving it is legitimate access, not function-level authorization bypass", d.AccessedAs)
 				return d

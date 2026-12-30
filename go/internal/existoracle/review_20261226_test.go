@@ -85,6 +85,7 @@ func TestReview20261226DetailScrubsAndGuards(t *testing.T) {
 	solid := TemplateAnalysis{
 		Template: "GET /api/orders/{id}",
 		Verdict:  VerdictStatusSplit, ErrorCount: 2,
+		Statuses: map[int]int{403: 1, 404: 1},
 	}
 	if d := solid.Detail(); !strings.Contains(d, "CWE-566") {
 		t.Fatalf("supported detail = %q", d)

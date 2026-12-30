@@ -150,7 +150,10 @@ type BoundRun struct {
 	// in the body, and GET vs POST on one URL are
 	// different requests. Optional for legacy callers —
 	// but supplied on either run, both runs must supply
-	// and agree, or the pair downgrades. RequestBodyHash
+	// and agree, or the pair downgrades; and a supplied
+	// body-carrying method (POST, PUT, PATCH, QUERY)
+	// makes RequestBodyHash mandatory on both runs
+	// (wave 12). RequestBodyHash
 	// is RequestBodyHash(body): exact bytes, so a
 	// re-serialised JSON body downgrades (safe direction);
 	// the raw body never enters any output.
@@ -277,6 +280,19 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 				boundMethod, secondMethod))
 		}
 	}
+	// A supplied body-carrying method makes the body
+	// hash mandatory on both runs (wave 12, mirroring
+	// ConfirmTwiceFunction wave 9): omitting it twice
+	// left a body-named target object entirely unbound.
+	// The legacy no-method form stays optional.
+	switch boundMethod {
+	case "POST", "PUT", "PATCH", "QUERY":
+		if !bodySupplied {
+			return downgrade(RuleRequestBindingUnbound, fmt.Sprintf(
+				"confirmed twice but the %s request body is not bound by hash on either run (the body can name the target object); not reportable",
+				boundMethod))
+		}
+	}
 	if bodySupplied {
 		firstBody := strings.ToLower(strings.TrimSpace(first.RequestBodyHash))
 		secondBody := strings.ToLower(strings.TrimSpace(second.RequestBodyHash))
@@ -320,14 +336,19 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 			"confirmed twice but the proof values differ (proof sha256 %s vs %s); not reportable",
 			boundShortHash(firstProof), boundShortHash(secondProof)))
 	}
-	if combined.Rule == RulePrivateValue {
+	if proofRequired {
 		// The supplied proof must be the value that
 		// actually decided each run: Judge records
 		// sha256(value) in MarkerHash. A different
 		// supplied value is a binding for some other
-		// proof, not this one. (MarkerHash empty is
-		// the legacy field-only shape; the mandatory
-		// proof hash above is what now binds it.)
+		// proof, not this one — for any rule, not only
+		// private-value (wave 12, mirroring
+		// ConfirmTwiceFunction): a volunteered proof
+		// beside a canary confirmation must be the
+		// canary, or the outcome attests an unrelated
+		// value. (MarkerHash empty is the legacy
+		// field-only shape; the mandatory proof hash
+		// above is what now binds it.)
 		for _, run := range []struct {
 			name  string
 			proof string

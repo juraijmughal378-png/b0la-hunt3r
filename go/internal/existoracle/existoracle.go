@@ -238,6 +238,22 @@ func (a TemplateAnalysis) Detail() string {
 	if a.ErrorCount < 2 && a.Verdict != VerdictInconclusive {
 		a.Verdict = VerdictInconclusive
 	}
+	// Evidence guards (wave5): a split verdict its own
+	// statuses/flags refute must not assert the channel.
+	switch a.Verdict {
+	case VerdictStatusSplit:
+		if a.Statuses[403] == 0 || a.Statuses[404] == 0 {
+			a.Verdict = VerdictInconclusive
+		}
+	case VerdictBodySplit:
+		if !a.BodySplit {
+			a.Verdict = VerdictInconclusive
+		}
+	case VerdictNoSplit:
+		if a.StatusSplit || a.BodySplit {
+			a.Verdict = VerdictInconclusive
+		}
+	}
 	switch a.Verdict {
 	case VerdictStatusSplit:
 		detail := fmt.Sprintf("template %q returns both 403 and 404 — the status alone maps which IDs exist (CWE-566)", a.Template)
@@ -295,8 +311,8 @@ var (
 	// strings differ on every response by design; left
 	// unfolded they fabricate a body split between two
 	// copies of the same error variant.
-	dynamicJSONRe = regexp.MustCompile(`(?i)("(?:request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span)"\s*:\s*)("[^"]*"|-?\d+(?:\.\d+)?)`)
-	dynamicBareRe = regexp.MustCompile(`(?i)\b(request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span)(\s*[:=]\s*)("[^"]*"|'[^']*'|[A-Za-z0-9._-]+)`)
+	dynamicJSONRe = regexp.MustCompile(`(?i)("(?:request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span|retry[-_]?after|attempts?|expires[-_]?in|ttl|elapsed(?:[-_]?ms)?|duration(?:[-_]?ms)?)"\s*:\s*)("[^"]*"|-?\d+(?:\.\d+)?)`)
+	dynamicBareRe = regexp.MustCompile(`(?i)\b(request[-_]?id|trace[-_]?id|correlation[-_]?id|span[-_]?id|transaction[-_]?id|session[-_]?id|object[-_]?id|resource[-_]?id|trace|span|retry[-_]?after|attempts?|expires[-_]?in|ttl|elapsed(?:[-_]?ms)?|duration(?:[-_]?ms)?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[A-Za-z0-9._-]+)`)
 )
 
 // maskEvidence hides secret-shaped values in error body
@@ -836,7 +852,10 @@ var secretPrefixes = []string{
 	"akia", "asia", "aiza", "xoxb-", "xoxp-", "xoxa-",
 	"xoxr-", "xoxs-", "xoxe-", "glpat-", "bearer ", "basic ",
 	"whsec_", "hf_", "dop_v1_", "npm_", "pypi-", "shpat_",
-	"sk-proj-", "-----begin",
+	"sk-proj-", "-----begin", "gsk_", "xai-", "sg.", "shpca_",
+	"shppa_", "shpss_", "ya29.", "doo_v1_", "dor_v1_", "r8_",
+	"pplx-", "sq0atp-", "sq0csp-", "hvs.", "hvb.", "gocspx-",
+	"glrt-", "xapp-",
 	"b0la-canary", "b0la_canary",
 }
 

@@ -1271,11 +1271,12 @@ func (f Family) Detail() string {
 	verbs := []string{}
 	seenVerbs := map[string]bool{}
 	for _, v := range f.Verbs {
-		// Only real verbs render, once each; anything
-		// else in a hand-built VerbStat is not coverage
-		// evidence.
+		// Only real state-changing verbs render, once
+		// each; a read (GET/HEAD) or anything else in a
+		// hand-built VerbStat is not write-coverage
+		// evidence (review 2026-12-30 second pass).
 		switch verb := normalizeMethod(v.Verb); verb {
-		case "PUT", "PATCH", "DELETE", "POST", "GET", "HEAD":
+		case "PUT", "PATCH", "DELETE", "POST":
 			if !seenVerbs[verb] {
 				seenVerbs[verb] = true
 				verbs = append(verbs, verb)
@@ -1302,6 +1303,13 @@ func (f Family) Detail() string {
 			verdict = VerdictUnexercised
 		case f.CrossWriteSuccesses > 0:
 			verdict = VerdictCrossWriteSucceeded
+		case f.CrossWriteRefusals > 0 &&
+			f.CrossWriteRefusals < f.CrossWrites:
+			// Some, not every, cross write refused:
+			// inconclusive, not a proven check
+			// (review 2026-12-30). Zero refusals
+			// stays unset, as before.
+			verdict = VerdictCrossWriteInconclusive
 		}
 	case VerdictCrossWriteInconclusive:
 		switch {

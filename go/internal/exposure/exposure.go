@@ -526,15 +526,45 @@ func sensitiveMaterial(name string, value any) bool {
 			return false
 		}
 	}
+	return valueMaterial(value, 0)
+}
+
+// valueMaterial reports whether a value carries material
+// at any depth: a container of only nulls, booleans,
+// empty/masked strings and empty containers
+// (password:[null], password:{"value":""}) exposes
+// nothing, however non-empty the container itself is
+// (2026-12-30). Depth is capped like the response walk.
+func valueMaterial(value any, depth int) bool {
+	if depth > maxResponseDepth {
+		return false
+	}
 	switch v := value.(type) {
 	case nil, bool:
 		return false
 	case string:
 		return !emptyOrMasked(v)
 	case []any:
-		return len(v) > 0
+		for _, item := range v {
+			if valueMaterial(item, depth+1) {
+				return true
+			}
+		}
+		return false
 	case *jsonx.Object:
-		return len(v.Keys) > 0
+		for _, key := range v.Keys {
+			if valueMaterial(v.Values[key], depth+1) {
+				return true
+			}
+		}
+		return false
+	case map[string]any:
+		for _, item := range v {
+			if valueMaterial(item, depth+1) {
+				return true
+			}
+		}
+		return false
 	default:
 		return true
 	}
@@ -557,7 +587,9 @@ func emptyOrMasked(value string) bool {
 		return false
 	}
 	for _, r := range v {
-		if !strings.ContainsRune("*•·xX-._", r) {
+		// A space-grouped mask (•••• ••••) is the same
+		// mask with grouping (2026-12-30).
+		if !strings.ContainsRune("*•·xX-._ ", r) {
 			return false
 		}
 	}
@@ -574,10 +606,14 @@ func emptyOrMasked(value string) bool {
 // a padded/upper-case method key, and JSON media types with a
 // vendor prefix or parameters ("application/vnd.api+json;
 // charset=utf-8"), with application/json preferred and every
-// tie broken by sorted key so map order never leaks. It returns
-// nil when the operation or the response declares no JSON
-// schema — the caller then treats declared-ness as unknown, not
-// clean.
+// tie broken by sorted key so map order never leaks. A
+// response-object $ref (#/components/responses/<Name>)
+// resolves to its target. It returns nil when the operation
+// or the selected response declares no JSON schema — a
+// selected response never borrows a lower-precedence
+// (2xx/default) schema, which may describe errors — and the
+// caller then treats declared-ness as unknown, not clean
+// (2026-12-30b).
 func ResponseSchema(spec map[string]any, operation models.Operation, status int) map[string]any {
 	paths, _ := spec["paths"].(map[string]any)
 	item, _ := paths[operation.Path].(map[string]any)
@@ -593,16 +629,68 @@ func ResponseSchema(spec map[string]any, operation models.Operation, status int)
 		func(key string) bool { return strings.EqualFold(strings.TrimSpace(key), "default") },
 	}
 	for _, match := range groups {
+		present := false
 		for _, key := range sortedKeys(responses) {
 			if !match(key) {
 				continue
 			}
-			if schema := jsonContentSchema(responses[key]); schema != nil {
+			present = true
+			if schema := jsonContentSchema(
+				resolveResponseRef(spec, responses[key])); schema != nil {
 				return schema
 			}
 		}
+		if present {
+			// The selected response exists but declares
+			// no JSON schema: unknown, not the next
+			// group's schema (2026-12-30b).
+			return nil
+		}
 	}
 	return nil
+}
+
+// resolveResponseRef follows a local response-object $ref
+// (#/components/responses/<Name>) to its target, with a
+// cycle guard; sibling keywords beside the $ref (OpenAPI
+// 3.1) win over the target's. Anything else returns as-is.
+func resolveResponseRef(spec map[string]any, response any) any {
+	entry, _ := response.(map[string]any)
+	seen := map[string]bool{}
+	for entry != nil {
+		ref, _ := entry["$ref"].(string)
+		const prefix = "#/components/responses/"
+		if !strings.HasPrefix(ref, prefix) {
+			return entry
+		}
+		name := unescapePointerSegment(
+			strings.Split(strings.TrimPrefix(ref, prefix), "/")[0])
+		if name == "" || seen[name] {
+			return entry
+		}
+		seen[name] = true
+		components, _ := spec["components"].(map[string]any)
+		responses, _ := components["responses"].(map[string]any)
+		target, _ := responses[name].(map[string]any)
+		if target == nil {
+			return entry
+		}
+		if len(entry) == 1 {
+			entry = target
+			continue
+		}
+		merged := make(map[string]any, len(target)+len(entry))
+		for key, value := range target {
+			merged[key] = value
+		}
+		for key, value := range entry {
+			if key != "$ref" {
+				merged[key] = value
+			}
+		}
+		entry = merged
+	}
+	return response
 }
 
 // operationDetails finds an operation's spec node, tolerating
@@ -1496,6 +1584,9 @@ var secretPrefixes = []string{
 // secret glued to an identity or method label is still the
 // secret, and findings must never carry it (2026-12-23).
 func containsSecretShape(s string) bool {
+	if credentialPairShape(s) {
+		return true
+	}
 	lowered := strings.ToLower(s)
 	for _, prefix := range secretPrefixes {
 		if strings.Contains(lowered, prefix) {
@@ -1537,6 +1628,48 @@ func containsSecretShape(s string) bool {
 		if at := strings.Index(field, "@"); at > 0 && at < len(field)-1 {
 			return true
 		}
+	}
+	return false
+}
+
+// credentialPairShape reports a name=value / name:value
+// pair whose name names a credential (password:hunter2,
+// sessionKey=…): the value rides in the label/segment
+// itself and must never print, however short it is
+// (2026-12-30, headerpolicy isCredentialPair parity).
+// Ordinary pairs (id:42, page=2) and ordinary words
+// ending in "key" (monkey=…) stay quiet.
+func credentialPairShape(s string) bool {
+	i := strings.IndexAny(s, "=:")
+	if i <= 0 || i == len(s)-1 {
+		return false
+	}
+	name := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, strings.ToLower(s[:i]))
+	switch name {
+	case "key", "token", "secret", "password", "passwd", "pwd",
+		"auth", "session", "sessionid", "sid", "apikey",
+		"credential", "credentials", "privatekey", "bearer",
+		"cookie", "otp", "pin", "user", "username", "root":
+		return true
+	}
+	for _, suffix := range []string{"token", "secret", "password",
+		"passwd", "credential", "credentials", "apikey",
+		"privatekey", "sessionid"} {
+		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+			return true
+		}
+	}
+	if strings.HasSuffix(name, "key") && len(name) > 3 {
+		switch name {
+		case "monkey", "turkey", "hockey", "donkey", "whiskey":
+			return false
+		}
+		return true
 	}
 	return false
 }
@@ -1799,7 +1932,22 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 		// so a folded pair cannot hide an undeclared twin.
 		seen := make(map[[3]string]bool)
 		counted := make(map[[2]string]bool)
-		responseFieldPairsEach(body, func(pair FieldPair, fieldPath, rawName string, value any) {
+		// Every key occurrence is judged, duplicate
+		// keys included (review_20261230.go); the
+		// parsed-body walk is the fallback for a body
+		// the raw walker cannot read.
+		events, walked := duplicateAwareFieldEvents([]byte(exchange.ResponseBody))
+		if !walked {
+			responseFieldPairsEach(body, func(pair FieldPair, fieldPath, rawName string, value any) {
+				events = append(events, fieldEvent{
+					pair: pair, display: fieldPath, rawName: rawName,
+					sensitive: IsSensitiveName(rawName) &&
+						sensitiveMaterial(rawName, value),
+				})
+			})
+		}
+		for _, event := range events {
+			pair, fieldPath := event.pair, event.display
 			addOnce := func(kind string, declaredFlag *bool) {
 				flag := "unknown"
 				if declaredFlag != nil {
@@ -1823,14 +1971,14 @@ func ScanExchanges(exchanges []models.Exchange, spec map[string]any) ExposureRep
 			if declared != nil && !declared.declared(pair) {
 				addOnce("undeclared_field", boolPtr(false))
 			}
-			if IsSensitiveName(rawName) && sensitiveMaterial(rawName, value) {
+			if event.sensitive {
 				var declaredFlag *bool
 				if declared != nil {
 					declaredFlag = boolPtr(declared.declared(pair))
 				}
 				addOnce("sensitive_field", declaredFlag)
 			}
-		})
+		}
 	}
 
 	findings := make([]models.ExposureFinding, 0, len(dedup))

@@ -50,15 +50,15 @@ func TestCanonicalHashUnicodeCaseFoldNoPanic(t *testing.T) {
 // strongObjectToken indexed the original token with an
 // offset found in strings.ToLower(token).
 func TestStrongObjectTokenUnicodeCaseFoldNoPanic(t *testing.T) {
-	token := strings.Repeat("Ⱥ", 64) + `{"id":"abcdefgh","scope":1}`
+	token := strings.Repeat("Ⱥ", 64) + `{"id":"abcdefgh","BasketId":1}`
 	if !strongObjectToken(token) {
-		t.Fatal("long string id + numeric scope behind expanding-fold prefix refused")
+		t.Fatal("long string id + numeric BasketId behind expanding-fold prefix refused")
 	}
 	// Same shape through the public judge: must not panic.
 	d := JudgeMarkerlessDelete(MarkerlessDeleteInput{
 		OwnerLabel: "alice", AccessedAs: "bob",
 		ObjectToken:  token,
-		ControlToken: strings.Repeat("Ⱥ", 64) + `{"id":"ijklmnop","scope":1}`,
+		ControlToken: strings.Repeat("Ⱥ", 64) + `{"id":"ijklmnop","BasketId":1}`,
 		PreStatus:    200, PreBody: `{"items":[]}`,
 		WriteStatus: 200, PostStatus: 200, PostBody: `{"items":[]}`,
 	})

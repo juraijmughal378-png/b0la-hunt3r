@@ -70,6 +70,7 @@ package proofcontract
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -305,28 +306,44 @@ func Parse(data []byte) (Pack, error) {
 		return Pack{}, fmt.Errorf("proof contract: pack is not valid UTF-8")
 	}
 	if err := rejectUnpairedSurrogates(data); err != nil {
-		return Pack{}, fmt.Errorf("proof contract: %w", err)
+		return Pack{}, parseError(err)
 	}
 	if err := rejectDuplicateKeys(data); err != nil {
-		return Pack{}, fmt.Errorf("proof contract: %w", err)
+		return Pack{}, parseError(err)
 	}
 	var pack Pack
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&pack); err != nil {
-		return Pack{}, fmt.Errorf("proof contract: %w", err)
+		return Pack{}, parseError(err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		return Pack{}, fmt.Errorf("proof contract: trailing data after pack")
 	}
 	canonical, err := json.Marshal(pack)
 	if err != nil {
-		return Pack{}, fmt.Errorf("proof contract: %w", err)
+		return Pack{}, parseError(err)
 	}
 	if err := rejectNonCanonicalKeys(data, canonical); err != nil {
-		return Pack{}, fmt.Errorf("proof contract: %w", err)
+		return Pack{}, parseError(err)
 	}
 	return pack, nil
+}
+
+// parseError wraps a decode failure for Parse. The
+// underlying errors quote the offending object key
+// (duplicate/unknown/non-canonical), and a key can
+// itself be credential-shaped or a raw marker: the
+// message is scrubbed exactly like a validation
+// problem before it can reach a log (lane I
+// 2026-12-30). An ordinary message keeps its wrapped
+// error unchanged.
+func parseError(err error) error {
+	msg := err.Error()
+	if scrubbed := scrubCredentialEcho(redactMarkers(msg)); scrubbed != msg {
+		return errors.New("proof contract: " + scrubbed)
+	}
+	return fmt.Errorf("proof contract: %w", err)
 }
 
 // rejectUnpairedSurrogates fails if any JSON string
@@ -523,6 +540,7 @@ func scrubCredentialEcho(s string) string {
 	for _, re := range []*regexp.Regexp{
 		bearerShapeRe, credHeaderShapeRe,
 		credAssignShapeRe, credXMLShapeRe,
+		credAuthSchemeRe, credDigestRe,
 	} {
 		s = re.ReplaceAllStringFunc(s, func(m string) string {
 			idx := re.FindStringSubmatchIndex(m)
@@ -1476,13 +1494,22 @@ func validScopeHost(h string) bool {
 }
 
 // canonicalScopeHost normalises a declared scope host:
-// case-folded, trimmed, trailing dot dropped. A port, if
-// declared, is kept (and normalised) — scope for one port
-// is not scope for every service on the host.
+// case-folded, trimmed, trailing dot dropped, IP
+// spellings canonicalised (see canonicalIPHost). A
+// port, if declared, is kept (and normalised) — scope
+// for one port is not scope for every service on the
+// host.
 func canonicalScopeHost(h string) string {
 	h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
 	if host, port, err := net.SplitHostPort(h); err == nil {
-		return net.JoinHostPort(strings.TrimRight(host, "."), normalisePort(port))
+		host = strings.TrimRight(host, ".")
+		if bare, _, ok := canonicalIPHost(host); ok {
+			host = bare
+		}
+		return net.JoinHostPort(host, normalisePort(port))
+	}
+	if _, rendered, ok := canonicalIPHost(h); ok {
+		return rendered
 	}
 	return h
 }
@@ -1493,16 +1520,104 @@ func canonicalScopeHost(h string) string {
 // while a non-default port must be declared in scope.
 func canonicalURLHost(u *url.URL) string {
 	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	bare, rendered := host, host
+	if b, r, ok := canonicalIPHost(host); ok {
+		bare, rendered = b, r
+	} else if strings.Contains(host, ":") {
+		rendered = "[" + host + "]"
+	}
 	port := normalisePort(u.Port())
 	scheme := strings.ToLower(u.Scheme)
 	if port == "" || (scheme == "https" && port == "443") ||
 		(scheme == "http" && port == "80") {
-		if strings.Contains(host, ":") {
-			return "[" + host + "]"
-		}
-		return host
+		return rendered
 	}
-	return net.JoinHostPort(host, port)
+	return net.JoinHostPort(bare, port)
+}
+
+// canonicalIPHost canonicalises an IP host spelling:
+// IPv6 drift ([0:0::1] vs [::1], v4-mapped forms) and
+// the WHATWG IPv4 spellings browsers resolve to the
+// same address (2130706433, 0x7f000001, 0177.0.0.1,
+// 127.1) are one host, on either side of the scope
+// check (lane BY wave10 2026-12-30; findingstore
+// already folded the IPv6 half). It returns the bare
+// form (for JoinHostPort) and the rendered form
+// (bracketed IPv6). A hostname or an invalid IP
+// spelling reports false and keeps its verbatim form.
+func canonicalIPHost(host string) (bare, rendered string, ok bool) {
+	h := strings.TrimRight(host, ".")
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String(), v4.String(), true
+		}
+		return ip.String(), "[" + ip.String() + "]", true
+	}
+	if v4, ok := canonicalIPv4Host(h); ok {
+		return v4, v4, true
+	}
+	return "", "", false
+}
+
+// canonicalIPv4Host renders a WHATWG IPv4 host
+// spelling — 1-4 dot-separated parts, each decimal,
+// 0x-hex or leading-0 octal, the last part spanning
+// the remaining bytes — as dotted decimal. Anything
+// that is not a valid spelling of that form reports
+// false. (Mirror of findingstore's helper.)
+func canonicalIPv4Host(host string) (string, bool) {
+	parts := strings.Split(strings.TrimRight(host, "."), ".")
+	if len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for _, n := range nums[:len(nums)-1] {
+		if n > 255 {
+			return "", false
+		}
+	}
+	if nums[len(nums)-1] >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	addr := nums[len(nums)-1]
+	for i, n := range nums[:len(nums)-1] {
+		addr += n << (8 * (3 - i))
+	}
+	return fmt.Sprintf("%d.%d.%d.%d",
+		addr>>24&0xff, addr>>16&0xff, addr>>8&0xff, addr&0xff), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base, digits := 10, part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		valid := (c >= '0' && c <= '9' && int(c-'0') < base) ||
+			(base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+		if !valid {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	return n, err == nil
 }
 
 func normalisePort(port string) string {
@@ -1532,29 +1647,48 @@ var (
 	// scheme word is not the only carrier (review
 	// 2026-12-28).
 	credHeaderShapeRe = regexp.MustCompile(
-		`(?i)\b(?:authorization|cookie|x-api-key|api-key|apikey)\s*:\s*(\S+)`)
+		`(?i)\b(?:authorization|cookie|x-api-key|api-key|apikey|x-auth|auth)\s*:\s*(\S+)`)
 	// Review 2026-12-29: the name may be quoted, as in a
 	// JSON snippet pasted into free text
 	// ({"token": "..."}); the quote between name and
 	// colon used to break the match. Metadata compounds
 	// (token_type, password_hint) still do not match:
 	// the name must end at the quote/colon.
+	// Lane I 2026-12-30: the name list is the exact
+	// credential names isCredentialName already binds
+	// in URLs (cookie, credential, private_key, auth,
+	// jwt, otp, csrf, sid, access_key, mfa_code, ...);
+	// only token/password/secret/session spellings were
+	// here, so the rest validated in free text. A
+	// quoted value is captured whole, spaces included:
+	// password="correct horse ..." used to capture only
+	// the short first word and pass as prose.
 	credAssignShapeRe = regexp.MustCompile(
-		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passphrase|passwd|secret|totp|session(?:[_-]?id)?)["']?\s*[:=]\s*"?([^\s",;}\]]+)`)
+		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer)["']?\s*[:=]\s*((?:"[^"]*")|(?:'[^']*')|[^\s",;}\]]+)`)
 	// An XML element carrying the value as its text
 	// (<password>...</password>) is the same carrier in
-	// another spelling (review 2026-12-29).
+	// another spelling (review 2026-12-29); the value
+	// may contain spaces (lane I 2026-12-30).
 	credXMLShapeRe = regexp.MustCompile(
-		`(?i)<(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|token|password|passphrase|passwd|secret|totp|session(?:[_-]?id)?)>\s*([^<\s]+)\s*</[a-z][a-z0-9_-]*>`)
+		`(?i)<(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer)>\s*([^<]+?)\s*</[a-z][a-z0-9_-]*>`)
 	bearerShapeRe = regexp.MustCompile(
 		`(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})`)
+	// Authorization schemes other than bearer/basic
+	// carry the value after the scheme word, where the
+	// header capture above sees only the scheme itself
+	// ("Authorization: Token <value>", a Digest
+	// response hash) — lane I 2026-12-30.
+	credAuthSchemeRe = regexp.MustCompile(
+		`(?i)\bauthorization\s*:\s*(?:token|api[_-]?key)\s+(\S+)`)
+	credDigestRe = regexp.MustCompile(
+		`(?i)\bauthorization\s*:\s*digest\b[^\r\n]*?\bresponse\s*=\s*"?([^\s",;]+)`)
 )
 
 // credentialShapeValue reports whether a captured value
 // is an actual credential rather than a redacted
 // placeholder or remediation prose ("password: required").
 func credentialShapeValue(v string) bool {
-	v = strings.Trim(v, "\"'.,;()[]{}<>")
+	v = strings.TrimSpace(strings.Trim(strings.TrimSpace(v), "\"'.,;()[]{}<>"))
 	if len(v) < 8 {
 		return false
 	}
@@ -1626,7 +1760,7 @@ func containsCredentialShapePlain(s string) bool {
 			return true
 		}
 	}
-	for _, re := range []*regexp.Regexp{credHeaderShapeRe, credAssignShapeRe, credXMLShapeRe} {
+	for _, re := range []*regexp.Regexp{credHeaderShapeRe, credAssignShapeRe, credXMLShapeRe, credAuthSchemeRe, credDigestRe} {
 		for _, m := range re.FindAllStringSubmatch(s, -1) {
 			if credentialShapeValue(m[1]) {
 				return true

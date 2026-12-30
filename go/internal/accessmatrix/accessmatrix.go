@@ -65,26 +65,19 @@ const (
 
 var refusalStatuses = map[int]bool{401: true, 403: true, 404: true}
 
-// normalizeIdentityLabel folds identity-label padding exactly
-// as the ownership map does when it attributes objects:
-// format characters drop, controls/whitespace break fields,
-// first field wins, case is preserved (ALICE is not alice).
-// Without this, an exchange the map attributed to "alice"
-// under a padded label classified as a stranger here.
+// normalizeIdentityLabel folds an identity label exactly
+// as the ownership map does when it attributes objects,
+// by calling the map's own fold: format characters drop,
+// controls/whitespace break fields, first field wins,
+// case is preserved (ALICE is not alice), homoglyph /
+// fullwidth / styled spellings fold to the Latin label,
+// and secret/email/oversized labels redact with a hash.
+// A local weaker copy of this fold derived an owner
+// provisioned as a homoglyph or email label as a
+// non-owner, fabricating policy_violation verdicts
+// against the owner (lane M wave2, 2026-12-30).
 func normalizeIdentityLabel(label string) string {
-	cleaned := strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
-			return ' '
-		}
-		return r
-	}, label)
-	if fields := strings.Fields(cleaned); len(fields) > 0 {
-		return fields[0]
-	}
-	return ""
+	return ownership.NormalizeLabel(label)
 }
 
 // usableCanary reports whether a canary marker is strong

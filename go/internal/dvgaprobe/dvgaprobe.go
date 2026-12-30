@@ -112,6 +112,12 @@ type probe struct {
 	cfg     Config
 	client  *http.Client
 	planted []plantedPaste
+	// plantUnknown: a createPaste attempt whose outcome
+	// is unknown (transport error, non-2xx, or no valid
+	// id returned) may have left a paste server-side
+	// that cleanup cannot name, so cleanup must not
+	// verify (lane AN 2026-12-30).
+	plantUnknown bool
 }
 
 type plantedPaste struct {
@@ -877,17 +883,27 @@ func (p *probe) plant(ctx context.Context) (plantedPaste, error) {
 	q := fmt.Sprintf(`mutation { createPaste(title: "b0la-probe", content: %q, public: false) { id } }`, marker)
 	status, body, err := p.gql(ctx, p.cfg.Owner, q)
 	if err != nil {
+		p.plantUnknown = true
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant transport: %w", err)
 	}
 	if status < 200 || status >= 300 {
+		p.plantUnknown = true
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant status %d", status)
 	}
 	obj, hasErrors, ok := parsePaste(body, "createPaste")
-	if !ok || hasErrors || obj == nil || !obj.idPresent || obj.ID <= 0 {
+	if obj == nil || !obj.idPresent || obj.ID <= 0 {
+		p.plantUnknown = true
 		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant response carries no valid paste id")
 	}
+	// Register before refusing: a valid id beside an
+	// errors array is a known leftover cleanup must
+	// delete, not a paste cleanup may claim verified
+	// over (lane AN 2026-12-30).
 	planted := plantedPaste{id: obj.ID, marker: marker}
 	p.planted = append(p.planted, planted)
+	if !ok || hasErrors {
+		return plantedPaste{}, fmt.Errorf("dvgaprobe: plant response carries errors beside paste id %d; refusing to judge against it", obj.ID)
+	}
 	readStatus, readBody, err := p.gql(ctx, p.cfg.Owner,
 		fmt.Sprintf(`{ paste(id: %d) { id content public } }`, planted.id))
 	if err != nil {
@@ -1181,7 +1197,7 @@ func (p *probe) judgeDeleteLeg(ctx context.Context, actor Identity) (oracle.Verd
 // cleanup deletes every planted paste as owner and
 // verifies each is gone (explicit null) or already gone.
 func (p *probe) cleanup(ctx context.Context) bool {
-	ok := true
+	ok := !p.plantUnknown
 	for _, planted := range p.planted {
 		_, _, _ = p.gql(ctx, p.cfg.Owner,
 			fmt.Sprintf(`mutation { deletePaste(id: %d) { id } }`, planted.id))

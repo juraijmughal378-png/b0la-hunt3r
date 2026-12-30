@@ -88,11 +88,13 @@ func TestConfirmTwiceFunctionReportable(t *testing.T) {
 	d := functionBoundPrivateDecision()
 	out = ConfirmTwiceFunction(
 		FunctionBoundRun{Decision: d, Method: "POST",
-			FunctionURL:    "https://example.com/admin/promote",
-			ProofValueHash: strings.ToUpper(ProofValueHash(functionBoundProof))},
+			FunctionURL:     "https://example.com/admin/promote",
+			RequestBodyHash: RequestBodyHash(`{"id":2}`),
+			ProofValueHash:  strings.ToUpper(ProofValueHash(functionBoundProof))},
 		FunctionBoundRun{Decision: d, Method: "POST",
-			FunctionURL: "https://example.com/admin/promote",
-			ProofValue:  functionBoundProof},
+			FunctionURL:     "https://example.com/admin/promote",
+			RequestBodyHash: RequestBodyHash(`{"id":2}`),
+			ProofValue:      functionBoundProof},
 	)
 	if !out.Decision.Reportable {
 		t.Fatalf("pre-hashed proof pair not reportable: %+v", out.Decision)

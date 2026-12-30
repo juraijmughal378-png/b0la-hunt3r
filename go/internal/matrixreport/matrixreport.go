@@ -13,8 +13,10 @@
 package matrixreport
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -52,7 +54,19 @@ type Row struct {
 // empty array or JSON null yields an empty, non-nil
 // slice; malformed input is an error, never a partial
 // result.
+//
+// Duplicate and case-variant keys are refused (lane AY
+// wave7 2026-12-30), as in proofcontract.Parse and
+// calibrate: Go's decoder silently keeps the last
+// duplicate and matches keys case-insensitively, so
+// {"reportable":false,"reportable":true} — or a sole
+// "Reportable" — would render a finding a strict reader
+// of the same bytes does not see. Unknown (future)
+// fields still parse; only ambiguity is refused.
 func ParseRows(data []byte) ([]Row, error) {
+	if err := rejectDuplicateRowKeys(data); err != nil {
+		return nil, fmt.Errorf("parse matrix rows: %w", err)
+	}
 	var rows []Row
 	if err := json.Unmarshal(data, &rows); err != nil {
 		return nil, fmt.Errorf("parse matrix rows: %w", err)
@@ -61,6 +75,88 @@ func ParseRows(data []byte) ([]Row, error) {
 		rows = []Row{}
 	}
 	return rows, nil
+}
+
+// rowJSONKeys is the canonical key spelling of every Row
+// field, read from the struct tags so it cannot drift.
+var rowJSONKeys = func() map[string]bool {
+	keys := map[string]bool{}
+	t := reflect.TypeOf(Row{})
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys[name] = true
+		}
+	}
+	return keys
+}()
+
+// foldRowKey folds a key the way Go's decoder matches
+// field names: case-insensitively, with long s (ſ)
+// folding onto s (the Kelvin sign lowercases to k).
+func foldRowKey(key string) string {
+	return strings.ReplaceAll(strings.ToLower(key), "ſ", "s")
+}
+
+// rejectDuplicateRowKeys token-scans the document and
+// fails on any object repeating a key (exact, escaped
+// or case-folded spelling — the decoder token already
+// unescapes), and on a known Row key spelled
+// non-canonically. The offending key is never echoed:
+// it can itself be credential-shaped. Syntax errors
+// are left for json.Unmarshal to report in ParseRows.
+func rejectDuplicateRowKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	return scanRowValue(dec, 0, false)
+}
+
+func scanRowValue(dec *json.Decoder, depth int, rowObject bool) error {
+	// Real rows nest ~2 levels; cap recursion well below
+	// the decoder's own nesting limit.
+	if depth > 128 {
+		return fmt.Errorf("matrix rows JSON nested too deeply")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil // syntax/EOF: Unmarshal reports it
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil // scalar
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil
+			}
+			key, _ := keyTok.(string)
+			folded := foldRowKey(key)
+			if seen[folded] {
+				return fmt.Errorf("duplicate JSON object key")
+			}
+			seen[folded] = true
+			if rowObject && rowJSONKeys[folded] && !rowJSONKeys[key] {
+				return fmt.Errorf("non-canonical JSON object key")
+			}
+			if err := scanRowValue(dec, depth+1, false); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // consume '}'
+	case '[':
+		for dec.More() {
+			// Elements of the root array are the rows;
+			// deeper arrays are unknown-field content.
+			if err := scanRowValue(dec, depth+1, depth == 0); err != nil {
+				return err
+			}
+		}
+		_, _ = dec.Token() // consume ']'
+	}
+	return nil
 }
 
 // counts buckets rows without double counting, so the
@@ -570,14 +666,25 @@ var (
 	// entity form renders as a literal '=' in Markdown.
 	// Ordinary prose ("password reset required") has
 	// neither and is left alone.
+	// Label parity (review 2026-12-30): suffix forms
+	// (password_hash=, token_value=, otp_code=),
+	// camelCase names (dbPassword=), *_key names
+	// (encryption_key=) and credential/csrf labels
+	// leaked verbatim while sibling surfaces redacted
+	// them. Suffixes are an allowlist (hash/value/
+	// code) so token_count/password_policy stay
+	// vocabulary; the camelCase alternative is
+	// case-sensitive so monkey= stays readable.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|pwd|passphrase|passcode|jwt|bearer|auth|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|jsessionid|phpsessid|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key)(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])((?:authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|pwd|passphrase|passcode|jwt|bearer|auth|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|jsessionid|phpsessid|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key|credentials?|csrf|xsrf|key|recovery[-_ ]?code|backup[-_ ]?code|mfa[-_ ]?code|database[-_ ]?url|connection[-_ ]?string|dsn)(?:[-_.](?:hash|value|code))*|[a-z0-9]+(?:[-_.][a-z0-9]+)*[-_.]key|(?-i:[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|AccessKey|PrivateKey|SessionId|SessionID|Credential|Credentials)(?:Value|Hash|Code|Key)?))(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
 	querySecretRe = regexp.MustCompile(`(?i)([?&](?:session|auth|key|sig|signature|access_token|token|api_key|password|secret)=)[^\s&]+`)
 	// Well-known token shapes pasted bare into free text.
-	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{8,}|sk_test_[A-Za-z0-9]{8,}|rk_live_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{8,}|hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	// Token-shape parity with evidenceindex
+	// (review 2026-12-30).
+	tokenShapeRe = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_live_[A-Za-z0-9]{8,}|sk_test_[A-Za-z0-9]{8,}|rk_live_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{8,}|hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|AIza[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|xapp-[A-Za-z0-9-]{10,}|ya29\.[A-Za-z0-9_-]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|dop_v1_[a-f0-9]{32,}|shpat_[a-f0-9]{32}|sq0(?:atp|csp)-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
 	emailRe      = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	privateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
 )

@@ -564,11 +564,20 @@ func GenerateSwaps(original, victimLocalID string, confusionTypes []string) []Sw
 		}
 	}
 	sort.Strings(types)
+	// One candidate per value: a victim naming the same
+	// local ID under a confusion type is the same probe
+	// as that type's variant, not a second replay
+	// (review 2026-12-30).
+	emitted := map[string]bool{}
+	for _, c := range out {
+		emitted[c.Value] = true
+	}
 	for _, t := range types {
 		value, ok := g.WithType(t)
-		if !ok {
+		if !ok || emitted[value] {
 			continue
 		}
+		emitted[value] = true
 		out = append(out, SwapCandidate{
 			Kind: SwapTypeConfusion, Original: original, Value: value,
 			Type: t, LocalID: g.LocalID, TypeConfusion: true,

@@ -245,9 +245,9 @@ func (l *markerlessLab26) handler() http.Handler {
 		switch r.Method {
 		case http.MethodGet:
 			if l.present {
-				fmt.Fprint(w, `{"items":[{"id":12,"quantity":1},{"id":34,"quantity":2}]}`)
+				fmt.Fprint(w, `{"items":[{"id":12,"BasketId":7,"quantity":1},{"id":34,"BasketId":7,"quantity":2}]}`)
 			} else {
-				fmt.Fprint(w, `{"items":[{"id":34,"quantity":2}]}`)
+				fmt.Fprint(w, `{"items":[{"id":34,"BasketId":7,"quantity":2}]}`)
 			}
 		case http.MethodDelete:
 			if user == l.ownerLabel {
@@ -275,8 +275,8 @@ func markerless26(t *testing.T, crossCode int) (MarkerlessResult, error) {
 		Engine: engine(), Owner: alice, As: bob,
 		Read:         models.Exchange{Method: "GET", URL: srv.URL + "/basket/items"},
 		WriteURL:     srv.URL + "/basket/items/12",
-		ObjectToken:  `{"id":12,"quantity":1}`,
-		ControlToken: `{"id":34,"quantity":2}`,
+		ObjectToken:  `{"id":12,"BasketId":7,"quantity":1}`,
+		ControlToken: `{"id":34,"BasketId":7,"quantity":2}`,
 	})
 }
 

@@ -61,6 +61,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -162,7 +163,21 @@ func LoadSpec(path string) (map[string]any, error) {
 		if yamlErr := decoder.Decode(&extra); yamlErr != io.EOF {
 			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 		}
-		spec = yamlSpec
+		// YAML mappings with non-string keys decode as
+		// map[any]any — canonically the unquoted response
+		// status codes (201:) every YAML spec writes.
+		// Consumers read nested spec maps as
+		// map[string]any, as JSON always yields, so an
+		// unquoted status silently hid its response (and
+		// its producer) from the inventory. Normalise
+		// keys to strings; a collision after
+		// stringification (201 beside "201") is the same
+		// ambiguity duplicate keys are rejected for.
+		normalised, ok := normalizeYAMLValue(yamlSpec, 0)
+		if !ok {
+			return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
+		}
+		spec, _ = normalised.(map[string]any)
 	}
 	if spec == nil {
 		return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
@@ -171,6 +186,74 @@ func LoadSpec(path string) (map[string]any, error) {
 		return nil, fmt.Errorf("%s is not an OpenAPI spec with a paths object.", path)
 	}
 	return spec, nil
+}
+
+// normalizeYAMLValue rewrites decoded YAML maps to
+// map[string]any throughout, stringifying scalar keys
+// (201 -> "201"). ok is false on a key collision after
+// stringification or absurd nesting.
+func normalizeYAMLValue(value any, depth int) (any, bool) {
+	if depth > 10000 {
+		return nil, false
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			normalised, ok := normalizeYAMLValue(item, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[key] = normalised
+		}
+		return out, true
+	case map[any]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			name := yamlKeyString(key)
+			if _, seen := out[name]; seen {
+				return nil, false
+			}
+			normalised, ok := normalizeYAMLValue(item, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[name] = normalised
+		}
+		return out, true
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			normalised, ok := normalizeYAMLValue(item, depth+1)
+			if !ok {
+				return nil, false
+			}
+			out[i] = normalised
+		}
+		return out, true
+	default:
+		return value, true
+	}
+}
+
+// yamlKeyString is the string form of a decoded YAML
+// mapping key, matching how the key would be spelled in
+// the JSON form of the same spec.
+func yamlKeyString(key any) string {
+	switch k := key.(type) {
+	case string:
+		return k
+	case nil:
+		return "null"
+	case bool:
+		return strconv.FormatBool(k)
+	case time.Time:
+		return k.Format(time.RFC3339Nano)
+	case []byte:
+		return string(k)
+	default:
+		return fmt.Sprintf("%v", k)
+	}
 }
 
 // yamlDuplicateKeys reports whether any YAML mapping in

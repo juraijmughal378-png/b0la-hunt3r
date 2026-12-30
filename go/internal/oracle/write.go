@@ -1950,9 +1950,15 @@ func markerJSONPath(body, marker string) string {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
-				next := k
+				// Same redaction as MarkerFieldPath: a key
+				// can itself be private data (review
+				// 2026-12-30).
+				next := "[*]"
+				if safeFieldName(k) {
+					next = k
+				}
 				if path != "" {
-					next = path + "." + k
+					next = pathSegment(path, k)
 				}
 				if found := walk(t[k], next); found != "" {
 					return found

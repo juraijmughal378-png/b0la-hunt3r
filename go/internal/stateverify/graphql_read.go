@@ -46,6 +46,10 @@ func snapshotReadSafe(read models.Exchange) bool {
 			if err != nil {
 				return false
 			}
+			// Judge the spelling a second decoding
+			// reveals too (%255fmethod), as the tunnel
+			// gate does (lane CJ wave12).
+			name = queryUnescapeRepeated(name)
 			name = strings.TrimSpace(strings.SplitN(name, "[", 2)[0])
 			switch {
 			case strings.EqualFold(name, "query"),
@@ -77,7 +81,10 @@ func snapshotReadSafe(read models.Exchange) bool {
 		if err != nil {
 			return false
 		}
-		name = strings.TrimSpace(name)
+		// Judge the spelling a second decoding reveals
+		// too (%255fmethod, %2571uery), as the tunnel
+		// gate does (lane CJ wave12).
+		name = strings.TrimSpace(queryUnescapeRepeated(name))
 		switch {
 		case name == "query" || name == "operationName":
 			value, err := url.QueryUnescape(rawValue)
@@ -98,10 +105,7 @@ func snapshotReadSafe(read models.Exchange) bool {
 		case strings.EqualFold(name, "query") || strings.EqualFold(name, "operationName") ||
 			strings.EqualFold(name, "query[]") || strings.EqualFold(name, "operationName[]"):
 			return false
-		case strings.EqualFold(name, "_method") ||
-			strings.EqualFold(name, "method_override") ||
-			strings.EqualFold(strings.SplitN(name, "[", 2)[0], "_method") ||
-			strings.EqualFold(strings.SplitN(name, "[", 2)[0], "method_override") ||
+		case tunnelName(strings.SplitN(name, "[", 2)[0]) ||
 			strings.EqualFold(name, "extensions") ||
 			strings.EqualFold(name, "doc_id") ||
 			strings.EqualFold(name, "documentId") ||

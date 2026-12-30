@@ -154,9 +154,12 @@ func semanticTokenObjects(body, token string) ([]map[string]any, bool) {
 	want := map[string]string{}
 	for _, m := range matches {
 		k := m[1]
-		lk := strings.ToLower(k)
-		if lk == "id" || lk == "uuid" || strings.HasSuffix(lk, "id") ||
-			strings.HasSuffix(lk, "_id") {
+		// Identity-shaped keys only, the GraphQL
+		// binder's classification (wave 9): a bare
+		// "id" suffix also matches mutable flags
+		// (valid, paid), whose flip on a surviving
+		// object read as a deletion.
+		if isGraphQLIDKey(k) {
 			want[k] = strings.Trim(m[2], `"`)
 		}
 	}
@@ -235,6 +238,20 @@ func strongObjectToken(token string) bool {
 	if !strings.Contains(lower, `"id":`) {
 		return false
 	}
+	// At least two distinct identity-shaped scalar
+	// fields (wave 9): a token scoped only by a mutable
+	// field ({"id":12,"quantity":3}) has no semantic
+	// identity to rescue it, so a quantity change read
+	// as a deletion. Refuse it instead of judging.
+	identityKeys := map[string]bool{}
+	for _, m := range tokenFieldRe.FindAllStringSubmatch(token, -1) {
+		if isGraphQLIDKey(m[1]) {
+			identityKeys[m[1]] = true
+		}
+	}
+	if len(identityKeys) < 2 {
+		return false
+	}
 	numericFields := 0
 	for i := 0; i+1 < len(token); i++ {
 		if token[i] == ':' && token[i+1] >= '0' && token[i+1] <= '9' {
@@ -294,7 +311,7 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 		return d
 	}
 	if !strongObjectToken(in.ObjectToken) || !strongObjectToken(in.ControlToken) {
-		return inconclusive("object/control token too weak to prove identity (need composite fragment, 12+ chars with digits); refusing to judge")
+		return inconclusive("object/control token too weak to prove identity (need composite fragment with at least two identity fields, e.g. id plus a scope id); refusing to judge")
 	}
 	if in.ObjectToken == in.ControlToken ||
 		strings.Contains(in.ObjectToken, in.ControlToken) ||

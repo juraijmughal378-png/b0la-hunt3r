@@ -118,7 +118,7 @@ func Hash(marker string) string {
 // unit each; the view never indexes the original by a
 // transformed copy's offsets.
 func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int) {
-	return decodeMarkerViewMode(s, withSpans, false)
+	return decodeMarkerViewMode(s, withSpans, false, false)
 }
 
 // decodeMarkerViewMode is decodeMarkerView with an
@@ -126,7 +126,7 @@ func decodeMarkerView(s string, withSpans bool) (view []byte, starts, ends []int
 // (lane BE) needs the decoded units' original case,
 // because base64 is case-sensitive, while marker
 // spelling matching wants the lower-cased view.
-func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, starts, ends []int) {
+func decodeMarkerViewMode(s string, withSpans, preserveCase, css bool) (view []byte, starts, ends []int) {
 	view = make([]byte, 0, len(s))
 	if withSpans {
 		starts = make([]int, 0, len(s))
@@ -166,7 +166,7 @@ func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, 
 		case '&':
 			r, end, ok = decodeEntityUnit(s, i)
 		case '\\':
-			r, end, ok = decodeEscapeUnit(s, i)
+			r, end, ok = decodeEscapeUnit(s, i, css)
 		case '=':
 			r, end, ok = decodeQuotedPrintableUnit(s, i)
 		}
@@ -177,7 +177,7 @@ func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, 
 			// chain cross-encoded
 			// units so the view is what a decoding reader
 			// sees (wave 14B).
-			r, end = chainDecodedUnit(r, s, end)
+			r, end = chainDecodedUnit(r, s, end, css)
 			emit(r, i, end)
 			i = end
 			continue
@@ -193,7 +193,7 @@ func decodeMarkerViewMode(s string, withSpans, preserveCase bool) (view []byte, 
 // encoding introducer ('%', '&', '\\') against the text
 // that follows it. Each layer must consume original
 // bytes, so it always terminates.
-func chainDecodedUnit(r rune, s string, end int) (rune, int) {
+func chainDecodedUnit(r rune, s string, end int, css bool) (rune, int) {
 	// No fixed layer bound (lane CB fuzz): a run of
 	// backslashes before an encoded spelling needs one
 	// layer per introducer byte (five backslashes before
@@ -212,7 +212,9 @@ func chainDecodedUnit(r rune, s string, end int) (rune, int) {
 		case '&':
 			decode = decodeEntityBody
 		case '\\':
-			decode = decodeEscapeBodyAt
+			decode = func(s string, end int) (rune, int, bool) {
+				return decodeEscapeBodyAt(s, end, css)
+			}
 		default:
 			return r, end
 		}
@@ -512,20 +514,20 @@ func hasQuotedPrintableUnit(s string) bool {
 // punctuation character (\-, \/). An escape decoding to
 // '\\' itself chains into a following u/x escape body, so
 // the doubly-escaped \\u002d also decodes to '-'.
-func decodeEscapeUnit(s string, i int) (rune, int, bool) {
-	return decodeEscapeBodyAt(s, i+1)
+func decodeEscapeUnit(s string, i int, css bool) (rune, int, bool) {
+	return decodeEscapeBodyAt(s, i+1, css)
 }
 
 // decodeEscapeBodyAt is decodeEscapeUnit with the
 // backslash already consumed: the escaped character or
 // u/x body starts at s[i]. It lets chainDecodedUnit
 // re-decode a decoded backslash in place.
-func decodeEscapeBodyAt(s string, i int) (rune, int, bool) {
-	r, end, ok := decodeEscapeChar(s, i)
+func decodeEscapeBodyAt(s string, i int, css bool) (rune, int, bool) {
+	r, end, ok := decodeEscapeChar(s, i, css)
 	if !ok {
 		return 0, i, false
 	}
-	for r == '\\' && end < len(s) && (s[end] == 'u' || s[end] == 'x') {
+	for !css && r == '\\' && end < len(s) && (s[end] == 'u' || s[end] == 'x') {
 		// Parse the escape body as if the backslash were
 		// still present.
 		r2, end2, ok2 := decodeEscapeBody(s, end)
@@ -539,10 +541,51 @@ func decodeEscapeBodyAt(s string, i int) (rune, int, bool) {
 
 // decodeEscapeChar decodes the character after a
 // backslash at s[i]: a u/x body, a whitespace escape, an
-// octal escape, or escaped punctuation.
-func decodeEscapeChar(s string, i int) (rune, int, bool) {
+// octal escape, or escaped punctuation. In css mode it
+// decodes a CSS identifier escape instead (wave3
+// 2026-12-30): 1-6 hex digits naming a code point
+// (\62 = 'b', \000062 = 'b') plus one optional
+// whitespace terminator, or an escaped literal letter
+// (\n = 'n'). The two readings of \62-style spellings
+// conflict, so CSS is a separate view pass, never a
+// replacement for the octal reading.
+func decodeEscapeChar(s string, i int, css bool) (rune, int, bool) {
 	if i >= len(s) {
 		return 0, i, false
+	}
+	if css {
+		if _, ok := hexDigit(s[i]); ok {
+			v, end := 0, i
+			for end < len(s) && end < i+6 {
+				d, ok := hexDigit(s[end])
+				if !ok {
+					break
+				}
+				v = v<<4 | int(d)
+				end++
+			}
+			// One whitespace terminator is consumed
+			// (CRLF counts as one).
+			if end < len(s) {
+				switch s[end] {
+				case ' ', '\t', '\n', '\f':
+					end++
+				case '\r':
+					end++
+					if end < len(s) && s[end] == '\n' {
+						end++
+					}
+				}
+			}
+			if v == 0 || v > 0x10ffff ||
+				(v >= 0xd800 && v <= 0xdfff) {
+				v = 0xfffd
+			}
+			return rune(v), end, true
+		}
+		if s[i] < 0x80 && isAlphanumericByte(s[i]) {
+			return rune(s[i]), i + 1, true
+		}
 	}
 	if s[i] == 'u' || s[i] == 'x' {
 		return decodeEscapeBody(s, i)
@@ -622,6 +665,25 @@ func decodeEscapeBody(s string, i int) (rune, int, bool) {
 			return 0, i, false
 		}
 		v = v<<4 | int(d)
+	}
+	// A JSON dump spells an astral letter (mathematical
+	// bold 𝐛, circled, …) as a surrogate pair
+	// (\ud835\udc1b); combine the pair so it folds like
+	// the literal spelling (wave9 2026-12-30). A lone
+	// surrogate stays a placeholder unit.
+	if 0xd800 <= v && v <= 0xdbff && i+10 < len(s) &&
+		s[i+5] == '\\' && s[i+6] == 'u' {
+		lo := 0
+		for k := 7; k <= 10; k++ {
+			d, ok := hexDigit(s[i+k])
+			if !ok {
+				return rune(v), i + 5, true
+			}
+			lo = lo<<4 | int(d)
+		}
+		if 0xdc00 <= lo && lo <= 0xdfff {
+			return rune(0x10000 + (v-0xd800)<<10 + lo - 0xdc00), i + 11, true
+		}
 	}
 	return rune(v), i + 5, true
 }
@@ -973,6 +1035,45 @@ func maskSeparatedHexMarkers(s string) string {
 // marker, so every spelling masks identically. A
 // marker-shaped prefix with a non-hex body is not a marker
 // and stays readable.
+// hasCSSEscape reports whether s carries a backslash
+// before an alphanumeric byte, the only shape a CSS
+// identifier escape can take.
+func hasCSSEscape(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '\\' && isAlphanumericByte(s[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// maskCSSMarkers masks markers spelled with CSS
+// identifier escapes, using the CSS-reading view; all
+// other text is preserved byte for byte.
+func maskCSSMarkers(s string) string {
+	view, starts, ends := decodeMarkerViewMode(s, true, false, true)
+	var out strings.Builder
+	last := 0
+	changed := false
+	for i := 0; i < len(view); {
+		hexBody, matchEnd, ok := matchMarkerView(view, i)
+		if !ok {
+			i++
+			continue
+		}
+		out.WriteString(s[last:starts[i]])
+		out.WriteString("canary-sha256:" + Hash(MarkerPrefix+hexBody))
+		last = ends[matchEnd-1]
+		changed = true
+		i = matchEnd
+	}
+	if !changed {
+		return s
+	}
+	out.WriteString(s[last:])
+	return out.String()
+}
+
 func MaskMarkers(s string) string {
 	// Length gate (lane BF): the shortest marker spelling
 	// is 42 bytes ("b0la"+"canary"+32 hex, separators
@@ -985,6 +1086,13 @@ func MaskMarkers(s string) string {
 	// here so every caller gets it instead of copying it.
 	if len(s) < 4+6+MarkerEntropyBytes*2 {
 		return s
+	}
+	// CSS-escape pass first (wave3 2026-12-30): the
+	// octal view can mask a CSS spelling under a wrong
+	// hash (b0la-canary-\30 123…), so the CSS reading
+	// gets its chance before every other pass.
+	if hasCSSEscape(s) {
+		s = maskCSSMarkers(s)
 	}
 	// Exact-spelling pre-pass (lane BJ fuzz): a '%'
 	// glued directly before the marker ("%b0la-canary-…")
@@ -1017,7 +1125,7 @@ func MaskMarkers(s string) string {
 	// the plain-spelling match (on a lower-cased copy)
 	// and the encoded-echo view pass (lane BE), so the
 	// scrub path decodes the string once.
-	preserved, starts, ends := decodeMarkerViewMode(s, true, true)
+	preserved, starts, ends := decodeMarkerViewMode(s, true, true, false)
 	view := make([]byte, len(preserved))
 	for i, b := range preserved {
 		if 'A' <= b && b <= 'Z' {
@@ -1511,7 +1619,7 @@ func maskEncodedViewMarkers(s string) string {
 	if len(s) < 59 {
 		return s
 	}
-	view, starts, ends := decodeMarkerViewMode(s, true, true)
+	view, starts, ends := decodeMarkerViewMode(s, true, true, false)
 	return maskEncodedViewMarkersView(s, view, starts, ends)
 }
 
@@ -2035,14 +2143,23 @@ func carriesMarkerBody(field, marker string) bool {
 		return false
 	}
 	body := marker[len(MarkerPrefix):]
-	view, _, _ := decodeMarkerView(field, false)
-	var b strings.Builder
-	for _, c := range view {
-		if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
-			b.WriteByte(c)
+	compactOf := func(view []byte) string {
+		var b strings.Builder
+		for _, c := range view {
+			if ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+				b.WriteByte(c)
+			}
 		}
+		return b.String()
 	}
-	compact := b.String()
+	view, _, _ := decodeMarkerView(field, false)
+	compact := compactOf(view)
+	if hasCSSEscape(field) {
+		// A CSS-escaped body (\30 123…) reconstructs
+		// the marker just as plainly (wave3).
+		cssView, _, _ := decodeMarkerViewMode(field, false, false, true)
+		compact += "\x00" + compactOf(cssView)
+	}
 	rot13 := strings.Map(func(r rune) rune {
 		switch {
 		case 'a' <= r && r <= 'm':
@@ -2066,7 +2183,7 @@ func carriesMarkerBody(field, marker string) bool {
 	}
 	// Base64 is case-sensitive: compare in the
 	// case-preserving view, separators dropped.
-	preserved, _, _ := decodeMarkerViewMode(field, false, true)
+	preserved, _, _ := decodeMarkerViewMode(field, false, true, false)
 	keep := func(extra string) string {
 		var out strings.Builder
 		for _, c := range preserved {

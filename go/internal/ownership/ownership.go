@@ -127,10 +127,18 @@ func isIDField(key string) bool {
 	return false
 }
 
-// normalizeLabel folds identity-label padding: format
+// NormalizeLabel folds identity-label padding: format
 // characters drop, controls/whitespace break fields,
-// first field wins. Case is preserved.
-func normalizeLabel(label string) string {
+// first field wins. Case is preserved. Homoglyph,
+// fullwidth and styled spellings fold to the Latin label
+// they imitate, and a secret/email/oversized label
+// redacts to {redacted}~hash. Exported so every consumer
+// that compares a label against a map owner (the access
+// matrix) folds exactly as the map did when it learned
+// the owner — a second, weaker fold there derived the
+// owner as a non-owner and fabricated policy violations
+// (lane M wave2, 2026-12-30).
+func NormalizeLabel(label string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) {
 			return -1
@@ -326,7 +334,7 @@ func coreProjection(container *jsonx.Object) []models.CoreProjectionPair {
 		default:
 			return // lists (and anything else) are not descended into
 		}
-		if path == "" || isVolatileKey(key) || envelopeOnlyKeys[strings.ToLower(key)] {
+		if path == "" || isVolatileKey(key) || isEnvelopeKey(key) {
 			// Envelope leaves (success/message/code/…) are
 			// not object content: a core of
 			// {success:true, message:"ok"} matching across
@@ -672,6 +680,29 @@ var envelopeOnlyKeys = map[string]bool{
 	"status": true, "result": true,
 }
 
+// isEnvelopeKey reports whether a field name is an
+// envelope key, judging disguised spellings as the key
+// they imitate (lane CB wave11, 2026-12-30): a
+// "success<ZW>", fullwidth, homoglyph or combining-mark
+// spelling counted as object content, so identical
+// envelope shells marked a private object shared — the
+// same disguise isIDField already folds for ID fields.
+func isEnvelopeKey(key string) bool {
+	folded := strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Mn, r) {
+			return -1
+		}
+		if r >= 0xff01 && r <= 0xff5e {
+			return r - 0xfee0
+		}
+		if latin, ok := labelHomoglyphs[r]; ok {
+			return latin
+		}
+		return foldDisguisedRune(r)
+	}, key)
+	return envelopeOnlyKeys[strings.ToLower(folded)]
+}
+
 // hasContentScalar reports whether a JSON value carries any
 // scalar content under a non-ID, non-envelope field name:
 // {"success":true} is not object content.
@@ -694,7 +725,7 @@ func hasContentScalar(value any, key string) bool {
 	case nil:
 		return false
 	default:
-		return !isIDField(key) && !envelopeOnlyKeys[strings.ToLower(key)]
+		return !isIDField(key) && !isEnvelopeKey(key)
 	}
 }
 
@@ -850,7 +881,7 @@ func NewOwnershipMap() *OwnershipMap {
 // and received identical content for that object, the object is
 // marked shared (see IsShared).
 func (m *OwnershipMap) Observe(exchange models.Exchange) []models.OwnedObject {
-	label := normalizeLabel(exchange.IdentityLabel)
+	label := NormalizeLabel(exchange.IdentityLabel)
 	if label == "" {
 		return []models.OwnedObject{}
 	}
@@ -966,7 +997,7 @@ func (m *OwnershipMap) claim(objectID, ownerLabel, sourceEndpoint string, prebui
 // different family is cross-collection reuse and is stored
 // without a conflict (see AmbiguousIDs).
 func (m *OwnershipMap) claimInFamily(objectID, ownerLabel, family, sourceEndpoint string, prebuilt *models.OwnedObject) (models.OwnedObject, bool) {
-	ownerLabel = normalizeLabel(ownerLabel)
+	ownerLabel = NormalizeLabel(ownerLabel)
 	objectID = safeObjectID(objectID)
 	if objectID == "" || ownerLabel == "" {
 		return models.OwnedObject{}, false
@@ -1074,7 +1105,7 @@ func (m *OwnershipMap) OwnerOfAt(objectID, endpoint string) string {
 // ObjectsOwnedBy returns all objects attributed to one identity,
 // in first-seen order.
 func (m *OwnershipMap) ObjectsOwnedBy(ownerLabel string) []models.OwnedObject {
-	ownerLabel = normalizeLabel(ownerLabel)
+	ownerLabel = NormalizeLabel(ownerLabel)
 	out := []models.OwnedObject{}
 	for _, key := range m.order {
 		if obj := m.objects[key]; obj.OwnerLabel == ownerLabel {

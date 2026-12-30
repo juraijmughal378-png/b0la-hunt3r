@@ -356,6 +356,13 @@ func canonicalAuthority(scheme, authority string) string {
 			}
 		}
 	}
+	if v4, ok := canonicalIPv4Host(host); ok {
+		// WHATWG IPv4 spelling drift (2130706433,
+		// 0x7f000001, 0177.0.0.1, 127.1) is one host,
+		// exactly as the IPv6 drift above is
+		// (lane BY wave10 2026-12-30).
+		host = v4
+	}
 	host = hashSecretHostLabels(host)
 	if port != "" {
 		if isAllDigits(port) {
@@ -379,6 +386,79 @@ func canonicalAuthority(scheme, authority string) string {
 		return host + ":" + port
 	}
 	return host
+}
+
+// canonicalIPv4Host renders a WHATWG IPv4 host
+// spelling — 1-4 dot-separated parts, each decimal,
+// 0x-hex or leading-0 octal, the last part spanning
+// the remaining bytes — as dotted decimal, so
+// 2130706433, 0x7f000001, 0177.0.0.1, 127.1 and
+// 127.0.0.1 are one host. Anything that is not a
+// valid spelling of that form (a hostname, an
+// out-of-range part, five parts) reports false and
+// keeps its verbatim spelling: distinct broken
+// spellings stay distinct.
+func canonicalIPv4Host(host string) (string, bool) {
+	parts := strings.Split(strings.TrimRight(host, "."), ".")
+	if len(parts) > 4 {
+		return "", false
+	}
+	nums := make([]uint64, len(parts))
+	for i, part := range parts {
+		n, ok := parseIPv4Part(part)
+		if !ok {
+			return "", false
+		}
+		nums[i] = n
+	}
+	for _, n := range nums[:len(nums)-1] {
+		if n > 255 {
+			return "", false
+		}
+	}
+	if nums[len(nums)-1] >= uint64(1)<<(8*(5-len(nums))) {
+		return "", false
+	}
+	addr := nums[len(nums)-1]
+	for i, n := range nums[:len(nums)-1] {
+		addr += n << (8 * (3 - i))
+	}
+	return fmt.Sprintf("%d.%d.%d.%d",
+		addr>>24&0xff, addr>>16&0xff, addr>>8&0xff, addr&0xff), true
+}
+
+func parseIPv4Part(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base, digits := 10, part
+	switch {
+	case len(part) > 2 && (part[:2] == "0x" || part[:2] == "0X"):
+		base, digits = 16, part[2:]
+	case len(part) > 1 && part[0] == '0':
+		base, digits = 8, part[1:]
+	}
+	for i := 0; i < len(digits); i++ {
+		if digitValue(digits[i], base) < 0 {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	return n, err == nil
+}
+
+func digitValue(c byte, base int) int {
+	switch {
+	case c >= '0' && c <= '9':
+		if int(c-'0') < base {
+			return int(c - '0')
+		}
+	case base == 16 && c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case base == 16 && c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 func defaultPort(scheme string) string {
@@ -1288,14 +1368,20 @@ func kvSecretPattern(bareValue string) *regexp.Regexp {
 	// and an allowlisted suffix (key/value/hash/id/
 	// code/access/...) may surround the core;
 	// token_count / password_policy stay vocabulary.
-	core := `(?:password|passwd|pwd|api[-_.]?key|access[-_]?token|` +
+	// Core parity (review 2026-12-30): credential/
+	// csrf/passphrase/*_key labels persisted verbatim.
+	// Bare key is safe: the label boundary and the
+	// separator after it keep monkey=/keyboard= whole.
+	core := `(?:password|passwd|pwd|passphrase|passcode|api[-_.]?key|access[-_]?token|` +
 		`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
 		`secret|token|session[-_]?id|session|sid|otp|totp|pin|cvv|` +
 		`signature|auth[-_]?code|verification[-_]?code|authorization|auth|` +
-		`private[-_]?key)`
+		`private[-_]?key|credentials?|csrf|xsrf|key|jsessionid|phpsessid|` +
+		`recovery[-_]?code|backup[-_]?code|database[-_]?url|` +
+		`connection[-_]?string|dsn)`
 	label := `((?:[A-Za-z0-9]+[-_.])*` + core +
 		`(?:[-_.](?:key|value|hash|id|code|access|secret|token|password|credential|auth))*` +
-		`|[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Secret|Token|ApiKey|APIKey|PrivateKey|AccessKey|SessionId|SessionID)(?:Value|Hash|Id|ID|Key|Code)?)`
+		`|[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|PrivateKey|AccessKey|SessionId|SessionID|Credential|Credentials)(?:Value|Hash|Id|ID|Key|Code)?)`
 	return regexp.MustCompile(`(?i)\b` + label +
 		`(?:(\s*["']?\s*[:=]\s*")([^"]*)"` +
 		`|(\s*["']?\s*[:=]\s*')([^']*)'` +
@@ -1329,12 +1415,19 @@ var (
 	cookieURLRe = regexp.MustCompile(
 		`(?i)\b(cookie|set-cookie)(\s*[:=]\s*)` +
 			`(?:[A-Za-z0-9!#$%&'*+.^_` + "`" + `|~-]+=[^;,\s/]*\s*(?:;\s*)?)+`)
+	// Token-shape parity with evidenceindex
+	// (review 2026-12-30).
 	knownTokenRe = regexp.MustCompile(
-		`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|` +
+		`\b(?:(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|` +
 			`github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|` +
 			`sk-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{8,}|sk_test_[A-Za-z0-9]{8,}|` +
 			`rk_live_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|npm_[A-Za-z0-9]{8,}|` +
-			`hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{35})\b`)
+			`hf_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{35}|` +
+			`SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|xapp-[A-Za-z0-9-]{10,}|` +
+			`ya29\.[A-Za-z0-9_-]{16,}|GOCSPX-[A-Za-z0-9_-]{16,}|` +
+			`xai-[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|` +
+			`dop_v1_[a-f0-9]{32,}|shpat_[a-f0-9]{32}|` +
+			`sq0(?:atp|csp)-[A-Za-z0-9_-]{16,})\b`)
 	emailRe = regexp.MustCompile(
 		`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 )

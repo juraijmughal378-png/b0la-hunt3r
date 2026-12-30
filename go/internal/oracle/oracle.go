@@ -196,9 +196,42 @@ type Decision struct {
 // a self-replay must never confirm, however it is spelled
 // (JudgeWrite already enforced this; Judge did not).
 func distinctIdentities(owner, accessed string) bool {
-	owner, accessed = proofcontract.FoldIdentityLabel(owner),
-		proofcontract.FoldIdentityLabel(accessed)
+	owner, accessed = foldIdentityLabel(owner),
+		foldIdentityLabel(accessed)
 	return owner != "" && accessed != "" && owner != accessed
+}
+
+// foldIdentityLabel is proofcontract.FoldIdentityLabel
+// plus the invisible filler runes it does not drop
+// (braille blank, Hangul fillers, Khmer inherent and
+// Mongolian variation selectors — review 2026-12-30):
+// a self-replay or sharee spelled "alice<U+2800>" is
+// still alice, however blank it renders.
+func foldIdentityLabel(s string) string {
+	return stripInvisibleFillers(proofcontract.FoldIdentityLabel(s))
+}
+
+func isInvisibleFiller(r rune) bool {
+	switch r {
+	case '\u2800', '\u115f', '\u1160', '\u3164', '\uffa0',
+		'\u17b4', '\u17b5', '\u180b', '\u180c', '\u180d',
+		'\u180f', '\ufffe', '\uffff':
+		return true
+	}
+	return false
+}
+
+func stripInvisibleFillers(s string) string {
+	if !strings.ContainsAny(s,
+		"\u2800\u115f\u1160\u3164\uffa0\u17b4\u17b5\u180b\u180c\u180d\u180f\ufffe\uffff") {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if isInvisibleFiller(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // sameIdentity reports whether two labels name the same
@@ -210,8 +243,7 @@ func distinctIdentities(owner, accessed string) bool {
 // marker when the owner label carried a format character
 // (review 2026-12-29).
 func sameIdentity(a, b string) bool {
-	fa, fb := proofcontract.FoldIdentityLabel(a),
-		proofcontract.FoldIdentityLabel(b)
+	fa, fb := foldIdentityLabel(a), foldIdentityLabel(b)
 	return fa != "" && fa == fb
 }
 
@@ -231,7 +263,11 @@ func Judge(in Input) Decision {
 	}
 	if res.TransportErr != "" {
 		d.Verdict, d.Rule = Inconclusive, RuleTransportError
-		d.Reason = "no response received: " + res.TransportErr
+		// The raw transport error carries the request URL
+		// (query token and all) in Go's http errors; the
+		// reason travels into evidence packs, so it is
+		// never echoed (review 2026-12-30).
+		d.Reason = "no response received (transport error; details withheld)"
 		return d
 	}
 	// A status outside the HTTP range is not a response
@@ -830,7 +866,7 @@ func (m valueMatcher) containsMode(haystack string, bounded bool) bool {
 	if m.needle == "" {
 		return false
 	}
-	if spellingsOccur(haystack, m.needle, m.spellings, bounded) {
+	if spellingsOccur(haystack, m.needle, m.spellings, bounded, m.email) {
 		return true
 	}
 	for _, variant := range decodedVariants(haystack) {
@@ -847,7 +883,7 @@ func (m valueMatcher) containsMode(haystack string, bounded bool) bool {
 	return false
 }
 
-func spellingsOccur(haystack, needle string, spellings []string, bounded bool) bool {
+func spellingsOccur(haystack, needle string, spellings []string, bounded, email bool) bool {
 	if len(haystack) < len(needle) {
 		return false
 	}
@@ -867,7 +903,15 @@ func spellingsOccur(haystack, needle string, spellings []string, bounded bool) b
 				break
 			}
 			i += from
-			if !gluedOccurrence(haystack, i, i+len(spelling)) {
+			// An encoded email spelling glued into a
+			// longer mailbox ("x~alice%40lab.local") is
+			// judged by the mailbox boundary, not the
+			// generic token glue (review 2026-12-30).
+			if email {
+				if emailBoundaryOK(haystack, i, i+len(spelling)) {
+					return true
+				}
+			} else if !gluedOccurrence(haystack, i, i+len(spelling)) {
 				return true
 			}
 			from = i + 1
@@ -882,11 +926,18 @@ func spellingsOccur(haystack, needle string, spellings []string, bounded bool) b
 // beside it, or a hyphen/dot joining it to a following or
 // preceding alphanumeric ("Smith-Jones", "Smith.Jones").
 // Sentence punctuation ("Smith.", "Smith's", "Smith - x")
-// does not glue.
+// does not glue. A combining mark beside it modifies its
+// edge letter ("Smith<U+0301>"), and a format/zero-width
+// run joining it to another word ("Smith<ZWSP>Jones")
+// hides the join rather than breaking it — both glue
+// (review 2026-12-30: the raw spelling confirmed what
+// the folded spelling correctly rejected).
 func gluedOccurrence(s string, start, end int) bool {
 	if start > 0 {
 		r, size := utf8.DecodeLastRuneInString(s[:start])
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+			unicode.Is(unicode.Me, r) {
 			return true
 		}
 		if (r == '-' || r == '.') && start-size > 0 {
@@ -894,15 +945,43 @@ func gluedOccurrence(s string, start, end int) bool {
 				return true
 			}
 		}
+		if isZeroWidthRune(r) || unicode.Is(unicode.Cf, r) {
+			rest := s[:start-size]
+			for len(rest) > 0 {
+				b, bsize := utf8.DecodeLastRuneInString(rest)
+				if !isZeroWidthRune(b) && !unicode.Is(unicode.Cf, b) {
+					if unicode.IsLetter(b) || unicode.IsDigit(b) {
+						return true
+					}
+					break
+				}
+				rest = rest[:len(rest)-bsize]
+			}
+		}
 	}
 	if end < len(s) {
 		r, size := utf8.DecodeRuneInString(s[end:])
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+			unicode.Is(unicode.Me, r) {
 			return true
 		}
 		if (r == '-' || r == '.') && end+size < len(s) {
 			if after, _ := utf8.DecodeRuneInString(s[end+size:]); unicode.IsLetter(after) || unicode.IsDigit(after) {
 				return true
+			}
+		}
+		if isZeroWidthRune(r) || unicode.Is(unicode.Cf, r) {
+			rest := s[end+size:]
+			for len(rest) > 0 {
+				a, asize := utf8.DecodeRuneInString(rest)
+				if !isZeroWidthRune(a) && !unicode.Is(unicode.Cf, a) {
+					if unicode.IsLetter(a) || unicode.IsDigit(a) {
+						return true
+					}
+					break
+				}
+				rest = rest[asize:]
 			}
 		}
 	}
@@ -929,16 +1008,99 @@ func (m valueMatcher) controlContains(haystack string) bool {
 	if len(haystack) <= maxDecodeBytes && m.controlSpellingContains(haystack) {
 		return true
 	}
+	if m.controlTokenContains(haystack) {
+		return true
+	}
 	if m.lower == m.needle && m.upper == m.needle {
 		return false // no case to fold (digits/punctuation)
 	}
-	if spellingsOccur(haystack, m.lower, m.lowerSpellings, false) ||
-		spellingsOccur(haystack, m.upper, m.upperSpellings, false) {
+	if spellingsOccur(haystack, m.lower, m.lowerSpellings, false, m.lowerEmail) ||
+		spellingsOccur(haystack, m.upper, m.upperSpellings, false, m.email) {
 		return true
 	}
 	for _, variant := range decodedVariants(haystack) {
 		if valueOccursShape(strings.ToLower(variant), m.lower, m.lowerEmail, false) {
 			return true
+		}
+	}
+	return false
+}
+
+// controlTokenContains is the downgrade-only wrapped-blob
+// scan (review 2026-12-30): the proof side decodes a
+// base64/hex blob wrapping the marker with other data
+// (bodyMarkers), but the controls only searched
+// whole-value spellings, so a negative control echoing
+// the marker inside such a blob — or double-encoded, or
+// MIME-wrapped across lines — did not downgrade and the
+// raw replay confirmed. Decoding candidate tokens here
+// restores the symmetry; it can only cost a finding.
+// Bounded like encodedTokenMarkers: token length, total
+// token bytes and recursion depth are capped.
+func (m valueMatcher) controlTokenContains(haystack string) bool {
+	if len(m.needle) < 4 {
+		return false
+	}
+	budget := 1 << 20
+	if m.controlTokenScan(haystack, 0, &budget) {
+		return true
+	}
+	// MIME-wrapped blob: the line breaks split the token,
+	// so also scan the separator-joined text (the same
+	// join controlSpellingContains applies). Gated on a
+	// newline so ordinary single-line bodies pay no join.
+	if len(haystack) <= maxDecodeBytes &&
+		strings.ContainsAny(haystack, "\r\n") {
+		joined := strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\n', ':':
+				return -1
+			}
+			return r
+		}, haystack)
+		if joined != haystack {
+			return m.controlTokenScan(joined, 0, &budget)
+		}
+	}
+	return false
+}
+
+func (m valueMatcher) controlTokenScan(s string, depth int, budget *int) bool {
+	// A token shorter than this cannot decode to the
+	// needle (base64 expands 3 bytes to 4 chars), so
+	// ordinary words are never decoded.
+	minToken := (len(m.needle)*4 + 2) / 3
+	if minToken < 12 {
+		minToken = 12
+	}
+	for i := 0; i < len(s) && *budget > 0; {
+		if !isEncodedTokenByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isEncodedTokenByte(s[j]) {
+			j++
+		}
+		token := s[i:j]
+		i = j
+		if len(token) < minToken || len(token) > 8192 {
+			continue
+		}
+		*budget -= len(token)
+		for _, raw := range decodeEncodedToken(token) {
+			decoded := string(raw)
+			if strings.Contains(decoded, m.needle) ||
+				(m.lower != m.needle && utf8.ValidString(decoded) &&
+					strings.Contains(strings.ToLower(decoded), m.lower)) ||
+				m.containsMode(decoded, false) {
+				return true
+			}
+			// Double-encoded echo: the decoded text is
+			// itself an encoded blob.
+			if depth < 2 && m.controlTokenScan(decoded, depth+1, budget) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1171,7 +1333,9 @@ func isZeroWidthRune(r rune) bool {
 		'\u206a', '\u206b', '\u206c', '\u206d', '\u206e', '\u206f':
 		return true
 	}
-	return false
+	// Invisible fillers split a value the same way
+	// (review 2026-12-30).
+	return isInvisibleFiller(r)
 }
 
 // quotedPrintableDecode decodes =XX sequences and soft
@@ -1274,18 +1438,73 @@ func valueOccursShape(haystack, needle string, email, bounded bool) bool {
 // period ("…alice@lab.local.") does not extend the domain.
 func emailBoundaryOK(s string, start, end int) bool {
 	if start > 0 {
-		c := s[start-1]
-		if isAlnumByte(c) || strings.IndexByte("._%+-", c) >= 0 {
+		r, size := utf8.DecodeLastRuneInString(s[:start])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) ||
+			strings.ContainsRune("._%+-", r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+			unicode.Is(unicode.Me, r) {
 			return false
+		}
+		// Atext neighbours that are also text delimiters
+		// (~ ' # ! $ ^ ` { | }) glue only when they join
+		// the mailbox to a preceding word ("x~alice@…"
+		// is a different mailbox; " ~alice@…" and
+		// "'alice@…'" are bounded). Delimiters that
+		// routinely precede a whole mailbox in a body
+		// (= / ? : &) never glue: "email=alice@…" and
+		// "mailto:alice@…" are the owner's mailbox
+		// (review 2026-12-30).
+		if strings.ContainsRune("~'#!$^`{|}", r) && start-size > 0 {
+			if before, _ := utf8.DecodeLastRuneInString(s[:start-size]); unicode.IsLetter(before) ||
+				unicode.IsDigit(before) || strings.ContainsRune("._%+-", before) {
+				return false
+			}
+		}
+		if isZeroWidthRune(r) || unicode.Is(unicode.Cf, r) {
+			rest := s[:start-size]
+			for len(rest) > 0 {
+				b, bsize := utf8.DecodeLastRuneInString(rest)
+				if !isZeroWidthRune(b) && !unicode.Is(unicode.Cf, b) {
+					if unicode.IsLetter(b) || unicode.IsDigit(b) {
+						return false
+					}
+					break
+				}
+				rest = rest[:len(rest)-bsize]
+			}
 		}
 	}
 	if end < len(s) {
-		c := s[end]
-		if isAlnumByte(c) || c == '-' {
+		r, size := utf8.DecodeRuneInString(s[end:])
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+			unicode.Is(unicode.Me, r) {
 			return false
 		}
-		if c == '.' && end+1 < len(s) && isAlnumByte(s[end+1]) {
-			return false
+		// "_foo" after the domain is a longer identifier;
+		// a bare trailing "_" is punctuation.
+		if r == '_' && end+size < len(s) {
+			if after, _ := utf8.DecodeRuneInString(s[end+size:]); unicode.IsLetter(after) || unicode.IsDigit(after) {
+				return false
+			}
+		}
+		if r == '.' && end+size < len(s) {
+			if after, _ := utf8.DecodeRuneInString(s[end+size:]); unicode.IsLetter(after) || unicode.IsDigit(after) {
+				return false
+			}
+		}
+		if isZeroWidthRune(r) || unicode.Is(unicode.Cf, r) {
+			rest := s[end+size:]
+			for len(rest) > 0 {
+				a, asize := utf8.DecodeRuneInString(rest)
+				if !isZeroWidthRune(a) && !unicode.Is(unicode.Cf, a) {
+					if unicode.IsLetter(a) || unicode.IsDigit(a) {
+						return false
+					}
+					break
+				}
+				rest = rest[asize:]
+			}
 		}
 	}
 	return true
@@ -1752,6 +1971,37 @@ func MarkerFieldPath(body, marker string) string {
 	return findPath(v, marker, "$")
 }
 
+// pathSegment renders one JSON object key for a field
+// path. Only a plain field name is cited verbatim: a key
+// can itself be private data (an email-keyed map, the
+// canary marker as a key, a long hex id), and the path
+// travels into reasons and evidence packs, so anything
+// else is redacted to [*] (review 2026-12-30).
+func pathSegment(path, key string) string {
+	if safeFieldName(key) {
+		return path + "." + key
+	}
+	return path + "[*]"
+}
+
+func safeFieldName(key string) bool {
+	if key == "" || len(key) > 40 || len(canary.FindMarkers(key)) > 0 {
+		return false
+	}
+	hexOnly := len(key) >= 32
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !isAlnumByte(c) && c != '_' && c != '-' {
+			return false
+		}
+		if !(('0' <= c && c <= '9') || ('a' <= c && c <= 'f') ||
+			('A' <= c && c <= 'F')) {
+			hexOnly = false
+		}
+	}
+	return !hexOnly
+}
+
 func findPath(v any, marker, path string) string {
 	switch t := v.(type) {
 	case string:
@@ -1765,7 +2015,7 @@ func findPath(v any, marker, path string) string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if p := findPath(t[k], marker, path+"."+k); p != "" {
+			if p := findPath(t[k], marker, pathSegment(path, k)); p != "" {
 				return p
 			}
 		}
