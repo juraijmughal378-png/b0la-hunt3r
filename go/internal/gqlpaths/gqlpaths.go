@@ -126,15 +126,39 @@ var extraWriteLikeRe = regexp.MustCompile(
 		`|_(?i:deregister|deauthorize|deprovision|delist|reopen|resend|reissue|reactivate|reassign|reapprove|reimport|retry|upload|deny|enroll|unenroll|chargeback|escalate|promote|demote|reinstate|optout|checkin)(_|$|[0-9])` +
 		`|[a-z](DEREGISTER|DEAUTHORIZE|DEPROVISION|DELIST|REOPEN|RESEND|REISSUE|REACTIVATE|REASSIGN|REAPPROVE|REIMPORT|RETRY|UPLOAD|DENY|ENROLL|UNENROLL|CHARGEBACK|ESCALATE|PROMOTE|DEMOTE|REINSTATE|OPTOUT|CHECKIN)([A-Z][a-z]|_|$|[0-9][A-Z])`)
 
+// extraDeleteLikeRe: truncate is a delete verb the main
+// list's shapes miss (lane F 2026-12-30).
+var extraDeleteLikeRe = regexp.MustCompile(
+	`^_*(?i:truncate)([A-Z_]|$|[0-9][A-Z])` +
+		`|[a-z](Truncate)([A-Z_]|$|[0-9][A-Z])` +
+		`|_(?i:truncate)(_|$|[0-9])` +
+		`|[a-z](TRUNCATE)([A-Z][a-z]|_|$|[0-9][A-Z])`)
+
+// sessionWriteLikeRe covers write verbs outside the main
+// list that a query root must never be rendered as a read
+// for: session verbs (logout/login), destructive/admin
+// verbs (flush, migrate, seed, shutdown, backup),
+// impersonation (impersonate, switchUser, assumeRole),
+// money movement (payout, cashOut, topUp, capture,
+// settle) and lifecycle verbs (provision, offboard,
+// onboard, mint, notify, sync) (lane F 2026-12-30).
+var sessionWriteLikeRe = regexp.MustCompile(
+	`^_*(?i:logout|login|flush|migrate|impersonate|switch|assume|mint|notify|sync|seed|shutdown|payout|cashout|topup|capture|settle|provision|offboard|onboard|backup)([A-Z_]|$|[0-9][A-Z])` +
+		`|[a-z](Logout|Login|Flush|Migrate|Impersonate|Switch|Assume|Mint|Notify|Sync|Seed|Shutdown|Payout|CashOut|TopUp|Capture|Settle|Provision|Offboard|Onboard|Backup)([A-Z_]|$|[0-9][A-Z])` +
+		`|_(?i:logout|login|flush|migrate|impersonate|switch|assume|mint|notify|sync|seed|shutdown|payout|cashout|topup|capture|settle|provision|offboard|onboard|backup)(_|$|[0-9])` +
+		`|[a-z](LOGOUT|LOGIN|FLUSH|MIGRATE|IMPERSONATE|SWITCH|ASSUME|MINT|NOTIFY|SYNC|SEED|SHUTDOWN|PAYOUT|CASHOUT|TOPUP|CAPTURE|SETTLE|PROVISION|OFFBOARD|ONBOARD|BACKUP)([A-Z][a-z]|_|$|[0-9][A-Z])`)
+
 func isWriteLike(field string) bool {
 	// changeLog is a read listing, not a write verb
 	// segment; "change" is deliberately not a verb here.
 	return writeLikeRe.MatchString(field) ||
-		extraWriteLikeRe.MatchString(field)
+		extraWriteLikeRe.MatchString(field) ||
+		sessionWriteLikeRe.MatchString(field)
 }
 
 func isDeleteLike(field string) bool {
-	return deleteLikeRe.MatchString(field)
+	return deleteLikeRe.MatchString(field) ||
+		extraDeleteLikeRe.MatchString(field)
 }
 
 // Plan builds the probe list from inventory entries.
@@ -267,6 +291,18 @@ func scrubEndpoint(raw string) string {
 	if i := strings.IndexAny(s, "?#"); i >= 0 {
 		s = s[:i]
 	}
+	// Matrix parameters (;jsessionid=…) ride in the path
+	// and carry session material exactly like a query
+	// string (lane F 2026-12-30).
+	if strings.Contains(s, ";") {
+		parts := strings.Split(s, "/")
+		for i, part := range parts {
+			if j := strings.Index(part, ";"); j >= 0 {
+				parts[i] = part[:j]
+			}
+		}
+		s = strings.Join(parts, "/")
+	}
 	authorityStart := -1
 	if i := strings.Index(s, "://"); i >= 0 {
 		authorityStart = i + 3
@@ -283,6 +319,16 @@ func scrubEndpoint(raw string) string {
 		}
 		if at := strings.LastIndex(authority, "@"); at >= 0 {
 			s = s[:authorityStart] + rest[at+1:]
+		}
+	} else {
+		// Bare userinfo with no scheme (user:pass@host/…)
+		// is still userinfo (lane F 2026-12-30).
+		authority := s
+		if j := strings.Index(s, "/"); j >= 0 {
+			authority = s[:j]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			s = s[at+1:]
 		}
 	}
 	return s
@@ -447,10 +493,18 @@ func readArg(p Probe) (string, bool) {
 // first valid recorded name is the fallback. Invalid
 // names are never rendered and never block a valid one.
 func pickArg(p Probe) string {
-	preferred := "id"
-	if p.RootField == "nodes" {
-		preferred = "ids"
+	// Relay node(id:)/nodes(ids:) argument names are
+	// fixed by the spec: rendering the recorded variable
+	// spelling instead (node(ids:), nodes(id:)) makes a
+	// server reject the whole aliased query, sinking
+	// every path in it (lane F 2026-12-30).
+	if p.RootField == "node" {
+		return "id"
 	}
+	if p.RootField == "nodes" {
+		return "ids"
+	}
+	preferred := "id"
 	fallback := ""
 	for _, name := range p.IDVariables {
 		if !fieldNameRe.MatchString(name) {
@@ -481,9 +535,46 @@ type Coverage struct {
 }
 
 func CoverageOf(probes []Probe, tested map[string]bool) Coverage {
+	// Operator keys are normalised the way Plan
+	// normalises probes: operation case folds and an
+	// endpoint still carrying a query string or matrix
+	// parameter names the same endpoint (lane F
+	// 2026-12-30). Conflicting spellings of one key
+	// resolve deterministically, explicit not-tested
+	// winning (lane BT 2026-12-30): overwriting in map
+	// iteration order flipped Tested run to run and
+	// could claim coverage the operator denied.
+	canonical := func(key string) string {
+		parts := strings.SplitN(key, " ", 3)
+		if len(parts) < 2 {
+			return key
+		}
+		endpoint := ""
+		if len(parts) == 3 {
+			endpoint = scrubEndpoint(parts[2])
+		}
+		return strings.ToLower(strings.TrimSpace(parts[0])) +
+			" " + stripControls(strings.TrimSpace(parts[1])) +
+			" " + endpoint
+	}
+	normalised := map[string]bool{}
+	for key, v := range tested {
+		if !v {
+			normalised[canonical(key)] = false
+		}
+	}
+	for key, v := range tested {
+		if v {
+			if _, denied := normalised[canonical(key)]; !denied {
+				normalised[canonical(key)] = true
+			}
+		}
+	}
 	c := Coverage{Planned: len(probes)}
 	for _, p := range probes {
-		if tested[p.Operation+" "+p.RootField+" "+p.Endpoint] || tested[p.Operation+" "+p.RootField] && p.Endpoint == "" {
+		op := strings.ToLower(strings.TrimSpace(p.Operation))
+		endpoint := scrubEndpoint(p.Endpoint)
+		if normalised[op+" "+stripControls(p.RootField)+" "+endpoint] {
 			c.Tested++
 		} else {
 			c.Untested = append(c.Untested, p)
@@ -498,7 +589,18 @@ func Summary(probes []Probe) string {
 	byKind := map[string]int{}
 	stateChanging := 0
 	for _, p := range probes {
-		byKind[p.Kind]++
+		// Kind is printed: only the known kinds may
+		// appear, so a hand-built probe cannot forge
+		// summary lines through it (lane BT 2026-12-30).
+		kind := p.Kind
+		switch kind {
+		case KindNode, KindDirect, KindMutation,
+			KindDeleteLike, KindWriteLike, KindUnknown,
+			KindIntrospect, KindSubscription:
+		default:
+			kind = "unknown"
+		}
+		byKind[kind]++
 		if p.StateChanging {
 			stateChanging++
 		}
@@ -538,8 +640,14 @@ func FilterType(probes []Probe, typeName string) []Probe {
 			// Singular/plural spelling of the type counts
 			// either way round, irregular plurals
 			// included (Category/categories,
-			// Status/statuses, Class/classes).
-			if sameTypeName(strings.TrimSpace(t), typeName) {
+			// Status/statuses, Class/classes). A
+			// namespaced global-ID type (Admin::User,
+			// app.User) also reaches its bare type name
+			// (lane F 2026-12-30).
+			t = strings.TrimSpace(t)
+			if sameTypeName(t, typeName) ||
+				!strings.ContainsAny(typeName, ":.-") &&
+					sameTypeName(lastTypeSegment(t), typeName) {
 				match = true
 			}
 		}
@@ -550,8 +658,22 @@ func FilterType(probes []Probe, typeName string) []Probe {
 	return out
 }
 
+// lastTypeSegment is the bare type name of a namespaced
+// global-ID type (Admin::User -> User, app.User -> User).
+func lastTypeSegment(typeName string) string {
+	parts := strings.FieldsFunc(typeName, func(r rune) bool {
+		return r == ':' || r == '.' || r == '-'
+	})
+	if len(parts) == 0 {
+		return typeName
+	}
+	return parts[len(parts)-1]
+}
+
 // fieldNamesType: camelCase/snake segment match, so
-// FilterType("User") does not keep abuserReport.
+// FilterType("User") does not keep abuserReport. A
+// namespaced type matches by segment sequence
+// (Admin::User keeps adminUser).
 func fieldNamesType(field, typeName string) bool {
 	segments := []string{}
 	cur := ""
@@ -573,9 +695,31 @@ func fieldNamesType(field, typeName string) bool {
 	if cur != "" {
 		segments = append(segments, cur)
 	}
+	trimmed := make([]string, 0, len(segments))
 	for _, seg := range segments {
 		// Versioned fields (invoice2) still name the type.
-		seg = strings.TrimRight(seg, "0123456789")
+		trimmed = append(trimmed,
+			strings.TrimRight(seg, "0123456789"))
+	}
+	typeParts := strings.FieldsFunc(typeName, func(r rune) bool {
+		return r == ':' || r == '.' || r == '-'
+	})
+	if len(typeParts) > 1 {
+		for i := 0; i+len(typeParts) <= len(trimmed); i++ {
+			match := true
+			for j, part := range typeParts {
+				if !sameTypeName(trimmed[i+j], part) {
+					match = false
+					break
+				}
+			}
+			if match {
+				return true
+			}
+		}
+		return false
+	}
+	for _, seg := range trimmed {
 		if seg == "" {
 			continue
 		}
@@ -594,6 +738,26 @@ func sameTypeName(a, b string) bool {
 
 func singularType(s string) string {
 	lower := strings.ToLower(s)
+	switch lower {
+	case "people":
+		return "person"
+	case "children":
+		return "child"
+	case "men":
+		return "man"
+	case "women":
+		return "woman"
+	case "feet":
+		return "foot"
+	case "teeth":
+		return "tooth"
+	case "geese":
+		return "goose"
+	case "mice":
+		return "mouse"
+	case "oxen":
+		return "ox"
+	}
 	switch {
 	case strings.HasSuffix(lower, "ies") && len(s) > 3:
 		return s[:len(s)-3] + "y"

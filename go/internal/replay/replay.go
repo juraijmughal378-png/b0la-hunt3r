@@ -408,14 +408,42 @@ func methodTunnelVerb(rawURL, body string) string {
 	// name="_method" with the verb as the field value,
 	// or <_method>DELETE</_method>, rode a safe outer
 	// verb past the form/JSON gates.
-	for _, re := range []*regexp.Regexp{
-		multipartMethodOverrideRe, xmlMethodOverrideRe,
-		xmlMethodOverrideAttrRe,
-	} {
-		for _, m := range re.FindAllStringSubmatch(body, -1) {
-			if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
-				verbs = append(verbs, v)
+	// XML parsers resolve CDATA sections and numeric
+	// character references before the application reads
+	// the value, so <_method><![CDATA[DELETE]]></_method>
+	// and DEL&#69;TE are the same tunnel as the plain
+	// spelling (lane E 2026-12-30); judge the decoded
+	// spelling beside the raw one.
+	for _, scanned := range []string{body, decodeXMLText(body)} {
+		for _, re := range []*regexp.Regexp{
+			multipartMethodOverrideRe, xmlMethodOverrideRe,
+			xmlMethodOverrideAttrRe,
+		} {
+			for _, m := range re.FindAllStringSubmatch(scanned, -1) {
+				if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
+					verbs = append(verbs, v)
+				}
 			}
+		}
+	}
+	// An attribute spelling on any element
+	// (<request _method="DELETE"/>) is the same override
+	// to XML param parsers (lane E 2026-12-30).
+	for _, m := range attrMethodOverrideRe.FindAllStringSubmatch(decodeXMLText(body), -1) {
+		if v := strings.ToUpper(strings.TrimSpace(m[1])); v != "" {
+			verbs = append(verbs, v)
+		}
+	}
+	// A YAML body carries the override as a bare mapping
+	// entry (_method: DELETE) to frameworks that parse
+	// params from YAML (lane E 2026-12-30).
+	for _, m := range yamlMethodOverrideRe.FindAllStringSubmatch(body, -1) {
+		v := strings.ToUpper(strings.TrimSpace(m[2]))
+		if strings.EqualFold(m[1], "method") && !stateChangingVerb(v) {
+			continue
+		}
+		if v != "" {
+			verbs = append(verbs, v)
 		}
 	}
 	for _, v := range verbs {
@@ -447,6 +475,72 @@ var (
 	xmlMethodOverrideAttrRe = regexp.MustCompile(
 		`(?is)<(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `\b[^>]*\bvalue\s*=\s*["']\s*([A-Za-z][A-Za-z-]*)\s*["']`)
 )
+
+var attrMethodOverrideRe = regexp.MustCompile(
+	`(?is)\b` + tunnelParamAlt + `\s*=\s*["']\s*([A-Za-z][A-Za-z-]*)\s*["']`)
+
+var yamlMethodOverrideRe = regexp.MustCompile(
+	`(?im)^[ \t]*["']?(` + tunnelParamAlt + `|method)["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z-]*)`)
+
+var (
+	xmlCDATARe   = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
+	xmlCharRefRe = regexp.MustCompile(`&#(x[0-9a-fA-F]+|\d+);`)
+	xmlEntityRe  = regexp.MustCompile(`&(lt|gt|amp|quot|apos);`)
+)
+
+// decodeXMLText folds the spellings an XML parser
+// resolves before the application reads a value — CDATA
+// sections, numeric character references and the five
+// predefined entities — for carrier scanning only; the
+// body sent is never rewritten (lane E 2026-12-30).
+func decodeXMLText(s string) string {
+	if !strings.Contains(s, "<![CDATA[") && !strings.Contains(s, "&#") &&
+		!strings.Contains(s, "&lt;") && !strings.Contains(s, "&gt;") &&
+		!strings.Contains(s, "&amp;") && !strings.Contains(s, "&quot;") &&
+		!strings.Contains(s, "&apos;") {
+		return s
+	}
+	s = xmlCDATARe.ReplaceAllString(s, "$1")
+	s = xmlCharRefRe.ReplaceAllStringFunc(s, func(m string) string {
+		inner := m[2 : len(m)-1]
+		n, base := 0, 10
+		if strings.HasPrefix(inner, "x") {
+			inner, base = inner[1:], 16
+		}
+		for _, c := range inner {
+			n *= base
+			switch {
+			case c >= '0' && c <= '9':
+				n += int(c - '0')
+			case c >= 'a' && c <= 'f':
+				n += int(c-'a') + 10
+			default:
+				n += int(c-'A') + 10
+			}
+			if n > 0x10FFFF {
+				return m
+			}
+		}
+		if n == 0 {
+			return m
+		}
+		return string(rune(n))
+	})
+	return xmlEntityRe.ReplaceAllStringFunc(s, func(m string) string {
+		switch m {
+		case "&lt;":
+			return "<"
+		case "&gt;":
+			return ">"
+		case "&amp;":
+			return "&"
+		case "&quot;":
+			return `"`
+		default:
+			return "'"
+		}
+	})
+}
 
 var jsonUnicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
 
@@ -551,14 +645,22 @@ func graphQLCarrierUnsafe(rawURL, body string) bool {
 					opNames = addUnique(opNames, value)
 				case "variables":
 					variables = addUnique(variables, value)
-				case "documentid", "document_id", "docid", "doc_id":
-					// A persisted-operation reference: what
-					// it executes is unknowable from here.
+				case "documentid", "document_id", "docid", "doc_id",
+					// The same persisted-operation reference
+					// carried as its own parameter instead of
+					// inside extensions (lane E 2026-12-30):
+					// persistedQuery / persisted_query /
+					// sha256Hash name an operation whose
+					// document never appears here.
+					"persistedquery", "persisted_query",
+					"persistedqueryhash", "persisted_query_hash",
+					"sha256hash", "sha256_hash":
 					return true
 				case "extensions":
 					flat := strings.NewReplacer("_", "", "-", "").
 						Replace(strings.ToLower(value))
-					if strings.Contains(flat, "persistedquery") {
+					if strings.Contains(flat, "persistedquery") ||
+						strings.Contains(flat, "sha256hash") {
 						return true
 					}
 				}
@@ -914,6 +1016,15 @@ func (e *Engine) replay(ctx context.Context, recorded models.Exchange, as models
 		destructiveActionShape(recorded.URL) {
 		return Result{}, fmt.Errorf("%w: %s read leg names a destructive action (opt in with AllowStateChanging)", ErrMethodNotAllowed, safeVerbEcho(method))
 	}
+	// The same dispatch parameter in the BODY (lane E
+	// 2026-12-30): frameworks that merge body params into
+	// the request dispatch action=delete / {"action":
+	// "delete"} exactly as the query spelling, so a safe
+	// verb carrying it is the same write.
+	if !e.allowWrites && NonDestructive(method) &&
+		destructiveBodyShape(recorded.RequestBody) {
+		return Result{}, fmt.Errorf("%w: %s read leg body names a destructive action (opt in with AllowStateChanging)", ErrMethodNotAllowed, safeVerbEcho(method))
+	}
 	if recordedCredentialCarrier(recorded.URL, recorded.RequestBody) {
 		return Result{}, fmt.Errorf("%w: recorded request carries credential material in URL or body; identities supply auth", ErrMethodNotAllowed)
 	}
@@ -1135,9 +1246,57 @@ var confusableFold = map[rune]rune{
 	'а': 'a', 'А': 'A', 'е': 'e', 'Е': 'E', 'о': 'o', 'О': 'O',
 	'р': 'p', 'Р': 'P', 'с': 'c', 'С': 'C', 'у': 'y', 'х': 'x',
 	'Х': 'X', 'і': 'i', 'І': 'I', 'ј': 'j', 'ѕ': 's', 'һ': 'h',
+	// Cyrillic/Greek uppercase lookalikes the first map
+	// missed (lane E 2026-12-30): Вob read as a different
+	// identity from Bob.
+	'В': 'B', 'Н': 'H', 'К': 'K', 'М': 'M', 'Т': 'T',
+	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I',
+	'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P',
+	'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	'α': 'a', 'ο': 'o', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v',
 	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
 }
+
+// accentFold maps precomposed accented Latin letters to
+// their base letter, so a label in NFC (alicé) and the
+// same label in NFD (alice + combining acute, whose
+// mark normalizeLabel drops) fold to one identity
+// (lane E 2026-12-30).
+var accentFold = func() map[rune]rune {
+	m := map[rune]rune{}
+	for _, group := range []string{
+		"àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặa",
+		"ÀÁÂÃÄÅĀĂĄǍȀȂẠẢẤẦẨẪẬẮẰẲẴẶA",
+		"çćĉċčc", "ÇĆĈĊČC",
+		"ďđd", "ĎĐD",
+		"èéêëēĕėęěȅȇẹẻẽếềểễệe",
+		"ÈÉÊËĒĔĖĘĚȄȆẸẺẼẾỀỂỄỆE",
+		"ĝğġģg", "ĜĞĠĢG",
+		"ĥħh", "ĤĦH",
+		"ìíîïĩīĭįıǐȉȋịỉi",
+		"ÌÍÎÏĨĪĬĮİǏȈȊỊỈI",
+		"ĵj", "ĴJ",
+		"ķk", "ĶK",
+		"ĺļľŀłl", "ĹĻĽĿŁL",
+		"ñńņňn", "ÑŃŅŇN",
+		"òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợo",
+		"ÒÓÔÕÖØŌŎŐǑȌȎỌỎỐỒỔỖỘỚỜỞỠỢO",
+		"ŕŗřr", "ŔŖŘR",
+		"śŝşšșs", "ŚŜŞŠȘS",
+		"ţťŧțt", "ŢŤŦȚT",
+		"ùúûüũūŭůűųǔȕȗụủứừửữựu",
+		"ÙÚÛÜŨŪŬŮŰŲǓȔȖỤỦỨỪỬỮỰU",
+		"ýÿŷy", "ÝŶŸY",
+		"źżžz", "ŹŻŽZ",
+	} {
+		runes := []rune(group)
+		base := runes[len(runes)-1]
+		for _, r := range runes[:len(runes)-1] {
+			m[r] = base
+		}
+	}
+	return m
+}()
 
 func authShaped(name string) bool {
 	if normalizedHeaderName(name) == "x-access" {
@@ -2735,10 +2894,18 @@ func normalizeLabel(label string) string {
 			// label in another spelling.
 			return r - 0xfee0
 		}
+		if unicode.Is(unicode.Mn, r) {
+			// A combining mark (NFD spelling) is the
+			// same label as its precomposed form.
+			return -1
+		}
 		if folded, ok := confusableFold[r]; ok {
 			// A homoglyph spelling ("аlice" with a
 			// Cyrillic а) is visually the same identity;
 			// replaying as it proves nothing (wave 9A).
+			return folded
+		}
+		if folded, ok := accentFold[r]; ok {
 			return folded
 		}
 		return r
@@ -3014,10 +3181,14 @@ func destructiveActionShape(rawURL string) bool {
 		// u.Path is decoded once; fold further layers so
 		// %2564elete judges as the delete it spells to a
 		// double-decoding stack (lane W 2026-12-29).
-		for _, w := range actionWords(decodePercentLayers(seg, false)) {
+		words := actionWords(decodePercentLayers(seg, false))
+		for _, w := range words {
 			if destructiveActionWords[w] {
 				return true
 			}
+		}
+		if destructiveWordPair(words) {
+			return true
 		}
 	}
 	// Judge the raw pairs, not u.Query() (review
@@ -3048,10 +3219,110 @@ func destructiveActionShape(rawURL string) bool {
 			switch lname {
 			case "action", "op", "operation", "cmd", "do", "verb",
 				"task", "event", "command", "intent":
-				for _, w := range actionWords(value) {
-					if destructiveActionWords[w] {
-						return true
-					}
+				if destructiveValue(value) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// destructiveWordPair reports whether adjacent words
+// name a state-changing action neither word names alone
+// (lane E 2026-12-30): login-as impersonates, make-admin
+// and set-role escalate privilege, while the bare login
+// page and admin listing stay ordinary reads.
+func destructiveWordPair(words []string) bool {
+	for i := 0; i+1 < len(words); i++ {
+		switch words[i] + " " + words[i+1] {
+		case "login as", "make admin", "set role",
+			"change password", "change role":
+			return true
+		}
+	}
+	return false
+}
+
+func destructiveValue(value string) bool {
+	words := actionWords(value)
+	for _, w := range words {
+		if destructiveActionWords[w] {
+			return true
+		}
+	}
+	return destructiveWordPair(words)
+}
+
+const dispatchParamAlt = `(?:_?action|op|operation|cmd|do|verb|task|event|command|intent)`
+
+var (
+	jsonDispatchRe = regexp.MustCompile(
+		`(?i)["']` + dispatchParamAlt + `["']\s*:\s*["']([^"']+)["']`)
+	multipartDispatchRe = regexp.MustCompile(
+		`(?is)name\s*=\s*["']?` + dispatchParamAlt + `["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z0-9_-]*)`)
+	yamlDispatchRe = regexp.MustCompile(
+		`(?im)^[ \t]*["']?` + dispatchParamAlt + `["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z0-9_-]*)`)
+	attrDispatchRe = regexp.MustCompile(
+		`(?is)\b` + dispatchParamAlt + `\s*=\s*["']\s*([A-Za-z][A-Za-z0-9_-]*)\s*["']`)
+	xmlDispatchRe = regexp.MustCompile(
+		`(?is)<(?:[A-Za-z0-9_-]+:)?` + dispatchParamAlt + `(?:\s[^>]*)?>\s*([A-Za-z][A-Za-z0-9_-]*)\s*</(?:[A-Za-z0-9_-]+:)?` + dispatchParamAlt + `\s*>`)
+)
+
+// destructiveBodyShape reports whether a request body
+// carries the destructive-action dispatch the URL gate
+// judges (lane E 2026-12-30): form pairs, a JSON member,
+// a multipart field or an XML element naming
+// action/op/cmd/... = delete (or a sibling write word).
+// Frameworks merging body params dispatch it exactly as
+// the query spelling, so a safe outer verb carrying it
+// is a write without the opt-in.
+func destructiveBodyShape(body string) bool {
+	if strings.TrimSpace(body) == "" {
+		return false
+	}
+	for _, expanded := range expandedPairLists(body) {
+		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			name = decodePercentLayers(name, true)
+			value = decodePercentLayers(value, true)
+			lname := strings.TrimLeft(
+				strings.ToLower(strings.TrimSpace(name)), "_")
+			if i := strings.IndexByte(lname, '['); i >= 0 {
+				lname = lname[:i]
+			}
+			switch lname {
+			case "action", "op", "operation", "cmd", "do",
+				"verb", "task", "event", "command", "intent":
+				if destructiveValue(value) {
+					return true
+				}
+			}
+		}
+	}
+	for _, m := range jsonDispatchRe.FindAllStringSubmatch(
+		decodeJSONUnicodeEscapes(body), -1) {
+		if destructiveValue(m[1]) {
+			return true
+		}
+	}
+	for _, m := range yamlDispatchRe.FindAllStringSubmatch(body, -1) {
+		if destructiveValue(m[1]) {
+			return true
+		}
+	}
+	for _, scanned := range []string{body, decodeXMLText(body)} {
+		for _, re := range []*regexp.Regexp{
+			multipartDispatchRe, xmlDispatchRe, attrDispatchRe,
+		} {
+			for _, m := range re.FindAllStringSubmatch(scanned, -1) {
+				if destructiveValue(m[1]) {
+					return true
 				}
 			}
 		}
@@ -3085,7 +3356,21 @@ func credentialParamName(name string) bool {
 		"phpsessid", "csrftoken", "xsrftoken", "authkey",
 		"sessionkey", "passphrase", "pwd", "samlresponse",
 		"hmac", "authcode", "passcode", "verificationcode",
-		"magiclink", "resetcode":
+		"magiclink", "resetcode",
+		// Compound key/token/secret spellings and the
+		// bare key/pass parameters (lane E 2026-12-30):
+		// access_key, secret_key, session_token,
+		// api_secret and bearer_token decide access
+		// exactly as api_key does, and key=/pass= are
+		// the classic API-key / password parameters.
+		"accesskey", "secretkey", "sessiontoken",
+		"apisecret", "bearertoken", "key", "pass",
+		// The bare refresh/access pair (lane CC
+		// 2026-12-30): the SimpleJWT login shape names
+		// its two tokens exactly this, and trace
+		// scrubbing already treated both as secrets
+		// while the carrier gate named neither.
+		"refresh", "access":
 		return true
 	}
 	return false
@@ -3190,6 +3475,39 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			}
 		}
 	}
+	// YAML mapping lines and single-quoted (JS-object)
+	// keys carry the same fields (lane E 2026-12-30):
+	// api_key: <value> and {'api_key':'<value>'} slipped
+	// every scan below.
+	for _, m := range yamlCredentialRe.FindAllStringSubmatch(body, -1) {
+		if credentialParamName(m[1]) {
+			return true
+		}
+	}
+	for _, m := range quotedCredentialKeyRe.FindAllStringSubmatch(
+		decodeJSONUnicodeEscapes(body), -1) {
+		if credentialParamName(m[1]) {
+			return true
+		}
+	}
+	// Form pairs in the body are judged by parameter
+	// name, like the query (lane E 2026-12-30): the
+	// substring scan below knew api_key= but not
+	// api-key=, jsessionid= or access_key=, so those
+	// spellings replayed the owner's credential.
+	for _, expanded := range expandedPairLists(body) {
+		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok || value == "" {
+				continue
+			}
+			if credentialParamName(decodePercentLayers(name, true)) {
+				return true
+			}
+		}
+	}
 	// Scan the \uXXXX-decoded spelling too: a JSON parser
 	// reads "tok\u0065n" as "token" (2026-12-28). Every
 	// occurrence is judged: an empty first field must not
@@ -3206,6 +3524,20 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 		`"private_key"`, `"credential"`, `"credentials"`,
 		`"signature"`, `"csrf_token"`, `"session"`, `"auth"`,
 		`"jwt"`, `"otp"`, `"sid"`, `"passphrase"`,
+		// Fused camelCase spellings, lower-cased by the
+		// scan (lane E 2026-12-30): authToken,
+		// refreshToken, clientSecret and privateKey
+		// slipped because only the snake_case forms
+		// were listed.
+		`"authtoken"`, `"refreshtoken"`, `"clientsecret"`,
+		`"privatekey"`, `"accesskey"`, `"secretkey"`,
+		`"sessiontoken"`, `"apisecret"`, `"bearertoken"`,
+		`"access_key"`, `"secret_key"`, `"session_token"`,
+		`"api_secret"`, `"bearer_token"`,
+		// Bare refresh/access (lane CC 2026-12-30): also
+		// catches the multipart name="refresh" field and
+		// a numeric JSON value the quoted-key scan misses.
+		`"refresh"`, `"access"`,
 		"api_key=", "apikey=", "x-api-key=", "access_token=",
 		"auth_token=", "refresh_token=", "token=", "password=",
 		"client_secret=", "session_id=", "signature=",
@@ -3232,10 +3564,14 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 		}
 	}
 	// XML elements carry the same fields to frameworks
-	// that parse params from XML bodies.
-	if m := xmlCredentialRe.FindStringSubmatch(decoded); m != nil &&
-		strings.TrimSpace(m[1]) != "" {
-		return true
+	// that parse params from XML bodies. Judge the
+	// CDATA/character-reference decoded spelling too
+	// (lane E 2026-12-30).
+	for _, scanned := range []string{decoded, decodeXMLText(decoded)} {
+		if m := xmlCredentialRe.FindStringSubmatch(scanned); m != nil &&
+			strings.TrimSpace(m[1]) != "" {
+			return true
+		}
 	}
 	return false
 }
@@ -3245,5 +3581,12 @@ func isASCIIAlnum(c byte) bool {
 		c >= '0' && c <= '9'
 }
 
+var (
+	yamlCredentialRe = regexp.MustCompile(
+		`(?im)^[ \t]*["']?([A-Za-z][A-Za-z0-9_-]*)["']?[ \t]*:[ \t]*\S`)
+	quotedCredentialKeyRe = regexp.MustCompile(
+		`(?i)['"]([A-Za-z][A-Za-z0-9_-]*)['"]\s*:\s*['"][^'"]+['"]`)
+)
+
 var xmlCredentialRe = regexp.MustCompile(
-	`(?is)<(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential)(?:\s[^>]*)?>\s*([^<]+?)\s*</(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential)\s*>`)
+	`(?is)<(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential|private[-_]?key|session[-_]?token|secret[-_]?key|access[-_]?key|api[-_]?secret|bearer[-_]?token|refresh|access)(?:\s[^>]*)?>\s*([^<]+?)\s*</(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential|private[-_]?key|session[-_]?token|secret[-_]?key|access[-_]?key|api[-_]?secret|bearer[-_]?token|refresh|access)\s*>`)

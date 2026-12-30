@@ -124,7 +124,7 @@ func TestLaneJGraphQLCarrierAndEscapedTunnelRefused(t *testing.T) {
 func TestLaneJTraceRedactsPassPin(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(
 		func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Note", "pin=PINSECRET123")
+			w.Header().Set("X-Note", "pin=PINSECRET123 pass=PASSSECRET123")
 			fmt.Fprint(w,
 				`{"pass":"PASSSECRET123","pin":"PINSECRET123"}`)
 		}))
@@ -133,7 +133,10 @@ func TestLaneJTraceRedactsPassPin(t *testing.T) {
 		Scope: scope.NewScope("127.0.0.1"), MinInterval: -1})
 	res, err := eng.Replay(context.Background(), models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/api?pin=PINSECRET123&pass=PASSSECRET123",
+		// pin=/pass= in the recorded URL are refused as
+		// credential carriers since lane E 2026-12-30;
+		// the secrets ride the response side instead.
+		URL: srv.URL + "/api?view=full",
 	}, models.Identity{Label: "bob"})
 	if err != nil {
 		t.Fatal(err)

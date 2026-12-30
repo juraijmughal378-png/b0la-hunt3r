@@ -164,10 +164,15 @@ func TestHardening20261219RecordedHeaderSpellingsNotCarried(t *testing.T) {
 // OAuth code) must not survive into the trace URL.
 func TestHardening20261219TraceRedactionSpellings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// pass= in the recorded URL is refused as a
+		// credential carrier since lane E 2026-12-30, so
+		// the pass secret rides the response side, where
+		// trace redaction must still mask it.
+		w.Header().Set("X-Note", "pass=PWD-SECRET")
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer srv.Close()
-	u := srv.URL + "/x?pass=PWD-SECRET&code=SID-SECRET&sessid=PHP-SECRET" +
+	u := srv.URL + "/x?code=SID-SECRET&sessid=PHP-SECRET" +
 		"&connect.code=CONNECT-SECRET&code=CODE-SECRET&csrf=CSRF-SECRET&view=full"
 	as := models.Identity{Label: "bob", AuthHeaders: map[string]string{
 		"X-Key":  "BOB-KEY-SECRET",

@@ -296,8 +296,18 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 		// proof. Auth-shaped names are refused even
 		// when this identity does not use them: a
 		// second credential under its label is the
-		// same manufactured proof (2026-12-28).
-		switch normalizeHeaderName(name) {
+		// same manufactured proof (2026-12-28). The
+		// named list alone missed other well-known
+		// carriers (X-Goog-Api-Key, X-Amz-Security-
+		// Token, X-Session, forwarded/original
+		// Authorization), so any credential-shaped
+		// name is refused too, digit suffix and all
+		// (lane N 2026-12-30).
+		if credentialHeaderName(name) {
+			continue
+		}
+		switch strings.TrimRight(normalizeHeaderName(name),
+			"0123456789-_.") {
 		case "authorization", "cookie", "proxy-authorization",
 			"x-api-key", "api-key", "x-auth-token", "auth-token",
 			"x-access-token", "access-token", "x-session-token",
@@ -577,6 +587,11 @@ func credentialKey(name string) bool {
 			"token", "secret", "authorization", "auth", "cookie",
 			"session", "credential", "credentials", "signature",
 			"authentication", "csrf", "xsrf",
+			// The bare refresh/access pair (lane CC
+			// 2026-12-30): the SimpleJWT login shape
+			// names its two tokens exactly this, so
+			// both exported verbatim.
+			"refresh", "access",
 			"sig", "otp", "totp", "mfa", "jwt", "bearer", "hmac", "sid", "key":
 			// A bare "key" segment counts only beside api/
 			// private/access, handled below; skip it here.
@@ -730,19 +745,19 @@ func scrubJSONCredentials(v any) bool {
 var (
 	// "password": "…" / 'token': '…' in non-JSON text.
 	bodyJSONPairRe = regexp.MustCompile(
-		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["']\s*:\s*)["'][^"']*["']`)
+		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["']\s*:\s*)["'][^"']*["']`)
 	// password: … plain-text form (Bearer handled below).
 	bodyColonPairRe = regexp.MustCompile(
-		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|api[_-]?key|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
+		`(?i)\b([a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|pass|pin|api[_-]?key|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*\s*:\s*)[^\s,;]+`)
 )
 
 var (
 	// XML element form: <password>…</password> (wave-7).
 	bodyXMLElementRe = regexp.MustCompile(
-		`(?is)(<[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*(?:\s[^>]*)?>)[^<]*(</[a-z0-9_-]+>)`)
+		`(?is)(<[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*(?:\s[^>]*)?>)[^<]*(</[a-z0-9_-]+>)`)
 	// Multipart field form: name="password" blank-line value.
 	bodyMultipartRe = regexp.MustCompile(
-		`(?is)(name\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["'][^\r\n]*(?:\r\n|\n)(?:[A-Za-z-]+:[^\r\n]*(?:\r\n|\n))*(?:\r\n|\n))[^\r\n]+`)
+		`(?is)(name\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["'][^\r\n]*(?:\r\n|\n)(?:[A-Za-z-]+:[^\r\n]*(?:\r\n|\n))*(?:\r\n|\n))[^\r\n]+`)
 )
 
 func scrubTextCredentials(s string) string {
@@ -1304,6 +1319,36 @@ func decodeHarBase64(text string) ([]byte, error) {
 func normalizeHeaderName(name string) string {
 	return strings.NewReplacer("_", "-", ".", "-").
 		Replace(strings.ToLower(strings.TrimSpace(name)))
+}
+
+// credentialHeaderName reports whether a per-request header
+// name is a credential carrier by shape, beyond the named
+// list in Request: any api-key/token/secret/session/
+// authorization/cookie/signature spelling, in any separator
+// or joined form. A bare "auth" segment alone does not
+// count (X-Novel-Auth is an unclassified header whose
+// presence capture records; auth beside key/token does).
+func credentialHeaderName(name string) bool {
+	joined := strings.ReplaceAll(
+		normalizeHeaderName(name), "-", "")
+	for _, marker := range []string{
+		"apikey", "token", "secret", "signature", "session",
+		"authorization", "cookie", "password", "passwd",
+		"credential", "jwt", "bearer", "privatekey",
+		"accesskey", "authkey",
+	} {
+		if strings.Contains(joined, marker) {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(
+		normalizeHeaderName(name), "-") {
+		switch seg {
+		case "otp", "totp", "hmac", "sid", "pin":
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys(m map[string]string) []string {

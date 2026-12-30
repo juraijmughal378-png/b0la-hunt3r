@@ -257,7 +257,8 @@ func shapePathTier(path string) ShapeSafety {
 		credentialMatrixParams(parts.path) {
 		return ShapeStateChanging
 	}
-	for _, verb := range pairOverrideValues(parts.query) {
+	for _, verb := range append(pairOverrideValues(parts.query),
+		matrixOverrideValues(parts.path)...) {
 		if !isSafeVerb(strings.ToUpper(strings.TrimSpace(verb))) {
 			if strings.EqualFold(strings.TrimSpace(verb), "DELETE") {
 				return ShapeDestructive

@@ -73,7 +73,21 @@ var laneEExtraDescriptorPatterns = []struct {
 		`(?i)(?:^|[^A-Za-z0-9_-])[A-Za-z0-9_-]*` +
 			`(password|passwd|passphrase|pwd|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|` +
 			`access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|csrf[_-]?token|` +
-			`private[_-]?key|access[_-]?key|signing[_-]?key|client[_-]?secret|api[_-]?secret|` +
+			`private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|` +
+			`client[_-]?secret|api[_-]?secret|app[_-]?secret|` +
+			// Lane R 2026-12-30: label parity with
+			// reportlint (2026-12-29c/d) — code/phrase/
+			// exponent/cookie labels and the derived/
+			// root/backup/vault key family shipped in
+			// committed artefacts here.
+			`reset[_-]?code|two[_-]?factor[_-]?code|security[_-]?code|` +
+			`recovery[_-]?codes?|backup[_-]?codes?|confirmation[_-]?code|` +
+			`verification[_-]?code|otp[_-]?code|mnemonic(?:[_-]?phrase)?|` +
+			`seed[_-]?phrase|private[_-]?exponent|pin[_-]?code|` +
+			`set[_]?cookie|passcode|access[_-]?code|activation[_-]?code|` +
+			`unlock[_-]?code|invite[_-]?code|pairing[_-]?code|totp[_-]?code|` +
+			`authenticator[_-]?code|derived[_-]?key|root[_-]?key|` +
+			`backup[_-]?key|vault[_-]?key|` +
 			`token|session(?:[_-]?(?:id|cookie))?|credentials?|auth|secret|connection[_-]?string|dsn)` +
 			`["']?\s*([:=])\s*(["']?)([^\s"',;\]}]{4,})`),
 		laneEAssignmentLike},

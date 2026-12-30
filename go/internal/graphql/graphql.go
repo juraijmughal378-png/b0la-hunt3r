@@ -60,6 +60,7 @@ package graphql
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -71,6 +72,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/globalid"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -356,7 +358,7 @@ func summarise(ops []operation) Entry {
 		}
 		for _, g := range op.globals {
 			globalTypes[g.Type] = true
-			globalKeys[g.Key()] = true
+			globalKeys[canonicalGlobalKey(g)] = true
 		}
 		if op.introspec {
 			e.Introspection = true
@@ -371,17 +373,14 @@ func summarise(ops []operation) Entry {
 				servedTo[op.identity] = true
 			}
 			for _, g := range op.globals {
-				servedGlobalKeys[g.Key()] = true
+				servedGlobalKeys[canonicalGlobalKey(g)] = true
 				if op.identityK != "" {
-					if servedGlobals[g.Key()] == nil {
-						servedGlobals[g.Key()] = map[string]bool{}
+					if servedGlobals[canonicalGlobalKey(g)] == nil {
+						servedGlobals[canonicalGlobalKey(g)] = map[string]bool{}
 					}
-					servedGlobals[g.Key()][op.identityK] = true
+					servedGlobals[canonicalGlobalKey(g)][op.identityK] = true
 				}
-				local := g.LocalID
-				if g.Kind == globalid.LocalUUID {
-					local = strings.ToLower(local)
-				}
+				local := canonicalLocalID(g.LocalID)
 				if servedLocalTypes[local] == nil {
 					servedLocalTypes[local] = map[string]bool{}
 				}
@@ -535,6 +534,12 @@ func parseExchange(ex models.Exchange) []operation {
 		if strings.Contains(body, "query=") {
 			if vals, err := url.ParseQuery(strings.ReplaceAll(body, ";", "&")); err == nil &&
 				vals.Get("query") != "" {
+				if duplicateParamValues(vals) {
+					// First-wins vs last-wins servers run
+					// different operations from this body;
+					// judge neither (lane F 2026-12-30).
+					return nil
+				}
 				env := envelope{Query: vals.Get("query"), OperationName: vals.Get("operationName")}
 				if raw := vals.Get("variables"); raw != "" {
 					if vars, ok := decodeExact(raw); ok {
@@ -558,8 +563,19 @@ func parseExchange(ex models.Exchange) []operation {
 	}
 	if len(envelopes) == 0 {
 		if u, err := url.Parse(ex.URL); err == nil {
-			q := u.Query()
+			// Semicolon-separated parameters execute on
+			// PHP/Java-style parsers (and in the form-body
+			// path above); Go's Query() drops the whole
+			// semicolon pair, hiding the operation and
+			// any duplicate-parameter differential
+			// (lane BT 2026-12-30).
+			q, _ := url.ParseQuery(
+				strings.ReplaceAll(u.RawQuery, ";", "&"))
 			query := q.Get("query")
+			if duplicateParamValues(q) &&
+				(query != "" || q.Get("extensions") != "") {
+				return nil
+			}
 			if query != "" || q.Get("extensions") != "" {
 				env := envelope{Query: query, OperationName: q.Get("operationName")}
 				if raw := q.Get("variables"); raw != "" {
@@ -656,7 +672,7 @@ func parseExchange(ex models.Exchange) []operation {
 		}
 		keptRoots := roots[:0:0]
 		for _, root := range roots {
-			if !skippedByDirective(root.directives) {
+			if !root.conflict && !skippedByDirective(root.directives) {
 				keptRoots = append(keptRoots, root)
 			}
 		}
@@ -923,6 +939,27 @@ func decodeValue(dec *json.Decoder, depth int) (any, bool) {
 	}
 }
 
+// duplicateParamValues reports a GraphQL envelope
+// parameter repeated with different values in a GET or
+// form encoding: Go reads the first, PHP/Django the
+// last, Express an array — a differential the inventory
+// must not judge through (lane F 2026-12-30). A
+// same-value repeat is unambiguous.
+func duplicateParamValues(vals url.Values) bool {
+	for _, name := range []string{
+		"query", "variables", "operationName", "extensions",
+	} {
+		seen := map[string]bool{}
+		for _, v := range vals[name] {
+			seen[v] = true
+		}
+		if len(seen) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // envelopeOf reads a GraphQL envelope with exact
 // (case-sensitive) keys: {"Query": ...} is not a
 // GraphQL request a server would execute. Variables may
@@ -963,26 +1000,116 @@ func dedupeGlobals(in []globalid.GlobalID) []globalid.GlobalID {
 	seen := map[string]bool{}
 	out := []globalid.GlobalID{}
 	for _, g := range in {
-		if !seen[g.Key()] {
-			seen[g.Key()] = true
+		if !seen[canonicalGlobalKey(g)] {
+			seen[canonicalGlobalKey(g)] = true
 			out = append(out, g)
 		}
 	}
 	return out
 }
 
+// canonicalLocalID renders a global ID's local part the
+// way an integer/UUID-keyed resolver resolves it:
+// "042", "+42", " 42" and "42.0" are object 42, UUID and
+// ObjectId case does not change identity (lane F
+// 2026-12-30; the plain-ID canonicalNumericID rule).
+func canonicalLocalID(local string) string {
+	k := strings.TrimSpace(local)
+	if len(k) == 38 && k[0] == '{' && k[37] == '}' &&
+		uuidLike(k[1:37]) {
+		return strings.ToLower(k[1:37])
+	}
+	if uuidLike(k) || len(k) == 24 && isHex(k) {
+		return strings.ToLower(k)
+	}
+	if canon, ok := canonicalNumericID(k); ok {
+		return canon
+	}
+	return k
+}
+
+// canonicalGlobalKey keys a global ID by dialect, service,
+// type and canonical local ID: spelling variants of one
+// object share a key, gid vs base64 and service vs service
+// never equate.
+func canonicalGlobalKey(g globalid.GlobalID) string {
+	return g.Format + "\x00" + g.Service + "\x00" + g.Type +
+		"\x00" + canonicalLocalID(g.LocalID)
+}
+
+var globalTypeRe = regexp.MustCompile(
+	`^[_A-Za-z][_0-9A-Za-z]*((::|[.-])[_A-Za-z][_0-9A-Za-z]*)*$`)
+
 // decodeGlobalLoose decodes a global ID allowing the
 // whitespace spellings lax base64 resolvers accept
-// (padding, embedded newlines): the clean and padded
-// spellings are one object (2026-12-26).
+// (padding, embedded newlines, BOM/NBSP/format characters
+// Node/Ruby/Python base64 ignores): the clean and padded
+// spellings are one object (2026-12-26, lane F
+// 2026-12-30). A local spelling the strict decoder
+// rejects ("User:+42", "User: 42") still resolves on an
+// integer-keyed resolver, so it is canonicalised and
+// re-decoded — narrowly, only when the local part is a
+// numeric/UUID spelling variant of a canonical ID.
 func decodeGlobalLoose(value string) (globalid.GlobalID, bool) {
 	stripped := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+		if unicode.IsSpace(r) || isFormatRune(r) {
 			return -1
 		}
 		return r
 	}, value)
-	return globalid.Decode(stripped)
+	if g, ok := globalid.Decode(stripped); ok {
+		return g, true
+	}
+	// gid://service/Type/local with a variant local.
+	if rest, found := strings.CutPrefix(stripped, "gid://"); found {
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) == 3 && globalTypeRe.MatchString(parts[1]) {
+			if canon, ok := variantLocal(parts[2]); ok {
+				return globalid.Decode("gid://" + parts[0] + "/" +
+					parts[1] + "/" + canon)
+			}
+		}
+		return globalid.GlobalID{}, false
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		raw, err := enc.DecodeString(stripped)
+		if err != nil {
+			continue
+		}
+		text := string(raw)
+		i := strings.LastIndex(text, ":")
+		if i <= 0 {
+			continue
+		}
+		typ, local := text[:i], text[i+1:]
+		if !globalTypeRe.MatchString(typ) {
+			continue
+		}
+		if canon, ok := variantLocal(local); ok {
+			return globalid.Decode(base64.StdEncoding.EncodeToString(
+				[]byte(typ + ":" + canon)))
+		}
+	}
+	return globalid.GlobalID{}, false
+}
+
+// variantLocal canonicalises a local ID only when it is a
+// spelling variant (padding, sign, leading zeros, case)
+// of a numeric/UUID/ObjectId ID; anything else is not
+// this decoder's business.
+func variantLocal(local string) (string, bool) {
+	canon := canonicalLocalID(local)
+	if canon == local {
+		return "", false
+	}
+	if _, ok := canonicalNumericID(canon); ok ||
+		uuidLike(canon) || len(canon) == 24 && isHex(canon) {
+		return canon, true
+	}
+	return "", false
 }
 
 // topVariableName recovers the top-level variable name
@@ -1275,8 +1402,18 @@ var varDefNameRe = regexp.MustCompile(`\$\s*([A-Za-z_][A-Za-z0-9_]*)\s*:`)
 func variableDefaults(query, opName string) map[string][]defaultValue {
 	masked, header := operationHeader(query, opName)
 	out := map[string][]defaultValue{}
+	// A duplicated variable definition is a first-wins /
+	// last-wins differential; its default binds nothing
+	// the inventory may judge (lane F 2026-12-30).
+	defCount := map[string]int{}
+	for _, m := range varDefNameRe.FindAllStringSubmatch(masked, -1) {
+		defCount[m[1]]++
+	}
 	for _, m := range varDefNameRe.FindAllStringSubmatchIndex(masked, -1) {
 		name := masked[m[2]:m[3]]
+		if defCount[name] > 1 {
+			continue
+		}
 		rest := masked[m[1]:]
 		// Skip the type: name / [type], optional ! each level.
 		i := 0
@@ -1383,6 +1520,9 @@ func valueSpan(masked, orig string, start int) int {
 // value's original text.
 func defaultLeaves(raw string) []defaultValue {
 	raw = strings.TrimSpace(raw)
+	if duplicateArgName(raw) {
+		return nil
+	}
 	switch {
 	case strings.HasPrefix(raw, "{"):
 		var out []defaultValue
@@ -1450,8 +1590,15 @@ var boolDefaultRe = regexp.MustCompile(
 func boolVariableDefaults(query, opName string) map[string]bool {
 	masked, _ := operationHeader(query, opName)
 	out := map[string]bool{}
+	dup := map[string]bool{}
 	for _, m := range boolDefaultRe.FindAllStringSubmatch(masked, -1) {
+		if _, seen := out[m[1]]; seen {
+			dup[m[1]] = true
+		}
 		out[m[1]] = m[2] == "true"
+	}
+	for name := range dup {
+		delete(out, name)
 	}
 	return out
 }
@@ -1737,19 +1884,30 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 		if !found {
 			return "", nil, nil, nil, nil, nil, nil
 		}
+		// A duplicated operation name with a different body
+		// is a first-wins / last-wins differential; judge
+		// neither definition (lane F 2026-12-30).
+		for _, d := range defs {
+			if d.name == opName &&
+				(d.typ != chosen.typ ||
+					query[d.start:d.end] != query[chosen.start:chosen.end]) {
+				return "", nil, nil, nil, nil, nil, nil
+			}
+		}
 	}
 	segments := []docSegment{{
 		masked: masked[chosen.start:chosen.end],
 		orig:   query[chosen.start:chosen.end],
 		atRoot: true,
 	}}
-	roots, selected, aliases, spreads, rootVars, skippedVars := walkSelection(segments[0].masked, skip)
+	roots, selected, aliases, spreads, rootVars, skippedVars := walkSelection(segments[0].masked, segments[0].orig, skip)
 	// Only fragments actually spread (transitively) from
 	// the chosen operation count as selected; a root-level
 	// spread contributes its root fields. An unspread
 	// fragment definition selects nothing.
 	type fragDef struct{ start, end int }
 	fragDefs := map[string]fragDef{}
+	ambiguousFrag := map[string]bool{}
 	for _, m := range fragDefRe.FindAllStringSubmatchIndex(masked, -1) {
 		if braceDepth(masked[:m[0]]) != 0 {
 			continue
@@ -1759,15 +1917,29 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 			continue
 		}
 		start, end := span(m[1] + open)
-		fragDefs[masked[m[2]:m[3]]] = fragDef{start, end}
+		name := masked[m[2]:m[3]]
+		// A duplicated fragment name with a different body
+		// is a first-wins / last-wins differential; the
+		// spread expands to neither (lane F 2026-12-30).
+		if prev, dup := fragDefs[name]; dup &&
+			query[prev.start:prev.end] != query[start:end] {
+			ambiguousFrag[name] = true
+			continue
+		}
+		if !ambiguousFrag[name] {
+			fragDefs[name] = fragDef{start, end}
+		}
+	}
+	for name := range ambiguousFrag {
+		delete(fragDefs, name)
 	}
 	seen := map[string]bool{}
 	for _, f := range selected {
 		seen[f] = true
 	}
-	seenRoot := map[string]bool{}
-	for _, r := range roots {
-		seenRoot[r.key] = true
+	seenRoot := map[string]int{}
+	for i, r := range roots {
+		seenRoot[r.key] = i
 	}
 	// A fragment spread under two different roots executes
 	// in both subtrees, so expansion is keyed by context,
@@ -1814,7 +1986,7 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 			rootKey: enclosing,
 		}
 		segments = append(segments, seg)
-		fragRoots, fragSel, fragAliases, fragSpreads, fragRootVars, fragSkipped := walkSelection(seg.masked, skip)
+		fragRoots, fragSel, fragAliases, fragSpreads, fragRootVars, fragSkipped := walkSelection(seg.masked, seg.orig, skip)
 		for v := range fragSkipped {
 			skippedVars[v] = true
 		}
@@ -1839,10 +2011,18 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 		}
 		if fragAtRoot {
 			for _, r := range fragRoots {
-				if !seenRoot[r.key] {
-					seenRoot[r.key] = true
-					roots = append(roots, r)
+				if idx, dup := seenRoot[r.key]; dup {
+					// Same response key, different field or
+					// arguments: a merging conflict, judged
+					// as neither root (lane F 2026-12-30).
+					if roots[idx].field != r.field ||
+						roots[idx].args != r.args || r.conflict {
+						roots[idx].conflict = true
+					}
+					continue
 				}
+				seenRoot[r.key] = len(roots)
+				roots = append(roots, r)
 			}
 			for key, vars := range fragRootVars {
 				for v := range vars {
@@ -1873,8 +2053,23 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 	if len(roots) == 0 {
 		return "", nil, nil, nil, nil, nil, nil
 	}
-	// A variable executed anywhere is not skipped-only.
-	for _, vars := range rootVars {
+	// A variable executed anywhere is not skipped-only;
+	// a conflicted root executes nothing the inventory
+	// may attribute, so its variables stay skipped-only
+	// unless a kept root also uses them.
+	conflicted := map[string]bool{}
+	for _, r := range roots {
+		if r.conflict {
+			conflicted[r.key] = true
+			for v := range rootVars[r.key] {
+				skippedVars[v] = true
+			}
+		}
+	}
+	for key, vars := range rootVars {
+		if conflicted[key] {
+			continue
+		}
 		for v := range vars {
 			delete(skippedVars, v)
 		}
@@ -2017,9 +2212,9 @@ var varUseRe = regexp.MustCompile(`\$\s*([A-Za-z_][A-Za-z0-9_]*)`)
 // ... @directive, or bare ... — all valid GraphQL)
 // contribute fields at the depth they appear, so a root
 // field reached only through one is still a root field.
-func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []string, map[string][]string, []spreadRef, map[string]map[string]bool, map[string]bool) {
+func walkSelection(body, orig string, skip func([]directiveUse) bool) ([]rootField, []string, map[string][]string, []spreadRef, map[string]map[string]bool, map[string]bool) {
 	roots := []rootField{}
-	seenRoot := map[string]bool{}
+	seenRoot := map[string]int{}
 	selected := []string{}
 	seenSel := map[string]bool{}
 	aliases := map[string][]string{}
@@ -2256,9 +2451,18 @@ func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []
 					varFrames[activeFrames[len(activeFrames)-1]].depth >= depth {
 					activeFrames = activeFrames[:len(activeFrames)-1]
 				}
+				// The spread inherits its enclosing fields'
+				// directives: a spread inside a
+				// @skip/@include-gated field never executes,
+				// and its IDs must not lend themselves to the
+				// enclosing root (lane F 2026-12-30).
+				dirs := frameDirs()
+				for _, idx := range activeFrames {
+					dirs = append(dirs, varFrames[idx].dirs...)
+				}
 				spreads = append(spreads, spreadRef{name: name,
 					depth: depth, rootKey: currentRoot,
-					directives: frameDirs()})
+					directives: dirs})
 				lastSpread = len(spreads) - 1
 				if depth == 1 {
 					currentRoot = ""
@@ -2293,11 +2497,44 @@ func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []
 			}
 			if depth == 1 {
 				currentRoot = key
-				currentRootDup = seenRoot[key]
-				if !seenRoot[key] {
-					seenRoot[key] = true
+				// Argument text (from the original, strings
+				// intact) is part of the root's merge
+				// identity: the same response key naming a
+				// different field or arguments is a merging
+				// conflict a first-wins / last-wins server
+				// resolves differently (lane F 2026-12-30).
+				args := ""
+				k := i
+				for k < len(body) && (body[k] == ' ' || body[k] == '\t' ||
+					body[k] == '\n' || body[k] == '\r') {
+					k++
+				}
+				if k < len(body) && body[k] == '(' {
+					level := 0
+					for end := k; end < len(body); end++ {
+						if body[end] == '(' {
+							level++
+						} else if body[end] == ')' {
+							level--
+							if level == 0 {
+								args = normaliseArgs(orig[k : end+1])
+								break
+							}
+						}
+					}
+				}
+				idx, dup := seenRoot[key]
+				currentRootDup = dup
+				if dup {
+					if roots[idx].field != name ||
+						roots[idx].args != args {
+						roots[idx].conflict = true
+					}
+				} else {
+					seenRoot[key] = len(roots)
 					roots = append(roots, rootField{field: name,
-						key: key, directives: frameDirs()})
+						key: key, directives: frameDirs(),
+						args: args})
 				}
 			}
 			if depth >= 1 {
@@ -2326,6 +2563,88 @@ func walkSelection(body string, skip func([]directiveUse) bool) ([]rootField, []
 // spaces there), so '@ , skip' and '$ , id' read as the
 // directive and variable a server sees (lane BJ
 // 2026-12-29).
+// normaliseArgs renders an argument list for merge
+// identity: ignored tokens (whitespace, commas) outside
+// string literals drop, string contents stay verbatim.
+func normaliseArgs(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '"' && strings.HasPrefix(s[i:], `"""`):
+			end := strings.Index(s[i+3:], `"""`)
+			if end < 0 {
+				b.WriteString(s[i:])
+				return b.String()
+			}
+			b.WriteString(s[i : i+3+end+3])
+			i += 3 + end + 2
+		case s[i] == '"':
+			j := i + 1
+			for j < len(s) {
+				if s[j] == '\\' {
+					j += 2
+					continue
+				}
+				if s[j] == '"' {
+					break
+				}
+				j++
+			}
+			if j >= len(s) {
+				b.WriteString(s[i:])
+				return b.String()
+			}
+			b.WriteString(s[i : j+1])
+			i = j
+		case s[i] == ' ' || s[i] == '\t' || s[i] == '\n' ||
+			s[i] == '\r' || s[i] == ',':
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// duplicateArgName reports an argument or input-object
+// field name repeated within one container of an
+// argument list: invoice(id:"1", id:"2") and
+// filter:{id:"1", id:"2"} are first-wins / last-wins
+// differentials. The same leaf name in two different
+// input objects is ordinary (lane F 2026-12-30).
+func duplicateArgName(args string) bool {
+	masked := maskStringsAndComments(args)
+	stack := []map[string]bool{{}}
+	for i := 0; i < len(masked); {
+		switch {
+		case masked[i] == '(' || masked[i] == '[' ||
+			masked[i] == '{':
+			stack = append(stack, map[string]bool{})
+			i++
+		case masked[i] == ')' || masked[i] == ']' ||
+			masked[i] == '}':
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		case isIdentStart(masked[i]):
+			loc := identRe.FindStringIndex(masked[i:])
+			name := masked[i : i+loc[1]]
+			i += loc[1]
+			j := skipIgnored(masked, i)
+			if j < len(masked) && masked[j] == ':' {
+				top := stack[len(stack)-1]
+				if top[name] {
+					return true
+				}
+				top[name] = true
+			}
+		default:
+			i++
+		}
+	}
+	return false
+}
+
 func skipIgnored(s string, i int) int {
 	for i < len(s) && (s[i] == ' ' || s[i] == '\t' ||
 		s[i] == '\n' || s[i] == '\r') {
@@ -2549,6 +2868,11 @@ func harvestInlineIDs(segments []docSegment, skip func([]directiveUse) bool) (ma
 		pending       []pendingID
 	}
 	harvestArgs := func(args string, sink func(name, value string, named bool)) {
+		if duplicateArgName(args) {
+			// Ambiguous which value executed; harvest
+			// neither spelling (lane F 2026-12-30).
+			return
+		}
 		args = stripComments(args)
 		spans := stringSpans(args)
 		insideString := func(pos int) bool {
@@ -2896,6 +3220,8 @@ type rootField struct {
 	field      string
 	key        string // response key: alias when aliased
 	directives []directiveUse
+	args       string // normalised argument text, merge identity
+	conflict   bool   // response key reused for a different field/args
 }
 
 // directiveUse is one @skip/@include occurrence with

@@ -342,11 +342,14 @@ func normalizeField(field string) string {
 			return r - 0xfee0
 		case r == 0x3000:
 			return ' '
-		case r < 0x20 || r == 0x7f ||
-			(r >= 0x200b && r <= 0x200f) ||
-			(r >= 0x202a && r <= 0x202e) ||
-			(r >= 0x2060 && r <= 0x2064) ||
-			r == 0x00ad || r == 0xfeff:
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+			unicode.Is(unicode.Cf, r) || r == 0x2065:
+			// The whole format category, not an enumerated
+			// subset: bidi isolates, tag characters and
+			// U+0600/U+070F spellings dodged the guards
+			// (lane CD wave11 second pass, the scope
+			// wave31 class). U+2065 is unassigned in the
+			// format block; C1 controls ride along.
 			return -1
 		}
 		if unicode.Is(unicode.Mn, r) {
@@ -422,6 +425,23 @@ var smallCapLatin = map[rune]rune{
 
 func sameField(a, b string) bool {
 	return strings.EqualFold(normalizeField(a), normalizeField(b))
+}
+
+// tunnelProbeField reports whether a (normalised) probe
+// field names a method-override carrier. A plain "method"
+// property is an ordinary writable field and stays
+// probeable; the underscore/override spellings are the
+// tunnel frameworks honour.
+func tunnelProbeField(field string) bool {
+	switch strings.ToLower(field) {
+	case "_method", "__method", "_method_override",
+		"method_override", "methodoverride",
+		"http_method_override", "x-http-method-override",
+		"x_http_method_override", "x-method-override",
+		"x_method_override":
+		return true
+	}
+	return false
 }
 
 // lookupCandidates collects every value the re-read carries
@@ -654,6 +674,19 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			continue
 		}
 		seenProbes[probeKey] = true
+		if tunnelProbeField(probe.Field) {
+			// The probe field itself must not be the
+			// method tunnel: injecting _method=DELETE
+			// would turn the recorded update into a
+			// destructive verb the verdict never
+			// ordered (lane N 2026-12-30).
+			results = append(results, models.PropertyProbeResult{
+				Field: probe.Field, PlantedValue: probe.PlantedValue,
+				Verdict: "inconclusive",
+				Detail:  "Probe field names a method-override tunnel; no injection sent.",
+			})
+			continue
+		}
 		if contaminated {
 			results = append(results, models.PropertyProbeResult{
 				Field: probe.Field, PlantedValue: probe.PlantedValue,

@@ -484,6 +484,55 @@ var sensitiveQueryWords = map[string]bool{
 	"seedphrase": true, "mnemonic": true,
 }
 
+// destructiveCarrierParam reports whether a query or
+// matrix parameter is a method-override tunnel or an
+// action carrier naming a state-changing action (lane
+// BM 2026-12-30). cleanDraftURL stripped only _method
+// and action, so method=/method_override=/
+// x-*-method-override=/_method[]=DELETE and
+// verb/op/cmd/...=delete — spellings mutation already
+// classifies destructive — rode into every drafted
+// check, read leg included, for a tunnelling stack to
+// execute. Override names strip whatever their value
+// (as _method always did); action names strip only
+// when the value names a write, so type=note stays.
+func destructiveCarrierParam(name, value string) bool {
+	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
+	name = strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(name))
+	switch name {
+	case "-method", "method", "method-override",
+		"http-method-override", "x-http-method-override",
+		"x-method-override", "x-http-method",
+		"x-original-http-method", "x-original-method",
+		"x-method", "x-override-method", "override-method":
+		return true
+	case "action", "operation", "op", "cmd", "command",
+		"verb", "intent", "do", "task", "type", "kind":
+		for _, w := range segmentWords(value) {
+			switch w {
+			case "delete", "remove", "destroy", "wipe",
+				"purge", "erase", "transfer", "grant",
+				"revoke", "reset", "share", "archive",
+				"publish", "duplicate", "clone", "star",
+				"pin", "approve", "reject", "restore",
+				"undelete", "deactivate", "disable",
+				"cancel", "refund", "void", "suspend",
+				"promote", "demote", "impersonate",
+				"elevate", "ban", "block", "lock",
+				"unlock", "kill", "terminate",
+				"truncate", "unpublish", "deprovision",
+				"expire", "create", "update", "save",
+				"edit", "add", "insert", "modify",
+				"close", "put", "patch", "post",
+				"mutation":
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sensitiveParam(name string) bool {
 	words := segmentWords(name)
 	for _, w := range words {
@@ -539,8 +588,9 @@ func cleanDraftURL(raw string) string {
 				"extensions", "persistedquery", "action":
 				continue
 			}
-			if v, ok := repeatedlyUnescape(value, true); !ok ||
-				credentialShaped(v) || markerShaped(v) {
+			v, ok := repeatedlyUnescape(value, true)
+			if !ok || credentialShaped(v) || markerShaped(v) ||
+				destructiveCarrierParam(decoded, v) {
 				continue
 			}
 			kept = append(kept, pair)
@@ -557,7 +607,8 @@ func cleanDraftURL(raw string) string {
 				decodedName, nameOK := repeatedlyUnescape(name, false)
 				decodedValue, valueOK := repeatedlyUnescape(value, false)
 				if nameOK && valueOK && !sensitiveParam(decodedName) &&
-					!credentialShaped(decodedValue) && !markerShaped(decodedValue) {
+					!credentialShaped(decodedValue) && !markerShaped(decodedValue) &&
+					!destructiveCarrierParam(decodedName, decodedValue) {
 					kept = append(kept, param)
 				}
 			}

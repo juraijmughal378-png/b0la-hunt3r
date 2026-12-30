@@ -70,13 +70,18 @@ func TestLaneVProxyIdentityHeadersNotCarried(t *testing.T) {
 func TestLaneVTraceSecretFieldSpellings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Access", "RESPACCESSSECRET")
-		fmt.Fprint(w, `{"private_key":"RESPPRIVSECRET","access_key":"RESPAKSECRET","pwd":"RESPPWDSECRET","sid":"RESPSIDSECRET","_csrf":"RESPCSRFSECRET","bearer":"RESPBEARERSECRET","refresh":"RESPREFRESHSECRET","access":"RESPACCESSFIELD","pass\u0077ord":"RESPUNICODESECRET","note":"ok"}`)
+		fmt.Fprint(w, `{"private_key":"RESPPRIVSECRET","access_key":"RESPAKSECRET","pwd":"RESPPWDSECRET","sid":"RESPSIDSECRET","_csrf":"RESPCSRFSECRET","bearer":"RESPBEARERSECRET","refresh":"RESPREFRESHSECRET","access":"RESPACCESSFIELD","pass\u0077ord":"RESPUNICODESECRET","req_pwd":"REQPWDSECRET","req_sid":"REQSIDSECRET","req_csrf":"REQCSRFSECRET","req_private_key":"REQPRIVSECRET","note":"ok"}`)
 	}))
 	defer srv.Close()
 	res, err := fastEngine().Replay(context.Background(), models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL:         srv.URL + "/x?refresh=URLREFRESHSECRET&access=URLACCESSSECRET&view=full",
-		RequestBody: "pwd=REQPWDSECRET&sid=REQSIDSECRET&csrf=REQCSRFSECRET&private_key=REQPRIVSECRET",
+		URL: srv.URL + "/x?view=full",
+		// Credential form fields in the recorded body are
+		// refused before traffic since lane E 2026-12-30,
+		// and bare refresh/access URL carriers since lane
+		// CC 2026-12-30, so the REQ secrets ride the
+		// response body.
+		RequestBody: "note=hello",
 	}, bob)
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +94,6 @@ func TestLaneVTraceSecretFieldSpellings(t *testing.T) {
 		"RESPACCESSSECRET", "RESPPRIVSECRET", "RESPAKSECRET", "RESPPWDSECRET",
 		"RESPSIDSECRET", "RESPCSRFSECRET", "RESPBEARERSECRET", "RESPREFRESHSECRET",
 		"RESPACCESSFIELD", "RESPUNICODESECRET",
-		"URLREFRESHSECRET", "URLACCESSSECRET",
 		"REQPWDSECRET", "REQSIDSECRET", "REQCSRFSECRET", "REQPRIVSECRET",
 	} {
 		if strings.Contains(blob, secret) {

@@ -89,13 +89,17 @@ func TestExtraWave3AuthShapedFusedSpellings(t *testing.T) {
 		for _, name := range []string{"X-Authentication", "Authorisation", "X-Secretkey", "X-Authkey", "X-Sessionkey"} {
 			got[name] = r.Header.Get(name)
 		}
+		// secretkey= in the recorded URL is refused as a
+		// credential carrier since lane E 2026-12-30, so
+		// Q3 rides the response side for trace redaction.
+		w.Header().Set("X-Note", "secretkey=Q3SECRET")
 		fmt.Fprint(w, "ok")
 	}))
 	defer srv.Close()
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x?authentication=Q1SECRET&authorisation=Q2SECRET&secretkey=Q3SECRET&oauth=Q4SECRET",
+		URL: srv.URL + "/x?authentication=Q1SECRET&authorisation=Q2SECRET&oauth=Q4SECRET",
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "X-Authentication", Present: true, Value: "H1SECRET"},
 			{Name: "Authorisation", Present: true, Value: "H2SECRET"},

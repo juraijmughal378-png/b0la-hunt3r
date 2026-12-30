@@ -118,7 +118,13 @@ func NewCrawler(client *http.Client, s *scope.Scope, manager *session.SessionMan
 	if clone.Transport == nil {
 		clone.Transport = &http.Transport{Proxy: nil}
 	} else if transport, ok := clone.Transport.(*http.Transport); ok {
-		clone.Transport = transport.Clone()
+		direct := transport.Clone()
+		// A preset Proxy would route authenticated crawl
+		// traffic through a proxy outside the allowlist
+		// (lane E 2026-12-30); replay already drops it,
+		// the crawler kept it on the cloned transport.
+		direct.Proxy = nil
+		clone.Transport = direct
 	}
 	client = &clone
 	if s == nil {

@@ -115,8 +115,25 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 	// Windows-backed servers treat it. Encoded digits
 	// still decode to the same object.
 	segments := []string{}
+	matrixParams := map[string][]string{}
 	for _, rawSeg := range strings.Split(parsed.EscapedPath(), "/") {
 		if i := strings.Index(rawSeg, ";"); i >= 0 {
+			// Matrix parameters (;tenant=acme) are subtree
+			// context exactly like query parameters; the
+			// segment value alone pooled distinct tenants
+			// (lane F 2026-12-30).
+			for _, pair := range strings.Split(rawSeg[i+1:], ";") {
+				name, value, _ := strings.Cut(pair, "=")
+				if decoded, derr := url.PathUnescape(name); derr == nil {
+					name = decoded
+				}
+				if decoded, derr := url.PathUnescape(value); derr == nil {
+					value = decoded
+				}
+				if name != "" {
+					matrixParams[name] = append(matrixParams[name], value)
+				}
+			}
 			rawSeg = rawSeg[:i]
 		}
 		seg := rawSeg
@@ -157,7 +174,7 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 			lastNumeric, value, lastTemplate = i, v, template
 		}
 	}
-	parentOf := func(upto int) string {
+	parentOf := func(upto int, excludeQueryParam string) string {
 		parts := []string{}
 		for i := 0; i < upto && i < len(ids); i++ {
 			if ids[i].ok {
@@ -183,6 +200,16 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 					"seg="+hex.EncodeToString(sum[:8]))
 			}
 		}
+		// Query-string and matrix context (tenant,
+		// category, principal beside the object ID) is
+		// subtree identity too: pooling it fabricated a
+		// walk from two contexts' halves (lane F
+		// 2026-12-30). Volatile tracking/session and
+		// representation parameters stay out so rotating
+		// them cannot split a real walk.
+		parts = append(parts,
+			contextParts(parsed.Query(), excludeQueryParam)...)
+		parts = append(parts, contextParts(matrixParams, "")...)
 		return strings.Join(parts, "\x00")
 	}
 	// Query-carried ID walk (?id=1..6). A query ID wins
@@ -190,8 +217,14 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 	// non-final one (a tenant/version/date number must
 	// not mask the varying object ID); a final path ID
 	// is the object and wins over the query.
-	if qname, qv, ok := queryID(parsed); ok &&
+	if qname, qraw, qv, ok := queryID(parsed); ok &&
 		(lastNumeric < 0 || lastNumeric != len(segments)-1) {
+		if ambiguousIDParam(parsed, qraw) {
+			// ?id=1&id=2 is a first-wins / last-wins
+			// differential; judge neither spelling
+			// (lane F 2026-12-30).
+			return "", "", 0, false
+		}
 		parts := []string{}
 		for _, seg := range segments {
 			parts = append(parts, foldSegment(seg))
@@ -202,7 +235,7 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 		// (review 2026-12-26).
 		return "/" + strings.Join(parts, "/") + "?" +
 				renderQueryParam(qname) + "={id}",
-			parentOf(len(segments)), qv, true
+			parentOf(len(segments), qraw), qv, true
 	}
 	if lastNumeric < 0 {
 		return "", "", 0, false
@@ -212,7 +245,7 @@ func familyOfParent(rawURL string) (family, parent string, id int64, ok bool) {
 		parts = append(parts, foldSegment(seg))
 	}
 	return "/" + strings.Join(parts, "/") + "/" + lastTemplate,
-		parentOf(lastNumeric), value, true
+		parentOf(lastNumeric, ""), value, true
 }
 
 // segmentID extracts a numeric object ID from one path
@@ -347,7 +380,7 @@ func foldDigits(s string) string {
 	}, s)
 }
 
-func queryID(parsed *url.URL) (string, int64, bool) {
+func queryID(parsed *url.URL) (string, string, int64, bool) {
 	query := parsed.Query()
 	contextNames := map[string]bool{
 		"user_id": true, "userid": true, "owner_id": true,
@@ -410,17 +443,132 @@ func queryID(parsed *url.URL) (string, int64, bool) {
 		raw := foldDigits(strings.Map(foldLookalike, query.Get(name.raw)))
 		if numericRe.MatchString(raw) {
 			if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
-				return name.folded, v, true
+				return name.folded, name.raw, v, true
 			}
 		}
 		if len(raw) > 2 && (strings.HasPrefix(raw, "0x") ||
 			strings.HasPrefix(raw, "0X")) {
 			if v, err := strconv.ParseInt(raw[2:], 16, 64); err == nil {
-				return name.folded, v, true
+				return name.folded, name.raw, v, true
 			}
 		}
 	}
-	return "", 0, false
+	return "", "", 0, false
+}
+
+// ambiguousIDParam reports an ID query parameter repeated
+// with values naming different objects.
+func ambiguousIDParam(parsed *url.URL, rawName string) bool {
+	seen := map[int64]bool{}
+	for _, raw := range parsed.Query()[rawName] {
+		v := foldDigits(strings.Map(foldLookalike, raw))
+		var n int64
+		var err error
+		if len(v) > 2 && (strings.HasPrefix(v, "0x") ||
+			strings.HasPrefix(v, "0X")) {
+			n, err = strconv.ParseInt(v[2:], 16, 64)
+		} else {
+			n, err = strconv.ParseInt(v, 10, 64)
+		}
+		if err != nil {
+			return true
+		}
+		seen[n] = true
+	}
+	return len(seen) > 1
+}
+
+// volatileParam reports a query/matrix parameter that is
+// not subtree identity: credentials and session material,
+// tracking/click IDs, cache-busters, pagination/sort and
+// representation choices. Including one would split a
+// real walk when it rotates; excluding a context
+// parameter would pool distinct subtrees, so the list is
+// deliberately narrow.
+func volatileParam(name string) bool {
+	folded := strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, name)
+	key := strings.NewReplacer("-", "", "_", "", ".", "").
+		Replace(strings.ToLower(folded))
+	if strings.HasPrefix(key, "utm") {
+		return true
+	}
+	switch key {
+	case "token", "accesstoken", "authtoken", "refreshtoken",
+		"idtoken", "session", "sessionid", "jsessionid",
+		"auth", "apikey", "password", "passwd", "pwd",
+		"secret", "credential", "credentials", "bearer",
+		"cookie", "otp", "signature", "sig", "expires",
+		"expiry", "nonce", "timestamp", "ts", "time", "_",
+		"cachebuster", "cb", "fbclid", "gclid", "dclid",
+		"msclkid", "mceid", "mccid", "yclid", "twclid",
+		"page", "perpage", "pagesize", "limit", "offset",
+		"cursor", "sort", "order", "orderby", "direction",
+		"format", "output", "lang", "language", "locale",
+		"currency", "timezone", "tz", "theme", "view",
+		"fields", "include", "expand", "embed":
+		return true
+	}
+	return false
+}
+
+// contextParts hashes the stable context parameters into
+// aggregation-tuple parts: distinct values are distinct
+// subtrees, values never print, and parameter order or
+// same-value repeats cannot split a walk. The order of
+// distinct values under one repeated name is kept
+// (lane BT 2026-12-30): tenant=acme&tenant=globex and
+// its reverse resolve to different tenants on
+// first-wins vs last-wins parsers, so sorting the
+// values pooled two subtrees into one fabricated walk.
+// Lookalike/format spellings of the name fold, exactly
+// as queryID folds them, so they cannot split a walk.
+func contextParts(params map[string][]string, exclude string) []string {
+	foldName := func(name string) string {
+		return strings.Map(func(r rune) rune {
+			if isFormatRune(r) {
+				return -1
+			}
+			return foldLookalike(r)
+		}, name)
+	}
+	byFolded := map[string][]string{}
+	rawNames := make([]string, 0, len(params))
+	for name := range params {
+		rawNames = append(rawNames, name)
+	}
+	sort.Strings(rawNames)
+	for _, name := range rawNames {
+		folded := foldName(name)
+		if folded == foldName(exclude) || volatileParam(name) {
+			continue
+		}
+		byFolded[folded] = append(byFolded[folded], params[name]...)
+	}
+	names := make([]string, 0, len(byFolded))
+	for name := range byFolded {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := []string{}
+	for _, name := range names {
+		// Collapse only consecutive repeats: acme&acme is
+		// unambiguous, acme&globex&acme is not acme&globex.
+		deduped := []string{}
+		for _, v := range byFolded[name] {
+			if len(deduped) == 0 || deduped[len(deduped)-1] != v {
+				deduped = append(deduped, v)
+			}
+		}
+		sum := sha256.Sum256([]byte(name + "\x00" +
+			strings.Join(deduped, "\x00")))
+		parts = append(parts, "ctx="+hex.EncodeToString(sum[:8]))
+	}
+	return parts
 }
 
 func foldSegment(seg string) string {

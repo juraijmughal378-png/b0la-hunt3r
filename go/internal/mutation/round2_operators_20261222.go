@@ -208,8 +208,8 @@ const unknownOverrideVerb = "\x00unknown"
 // by method-override payloads embedded in the entry
 // itself: override headers, _method/method_override
 // query parameters, and _method/method_override body
-// fields (JSON member under a JSON or missing content
-// type, form field under a form or missing one; XML and
+// fields, judged by the body's shape rather than its
+// declared content type (lane H 2026-12-30; XML and
 // multipart _method shapes are reported as unknown).
 // Values are upper-cased; empty values name no verb.
 // These payloads ride along on replay whether or not
@@ -239,10 +239,14 @@ func embeddedOverrideVerbs(e PlanEntry) []string {
 			add(e.Headers[name])
 		}
 	}
-	for _, v := range pairOverrideValues(splitURL(e.URL).query) {
+	parts := splitURL(e.URL)
+	for _, v := range pairOverrideValues(parts.query) {
 		add(v)
 	}
-	for _, v := range bodyOverrideValues(e.Body, e.ContentType) {
+	for _, v := range matrixOverrideValues(parts.path) {
+		add(v)
+	}
+	for _, v := range bodyOverrideValues(e.Body) {
 		add(v)
 	}
 	return verbs
@@ -332,6 +336,27 @@ func mayContainOverrideCarrier(s string) bool {
 		strings.Contains(s, `\u`)
 }
 
+// matrixOverrideValues returns the override verbs named
+// by matrix parameters on path segments
+// (/notes/42;_method=DELETE): stacks that bind matrix
+// parameters — the same stacks the matrix action=
+// check in urlDestructiveAction exists for — execute
+// the tunnel, so it must classify like the query form
+// (lane BM 2026-12-30; previously invisible, leaving
+// safe/read and AutoSafe labels on a DELETE tunnel).
+func matrixOverrideValues(path string) []string {
+	if !strings.Contains(path, ";") {
+		return nil
+	}
+	var values []string
+	for _, seg := range strings.Split(path, "/") {
+		if _, matrix, ok := strings.Cut(seg, ";"); ok {
+			values = append(values, pairOverrideValues(matrix)...)
+		}
+	}
+	return values
+}
+
 func pairOverrideValues(pairs string) []string {
 	if !mayContainOverrideCarrier(pairs) {
 		return nil
@@ -392,36 +417,39 @@ func bodyHasOverrideShape(body string) bool {
 }
 
 // bodyOverrideValues returns the override verbs a body
-// carries under its content type (see
-// embeddedOverrideVerbs).
-func bodyOverrideValues(body, contentType string) []string {
+// carries (see embeddedOverrideVerbs). Dispatch is on
+// the body's shape, never its declared content type
+// (lane H 2026-12-30): a JSON {"_method":"DELETE"}
+// labelled text/plain, form or text/json, and a form
+// _method=DELETE labelled JSON, previously scanned
+// under the label's grammar, found no carrier, and
+// rode into the safe QUERY verb-swap entry — yet a
+// stack that sniffs or re-parses the body, the parser
+// disagreement round 2 exists to probe, would act on
+// the tunnel ungated. XML and multipart shapes report
+// only their _method shapes, as unknown; a form scan
+// there would false-positive on escaped values.
+func bodyOverrideValues(body string) []string {
 	if !mayContainOverrideCarrier(body) {
 		return nil
 	}
-	essence, _, _ := strings.Cut(contentType, ";")
-	essence = strings.ToLower(strings.TrimSpace(essence))
 	trimmed := strings.TrimSpace(strings.TrimPrefix(body, "\ufeff"))
 	switch {
-	case essence == "application/json" ||
-		strings.HasSuffix(essence, "+json") ||
-		(essence == "" && strings.HasPrefix(trimmed, "{") &&
-			json.Valid([]byte(trimmed))):
+	case strings.HasPrefix(trimmed, "{") ||
+		strings.HasPrefix(trimmed, "["):
 		return jsonOverrideValues(trimmed)
-	case essence == "application/x-www-form-urlencoded" ||
-		essence == "":
+	case strings.HasPrefix(trimmed, "<") ||
+		(strings.HasPrefix(trimmed, "--") &&
+			containsFoldASCII(body, "content-disposition")):
+		if bodyHasOverrideShape(body) {
+			return []string{unknownOverrideVerb}
+		}
+		return nil
+	default:
 		if bodyHasOverrideShape(body) {
 			return []string{unknownOverrideVerb}
 		}
 		return pairOverrideValues(body)
-	default:
-		// XML/multipart/other: only the _method shapes
-		// those parsers would bind are reported, as
-		// unknown; a form scan would false-positive on
-		// escaped values.
-		if bodyHasOverrideShape(body) {
-			return []string{unknownOverrideVerb}
-		}
-		return nil
 	}
 }
 
@@ -574,13 +602,21 @@ func isOverrideKey(key string) bool {
 	// Review 2026-12-26: http_method_override and the
 	// underscore spellings of the header carriers
 	// (x_http_method_override) tunnel the same verb;
-	// fold separators before judging.
-	key = strings.ReplaceAll(strings.ToLower(key), "_", "-")
+	// fold separators before judging. Lane H
+	// 2026-12-30: dot spellings fold too, and every
+	// carrier name recognised as a header
+	// (overrideCarrierNames) counts as a parameter
+	// key as well — x-method=DELETE slipped while
+	// the X-Method header was caught.
+	key = strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(key))
 	switch key {
 	case "-method", "method-override", "method",
 		"http-method-override",
 		"x-http-method-override", "x-method-override",
-		"x-http-method", "x-original-http-method":
+		"x-http-method", "x-original-http-method",
+		"x-original-method", "x-method",
+		"x-override-method", "override-method":
 		return true
 	}
 	return false
