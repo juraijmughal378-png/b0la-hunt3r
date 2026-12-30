@@ -1394,7 +1394,7 @@ for operators who do not remember subcommand names:
 /tmp/b0la-hunt3r menu
 ```
 
-It prints options `[1]`–`[12]` plus `[0]` Exit, reads
+It prints options `[1]`–`[14]` plus `[0]` Exit, reads
 one choice from stdin, and routes it: `[1]` Analyze
 recordings, `[2]` Validate config and `[9]`
 Permutation plan (`permplan`, §29) prompt for a file
@@ -1411,7 +1411,7 @@ subcommand, so `[4]` shows the `client-report` usage);
 not loop — after the routed command finishes, the
 process exits with that command's exit code. An
 unrecognised choice prints `Invalid choice. Please
-enter 1 to 12 (0 to exit).` and exits 1.
+enter 1 to 14 (0 to exit).` and exits 1.
 `menu` takes no arguments: any extra arg (including
 `--help`) is a usage error, `usage: b0la-hunt3r menu`
 on stderr, exit 2, and the menu does not start. EOF
@@ -1599,6 +1599,26 @@ DELETE), plain exit 0, `--fail-on-violation` exit 1,
 input errors exit 2. Records are operator-supplied and
 authenticity is not verified; a label is not an evidence
 pack. See `docs/telemetry-bola.md`.
+
+## 34. False-positive triage: `fp-triage` (2026-12-30)
+
+Triage Autorize-style flags with owner baseline/repeat,
+attacker, attacker-own and unauthenticated records;
+only a private marker in the attacker response (absent
+unauthenticated) confirms a leak. Public, empty/redacted
+and session-alias shapes are explicit false positives;
+inconclusive is never clean.
+
+```text
+/tmp/b0la-hunt3r fp-triage examples/fp-triage.json
+/tmp/b0la-hunt3r fp-triage --fail-on-confirmed examples/fp-triage.json; echo $?
+```
+
+Expected for the bundled sample (verified 2026-12-30):
+6 cases, `confirmed_leak=1`, one each public / empty-
+redacted / session-alias / enforced / inconclusive,
+plain exit 0, `--fail-on-confirmed` exit 1, input
+errors exit 2. See `docs/fp-triage.md`.
 
 ## Where next
 

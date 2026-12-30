@@ -20,7 +20,8 @@ packages, 8,950 Go test functions (counts dated
 Update 2026-12-27: CLI 201 (`perm-diff`, menu [11]),
 218 internal packages. Update 2026-12-28: CLI 202
 (`perm-trend`, menu [12]), 219 internal packages. Update 2026-12-29: CLI 203
-(`telemetry-bola`, menu [13]), 220 internal packages; final test counts in that day's
+(`telemetry-bola`, menu [13]), 220 internal packages. Update 2026-12-30: CLI 204
+(`fp-triage`, menu [14]), 221 internal packages; final test counts in that day's
 `CHANGELOG.md` entry. This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here
@@ -198,10 +199,16 @@ has run.
       done; do not claim it from the size).
 - [ ] Trademark/name check for any commercial offering.
 
-## Install & distribution — missing
+## Install & distribution — partial
 
 - [ ] One-command install (release binaries or
       `go install` path verified on a clean machine).
+      A source installer exists (`install.sh`, Kali/
+      Debian: builds from the clone, `--yes` for
+      scripted installs, `B0LA_INSTALL_DIR` override),
+      but it has not been verified on a clean machine
+      and there are no release binaries yet, so this
+      stays unchecked.
 - [ ] Versioned releases with changelog entries per tag
       (today: version is ldflags-stampable since
       2026-12-24 — `evidence.ToolVersion`/`main.version`
@@ -457,12 +464,14 @@ README). Every package ≥ 97.0%.
       interpreting surfaces demote hand-edited
       CONFIRMED rows carrying a known non-confirming
       rule instead of counting them as findings.
-- [ ] Canary alignment check (pending lane BE):
-      verify base64/hex/percent/entity spellings of
-      the canary marker are masked at every alignment
-      and prefix variant before release; do not
-      claim this closed until that lane reports and
-      its tests are in the tree.
+- [x] Canary alignment check: base64/hex/percent/
+      entity spellings of the canary marker are masked
+      at every alignment and prefix variant (the
+      alignment-2 prefix hole was closed 2026-12-24;
+      tests in `internal/canary/
+      encoded_echo_20261224_test.go` and
+      `mask_fuzz_20261224_test.go`, per
+      `docs/security.md`).
 - [x] Staticcheck sweep: unused declarations removed
       across the tree with no behaviour change;
       remaining findings are style or intentional

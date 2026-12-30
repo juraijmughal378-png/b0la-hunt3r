@@ -35,14 +35,14 @@ import re
 from dataclasses import replace
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from .models import Exchange, SessionValue
+from .models import Exchange, SessionValue, redacted_url
 
 _MAX_LOOKUP_DEPTH = 4
 
 # Normalised names (lowercase, non-alphanumerics removed) containing
 # any of these markers are session-bound. "token" alone is absent on
 # purpose — see the module docstring.
-_SESSION_MARKERS = ("csrf", "xsrf", "nonce")
+_SESSION_MARKERS = ("csrf", "xsrf", "nonce", "forgery")
 _SESSION_EXACT_NAMES = {
     "authenticitytoken",
     "requestverificationtoken",
@@ -51,6 +51,20 @@ _SESSION_EXACT_NAMES = {
     "sessiontoken",
     "anticsrf",
     "onetimepasswordtoken",
+    # Newer/framework names with no csrf/xsrf/nonce/forgery marker:
+    # Magento form_key, Discuz form_hash, Drupal form_build_id,
+    # Facebook fb_dtsg, generic security/synchronizer/one-time tokens.
+    "securitytoken",
+    "formkey",
+    "formhash",
+    "formbuildid",
+    "fbdtsg",
+    "synchronizertoken",
+    "onetimetoken",
+    "singleusetoken",
+    # Laravel's CSRF field. Kept with its underscore (see
+    # _normalise_name) so it never collides with a bare `token`.
+    "_token",
 }
 
 _TAG_RE = re.compile(r"<(?:input|meta)\b[^>]*>", re.IGNORECASE)
@@ -58,6 +72,8 @@ _ATTR_RE = re.compile(r"""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
 
 def _normalise_name(name: str) -> str:
+    if name.strip().lower() == "_token":
+        return "_token"
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
@@ -89,7 +105,9 @@ def _extract_from_json(value: object, found: dict[str, str], depth: int = 0) -> 
         for key, item in value.items():
             if is_session_field(key):
                 text = _scalar_to_str(item)
-                if text is not None:
+                # An empty/whitespace value (logged-out page, cleared
+                # field) must never overwrite a learned token.
+                if text is not None and text.strip():
                     found[_normalise_name(key)] = (key, text)
             if depth < _MAX_LOOKUP_DEPTH:
                 _extract_from_json(item, found, depth + 1)
@@ -111,7 +129,7 @@ def _extract_from_html(body: str, found: dict[str, str]) -> None:
         if not name or not is_session_field(name):
             continue
         value = attrs.get("value", attrs.get("content"))
-        if value is not None:
+        if value is not None and value.strip():
             found[_normalise_name(name)] = (name, value)
 
 
@@ -155,7 +173,15 @@ class SessionValueStore:
         store keeps the newest and reports the change.
         """
         learned: list[SessionValue] = []
-        source = f"{exchange.method} {exchange.url}"
+        # Redacted at storage time (Go sourceEndpoint parity): the
+        # stored record itself must not carry userinfo/query/
+        # fragment or credential-shaped segment secrets, not just
+        # its repr. A method not shaped like one never prints.
+        method = exchange.method.split()[0] if exchange.method.split() \
+            else "GET"
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,31}", method):
+            method = "{redacted}"
+        source = f"{method.upper()} {redacted_url(exchange.url)}"
         for key, (name, value) in _extract_from_exchange(exchange).items():
             current = self._values.get(key)
             if current is not None and current.value == value:

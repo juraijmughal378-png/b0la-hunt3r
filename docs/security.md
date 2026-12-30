@@ -3,8 +3,9 @@
 B0LA-HUNT3R handles other people's session material while
 testing whether a target protects data. This note states what
 the tool stores, what it refuses to store, and where the
-remaining risk sits. It describes the current tree
-(2026-12-24), including the proof commands
+remaining risk sits. It describes the tree as of
+2026-12-24, with dated additions through 2026-12-27,
+including the proof commands
 (`plant-canary`, `replay`, `verify-write`, `verify-action`,
 `authz-matrix`, `client-report`, `gql-live`, `delete-live`),
 the offline deliverable commands (`verify-pack`,
@@ -623,7 +624,7 @@ above, wearing a field name.
   it is not imported by any shipped package.
 - `go mod verify` passed ("all modules verified",
   2026-12-10; `go.mod` still carries the single
-  `yaml.v3` require as of 2026-12-22). Everything else
+  `yaml.v3` require as of 2026-12-30). Everything else
   is the Go standard library.
 - The Python reference implementation remains in-tree; it is
   not part of the Go binary's supply chain.
@@ -690,7 +691,7 @@ above, wearing a field name.
     and prove scoping with a non-sharee check — a
     declared-shared row sends no traffic and proves
     nothing about enforcement.
-12. Coverage claims need the accounting, not the vibe
+14. Coverage claims need the accounting, not the vibe
     (2026-12-26): `permplan` enumerates the role-pair
     permutation surface and `perm-coverage` diffs it
     against the executed record, so untested rows are
@@ -700,7 +701,7 @@ above, wearing a field name.
     (untestable-by-swap operations sit outside it).
     Never present plan coverage as proof the traffic
     happened — evidence packs carry that proof.
-12b. Coverage *change* claims need the diff, not two
+15. Coverage *change* claims need the diff, not two
     screenshots (2026-12-27): `perm-diff` compares two
     perm-coverage snapshots only after strictly parsing
     and arithmetic-validating both, so a hand-edited
@@ -711,7 +712,7 @@ above, wearing a field name.
     operator-supplied, a removed row is not evidence of
     a fix, and "no regression" must never be presented
     as proof the application is safe.
-12c. Destructive actions and credential carriers are
+16. Destructive actions and credential carriers are
     gated at the sending engine (2026-12-27): a safe
     verb naming delete/approve/toggle/update in path or
     action query is a write and needs the write opt-in,

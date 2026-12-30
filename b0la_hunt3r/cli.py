@@ -120,7 +120,16 @@ def _legacy_main(argv: list[str]) -> int:
     except OutOfScopeError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
-    print(f"Target in scope: {args.target}")
+    # Echo the target redacted: userinfo/query credentials in a
+    # pasted target URL must not land in terminal logs. A bare
+    # host[:port] target keeps its exact shape.
+    if "://" in args.target:
+        display_target = redacted_url(args.target)
+    else:
+        display_target = redacted_url(f"http://{args.target}").removeprefix(
+            "http://"
+        )
+    print(f"Target in scope: {display_target}")
     print("Scope check only — record traffic with the Recorder (see labs/),")
     print("then run `b0la-hunt3r analyze <export.json>` over the export.")
     return 0

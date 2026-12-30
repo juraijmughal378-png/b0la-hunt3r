@@ -69,7 +69,7 @@ import json
 import re
 from urllib.parse import urlparse
 
-from .models import Exchange, ObjectRef, OwnedObject
+from .models import Exchange, ObjectRef, OwnedObject, segment_is_secret
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
@@ -308,14 +308,22 @@ def extract_object_ids(exchange: Exchange) -> list[str]:
 def endpoint_family(endpoint: str, object_id: str | None = None) -> str:
     """Normalise an endpoint ("<METHOD> <url>") to its route family:
     the URL path with every ID-shaped segment (and the segment equal to
-    `object_id`, when given) replaced by "{id}". Two calls to the same
-    route for different objects share a family."""
+    `object_id`, when given) replaced by "{id}", and every
+    credential-shaped segment replaced by "{redacted}" — the same
+    judgement `models.redacted_url` makes, so a family (printed in
+    profiles, stored on ObjectRefs) never keeps a secret the URL
+    rendering would have hidden. Two calls to the same route for
+    different objects share a family."""
     path = urlparse(endpoint.split(" ", 1)[-1]).path
     parts = []
     for segment in path.split("/"):
         if not segment:
             continue
-        if segment == object_id or _is_id_shaped(segment) or len(segment) >= 20:
+        if segment == object_id:
+            parts.append("{id}")
+        elif segment_is_secret(segment):
+            parts.append("{redacted}")
+        elif _is_id_shaped(segment) or len(segment) >= 20:
             parts.append("{id}")
         else:
             parts.append(segment)

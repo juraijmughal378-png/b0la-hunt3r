@@ -49,8 +49,22 @@ def load_identities(path: str | Path) -> list[Identity]:
     try:
         data = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
-        raise IdentityConfigError(f"Identities file {path} is not valid YAML: {exc}") from exc
-    return parse_identities(data)
+        # PyYAML's error embeds a snippet of the offending line —
+        # in this file that line can hold a live token. Report the
+        # position only, and raise after the except block so the
+        # snippet-bearing exception is not chained as context.
+        mark = getattr(exc, "problem_mark", None)
+        position = (
+            f" (line {mark.line + 1}, column {mark.column + 1})"
+            if mark is not None
+            else ""
+        )
+        error = IdentityConfigError(
+            f"Identities file {path} is not valid YAML{position}."
+        )
+    else:
+        return parse_identities(data)
+    raise error
 
 
 def parse_identities(data: object) -> list[Identity]:

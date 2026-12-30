@@ -3,19 +3,90 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 _ID_SEGMENT_RE = re.compile(
     r"^(?:-?\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
     r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{24})$"
 )
 
+# Secret-shaped prefixes (Go sessionvalues.containsSecretShape
+# parity): a short segment/host label carrying one is a credential
+# even below the long-token length rule.
+_SECRET_PREFIX_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:sk-|sk_|ghp_|gho_|ghu_|github_pat_|akia|asia|"
+    r"xoxb-|xoxp-|xoxe-|aiza|glpat-|whsec_|npm_|hf_|rk_live_|sk_live|"
+    r"pypi-|dop_v1_)"
+)
+_CREDENTIAL_NAMES = frozenset({
+    "password", "passwd", "pwd", "secret", "token", "session",
+    "auth", "credential", "apikey", "user", "username", "root",
+    "admin", "jsessionid", "phpsessid",
+})
+
+
+def _segment_is_secret(segment: str, depth: int = 0) -> bool:
+    """True when a path segment carries a credential in glued form
+    (``alice:hunter2``, ``password=hunter2``, an email, a matrix
+    parameter, a secret-prefixed token), judged percent-decoded
+    too — Go displaySegment parity, subset."""
+    if not segment or depth > 2:
+        return depth > 2 and bool(segment)
+    decoded = unquote(segment)
+    if decoded != segment and _segment_is_secret(decoded, depth + 1):
+        return True
+    if _SECRET_PREFIX_RE.search(segment.lower()):
+        return True
+    if "@" in segment:
+        return True
+    # Matrix parameters ride after ";": app;jsessionid=… .
+    if ";" in segment and "=" in segment.split(";", 1)[1]:
+        return True
+    for sep in (":", "="):
+        name, found, value = segment.partition(sep)
+        if found and name and value:
+            normalised = re.sub(r"[^a-z0-9]", "", name.lower())
+            if normalised in _CREDENTIAL_NAMES or len(value) >= 4:
+                return True
+    return False
+
+
+# Public name for the same judgement: endpoint families
+# (ownership.endpoint_family) fold exactly the segments
+# redacted_url folds, so a family never keeps a credential the
+# URL rendering would have hidden.
+segment_is_secret = _segment_is_secret
+
+
+def _redacted_host(host: str) -> str:
+    """Fold secret-shaped host labels (a token subdomain); ordinary
+    hosts and IP literals stay readable."""
+    if ":" in host:  # IPv6 literal, brackets added by caller
+        return host
+    def _fold(label: str) -> bool:
+        if _segment_is_secret(label):
+            return True
+        # Long opaque alphanumeric label: a token subdomain, not a
+        # hyphenated word label.
+        return (
+            len(label) >= 20 and label.isalnum()
+            and any(c.isdigit() for c in label)
+            and any(c.isalpha() for c in label)
+        )
+
+    return ".".join(
+        "{redacted}" if _fold(label) else label
+        for label in host.split(".")
+    )
+
 
 def redacted_url(raw_url: str) -> str:
     """Render a URL safe to print/report (Go `models.RedactURL`
     parity): userinfo, query and fragment dropped — credentials
-    ride in all three — and ID-shaped or long token-shaped path
-    segments folded to ``{id}``. Scheme and host are kept."""
+    ride in all three — ID-shaped or long token-shaped path
+    segments folded to ``{id}``, and short credential-shaped
+    segments/host labels folded to ``{redacted}``. Scheme and
+    ordinary host/route structure are kept."""
     try:
         parts = urlsplit(raw_url)
         host = parts.hostname or ""
@@ -23,12 +94,15 @@ def redacted_url(raw_url: str) -> str:
     except ValueError:
         return "/"
     segments = [
-        "{id}" if _ID_SEGMENT_RE.match(seg) or len(seg) >= 20 else seg
+        "{redacted}" if _segment_is_secret(seg)
+        else "{id}" if _ID_SEGMENT_RE.match(seg) or len(seg) >= 20
+        else seg
         for seg in parts.path.split("/")
     ]
     path = "/".join(segments) or "/"
     if not host:
         return path
+    host = _redacted_host(host)
     if ":" in host:  # IPv6 literal
         host = f"[{host}]"
     netloc = f"{host}:{port}" if port else host
@@ -261,6 +335,17 @@ class AccessExpectation:
     expected: str
     basis: str
 
+    def __repr__(self) -> str:
+        # source_endpoint is the object's raw endpoint (userinfo /
+        # query credentials included); render it redacted, exactly
+        # as OwnedObject does. The field itself stays readable.
+        return (
+            f"AccessExpectation(identity_label={self.identity_label!r}, "
+            f"object_id={self.object_id!r}, "
+            f"source_endpoint={redacted_endpoint(self.source_endpoint)!r}, "
+            f"expected={self.expected!r}, basis={self.basis!r})"
+        )
+
 
 @dataclass
 class ExposureFinding:
@@ -285,6 +370,19 @@ class ExposureFinding:
     declared: bool | None = None
     identities: tuple[str, ...] = ()
     occurrences: int = 1
+
+    def __repr__(self) -> str:
+        # scan_exchanges already stores a redacted URL, but the
+        # record must not render credentials however it was built.
+        return (
+            f"ExposureFinding(identity_label={self.identity_label!r}, "
+            f"method={self.method!r}, url={redacted_url(self.url)!r}, "
+            f"operation={redacted_endpoint(self.operation)!r}, "
+            f"field_path={self.field_path!r}, kind={self.kind!r}, "
+            f"declared={self.declared!r}, "
+            f"identities={self.identities!r}, "
+            f"occurrences={self.occurrences!r})"
+        )
 
 
 @dataclass

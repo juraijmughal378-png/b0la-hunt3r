@@ -660,3 +660,32 @@ row is coverage intent, no traffic is sent, and it
 is not a finding. Allocation bytes are the
 deterministic figure on the canonical-hash row;
 wall-clock rows are directional on a shared-CPU VM.
+
+## Signals stress regression profile (2026-12-30)
+
+`TestCollectLargeInputStress` is over its 30 s bound:
+82.2 s under full-suite parallel load, 63.9 s isolated
+(6.39 ms/exchange, 4,822 signals, deterministic). CPU
+profile of the isolated run: `regexp/syntax.parse`
+≈23.4 s cumulative (≈25% of samples) and regexp
+backtracking ≈20.5 s — guard packages compile
+per-alias regexps inside per-exchange scans
+(`normalize20261229b/c`, `declared29b`, `reflectForms29c`
+in keyboard/location/mediarecorder/webcodecs guards are
+the top cumulative frames, ≈9–10 s each). The roll-up
+breadth (153 module scans) is no longer the main cost;
+repeated regexp compilation is. Next speed step:
+cache compiled alias regexps per package (or hoist to
+package level where the pattern is static) and
+re-measure; until then the stress bound stays red and
+is reported, not raised. First step done same day:
+`declared29b` regexp cached (capped) in the 11 guard
+packages carrying it — isolated stress 63.9 s →
+53.7 s, same 4,822 signals, all 11 packages' tests
+pass. Still over the bound; the remaining compile
+sites are the next step.
+Scope of the remaining work, counted 2026-12-30:
+≈790 in-function `regexp.MustCompile` sites across the
+guard packages (top: screenguard 40, wakelockguard and
+vibrateguard 32 each) — the next speed wave caches or
+hoists these, then re-measures the stress bound.

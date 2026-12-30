@@ -3491,3 +3491,27 @@ and CI gates (`--fail-on-flap`,
 Honesty: order/authenticity not verified, absent is not
 fixed, a flap is recorded-verdict instability, not proof
 a bug returned; offline, no traffic, no finding.
+
+## 2026-12-30 — False-positive triage (CLI 204, Week 5 day 1)
+
+`fp-triage` (`go/internal/fptriage`, menu [14]) triages
+Autorize-style cross-identity flags from five recorded
+responses: owner baseline, owner repeat (variance),
+attacker replay, attacker-own (session-alias check) and
+unauthenticated, plus private markers. Research
+2026-12-30: Autorize status/length/content comparison
+flags dynamic timestamps/CSRF/nonces; false-positive
+classes are public data, empty/redacted 200s and
+me/current aliases; confirmation needs ground truth.
+Here `confirmed_leak` requires a private marker in the
+attacker response absent unauthenticated — status or
+similarity alone never confirms. Public, empty/redacted
+and session-alias are explicit false-positive verdicts,
+refusals are `enforced`, everything else is
+`inconclusive` (never clean). State-changing confirmed
+counted separately. CI gates `--fail-on-confirmed`,
+`--fail-on-inconclusive`, `--max-confirmed`;
+`client-report --fp-triage` renders MD+HTML after strict
+ParseReport recount. Offline; records operator-supplied,
+authenticity not verified, a label is not an evidence
+pack.

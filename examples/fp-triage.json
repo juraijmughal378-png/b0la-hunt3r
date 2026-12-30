@@ -1,0 +1,10 @@
+{
+  "cases": [
+    {"id":"leak","method":"GET","path":"/orders/101","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"id\":101,\"note\":\"alice-private-note-xyz\"}"},"attacker_response":{"status":200,"body":"{\"id\":101,\"note\":\"alice-private-note-xyz\"}"},"unauthenticated_response":{"status":401,"body":"{\"error\":\"login\"}"}},
+    {"id":"public","method":"GET","path":"/posts/7","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"},"attacker_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"},"unauthenticated_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"}},
+    {"id":"empty","method":"GET","path":"/orders/102","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"},"attacker_response":{"status":200,"body":"{\"note\":\"redacted\"}"}},
+    {"id":"alias","method":"GET","path":"/users/me","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"},"attacker_response":{"status":200,"body":"{\"id\":202,\"note\":\"bob own\"}"},"attacker_own_response":{"status":200,"body":"{\"id\":202,\"note\":\"bob own\"}"}},
+    {"id":"enforced","method":"GET","path":"/orders/103","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\"}"},"attacker_response":{"status":403,"body":"{\"error\":\"forbidden\"}"}},
+    {"id":"dynamic","method":"GET","path":"/orders/104","owner":"alice","attacker":"bob","private_markers":["alice-private-note-xyz"],"owner_response":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\",\"banner\":\"sale-a\"}"},"owner_repeat":{"status":200,"body":"{\"note\":\"alice-private-note-xyz\",\"banner\":\"sale-b\"}"},"attacker_response":{"status":200,"body":"{\"note\":\"other\",\"banner\":\"sale-c\"}"}}
+  ]
+}

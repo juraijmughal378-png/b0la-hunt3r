@@ -638,3 +638,9 @@ alice's thing 42 content).
   rows (1 read, 1 state-changing DELETE), shared and
   public guards, 1 refused. Run:
   `b0la-hunt3r telemetry-bola examples/telemetry-bola.json`
+- `fp-triage.json` — the `fp-triage` subcommand
+  (CLI 204, 2026-12-30) false-positive triage:
+  6 cases, 1 confirmed leak (marker proof), public /
+  empty-redacted / session-alias false positives,
+  1 enforced, 1 inconclusive. Run:
+  `b0la-hunt3r fp-triage examples/fp-triage.json`

@@ -51,7 +51,27 @@ def load_spec(path: str | Path) -> dict:
     except ValueError:
         import yaml
 
-        spec = yaml.safe_load(text)
+        try:
+            spec = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            # PyYAML's error embeds a snippet of the offending line
+            # (a spec can carry example credentials). Report the
+            # position only, as a ValueError the CLI already
+            # handles, raised after the except block so the
+            # snippet-bearing exception is not chained as context.
+            mark = getattr(exc, "problem_mark", None)
+            position = (
+                f" (line {mark.line + 1}, column {mark.column + 1})"
+                if mark is not None
+                else ""
+            )
+            error = ValueError(
+                f"{path} is not valid YAML{position}."
+            )
+        else:
+            error = None
+        if error is not None:
+            raise error
     if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
         raise ValueError(f"{path} is not an OpenAPI spec with a paths object.")
     return spec

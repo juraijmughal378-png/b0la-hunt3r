@@ -2,8 +2,9 @@
 # B0LA-HUNT3R installer (Kali/Debian). Interactive by default;
 # `./install.sh --yes` (or `install`) skips the prompt for
 # scripted installs. Set B0LA_INSTALL_DIR to install somewhere
-# other than /usr/local/bin (no sudo is used when that
-# directory is writable).
+# other than /usr/local/bin (no sudo is used for the install
+# step when that directory is writable; sudo may still be used
+# to apt-install Go when Go >= 1.23 is missing).
 set -euo pipefail
 
 RED=$'\033[31m\033[1m'
@@ -16,6 +17,13 @@ RESET=$'\033[0m'
 # installer works from any working directory, not just the root.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${B0LA_INSTALL_DIR:-/usr/local/bin}"
+# A relative install dir would make the PATH advice below a
+# relative PATH entry (unsafe and cwd-dependent); pin it to
+# the directory the installer was launched from.
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
+esac
 MIN_GO="1.23"
 
 die() {
@@ -67,8 +75,11 @@ do_install() {
 
   local tmpdir
   tmpdir="$(mktemp -d)" || die "Could not create a temporary build directory."
-  # shellcheck disable=SC2064  # expand $tmpdir now, not at exit
-  trap "rm -rf -- '$tmpdir'" EXIT
+  # Clean up via a function reading a global, not a trap
+  # string with $tmpdir interpolated: a TMPDIR containing a
+  # quote would otherwise break (or inject into) the trap.
+  BUILD_TMPDIR="$tmpdir"
+  trap 'rm -rf -- "$BUILD_TMPDIR"' EXIT
 
   printf '%s[*] Building b0la-hunt3r (%s)...%s\n' "$CYAN" "$(go version)" "$RESET"
   (cd -- "$SCRIPT_DIR/go" && go build -o "$tmpdir/b0la-hunt3r" ./cmd/b0la-hunt3r) ||
@@ -76,10 +87,15 @@ do_install() {
 
   mkdir -p -- "$INSTALL_DIR" 2>/dev/null || true
   if [ -w "$INSTALL_DIR" ]; then
-    install -m 0755 "$tmpdir/b0la-hunt3r" "$INSTALL_DIR/b0la-hunt3r" ||
+    install -m 0755 -- "$tmpdir/b0la-hunt3r" "$INSTALL_DIR/b0la-hunt3r" ||
       die "Could not install to $INSTALL_DIR/b0la-hunt3r. Nothing was installed."
   elif command -v sudo >/dev/null 2>&1; then
-    sudo install -m 0755 "$tmpdir/b0la-hunt3r" "$INSTALL_DIR/b0la-hunt3r" ||
+    # The unprivileged mkdir above may have failed (parent not
+    # writable), leaving no directory for install to write
+    # into; create it with sudo first.
+    sudo mkdir -p -- "$INSTALL_DIR" ||
+      die "Could not create $INSTALL_DIR (sudo mkdir failed). Nothing was installed."
+    sudo install -m 0755 -- "$tmpdir/b0la-hunt3r" "$INSTALL_DIR/b0la-hunt3r" ||
       die "Could not install to $INSTALL_DIR/b0la-hunt3r (sudo install failed). Nothing was installed."
   else
     die "$INSTALL_DIR is not writable and sudo was not found. Re-run with B0LA_INSTALL_DIR set to a writable directory on your PATH, e.g. B0LA_INSTALL_DIR=\$HOME/.local/bin ./install.sh --yes"
@@ -111,6 +127,13 @@ printf '%s        B0LA-HUNT3R%s\n' "$CYAN" "$RESET"
 printf '%s  Verification-first BOLA agent%s\n' "$GREEN" "$RESET"
 printf '%s======================================%s\n' "$RED" "$RESET"
 
+# Reject extra arguments instead of silently ignoring them:
+# `./install.sh --yes typo` must not start an install.
+if [ "$#" -gt 1 ]; then
+  printf '%s[-] Too many arguments (try ./install.sh --help)%s\n' "$RED" "$RESET" >&2
+  exit 2
+fi
+
 case "${1:-}" in
   --yes | -y | install)
     do_install
@@ -119,7 +142,8 @@ case "${1:-}" in
   -h | --help)
     printf '%sUsage: ./install.sh [--yes]%s\n' "$CYAN" "$RESET"
     printf '%s  (no args)  interactive menu: 1 = install, 2 = exit%s\n' "$CYAN" "$RESET"
-    printf '%s  --yes      install without prompting%s\n' "$CYAN" "$RESET"
+    printf '%s  --yes      install without prompting (alias: install)%s\n' "$CYAN" "$RESET"
+    printf '%s  B0LA_INSTALL_DIR=<dir>  install there instead of /usr/local/bin%s\n' "$CYAN" "$RESET"
     exit 0
     ;;
   "")

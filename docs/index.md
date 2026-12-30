@@ -19,7 +19,9 @@ and quickstart, then:
   [perm-trend](perm-trend.md) multi-snapshot trend /
   flapping-row detection (CLI 202, offline) and
   [telemetry-bola](telemetry-bola.md) passive
-  access+auth+ownership join (CLI 203, offline).
+  access+auth+ownership join (CLI 203, offline) and
+  [fp-triage](fp-triage.md) false-positive triage
+  (CLI 204, offline).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -33,7 +35,7 @@ and quickstart, then:
   incl. `--sarif`, soft200-judge, verify-pack,
   profile-diff, calibration corpora; §28 evidence-index,
   §29 permplan, §30 perm-coverage, §31 perm-diff,
-  §32 perm-trend, §33 telemetry-bola), with
+  §32 perm-trend, §33 telemetry-bola, §34 fp-triage), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool

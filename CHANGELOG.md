@@ -1,5 +1,70 @@
 # Changelog
 
+## 2026-12-30 (Week 5 day 1, local-only) — false-positive triage, adversarial waves
+
+- **fp-triage (CLI 204)**: offline triage of Autorize-style
+  flags from owner baseline, owner repeat, attacker,
+  attacker-own and unauthenticated records plus private
+  markers. `confirmed_leak` only on marker proof, never
+  status alone; false-positive classes for public data,
+  empty/redacted success and session-alias (me/current)
+  responses; `enforced` on refusal; `inconclusive` is
+  never clean. State-changing confirmed counted
+  separately. Optional response `headers` join the proof
+  surface (marker in Location/ETag/Set-Cookie confirms;
+  data-bearing headers block the empty class; refusal
+  allowlist for redirect/auth headers). CI gates
+  (`--fail-on-confirmed`, `--fail-on-inconclusive`,
+  `--max-confirmed`), strict ParseInput/ParseReport
+  recount, duplicate/case-variant key refusal, encoded
+  marker forms (JSON escape, URL, HTML entity, zero-width,
+  fullwidth, base64/hex, UTF-16 NUL) recognised. Menu
+  [14]; client-report `--fp-triage` MD+HTML section.
+  Example: 6 cases, 1 confirmed, 1 each public/empty/
+  alias/enforced/inconclusive, gate PASS; the
+  `--fail-on-confirmed` gate exits 1 on it. Offline;
+  records operator-supplied, authenticity not verified,
+  a triage verdict is not an evidence pack.
+- **Adversarial waves** (failing test first, minimal fix,
+  positive controls) across fp-triage itself, the oracle/
+  proof core (wrapped-token controls, sharing spellings,
+  duplicate-key read-back, GraphQL directive binding,
+  mandatory body hash, markerless token strength), replay/
+  crawl/recorder/mutation/massassign/sessionvalues
+  (credential carriers in URL/body/XML/YAML, method-tunnel
+  spellings, destructive dispatch), GraphQL/enumeration
+  (fragment and global-ID spellings, duplicate keys,
+  context pooling), telemetry/perm family (recounts, gate
+  coherence, NaN/overflow), evidence/findingstore/
+  proofcontract (credential-name exactness, identity
+  folding, IP host canonicalisation), signals/differ/
+  soft200 (secret-label families, compound assignments,
+  variance refusal), client-report (gate contradiction
+  checks, truncation disclosure, homoglyph honesty
+  guards), cmd argument parsing (duplicate flags, `=`
+  forms, flag-like values refused), install.sh (5 bugs),
+  the guard/inventory packages (alias/Reflect/string-eval,
+  duplicate keys/headers, host folding, secret-label
+  parity), and the Python reference (session-value
+  redaction, credential folding, repr/CLI/YAML leak
+  closure). CSP shape: 'strict-dynamic' + nonce no longer
+  flags the legacy https: fallback as a wildcard.
+- **Counts**: 11,199 Go tests, 201 fuzz, 126 benchmarks,
+  CLI 204, 221 internal packages, menu [1]-[14], Python
+  198 tests. Full suite: 220 packages ok; cspguard
+  failure found by the suite fixed and re-verified;
+  signals functional tests pass, its large-input stress
+  test still over the 30s bound (82.2s under parallel
+  load, 63.9s isolated; pre-existing, 48.9s on
+  2026-12-29) — profiled: repeated per-alias regexp
+  compilation in guard packages; caching `declared29b`
+  in 11 guard packages cut isolated stress to 53.7s,
+  same signal count, still over the bound and reported,
+  not hidden. `go vet` clean.
+- **Gaps unchanged**: real DVGA (needs owner approval),
+  real Autorize benchmark, first client. Week 5
+  (false-positive killers) continues 2026-12-31.
+
 ## 2026-12-29 (Week 4 Oracle day 7, local-only) — passive telemetry join, adversarial waves
 
 - **telemetry-bola (CLI 203)**: passive join of access +
