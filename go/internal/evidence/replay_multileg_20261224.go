@@ -64,6 +64,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/proofcontract"
 )
 
 // replayLeg is one curl leg of the multi-leg script.
@@ -563,7 +564,7 @@ func sameOriginAsFirst(firstURL, legURL string) bool {
 // label names the no-credentials control (empty is
 // accepted: older captures did not label it).
 func unauthenticatedLabel(label string) bool {
-	switch strings.ToLower(strings.TrimSpace(label)) {
+	switch proofcontract.FoldIdentityLabel(label) {
 	case "", "unauthenticated", "anonymous", "none", "no-auth":
 		return true
 	}

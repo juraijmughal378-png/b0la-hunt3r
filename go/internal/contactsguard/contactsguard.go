@@ -31,6 +31,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -408,15 +409,15 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 	}
 	for _, name := range nav {
 		q := regexp.QuoteMeta(name)
-		re := regexp.MustCompile(q + `\s*\.\s*contacts\s*\.\s*(select|getProperties)` + callSuffix)
+		re := regexcache.MustCompile(q + `\s*\.\s*contacts\s*\.\s*(select|getProperties)` + callSuffix)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(code[m[2]:m[3]])
 			}
 		}
-		feature(regexp.MustCompile(`\(?\s*`+literalExpr+`\s*\)?\s+in\s+`+q+`\b`),
+		feature(regexcache.MustCompile(`\(?\s*`+literalExpr+`\s*\)?\s+in\s+`+q+`\b`),
 			"contacts", func(string) { emit(VerdictSelect, "navigator.contacts") })
-		methFeat := regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\s*\.\s*contacts\b`)
+		methFeat := regexcache.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\s*\.\s*contacts\b`)
 		for _, m := range methFeat.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(literalName(literals, code[m[2]:m[3]]))
@@ -425,13 +426,13 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 	}
 	for _, name := range contacts {
 		q := regexp.QuoteMeta(name)
-		re := regexp.MustCompile(q + `\s*\.\s*(select|getProperties)` + callSuffix)
+		re := regexcache.MustCompile(q + `\s*\.\s*(select|getProperties)` + callSuffix)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(code[m[2]:m[3]])
 			}
 		}
-		methFeat := regexp.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\b`)
+		methFeat := regexcache.MustCompile(`\(?\s*` + literalExpr + `\s*\)?\s+in\s+` + q + `\b`)
 		for _, m := range methFeat.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(literalName(literals, code[m[2]:m[3]]))
@@ -439,7 +440,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 		}
 	}
 	for name, meth := range bound {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) + `\s*\(`)
+		re := regexcache.MustCompile(regexp.QuoteMeta(name) + `\s*\(`)
 		for _, m := range re.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(meth)
@@ -447,7 +448,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 		}
 	}
 	for name, meth := range method {
-		re := regexp.MustCompile(regexp.QuoteMeta(name) + `\s*\.\s*(?:call|apply)\s*\(`)
+		re := regexcache.MustCompile(regexp.QuoteMeta(name) + `\s*\.\s*(?:call|apply)\s*\(`)
 		for _, m := range re.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
 				emitMethod(meth)

@@ -2462,6 +2462,20 @@ func Diff(a, b string) Result {
 		nb = normalizeText(b)
 	}
 	if na == nb {
+		// Lane C: duplicate keys with differing values are
+		// parser-ambiguous — first-wins and last-wins
+		// readers disagree about the body, so it cannot
+		// compare equal to a body without the same
+		// duplicate signature. Same-value duplicates and
+		// identical ambiguous records still compare equal.
+		if errA == nil && errB == nil &&
+			(mayHaveDuplicateKeys(a, pa) || mayHaveDuplicateKeys(b, pb)) &&
+			duplicateSignature(a) != duplicateSignature(b) {
+			return Result{Differences: []Difference{{
+				Path: "$", Kind: "changed",
+				A: truncate(na), B: truncate(nb),
+			}}}
+		}
 		return Result{Equal: true}
 	}
 	if errA != nil || errB != nil {
@@ -2484,6 +2498,186 @@ func Diff(a, b string) Result {
 		})
 	}
 	return Result{Differences: diffs}
+}
+
+// mayHaveDuplicateKeys is the cheap gate for the
+// duplicate-signature scan (jsonx dedupes Keys at parse,
+// so the tree cannot answer): some parsed key's quoted
+// spelling occurs at least twice in the raw body, or the
+// body carries a \u escape that could respell a key.
+// A key repeated across sibling objects trips the gate
+// harmlessly; the signature scan decides.
+func mayHaveDuplicateKeys(body string, v any) bool {
+	if strings.Contains(body, `\u`) {
+		return true
+	}
+	keys := map[string]bool{}
+	var walk func(x any)
+	walk = func(x any) {
+		switch t := x.(type) {
+		case *jsonx.Object:
+			if t == nil {
+				return
+			}
+			for _, k := range t.Keys {
+				keys[k] = true
+				walk(t.Values[k])
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	for k := range keys {
+		if strings.Count(body, strconv.Quote(k)) >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// duplicateSignature canonically lists every duplicate
+// key whose values differ, with path and values in order.
+// Same-value duplicates contribute nothing: every parser
+// reads them the same way. Two passes: the first only
+// locates duplicate keys (a body whose keys repeat across
+// sibling objects pays one token walk, no canonical
+// building); the second canonicalises only the duplicate
+// subtrees.
+func duplicateSignature(body string) string {
+	// Pass 1: duplicate (path, key) locations.
+	dups := map[string]bool{}
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	var scan func(path string)
+	scan = func(path string) {
+		tok, err := dec.Token()
+		if err != nil {
+			return
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			return
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return
+				}
+				key, _ := kt.(string)
+				if seen[key] {
+					dups[path+"/"+strconv.Quote(key)] = true
+				}
+				seen[key] = true
+				scan(path + "/" + strconv.Quote(key))
+			}
+			_, _ = dec.Token()
+		case '[':
+			for i := 0; dec.More(); i++ {
+				scan(path + "/" + strconv.Itoa(i))
+			}
+			_, _ = dec.Token()
+		}
+	}
+	scan("$")
+	if len(dups) == 0 {
+		return ""
+	}
+	// Pass 2: canonical values at duplicate locations.
+	dec = json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber()
+	values := map[string][]string{}
+	var walk func(path string, want bool) string
+	walk = func(path string, want bool) string {
+		tok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		delim, isDelim := tok.(json.Delim)
+		if !isDelim {
+			if !want {
+				return ""
+			}
+			switch t := tok.(type) {
+			case json.Number:
+				return "n:" + string(normalizeNumber(t))
+			case string:
+				raw, _ := json.Marshal(t)
+				return "s:" + string(raw)
+			case bool:
+				if t {
+					return "b:true"
+				}
+				return "b:false"
+			default:
+				return "null"
+			}
+		}
+		switch delim {
+		case '{':
+			byKey := map[string]string{}
+			var order []string
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return ""
+				}
+				key, _ := kt.(string)
+				child := path + "/" + strconv.Quote(key)
+				val := walk(child, want || dups[child])
+				if dups[child] {
+					values[child] = append(values[child], val)
+				}
+				if want {
+					if _, ok := byKey[key]; !ok {
+						order = append(order, key)
+					}
+					byKey[key] = val
+				}
+			}
+			_, _ = dec.Token()
+			if !want {
+				return ""
+			}
+			sort.Strings(order)
+			var parts []string
+			for _, key := range order {
+				parts = append(parts, key+"="+byKey[key])
+			}
+			return "{" + strings.Join(parts, ";") + "}"
+		case '[':
+			var parts []string
+			for i := 0; dec.More(); i++ {
+				val := walk(path+"/"+strconv.Itoa(i), want)
+				if want {
+					parts = append(parts, val)
+				}
+			}
+			_, _ = dec.Token()
+			if !want {
+				return ""
+			}
+			return "[" + strings.Join(parts, ";") + "]"
+		}
+		return ""
+	}
+	_ = walk("$", false)
+	var sig []string
+	for loc, vals := range values {
+		for _, v := range vals[1:] {
+			if v != vals[0] {
+				sig = append(sig, loc+"="+strings.Join(vals, ","))
+				break
+			}
+		}
+	}
+	sort.Strings(sig)
+	return strings.Join(sig, "\n")
 }
 
 func containsString(list []string, want string) bool {

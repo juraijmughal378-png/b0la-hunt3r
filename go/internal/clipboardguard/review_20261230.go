@@ -1,6 +1,7 @@
 package clipboardguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strconv"
 	"strings"
@@ -269,8 +270,8 @@ func review30Normalize(code string, literals []string) string {
 					key = v
 				}
 				if !review30IdentRe.MatchString(key) ||
-					!regexp.MustCompile(`^`+review30Member+`$`).MatchString(expr) &&
-						!regexp.MustCompile(`^`+review30Simple+`$`).MatchString(expr) {
+					!regexcache.MustCompile(`^`+review30Member+`$`).MatchString(expr) &&
+						!regexcache.MustCompile(`^`+review30Simple+`$`).MatchString(expr) {
 					return "", false
 				}
 				if key == sub[2] {
@@ -396,7 +397,7 @@ func review30Shadowed(code, name string) bool {
 	re, ok := review30ShadowCache[name]
 	if !ok {
 		q := regexp.QuoteMeta(name)
-		re = regexp.MustCompile(
+		re = regexcache.MustCompile(
 			`\b(?:const|let|var|function|class)\s+` + q + `\b` +
 				`|\bimport\s+(?:\{[^}]*\b` + q + `\b|` + q + `\b)` +
 				`|\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
@@ -445,7 +446,7 @@ func review30LiteralText(literals []string, expr string) (string, bool) {
 
 func review30Reassigned(code, name string, declAt, declEnd int) bool {
 	q := regexp.QuoteMeta(name)
-	assignRe := regexp.MustCompile(`\b` + q + `\s*(?:=|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|\+\+|--)`)
+	assignRe := regexcache.MustCompile(`\b` + q + `\s*(?:=|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|\+\+|--)`)
 	assigns := 0
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if declAt >= 0 && m[0] >= declAt && m[1] <= declEnd {
@@ -460,7 +461,7 @@ func review30Reassigned(code, name string, declAt, declEnd int) bool {
 	if assigns > 1 || declAt >= 0 && assigns > 0 {
 		return true
 	}
-	other := regexp.MustCompile(
+	other := regexcache.MustCompile(
 		`(?:\+\+|--)\s*` + q + `\b` +
 			`|\bfor\s*\(\s*` + q + `\s+(?:of|in)\b` +
 			`|\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +

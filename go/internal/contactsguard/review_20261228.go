@@ -1,6 +1,7 @@
 package contactsguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -33,7 +34,7 @@ func scanReflectApply(code string, emitMethod func(string)) {
 	}
 	nav, contacts, bound, method := collectAliases(code)
 	for _, name := range nav {
-		re := regexp.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) +
+		re := regexcache.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) +
 			`\s*\.\s*contacts\s*\.\s*(select|getProperties)\b`)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
@@ -42,7 +43,7 @@ func scanReflectApply(code string, emitMethod func(string)) {
 		}
 	}
 	for _, name := range contacts {
-		re := regexp.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) +
+		re := regexcache.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) +
 			`\s*\.\s*(select|getProperties)\b`)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
 			if boundaryBefore(code, m[0]) {
@@ -66,7 +67,7 @@ func scanReflectApply(code string, emitMethod func(string)) {
 }
 
 func scanReflectApplyName(code, name string, emit func()) {
-	re := regexp.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) + `\b`)
+	re := regexcache.MustCompile(reflectApplyPrefix + regexp.QuoteMeta(name) + `\b`)
 	for _, m := range re.FindAllStringIndex(code, -1) {
 		if boundaryBefore(code, m[0]) {
 			emit()

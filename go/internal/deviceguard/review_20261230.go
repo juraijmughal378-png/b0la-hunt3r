@@ -1,6 +1,7 @@
 package deviceguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strconv"
 	"strings"
@@ -268,8 +269,8 @@ func review30Normalize(code string, literals []string) string {
 					key = v
 				}
 				if !review29bIdentRe.MatchString(key) ||
-					!regexp.MustCompile(`^`+review30Member+`$`).MatchString(expr) &&
-						!regexp.MustCompile(`^`+review30Simple+`$`).MatchString(expr) {
+					!regexcache.MustCompile(`^`+review30Member+`$`).MatchString(expr) &&
+						!regexcache.MustCompile(`^`+review30Simple+`$`).MatchString(expr) {
 					return "", false
 				}
 				if key == sub[2] {

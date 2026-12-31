@@ -29,6 +29,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -367,7 +368,7 @@ func scanCode(code string, literals []string, emit func(verdict, shape string)) 
 			continue
 		}
 		alias := code[m[2]:m[3]]
-		re := regexp.MustCompile(regexp.QuoteMeta(alias) +
+		re := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 			`\s*\.\s*getDisplayMedia` + callSuffix)
 		for _, mm := range re.FindAllStringIndex(code, -1) {
 			if boundaryBefore(code, mm[0]) {

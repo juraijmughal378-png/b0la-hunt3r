@@ -132,16 +132,168 @@ func remediationState(p proofcontract.Pack) string {
 // for scrub: a secret label spelled "ｐａｓｓｗｏｒｄ："
 // or separated by a non-breaking space reads as the
 // label to a human but matched no redaction pattern.
+// Lane J 2026-12-31: circled, mathematical, homoglyph
+// and accented label spellings ("ⓟⓐⓢⓢ…", "pàssword=",
+// "pаssword=") and combining-mark splits fold too, case
+// preserved; scrub only adopts the folded view when it
+// actually redacts, so ordinary non-Latin prose in a
+// field with no secret is never mangled.
 func foldScrubDisguise(s string) string {
-	return strings.Map(func(r rune) rune {
+	return separatedPassFold(leetFoldTokens(strings.Map(func(r rune) rune {
 		switch {
 		case r >= '！' && r <= '～':
 			return r - '！' + '!'
+		case r >= 0x24b6 && r <= 0x24cf: // circled capitals
+			return 'A' + (r - 0x24b6)
+		case r >= 0x24d0 && r <= 0x24e9: // circled small
+			return 'a' + (r - 0x24d0)
+		case r >= 0x1d400 && r <= 0x1d6a5: // mathematical
+			return foldMathRune(r)
+		case r >= 0x0300 && r <= 0x036f:
+			return -1 // combining mark spliced into a label
 		case r == '　' || r == '\u00a0' ||
 			(r >= '\u2000' && r <= '\u200a') ||
 			r == '\u202f' || r == '\u205f':
 			return ' '
 		}
+		if folded, ok := identHomoglyphs[r]; ok {
+			return folded
+		}
 		return r
-	}, s)
+	}, s)))
+}
+
+// leetFoldTokens folds leetspeak spellings of sensitive
+// labels (lane J 2026-12-31: "passw0rd=", "p@ssword=",
+// "$ecret=", "t0ken=" read as the label but matched no
+// pattern; SARIF already folded these). Only a token
+// whose folded form carries a sensitive stem folds, so
+// ordinary digit-bearing text is untouched — and
+// unallocated: the scan is byte-wise and the input is
+// returned as-is when no token qualifies.
+func leetFoldTokens(s string) string {
+	isToken := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '@' || c == '$' ||
+			c == '_' || c == '-'
+	}
+	leetByte := func(c byte) (byte, bool) {
+		switch c {
+		case '0':
+			return 'o', true
+		case '1':
+			return 'i', true
+		case '3':
+			return 'e', true
+		case '4':
+			return 'a', true
+		case '5':
+			return 's', true
+		case '7':
+			return 't', true
+		case '@':
+			return 'a', true
+		case '$':
+			return 's', true
+		}
+		return c, false
+	}
+	var out []byte
+	for i := 0; i < len(s); {
+		if !isToken(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		hasLeet, hasLetter := false, false
+		for j < len(s) && isToken(s[j]) {
+			if _, ok := leetByte(s[j]); ok {
+				hasLeet = true
+			}
+			if (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') {
+				hasLetter = true
+			}
+			j++
+		}
+		if hasLeet && hasLetter {
+			folded := make([]byte, j-i)
+			for k := i; k < j; k++ {
+				folded[k-i], _ = leetByte(s[k])
+			}
+			stemCheck := strings.ToLower(strings.NewReplacer(
+				"_", "", "-", "").Replace(string(folded)))
+			for _, stem := range leetSensitiveStems {
+				if strings.Contains(stemCheck, stem) {
+					if out == nil {
+						out = []byte(s)
+					}
+					copy(out[i:j], folded)
+					break
+				}
+			}
+		}
+		i = j
+	}
+	if out == nil {
+		return s
+	}
+	return string(out)
+}
+
+var leetSensitiveStems = []string{"password", "passwd", "passphrase",
+	"secret", "token", "apikey", "session", "authorization", "cookie",
+	"credential", "bearer", "privatekey", "clientsecret",
+	"accesstoken", "authtoken"}
+
+// separatedPassFold glues "pass-word" / "pass word" /
+// "pass_phrase" label spellings (lane J 2026-12-31) in
+// the detection view; scrub adopts the folded view only
+// when it actually redacts. ASCII-only matching:
+// strings.ToLower can change byte length (İ), which
+// would misalign every index after it.
+func separatedPassFold(s string) string {
+	hasPrefixFold := func(at int, word string) bool {
+		if at+len(word) > len(s) {
+			return false
+		}
+		for k := 0; k < len(word); k++ {
+			c := s[at+k]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != word[k] {
+				return false
+			}
+		}
+		return true
+	}
+	matchAt := func(i int) bool {
+		return hasPrefixFold(i, "pass") && i+4 < len(s) &&
+			(s[i+4] == '-' || s[i+4] == '_' || s[i+4] == ' ') &&
+			(hasPrefixFold(i+5, "word") || hasPrefixFold(i+5, "phrase"))
+	}
+	// Allocation-free when nothing qualifies (the scrub
+	// gates pin zero allocs on clean prose).
+	first := -1
+	for i := 0; i < len(s); i++ {
+		if matchAt(i) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.WriteString(s[:first])
+	for i := first; i < len(s); {
+		if matchAt(i) {
+			b.WriteString(s[i : i+4])
+			i += 5
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }

@@ -1,6 +1,7 @@
 package downloadguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strconv"
 	"strings"
@@ -91,12 +92,12 @@ func scriptAnchorHrefs(content string) []string {
 // download assignment with an empty value still counts
 // as present, matching the bare download attribute).
 func h29bAssignedValue(code string, literals []string, alias, prop string) (string, int) {
-	propRe := regexp.MustCompile(`\b` + alias + `\s*\.\s*` + prop +
+	propRe := regexcache.MustCompile(`\b` + alias + `\s*\.\s*` + prop +
 		`\s*=\s*(\x01[0-9]+\x02)`)
 	if m := propRe.FindStringSubmatchIndex(code); m != nil {
 		return h29bLiteral(literals, code[m[2]:m[3]]), m[0]
 	}
-	attrRe := regexp.MustCompile(`\b` + alias +
+	attrRe := regexcache.MustCompile(`\b` + alias +
 		`\s*\.\s*setAttribute\s*\(\s*(\x01[0-9]+\x02)\s*,\s*(\x01[0-9]+\x02)\s*\)`)
 	for _, m := range attrRe.FindAllStringSubmatchIndex(code, -1) {
 		if h29bLiteral(literals, code[m[2]:m[3]]) == prop {
@@ -110,7 +111,7 @@ func h29bAssignedValue(code string, literals []string, alias, prop string) (stri
 	// still sets the attribute (download = name); only
 	// presence matters for download, and href needs the
 	// literal to judge, so report presence with "".
-	bareRe := regexp.MustCompile(`\b` + alias + `\s*\.\s*` + prop + `\s*=`)
+	bareRe := regexcache.MustCompile(`\b` + alias + `\s*\.\s*` + prop + `\s*=`)
 	if m := bareRe.FindStringIndex(code); m != nil && prop == "download" {
 		return "", m[0]
 	}

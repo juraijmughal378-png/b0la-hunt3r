@@ -422,6 +422,9 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		return code[m[group]:m[group+1]]
 	}
 	for _, m := range credentialsCallRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		handleCall(code[m[2]:m[3]], m[0], m[1], modeOf(m, 4))
 	}
 	var reflectApplyMatches, reflectGetMethodMatches, reflectGetCredsMatches, reflectGetNavMatches [][]int
@@ -432,11 +435,17 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		reflectGetNavMatches = reflectGetNavRe.FindAllStringSubmatchIndex(code, -1)
 	}
 	for _, m := range reflectApplyMatches {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		paren := strings.Index(code[m[0]:m[1]], "apply")
 		open := strings.IndexByte(code[m[0]+paren:m[1]], '(')
 		handleCall(code[m[2]:m[3]], m[0], m[0]+paren+open+1, "reflectApply")
 	}
 	for _, m := range reflectGetMethodMatches {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		method := literalExprValue(code[m[2]:m[3]], literals)
 		if method != "get" && method != "store" {
 			continue
@@ -444,12 +453,18 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		handleCall(method, m[0], m[1], modeOf(m, 4))
 	}
 	for _, m := range reflectGetCredsMatches {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		if literalExprValue(code[m[2]:m[3]], literals) != "credentials" {
 			continue
 		}
 		handleCall(code[m[4]:m[5]], m[0], m[1], modeOf(m, 6))
 	}
 	for _, m := range reflectGetNavMatches {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "credentials") {
+			continue
+		}
 		if literalExprValue(code[m[2]:m[3]], literals) != "navigator" {
 			continue
 		}
@@ -497,7 +512,8 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 	}
 	for _, m := range constructRe.FindAllStringSubmatchIndex(code, -1) {
 		name, args, ok := constructAt(code, m)
-		if !ok || insideCall(m[0]) {
+		if !ok || insideCall(m[0]) ||
+			laneEMatchShadowed(code, code[m[0]:m[1]], name) {
 			continue
 		}
 		args, _, _ = expandSimpleVars(code, args, m[0])
@@ -508,7 +524,8 @@ func scanCodeDepth(code string, literals []string, page *url.URL, emit func(verd
 		reflectConstructMatches = reflectConstructRe.FindAllStringSubmatchIndex(code, -1)
 	}
 	for _, m := range reflectConstructMatches {
-		if insideCall(m[0]) {
+		if insideCall(m[0]) ||
+			laneEMatchShadowed(code, code[m[0]:m[1]], code[m[2]:m[3]]) {
 			continue
 		}
 		paren := strings.Index(code[m[0]:m[1]], "construct")
@@ -547,6 +564,47 @@ var (
 		`Function\s*\(`)
 )
 
+// laneEFunctionParamPrelude binds Function-constructor
+// parameter names to the invocation arguments as const
+// declarations prepended to the body, so
+// Function("c", "return c.get({…})")(navigator.credentials)
+// inventories like the direct call (2026-12-31 lane E).
+func laneEFunctionParamPrelude(code string, argsEnd int,
+	parts []string, literals []string) string {
+	if len(parts) < 2 {
+		return ""
+	}
+	rest := strings.TrimLeft(code[argsEnd:], " \t\r\n")
+	if !strings.HasPrefix(rest, "(") {
+		return ""
+	}
+	invoked, _ := callArgs(code, len(code)-len(rest)+1)
+	invokedArgs := splitTopLevel(invoked)
+	var names []string
+	for _, part := range parts[:len(parts)-1] {
+		value, ok := literalConcatValue(part, literals)
+		if !ok {
+			return ""
+		}
+		for _, param := range strings.Split(value, ",") {
+			names = append(names, strings.TrimSpace(param))
+		}
+	}
+	var out strings.Builder
+	for i, param := range names {
+		if !identRe.MatchString(param) || i >= len(invokedArgs) {
+			continue
+		}
+		expr := strings.TrimSpace(invokedArgs[i])
+		if !laneEMemberFullRe.MatchString(expr) &&
+			!laneESimpleFullRe.MatchString(expr) {
+			expr = "0" // opaque fake argument
+		}
+		out.WriteString("const " + param + "=" + expr + ";")
+	}
+	return out.String()
+}
+
 // scanStringEval inventories code a page executes from
 // a string literal — eval("..."), setTimeout("...", n)
 // and new Function("...") — which the lexer otherwise
@@ -565,21 +623,51 @@ func scanStringEval(code string, literals []string, page *url.URL,
 		scanCodeDepth(innerCode, innerLiterals, page, emit, depth+1)
 	}
 	for _, m := range stringEvalRe.FindAllStringSubmatchIndex(code, -1) {
-		scanInner(literalExprValue(code[m[2]:m[3]], literals))
+		inner := literalExprValue(code[m[2]:m[3]], literals)
+		// Direct eval inherits the outer scope, so a
+		// shadowed global stays shadowed inside it;
+		// timer strings and qualified (indirect) eval
+		// run in global scope (2026-12-31 lane E).
+		match := code[m[0]:m[1]]
+		if strings.Contains(match, "eval") &&
+			!strings.Contains(match, "setTimeout") &&
+			!strings.Contains(match, "setInterval") &&
+			!strings.Contains(match, "window") &&
+			!strings.Contains(match, "globalThis") &&
+			!strings.Contains(match, "self") {
+			inner = laneEShadowPrelude(code) + inner
+		}
+		scanInner(inner)
 	}
 	for _, m := range functionCtorRe.FindAllStringSubmatchIndex(code, -1) {
-		args, _ := callArgs(code, m[1])
+		args, argsEnd := callArgs(code, m[1])
 		parts := splitTopLevel(args)
 		if len(parts) == 0 {
 			continue
 		}
 		// The last argument is the function body.
 		if body, ok := literalConcatValue(parts[len(parts)-1], literals); ok {
-			scanInner(body)
+			scanInner(laneEFunctionParamPrelude(code, argsEnd, parts, literals) + body)
 		}
 	}
 	scanIndirectStringEval(code, literals, scanInner)
 	scanIndirectStringEvalB(code, literals, scanInner)
+}
+
+// laneEShadowPrelude renders outer shadow bindings as
+// declarations to prepend to direct-eval inner code.
+func laneEShadowPrelude(code string) string {
+	var out strings.Builder
+	for _, name := range []string{
+		"navigator", "window", "globalThis", "self",
+		"PasswordCredential", "FederatedCredential",
+	} {
+		if review30Shadowed(code, name) &&
+			!laneERealGlobalAlias(code, name) {
+			out.WriteString("const " + name + "={};")
+		}
+	}
+	return out.String()
 }
 
 // literalExprValue resolves a literal or literal
@@ -611,6 +699,58 @@ var shadowNames = map[string]bool{
 	"PasswordCredential": true, "FederatedCredential": true,
 }
 
+// laneERealGlobalAlias reports whether name is locally
+// bound to the real platform global of the same name
+// (const navigator = window.navigator), so the binding
+// is an alias, not a shadow.
+func laneERealGlobalAlias(code, name string) bool {
+	q := regexp.QuoteMeta(name)
+	re := regexp.MustCompile(`\b(?:const|let|var)\s+` + q +
+		`\s*=\s*(window|globalThis|self|top|parent|opener)\s*\.\s*` + q + `\b` +
+		`|\b(?:const|let|var)\s*\{\s*` + q + `\s*(?::\s*` + q + `\s*)?\}\s*=\s*(window|globalThis|self)`)
+	m := re.FindStringSubmatch(code)
+	if m == nil {
+		return false
+	}
+	qualifier := m[1]
+	if qualifier == "" {
+		qualifier = m[2]
+	}
+	return qualifier != "" && !review30Shadowed(code, qualifier)
+}
+
+// laneEMatchShadowed reports whether a match naming
+// bare (navigator / a credential constructor) actually
+// names a locally bound lookalike: a shadowed bare
+// name, a shadowed global-object qualifier, or a
+// shadowed Reflect (2026-12-31 lane E).
+func laneEMatchShadowed(code, match, bare string) bool {
+	if strings.Contains(match, "Reflect") &&
+		review30Shadowed(code, "Reflect") {
+		return true
+	}
+	idx := strings.Index(match, bare)
+	if idx < 0 {
+		return false
+	}
+	prefix := match[:idx]
+	qualifier := ""
+	for _, root := range []string{
+		"window", "globalThis", "self", "top", "parent",
+		"opener", "document",
+	} {
+		if strings.Contains(prefix, root) {
+			qualifier = root
+		}
+	}
+	if qualifier != "" {
+		return review30Shadowed(code, qualifier) &&
+			!laneERealGlobalAlias(code, qualifier)
+	}
+	return review30Shadowed(code, bare) &&
+		!laneERealGlobalAlias(code, bare)
+}
+
 // findAliases collects simple same-snippet aliases and
 // destructures of navigator.credentials, its get/store
 // methods and the credential constructors. The RHS must
@@ -638,16 +778,25 @@ func findAliases(code string) aliasSet {
 			!strings.HasPrefix(rest, "(") && !isIdentByte(rest[0]))
 	}
 	for _, m := range methodAliasDeclRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			add(&set.methods, code[m[2]:m[3]], code[m[4]:m[5]], m[1])
 		}
 	}
 	for _, m := range credAliasDeclRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			add(&set.creds, code[m[2]:m[3]], "", m[1])
 		}
 	}
 	for _, m := range ctorAliasDeclRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], code[m[4]:m[5]]) {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			name, kind := code[m[2]:m[3]], code[m[4]:m[5]]
 			add(&set.ctorList, name, kind, m[1])
@@ -659,6 +808,10 @@ func findAliases(code string) aliasSet {
 	for _, m := range destructureRe.FindAllStringSubmatchIndex(code, -1) {
 		rhs, viaCreds := code[m[4]:m[5]], m[6] >= 0
 		if !rhsEnds(m[1]) {
+			continue
+		}
+		if review30Shadowed(code, rhs) &&
+			!laneERealGlobalAlias(code, rhs) {
 			continue
 		}
 		for _, entry := range strings.Split(code[m[2]:m[3]], ",") {
@@ -1533,6 +1686,12 @@ func normalizeLabel(label string) string {
 		return r
 	}, label)
 	label = strings.Join(strings.Fields(label), " ")
+	// A secret-labelled identity (password=…, Bearer …,
+	// token: …) is credential material, not a name
+	// (2026-12-31 lane E).
+	if laneESecretLabel(label) {
+		return "{redacted}"
+	}
 	// A token-shaped or overlong label is credential
 	// material, not an identity name (2026-12-26).
 	if len(label) > 64 {
@@ -1544,6 +1703,29 @@ func normalizeLabel(label string) string {
 		}
 	}
 	return label
+}
+
+// laneESecretLabel reports whether a label carries a
+// secret key/value shape: a known secret key followed
+// by = or :, or a Bearer/Authorization scheme phrase.
+func laneESecretLabel(label string) bool {
+	lower := strings.ToLower(label)
+	if strings.Contains(lower, "bearer ") ||
+		strings.Contains(lower, "authorization") {
+		return true
+	}
+	for _, key := range []string{
+		"password", "passwd", "pwd", "token", "secret",
+		"api_key", "apikey", "session", "cookie", "otp",
+		"client_secret", "refresh_token", "access_token",
+	} {
+		for _, sep := range []string{"=", ":", " = ", " : "} {
+			if strings.Contains(lower, key+sep) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tokenShapedLabel reports whether a label field is a

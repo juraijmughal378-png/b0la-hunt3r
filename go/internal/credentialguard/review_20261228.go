@@ -201,13 +201,13 @@ func scanIndirectStringEval(code string, literals []string,
 		if before := strings.TrimSpace(code[:m[0]]); strings.HasSuffix(before, "new") {
 			continue
 		}
-		args, _ := callArgs(code, m[1])
+		args, argsEnd := callArgs(code, m[1])
 		parts := splitTopLevel(args)
 		if len(parts) == 0 {
 			continue
 		}
 		if body, ok := literalConcatValue(parts[len(parts)-1], literals); ok {
-			scanInner(body)
+			scanInner(laneEFunctionParamPrelude(code, argsEnd, parts, literals) + body)
 		}
 	}
 	// eval.call(null, "…") / eval.apply(null, ["…"]).
@@ -367,16 +367,25 @@ func extendAliases(code string, set *aliasSet) {
 			!strings.HasPrefix(rest, "(") && !isIdentByte(rest[0]))
 	}
 	for _, m := range assignMethodRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			add(&set.methods, code[m[2]:m[3]], code[m[4]:m[5]], m[1])
 		}
 	}
 	for _, m := range assignCredRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], "navigator") {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			add(&set.creds, code[m[2]:m[3]], "", m[1])
 		}
 	}
 	for _, m := range assignCtorRe.FindAllStringSubmatchIndex(code, -1) {
+		if laneEMatchShadowed(code, code[m[0]:m[1]], code[m[4]:m[5]]) {
+			continue
+		}
 		if rhsEnds(m[1]) {
 			add(&set.ctorList, code[m[2]:m[3]], code[m[4]:m[5]], m[1])
 		}

@@ -3,7 +3,9 @@ package clientreport
 import (
 	"fmt"
 	"html"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // TelemetrySummary is telemetry-bola (CLI 203) accounting
@@ -66,8 +68,21 @@ func (c *TelemetrySummary) validate() error {
 	if !c.GateTripped && len(c.GateReasons) > 0 {
 		return fmt.Errorf("telemetry summary gate reasons without trip")
 	}
+	// Wave3 lane C: parity with the fp-triage/norm-audit
+	// summaries — bounded, UTF-8 lines, and gate reasons
+	// held to the producer's closed set against the
+	// counts beside them. Previously any gate text
+	// ("999 violation row(s) recorded" beside 1
+	// violation, or a megabyte line) rendered as a
+	// client claim.
+	if len(c.GateReasons) > c.EnumFlagged+3 {
+		return fmt.Errorf("telemetry summary too many gate reasons")
+	}
 	seen := map[string]bool{}
 	for _, line := range append(append([]string{}, c.ViolationLines...), c.GateReasons...) {
+		if len(line) > 4096 || !utf8.ValidString(line) {
+			return fmt.Errorf("telemetry summary line too long or not UTF-8")
+		}
 		// Scrubbed key (2026-12-29c): lines differing only
 		// in a credential value print identically.
 		key := dupLineKey(line)
@@ -75,6 +90,66 @@ func (c *TelemetrySummary) validate() error {
 			return fmt.Errorf("telemetry summary empty or duplicated line")
 		}
 		seen[key] = true
+	}
+	enumReasons := 0
+	seenKind := map[string]bool{}
+	seenReader := map[string]bool{}
+	for _, reason := range c.GateReasons {
+		norm := strings.ToLower(strings.Join(strings.Fields(scrub(reason)), " "))
+		f := strings.Fields(norm)
+		kind := ""
+		canonicalInt := func(tok string) (int, bool) {
+			n, err := strconv.Atoi(tok)
+			return n, err == nil && strconv.Itoa(n) == tok
+		}
+		switch {
+		case len(f) == 4 && f[1] == "violation" && f[2] == "row(s)" && f[3] == "recorded":
+			kind = "violations"
+			if n, ok := canonicalInt(f[0]); !ok || n != c.Violations || n == 0 {
+				return fmt.Errorf("telemetry summary gate reason contradicts counts")
+			}
+		case len(f) == 5 && f[1] == "state-changing" && f[2] == "violation" &&
+			f[3] == "row(s)" && f[4] == "recorded":
+			kind = "state-changing"
+			if n, ok := canonicalInt(f[0]); !ok || n != c.StateChanging || n == 0 {
+				return fmt.Errorf("telemetry summary gate reason contradicts counts")
+			}
+		case len(f) == 5 && f[0] == "violations" && f[2] == "exceed" && f[3] == "max":
+			kind = "exceeds"
+			n, okN := canonicalInt(f[1])
+			m, okM := canonicalInt(f[4])
+			if !okN || !okM || n != c.Violations || m < 0 || n <= m {
+				return fmt.Errorf("telemetry summary gate reason contradicts counts")
+			}
+		case len(f) >= 10 && f[0] == "reader" &&
+			f[len(f)-8] == "shows" && f[len(f)-7] == "a" &&
+			f[len(f)-6] == "sequential" && f[len(f)-5] == "run" &&
+			f[len(f)-4] == "of" && f[len(f)-2] == "object" &&
+			f[len(f)-1] == "ids":
+			// "reader <name> shows a sequential run of
+			// <n> object ids": name may contain spaces.
+			kind = "enumeration"
+			n, ok := canonicalInt(f[len(f)-3])
+			reader := strings.Join(f[1:len(f)-8], " ")
+			if !ok || n < 5 || n > c.Violations ||
+				c.EnumFlagged == 0 || reader == "" ||
+				seenReader[reader] {
+				return fmt.Errorf("telemetry summary gate reason contradicts counts")
+			}
+			seenReader[reader] = true
+			enumReasons++
+		default:
+			return fmt.Errorf("telemetry summary gate reason is not a producer reason")
+		}
+		if kind != "enumeration" {
+			if seenKind[kind] {
+				return fmt.Errorf("telemetry summary gate reason repeated")
+			}
+			seenKind[kind] = true
+		}
+	}
+	if enumReasons != 0 && enumReasons != c.EnumFlagged {
+		return fmt.Errorf("telemetry summary enumeration gate reasons incomplete")
 	}
 	return nil
 }
@@ -107,7 +182,12 @@ func renderTelemetryMD(c *TelemetrySummary) string {
 		fmt.Fprintf(&b, "- Gate: **tripped** — %s\n", inline(strings.Join(c.GateReasons, "; ")))
 	}
 	if len(c.ViolationLines) > 0 {
-		b.WriteString("\nViolation rows:\n\n")
+		if len(c.ViolationLines) < c.Violations {
+			fmt.Fprintf(&b, "\nViolation rows (showing %d of %d):\n\n",
+				len(c.ViolationLines), c.Violations)
+		} else {
+			b.WriteString("\nViolation rows:\n\n")
+		}
 		for _, l := range c.ViolationLines {
 			fmt.Fprintf(&b, "- %s\n", inline(l))
 		}
@@ -131,7 +211,12 @@ func renderTelemetryHTML(c *TelemetrySummary) string {
 	}
 	b.WriteString("</ul>\n")
 	if len(c.ViolationLines) > 0 {
-		b.WriteString("<p>Violation rows:</p>\n<ul>\n")
+		if len(c.ViolationLines) < c.Violations {
+			fmt.Fprintf(&b, "<p>Violation rows (showing %d of %d):</p>\n<ul>\n",
+				len(c.ViolationLines), c.Violations)
+		} else {
+			b.WriteString("<p>Violation rows:</p>\n<ul>\n")
+		}
 		for _, l := range c.ViolationLines {
 			fmt.Fprintf(&b, "<li>%s</li>\n", esc(l))
 		}

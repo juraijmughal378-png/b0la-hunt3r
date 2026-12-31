@@ -40,6 +40,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -698,7 +699,7 @@ var qualifierShadowRes = func() map[string][]*regexp.Regexp {
 			`(?:^|[;,{])\s*` + name + `\s*=(?:[^=>]|$)`,
 			`\bfor\s*\(\s*(?:(?:const|let|var)\s+)?` + name + `\s+(?:of|in)\b`,
 		} {
-			out[name] = append(out[name], regexp.MustCompile(pat))
+			out[name] = append(out[name], regexcache.MustCompile(pat))
 		}
 	}
 	return out
@@ -729,7 +730,7 @@ var navigatorShadowRes = func() []*regexp.Regexp {
 		`\bfor\s*\(\s*(?:(?:const|let|var)\s+)?navigator\s+(?:of|in)\b`,
 		`\b(?:const|let|var)\s*\{[^{}]*\bnavigator\s*[,}:]`,
 	} {
-		out = append(out, regexp.MustCompile(pat))
+		out = append(out, regexcache.MustCompile(pat))
 	}
 	return out
 }()

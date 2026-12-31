@@ -293,6 +293,7 @@ func Validate(pairs []Pair) error {
 func foldPairID(id string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(id) {
+		r = foldRenderedID(r)
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
@@ -303,6 +304,34 @@ func foldPairID(id string) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// foldRenderedID folds spellings that render as the
+// same letters — fullwidth, mathematical alphanumeric
+// styles, circled letters (lane K wave 4) — so an ID
+// in any of them duplicates its plain spelling.
+func foldRenderedID(r rune) rune {
+	switch {
+	case r >= '\uff21' && r <= '\uff3a':
+		return 'a' + r - '\uff21'
+	case r >= '\uff41' && r <= '\uff5a':
+		return 'a' + r - '\uff41'
+	case r >= '\uff10' && r <= '\uff19':
+		return '0' + r - '\uff10'
+	case r >= '\U0001d400' && r <= '\U0001d6a3':
+		off := (r - '\U0001d400') % 52
+		if off < 26 {
+			return 'a' + off
+		}
+		return 'a' + off - 26
+	case r >= '\U0001d7ce' && r <= '\U0001d7ff':
+		return '0' + (r-'\U0001d7ce')%10
+	case r >= '\u24b6' && r <= '\u24cf':
+		return 'a' + r - '\u24b6'
+	case r >= '\u24d0' && r <= '\u24e9':
+		return 'a' + r - '\u24d0'
+	}
+	return r
 }
 
 var latinBase = map[rune]string{
@@ -317,10 +346,32 @@ var latinBase = map[rune]string{
 // reportUnsafe reports whether r can forge or reorder
 // scorecard text: control characters (including the C1
 // range), bidi/zero-width format characters, and the
-// Unicode line/paragraph separators.
+// Unicode line/paragraph separators. Invisible
+// characters outside Cf count too (lane K 2026-12-31,
+// mirroring soft200corpus): variation selectors, the
+// combining grapheme joiner, Khmer/Mongolian inherent
+// marks, Hangul fillers and the braille blank render as
+// nothing, so an ID carrying one prints identically to
+// the same ID without it.
 func reportUnsafe(r rune) bool {
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
-		r == '\u2028' || r == '\u2029'
+	switch {
+	case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+		return true
+	case r == '\u2028' || r == '\u2029' || r == '\u034f':
+		return true
+	case r >= '\u17b4' && r <= '\u17b5':
+		return true
+	case r >= '\u180b' && r <= '\u180d' || r == '\u180f':
+		return true
+	case r == '\u115f' || r == '\u1160' ||
+		r == '\u3164' || r == '\uffa0' || r == '\u2800':
+		return true
+	case r >= '\ufe00' && r <= '\ufe0f':
+		return true
+	case r >= '\U000e0000' && r <= '\U000e01ef':
+		return true
+	}
+	return false
 }
 
 // Summary renders the report as a short deterministic
@@ -359,8 +410,17 @@ func (r Report) Summary() string {
 		clampLine(r.Total, r.Passed, r.FalseEqual, r.FalseDifferent)
 	fmt.Fprintf(&out, "differ corpus: %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
 		passed, total, accuracy, falseEqual, falseDifferent)
+	profileBudget := total
 	for _, score := range r.ByProfile {
 		t, p, a, fe, fd := clampLine(score.Total, score.Passed, score.FalseEqual, score.FalseDifferent)
+		// Profile lines share the headline budget
+		// (lane K wave 2): profiles summing past the
+		// total clamp instead of rendering 12/12
+		// under a 1/1 headline.
+		if t > profileBudget {
+			t, p, a, fe, fd = clampLine(profileBudget, p, fe, fd)
+		}
+		profileBudget -= t
 		fmt.Fprintf(&out, "  %-4s %d/%d passed (accuracy %.3f), %d false-equal, %d false-different\n",
 			oneLine(string(score.Profile)), p, t, a, fe, fd)
 	}
@@ -383,6 +443,30 @@ func (r Report) Summary() string {
 			oneLine(failure.PairID), oneLine(string(failure.Profile)),
 			oneLine(failure.Kind),
 			failure.ExpectedEqual, failure.ActualEqual)
+	}
+	// One-direction corpus (lane K 2026-12-31): an
+	// accuracy over only expect-equal pairs says
+	// nothing about false equality, and vice versa, so
+	// the scorecard names the untested direction
+	// instead of reading as full calibration. Judged
+	// from Results only when they cover the headline
+	// total; a hand-built report without them makes
+	// no direction claim.
+	if total > 0 && passed == total && len(r.Results) >= total {
+		expectEqual, expectDifferent := false, false
+		for _, result := range r.Results {
+			if result.ExpectedEqual {
+				expectEqual = true
+			} else {
+				expectDifferent = true
+			}
+		}
+		switch {
+		case expectEqual && !expectDifferent:
+			out.WriteString("  note: no expect-different pairs; false-equal direction untested\n")
+		case expectDifferent && !expectEqual:
+			out.WriteString("  note: no expect-equal pairs; false-different direction untested\n")
+		}
 	}
 	return out.String()
 }

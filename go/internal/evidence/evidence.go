@@ -303,7 +303,12 @@ func Build(in Input) (Pack, error) {
 	if severity == "" {
 		severity = "high"
 	}
-	severity = redactValues(severity, values)
+	// Canonical spelling in the pack (wave3 lane C):
+	// "CRITICAL" / " high " passed validation (which
+	// folds case/space) but shipped non-canonical, so
+	// exact-match consumers read a different severity
+	// than the contract accepted.
+	severity = strings.ToLower(strings.TrimSpace(redactValues(severity, values)))
 	remediation := in.Remediation
 	if remediation == "" {
 		remediation = DefaultRemediation
@@ -480,7 +485,13 @@ func Build(in Input) (Pack, error) {
 func validateControlIdentities(in Input) error {
 	d := in.Decision
 	same := func(label, want string) bool {
-		return strings.EqualFold(strings.TrimSpace(label), strings.TrimSpace(want))
+		// Folded exactly as the proof contract folds
+		// identity labels (lane F 2026-12-31): a
+		// fullwidth/lookalike spelling of the filed
+		// identity is that identity, and a folded
+		// spelling of the other identity still is not.
+		folded := proofcontract.FoldIdentityLabel(label)
+		return folded != "" && folded == proofcontract.FoldIdentityLabel(want)
 	}
 	if in.AccessedBaseline != nil {
 		if label := in.AccessedBaseline.IdentityLabel; strings.TrimSpace(label) != "" &&
@@ -1279,7 +1290,7 @@ var (
 	credentialBearerRe = regexp.MustCompile(
 		`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]+`)
 	credentialJSONRe = regexp.MustCompile(
-		`(?i)("[^"]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[^"]*"[ \t]*:[ \t]*")[^"]*(")`)
+		`(?i)("[^"]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[^"]*"[ \t]*:[ \t]*")[^"]*(")`)
 	// Review 2026-12-26: the shapes below rode verbatim
 	// into every artefact — single-quoted JSON-ish
 	// fields, XML element content, colon/YAML values
@@ -1288,15 +1299,15 @@ var (
 	// (pin/pass/jwt/sig/otp/authcode) the keyword list
 	// above does not carry.
 	credentialJSONSingleRe = regexp.MustCompile(
-		`(?i)('[^']*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[^']*'[ \t]*:[ \t]*')[^']*(')`)
+		`(?i)('[^']*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[^']*'[ \t]*:[ \t]*')[^']*(')`)
 	credentialXMLRe = regexp.MustCompile(
-		`(?i)(<[A-Za-z0-9_.:-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.:-]*(?:\s[^>]*)?>)[^<]*(</[A-Za-z0-9_.:-]+>)`)
+		`(?i)(<[A-Za-z0-9_.:-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[A-Za-z0-9_.:-]*(?:\s[^>]*)?>)[^<]*(</[A-Za-z0-9_.:-]+>)`)
 	credentialXMLShortRe = regexp.MustCompile(
-		`(?i)(<(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)(?:\s[^>]*)?>)[^<]*(</(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)>)`)
+		`(?i)(<(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid|passphrase|totp|jsessionid|signature|key|cvv|cvc|recovery_code|backup_code|database_url|connection_string|dsn|assertion|client_assertion|saml_response|refresh|hmac)(?:\s[^>]*)?>)[^<]*(</(?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid|passphrase|totp|jsessionid|signature|key|cvv|cvc|recovery_code|backup_code|database_url|connection_string|dsn|assertion|client_assertion|saml_response|refresh|hmac)>)`)
 	credentialColonRe = regexp.MustCompile(
-		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*[ \t]*:[ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;}\]<]+)`)
+		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[A-Za-z0-9_.\[\]-]*[ \t]*:[ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;}\]<]+)`)
 	credentialFormRe = regexp.MustCompile(
-		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[A-Za-z0-9_.\[\]-]*)=(?:"[^"]*"|'[^']*'|[^&\s"']+)`)
+		`(?i)\b([A-Za-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[A-Za-z0-9_.\[\]-]*)=(?:"[^"]*"|'[^']*'|[^&\s"']+)`)
 	// Lane I 2026-12-30: the exact-name list also
 	// carries auth/csrf/xsrf/sid/pwd/bearer/access_key/
 	// mfa_code/verification_code/phpsessid (the names
@@ -1304,7 +1315,7 @@ var (
 	// name may be quoted so a JSON snippet
 	// ({"auth":"..."}) scrubs like the plain form.
 	credentialShortRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)["']?[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
+		`(?i)(^|[^A-Za-z0-9])((?:pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid|passphrase|totp|jsessionid|signature|key|cvv|cvc|recovery_code|backup_code|database_url|connection_string|dsn|assertion|client_assertion|saml_response|refresh|hmac)["']?[ \t]*[:=][ \t]*)(?:"[^"]*"|'[^']*'|[^\s,;&}\]<]+)`)
 	// Review 2026-12-28: known credential token shapes
 	// (the packverify echo sanitiser already knew them)
 	// in free text shipped verbatim in every artefact —
@@ -1342,9 +1353,14 @@ var (
 	// back to the original bytes. The view is already
 	// lowercased, so no (?i) is needed.
 	credentialDisguisedRe = regexp.MustCompile(
-		`\b(?:[a-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key)[a-z0-9_.\[\]-]*|pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid)` +
+		`\b(?:[a-z0-9_.\[\]-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[a-z0-9_.\[\]-]*|pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid|passphrase|totp|jsessionid|signature|key|cvv|cvc|recovery_code|backup_code|database_url|connection_string|dsn|assertion|client_assertion|saml_response|refresh|hmac)` +
 			`[ \t]*["']?[ \t]*[:=][ \t]*(?:"([^"]*)"|'([^']*)'|([^\s,;}\]<&]+))` +
-			`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
+			`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)` +
+			// Lane F 2026-12-31: an XML element whose
+			// name is disguised (<passphras&#101;>…)
+			// folds to the plain element in the view;
+			// its text is the credential.
+			`|<(?:[a-z0-9_.:-]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|recovery[-_]?code|backup[-_]?code|database[-_]?url|connection[-_]?string|saml[-_]?response)[a-z0-9_.:-]*|pin|pass|jwt|sig|otp|authcode|passcode|auth|csrf|xsrf|sid|pwd|bearer|access_key|accesskey|mfa_code|verification_code|phpsessid|passphrase|totp|jsessionid|signature|key|cvv|cvc|recovery_code|backup_code|database_url|connection_string|dsn|assertion|client_assertion|saml_response|refresh|hmac)(?:\s[^>]*)?>([^<]+)</[a-z][a-z0-9_.:-]*>`)
 )
 
 // scrubDisguisedCredential redacts credential assignments
@@ -1398,7 +1414,7 @@ func scrubDisguisedCredential(s string) string {
 	type span struct{ start, end int }
 	var spans []span
 	for _, m := range credentialDisguisedRe.FindAllStringSubmatchIndex(viewStr, -1) {
-		for g := 1; g <= 4; g++ {
+		for g := 1; g <= 5; g++ {
 			vs, ve := m[2*g], m[2*g+1]
 			if vs < 0 || vs == ve {
 				continue
@@ -1555,13 +1571,16 @@ func credentialGates(s string) credentialGate {
 				knownKw = true
 			}
 			if foldHasPrefix(rest, "authorization") || foldHasPrefix(rest, "api-key") ||
-				foldHasPrefix(rest, "auth") {
+				foldHasPrefix(rest, "auth") || foldHasPrefix(rest, "assertion") {
 				headerKw, sensitive = true, true
 			} else if foldHasPrefix(rest, "apikey") || foldHasPrefix(rest, "api_key") ||
 				foldHasPrefix(rest, "access_key") || foldHasPrefix(rest, "accesskey") {
 				sensitive = true
 			}
 		case 'b':
+			if foldHasPrefix(rest, "backup") {
+				sensitive = true
+			}
 			if foldHasPrefix(rest, "bearer") {
 				bearerKw, sensitive = true, true
 			} else if foldHasPrefix(rest, "basic") {
@@ -1571,12 +1590,17 @@ func credentialGates(s string) credentialGate {
 			if foldHasPrefix(rest, "cookie") {
 				headerKw, sensitive = true, true
 			} else if foldHasPrefix(rest, "credential") ||
-				foldHasPrefix(rest, "csrf") {
+				foldHasPrefix(rest, "csrf") || foldHasPrefix(rest, "cvv") ||
+				foldHasPrefix(rest, "cvc") || foldHasPrefix(rest, "connection") ||
+				foldHasPrefix(rest, "client_assertion") {
 				sensitive = true
 			}
 		case 'd':
 			if foldHasPrefix(rest, "dop_v1_") || foldHasPrefix(rest, "discord") {
 				knownKw = true
+			}
+			if foldHasPrefix(rest, "database") || foldHasPrefix(rest, "dsn") {
+				sensitive = true
 			}
 		case 'e':
 			if foldHasPrefix(rest, "eyj") {
@@ -1593,8 +1617,15 @@ func credentialGates(s string) credentialGate {
 			if foldHasPrefix(rest, "hf_") || foldHasPrefix(rest, "hooks.slack") {
 				knownKw = true
 			}
+			if foldHasPrefix(rest, "hmac") {
+				sensitive = true
+			}
 		case 'j':
-			if foldHasPrefix(rest, "jwt") {
+			if foldHasPrefix(rest, "jwt") || foldHasPrefix(rest, "jsessionid") {
+				sensitive = true
+			}
+		case 'k':
+			if foldHasPrefix(rest, "key") {
 				sensitive = true
 			}
 		case 'm':
@@ -1624,17 +1655,21 @@ func credentialGates(s string) credentialGate {
 			if foldHasPrefix(rest, "rk_live") || foldHasPrefix(rest, "rk_test") {
 				knownKw = true
 			}
+			if foldHasPrefix(rest, "recovery") || foldHasPrefix(rest, "refresh") {
+				sensitive = true
+			}
 		case 's':
 			if foldHasPrefix(rest, "sk-") || foldHasPrefix(rest, "sg.") ||
 				foldHasPrefix(rest, "shpat_") || foldHasPrefix(rest, "sq0") {
 				knownKw = true
 			}
 			if foldHasPrefix(rest, "secret") || foldHasPrefix(rest, "session") ||
-				foldHasPrefix(rest, "sig") || foldHasPrefix(rest, "sid") {
+				foldHasPrefix(rest, "sig") || foldHasPrefix(rest, "sid") ||
+				foldHasPrefix(rest, "saml") {
 				sensitive = true
 			}
 		case 't':
-			if foldHasPrefix(rest, "token") {
+			if foldHasPrefix(rest, "token") || foldHasPrefix(rest, "totp") {
 				sensitive = true
 			}
 		case 'v':
@@ -1919,6 +1954,13 @@ func sensitiveParam(name string) bool {
 			// because control legs are outside the
 			// proof contract's credential-param check).
 			"sessionid", "phpsessid", "jsessionid", "sid",
+			// Lane F 2026-12-31 exact-name parity:
+			// totp/cvv/dsn/hmac and the database_url /
+			// connection_string / saml_response words
+			// rode through control-leg URLs while
+			// every other surface bound them.
+			"totp", "cvv", "cvc", "database", "connection",
+			"dsn", "hmac", "saml",
 			"accesskey", "secretkey", "privatekey",
 			"refreshtoken", "idtoken", "authtoken",
 			"bearertoken", "accesstoken", "clientsecret":

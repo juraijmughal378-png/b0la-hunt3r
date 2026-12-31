@@ -373,7 +373,7 @@ func seedError(label, seed string, err error) error {
 // gate replay uses.
 func seedCarrierUnsafe(seed string) bool {
 	// Destructive-action GET seeds (2026-12-27).
-	if replay.DestructiveActionShape(seed) {
+	if replay.DestructiveActionShape(seed) || impersonationShape(seed) {
 		return true
 	}
 	// Credential-carrier seeds (review 2026-12-28): a
@@ -382,7 +382,7 @@ func seedCarrierUnsafe(seed string) bool {
 	// credential — not each identity's session — decides
 	// whose data returns under each identity's label.
 	// Replay already refuses the recorded shape.
-	if replay.RecordedCredentialCarrier(seed, "") {
+	if replay.RecordedCredentialCarrier(seed, "") || purposeCredentialParam(seed) {
 		return true
 	}
 	// Every tunnel spelling replay gates (2026-12-29):
@@ -404,16 +404,237 @@ func seedCarrierUnsafe(seed string) bool {
 // writeShapedRedirectTarget reports whether a redirect
 // hop target names a write a plain read must not execute:
 // destructive-action path, method-override tunnel, or
-// GraphQL mutation carrier — the seed gate's write shapes,
-// minus the credential carrier (a server-issued token
-// redirect is ordinary; auth already strips cross-host).
+// GraphQL mutation carrier — the seed gate's write shapes.
+// A credential carrier hop is refused too (lane L
+// 2026-12-31): the seed gate refuses credential-carrier
+// seeds because the URL credential, not the identity
+// session, would decide whose data returns under the
+// identity's label, and a server-chosen hop is no safer.
 func writeShapedRedirectTarget(target string) bool {
 	if replay.DestructiveActionShape(target) ||
-		replay.GraphQLCarrierUnsafe(target, "") {
+		impersonationShape(target) ||
+		replay.GraphQLCarrierUnsafe(target, "") ||
+		replay.RecordedCredentialCarrier(target, "") ||
+		purposeCredentialParam(target) {
 		return true
 	}
 	v := replay.MethodTunnelVerb(target, "")
 	return v != "" && !replay.NonDestructive(v)
+}
+
+// paramNameSegments returns every name a bracket-nested
+// or dotted parameter spelling carries
+// (user[profile[api_key]], user.api_key): each segment
+// names the carrier to nested-parameter parsers exactly
+// as the bare spelling does (wave3 lane B; replay judges
+// the same segments in its carrier gates).
+func paramNameSegments(name string) []string {
+	name = strings.TrimSpace(name)
+	segs := []string{name}
+	base := name
+	if i := strings.IndexByte(base, '['); i >= 0 {
+		base = base[:i]
+	}
+	if base != name {
+		segs = append(segs, base)
+	}
+	for rest := name; ; {
+		open := strings.IndexByte(rest, '[')
+		if open < 0 {
+			break
+		}
+		close := strings.IndexByte(rest[open:], ']')
+		if close < 0 {
+			break
+		}
+		if inner := strings.TrimSpace(rest[open+1 : open+close]); inner != "" {
+			segs = append(segs, inner)
+		}
+		rest = rest[open+close+1:]
+	}
+	for _, part := range strings.Split(base, ".") {
+		if part != "" && part != base {
+			segs = append(segs, part)
+		}
+	}
+	// Every bracket-boundary part too: in
+	// user[profile[api_key]] the first ']' closes the
+	// inner bracket, so the pair scan above reads
+	// "profile[api_key" whole and never sees api_key.
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool {
+		return r == '[' || r == ']' || r == '.'
+	}) {
+		if part != "" {
+			segs = append(segs, part)
+		}
+	}
+	return segs
+}
+
+// purposeCredentialParam reports whether a URL query or
+// matrix parameter names a one-time purpose credential
+// (lane L wave 4): ?magic= / ?invite= values authenticate
+// or consume as their owner, like ?api_key= does.
+func purposeCredentialParam(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	lists := []string{parsed.RawQuery}
+	for _, segment := range strings.Split(parsed.EscapedPath(), "/") {
+		if i := strings.IndexByte(segment, ';'); i >= 0 {
+			lists = append(lists, segment[i+1:])
+		}
+	}
+	for _, list := range lists {
+		// Name/value split carrier (lane L wave 17).
+		carrierName, hasValue := false, false
+		for _, pair := range strings.FieldsFunc(list,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok || value == "" {
+				continue
+			}
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(value)
+				if err != nil || decoded == value {
+					break
+				}
+				value = decoded
+			}
+			switch strings.ToLower(name) {
+			case "name", "key", "field":
+				switch strings.ToLower(value) {
+				case "api_key", "api-key", "apikey", "token",
+					"access_token", "auth_token", "password",
+					"secret", "session", "session_id", "auth",
+					"authorization", "cookie", "private_key",
+					"reset", "magic", "invite", "share":
+					carrierName = true
+				}
+			case "value", "data", "content":
+				hasValue = true
+			}
+		}
+		if carrierName && hasValue {
+			return true
+		}
+		for _, pair := range strings.FieldsFunc(list,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok || value == "" {
+				continue
+			}
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(name)
+				if err != nil || decoded == name {
+					break
+				}
+				name = decoded
+			}
+			// Bracket-nested and dotted spellings:
+			// user[api_key], user[profile[api_key]] and
+			// user.api_key name the inner carrier
+			// (lane L wave 5; deeper nesting and dots
+			// wave3 lane B).
+			for _, seg := range paramNameSegments(name) {
+				switch strings.ToLower(strings.TrimSpace(seg)) {
+				case "reset", "magic", "invite", "share",
+					"verification", "activate", "redeem",
+					"claim", "join",
+					"api_key", "api-key", "apikey", "token",
+					"access_token", "auth_token", "password",
+					"secret", "session", "session_id", "auth",
+					"authorization", "cookie", "private_key",
+					"code", "ticket", "assertion", "pin":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// impersonationShape reports whether a URL path names an
+// impersonation route (lane L wave 2): switch-user and
+// act-as execute as another principal on a plain GET, the
+// same write login-as already gates. Ordinary account
+// pages carry none of these words.
+func impersonationShape(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	// Dispatch parameter spelling: ?action=impersonate,
+	// ?op=switch-user (lane L wave 3).
+	for _, pair := range strings.FieldsFunc(parsed.RawQuery,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = decoded
+		}
+		isDispatch := false
+		for _, seg := range paramNameSegments(name) {
+			switch strings.ToLower(strings.TrimSpace(seg)) {
+			case "action", "op", "operation", "cmd", "do",
+				"verb", "task", "event", "command", "intent":
+				isDispatch = true
+			}
+		}
+		if isDispatch {
+			v := strings.ToLower(value)
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(v)
+				if err != nil || decoded == v {
+					break
+				}
+				v = decoded
+			}
+			switch v {
+			case "impersonate", "impersonation",
+				"switch-user", "switch_user", "switchuser",
+				"act-as", "act_as", "actas",
+				"login-as", "login_as":
+				return true
+			}
+		}
+	}
+	for _, segment := range strings.Split(parsed.Path, "/") {
+		// A matrix-parameter tail (/switch-user;foo=bar)
+		// is not part of the route word (wave3 lane B).
+		if i := strings.IndexByte(segment, ';'); i >= 0 {
+			segment = segment[:i]
+		}
+		// CamelCase/squashed spellings (lane L wave 10).
+		squashed := strings.NewReplacer("-", "", "_", "", ".", "").
+			Replace(strings.ToLower(segment))
+		switch squashed {
+		case "switchuser", "switchaccount", "actas",
+			"loginas", "impersonateuser":
+			return true
+		}
+		words := strings.FieldsFunc(strings.ToLower(segment),
+			func(r rune) bool { return r == '-' || r == '_' || r == '.' })
+		for i, word := range words {
+			switch word {
+			case "impersonate", "impersonation", "sudo":
+				return true
+			}
+			if i+1 < len(words) {
+				switch word + " " + words[i+1] {
+				case "switch user", "switch account",
+					"act as", "login as", "sign in":
+					if word != "sign" || i+2 < len(words) && words[i+2] == "as" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // checkSeeds validates every seed's plain-GET carrier
@@ -423,6 +644,14 @@ func writeShapedRedirectTarget(target string) bool {
 // itself must never send from any worker. Scope stays
 // per-seed in the recorder, as before.
 func (c *Crawler) checkSeeds(label string, urls []string) error {
+	if len(urls) > 10000 {
+		// Bounded crawl (wave3 lane B): every seed's
+		// exchange is retained, so an unbounded seed
+		// list is unbounded retained response bodies
+		// (and, in RecordAll, multiplied per identity).
+		return seedError(label, "", errors.New(
+			"seed list exceeds the 10000 cap: refusing an unbounded crawl"))
+	}
 	for _, seed := range urls {
 		if seedCarrierUnsafe(seed) {
 			return seedError(label, seed, errors.New(
@@ -722,6 +951,13 @@ func (c *Crawler) recordAll(perIdentity func(string) ([]models.Exchange, error))
 		return map[string][]models.Exchange{}, err
 	}
 	labels := c.manager.Labels()
+	if len(labels) > 256 {
+		// One goroutine per identity: bound the fan-out
+		// like the identities loader bounds the matrix
+		// (wave3 lane B).
+		return map[string][]models.Exchange{},
+			fmt.Errorf("too many identities registered (%d, over the 256 cap)", len(labels))
+	}
 	if len(labels) == 0 {
 		return map[string][]models.Exchange{},
 			fmt.Errorf("no identities registered: log in first")

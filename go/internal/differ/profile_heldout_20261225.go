@@ -147,7 +147,7 @@ func volatileNameRefused(snake string) bool {
 			switch snake[start:end] {
 			case "start", "starts", "begin", "begins", "end",
 				"ends", "due", "scheduled", "appointment",
-				"meeting", "deadline", "birth", "departure",
+				"meeting", "deadline", "birth", "born", "departure",
 				"arrival",
 				// Account-state times (2026-12-26):
 				// last_login_at / password_changed_at
@@ -183,8 +183,8 @@ func volatileNameRefused(snake string) bool {
 				// quota/seats/devices are the account's
 				// state, not engagement noise.
 				"unread", "session", "sessions", "credits",
-				"points", "coins", "balance", "quota",
-				"seats", "devices",
+				"credit", "points", "coins", "balance", "quota",
+				"seats", "seat", "devices",
 				// Private/account-state counters
 				// (2026-12-30): salary, admin/
 				// permission/role/owner and
@@ -204,6 +204,9 @@ func volatileNameRefused(snake string) bool {
 				// account's metered usage, not
 				// engagement noise like view_count.
 				"request", "requests", "trace",
+				// Lane C: token/remaining counts are
+				// entitlement state, not engagement.
+				"token", "tokens", "remaining",
 				"traces", "span", "spans":
 				return true
 			}

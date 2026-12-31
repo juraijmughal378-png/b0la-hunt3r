@@ -1,6 +1,7 @@
 package downloadguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -39,7 +40,7 @@ func h29cAnchorAliases(code, alias string) []string {
 	for changed := true; changed; {
 		changed = false
 		for _, a := range aliases {
-			copyRe := regexp.MustCompile(
+			copyRe := regexcache.MustCompile(
 				`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` +
 					regexp.QuoteMeta(a) + `\s*(?:;|,|\)|\]|}|$)`)
 			for _, m := range copyRe.FindAllStringSubmatchIndex(code, -1) {
@@ -65,7 +66,7 @@ func h29cAnchorAliases(code, alias string) []string {
 }
 
 func h29cReassigned(code, name string, aliases map[string]bool) bool {
-	assign := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+	assign := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 		`\s*(==|=>|=)\s*([A-Za-z_$][A-Za-z0-9_$]*)?`)
 	for _, m := range assign.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && code[m[0]-1] == '.' {
@@ -90,7 +91,7 @@ func h29cReassigned(code, name string, aliases map[string]bool) bool {
 func h29cAssignedValueExtra(code string, literals []string, alias, prop string) (string, int) {
 	q := regexp.QuoteMeta(alias)
 	// alias['href'] = 'value'
-	bracketRe := regexp.MustCompile(`\b` + q +
+	bracketRe := regexcache.MustCompile(`\b` + q +
 		`\s*\[\s*(\x01[0-9]+\x02)\s*\]\s*=\s*(\x01[0-9]+\x02)`)
 	for _, m := range bracketRe.FindAllStringSubmatchIndex(code, -1) {
 		if h29bLiteral(literals, code[m[2]:m[3]]) == prop {
@@ -98,7 +99,7 @@ func h29cAssignedValueExtra(code string, literals []string, alias, prop string) 
 		}
 	}
 	// Reflect.set(alias, 'href', 'value')
-	reflectRe := regexp.MustCompile(`\bReflect\s*\.\s*set\s*\(\s*` + q +
+	reflectRe := regexcache.MustCompile(`\bReflect\s*\.\s*set\s*\(\s*` + q +
 		`\s*,\s*(\x01[0-9]+\x02)\s*,\s*(\x01[0-9]+\x02)\s*\)`)
 	for _, m := range reflectRe.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && (code[m[0]-1] == '.' || isIdentByte(code[m[0]-1])) {
@@ -109,14 +110,14 @@ func h29cAssignedValueExtra(code string, literals []string, alias, prop string) 
 		}
 	}
 	// Object.assign(alias, {href: 'value', download: 'x'})
-	assignRe := regexp.MustCompile(`\bObject\s*\.\s*assign\s*\(\s*` + q +
+	assignRe := regexcache.MustCompile(`\bObject\s*\.\s*assign\s*\(\s*` + q +
 		`\s*,\s*\{([^{}]*)\}`)
 	for _, m := range assignRe.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && (code[m[0]-1] == '.' || isIdentByte(code[m[0]-1])) {
 			continue
 		}
 		obj := code[m[2]:m[3]]
-		propRe := regexp.MustCompile(`(?:\b` + prop + `\b|(\x01[0-9]+\x02))\s*:\s*(\x01[0-9]+\x02)`)
+		propRe := regexcache.MustCompile(`(?:\b` + prop + `\b|(\x01[0-9]+\x02))\s*:\s*(\x01[0-9]+\x02)`)
 		for _, pm := range propRe.FindAllStringSubmatchIndex(obj, -1) {
 			if pm[2] >= 0 && h29bLiteral(literals, obj[pm[2]:pm[3]]) != prop {
 				continue
@@ -124,7 +125,7 @@ func h29cAssignedValueExtra(code string, literals []string, alias, prop string) 
 			return h29bLiteral(literals, obj[pm[4]:pm[5]]), m[0]
 		}
 		if prop == "download" &&
-			regexp.MustCompile(`\bdownload\b`).MatchString(obj) {
+			regexcache.MustCompile(`\bdownload\b`).MatchString(obj) {
 			return "", m[0]
 		}
 	}
@@ -149,11 +150,11 @@ func h29cClickOffset(code string, aliases []string) int {
 			`\bReflect\s*\.\s*apply\s*\(\s*` + q + `\s*\.\s*click\b`,
 			`\b` + q + `\s*\.\s*click\s*\.\s*(?:call|apply)\s*\(`,
 		} {
-			if m := regexp.MustCompile(pattern).FindStringIndex(code); m != nil {
+			if m := regexcache.MustCompile(pattern).FindStringIndex(code); m != nil {
 				consider(m[0])
 			}
 		}
-		boundRe := regexp.MustCompile(
+		boundRe := regexcache.MustCompile(
 			`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + q +
 				`\s*\.\s*click\s*\.\s*bind\s*\(`)
 		for _, m := range boundRe.FindAllStringSubmatchIndex(code, -1) {
@@ -161,7 +162,7 @@ func h29cClickOffset(code string, aliases []string) int {
 				continue
 			}
 			name := code[m[2]:m[3]]
-			callRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+			callRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
 			rest := code[m[1]:]
 			if cm := callRe.FindStringIndex(rest); cm != nil &&
 				!strings.Contains(rest[:cm[0]], name+" =") {

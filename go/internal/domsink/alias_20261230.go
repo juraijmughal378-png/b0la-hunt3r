@@ -1,6 +1,7 @@
 package domsink
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -196,20 +197,37 @@ func normalizeAliasReflect(code string, literals []string) string {
 // bpAliasUsable reports whether name is never reassigned,
 // redeclared or shadowed in code, so an alias rewrite
 // cannot invent a sink.
+// bpNamePat is the name fragment for the counting
+// patterns below. A plain word name keeps the original
+// \b spelling; a name carrying $ (a legal JS identifier
+// character the alias capture accepts) needs QuoteMeta
+// plus an explicit boundary class, because an unquoted
+// $ in the pattern is an end anchor and \b beside a $
+// never fires — $-aliases were silently never judged
+// (wave3 lane D).
+func bpNamePat(name string) (before, after string) {
+	q := regexp.QuoteMeta(name)
+	if strings.Contains(name, "$") {
+		return `(?:^|[^\w$.])` + q, `(?:[^\w$]|$)`
+	}
+	return `\b` + q, `\b`
+}
+
 func bpAliasUsable(code, name string) bool {
-	assign := regexp.MustCompile(`\b` + name + `\s*=`)
+	before, after := bpNamePat(name)
+	assign := regexcache.MustCompile(before + `\s*=`)
 	if len(assign.FindAllStringIndex(code, -1)) > 1 {
 		return false
 	}
 	for _, pat := range []string{
-		`\b` + name + `\s*(?:\+\+|--)`,
-		`(?:const|let|var|function|class)\s+` + name + `\b`,
-		`function[^(]*\([^)]*\b` + name + `\b`,
-		`\([^)]*\b` + name + `\b[^)]*\)\s*=>`,
-		`\b` + name + `\s*=>`,
-		`catch\s*\(\s*` + name + `\b`,
+		before + `\s*(?:\+\+|--)`,
+		`(?:const|let|var|function|class)\s+` + regexp.QuoteMeta(name) + after,
+		`function[^(]*\([^)]*` + before + after,
+		`\([^)]*` + before + after + `[^)]*\)\s*=>`,
+		before + `\s*=>`,
+		`catch\s*\(\s*` + regexp.QuoteMeta(name) + after,
 	} {
-		n := len(regexp.MustCompile(pat).FindAllStringIndex(code, -1))
+		n := len(regexcache.MustCompile(pat).FindAllStringIndex(code, -1))
 		if strings.Contains(pat, "const|let") {
 			if n > 1 {
 				return false
@@ -294,12 +312,24 @@ func bpRewriteAliases(code string) string {
 // aliases only at a call, .call/.apply or tagged
 // template, never at the declaration itself.
 func bpRewriteAliasUse(code, name, target string) string {
-	re := regexp.MustCompile(`\b` + name + `\b`)
+	// No \b anchors: they never fire beside a $ in the
+	// name (see bpNamePat). The boundary before is
+	// bpBoundaryOK below; the boundary after is the
+	// identifier-continuation check in the loop.
+	re := regexcache.MustCompile(regexp.QuoteMeta(name))
 	var b strings.Builder
 	last := 0
 	for _, loc := range re.FindAllStringIndex(code, -1) {
 		if loc[0] < last || !bpBoundaryOK(code, loc[0]) {
 			continue
+		}
+		if loc[1] < len(code) {
+			c := code[loc[1]]
+			if c == '$' || c == '_' || c >= 0x80 ||
+				c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+				c >= '0' && c <= '9' {
+				continue // glued to a longer identifier
+			}
 		}
 		rest := strings.TrimLeft(code[loc[1]:], " \t\n\r")
 		use := false
