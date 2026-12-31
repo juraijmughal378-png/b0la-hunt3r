@@ -25,11 +25,14 @@ package stateverify
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -255,7 +258,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("pre-state snapshot: %w", err)
 	}
-	pre := oracle.SnapshotFrom(preRead, in.Marker)
+	pre := snapshotFrom(preRead, in.Marker)
 	if pre.SoftDeleted {
 		// Already deleted before B's write: sending the
 		// write could only manufacture a delete verdict.
@@ -345,7 +348,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("pre-state stability snapshot: %w", err)
 	}
-	stability := oracle.SnapshotFrom(stabilityRead, in.Marker)
+	stability := snapshotFrom(stabilityRead, in.Marker)
 	// Full snapshot equality, not hash equality: the
 	// canonical hash strips volatile fields, so a
 	// background soft-delete (deleted_at only) or a
@@ -383,7 +386,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			CleanupDetail: "CLEANUP UNKNOWN: post-state snapshot refused after the write was sent; state may be left altered, manual cleanup required",
 		}, fmt.Errorf("post-state snapshot: %w", err)
 	}
-	post := oracle.SnapshotFrom(postRead, in.Marker)
+	post := snapshotFrom(postRead, in.Marker)
 	flapping := false
 	postReads := in.PostReads
 	if postReads > 5 {
@@ -404,7 +407,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			post.TransportErr = "settle read failed: " + err.Error()
 			break
 		}
-		extra := oracle.SnapshotFrom(extraRead, in.Marker)
+		extra := snapshotFrom(extraRead, in.Marker)
 		// Full equality: a version/etag flap between
 		// settle reads hashes identical (volatile-stripped)
 		// but is still a moving state — a final read that
@@ -492,7 +495,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			res.CleanupDetail = "CLEANUP FAILED: cleanup verification read refused: " + ferr.Error()
 			return res, nil
 		}
-		final := oracle.SnapshotFrom(finalRead, in.Marker)
+		final := snapshotFrom(finalRead, in.Marker)
 		// A second verification read must agree in full:
 		// one read can be a stale replica showing the
 		// pre-state while the restore failed, or land
@@ -504,7 +507,7 @@ func Run(ctx context.Context, in Input) (Result, error) {
 			res.CleanupDetail = "CLEANUP FAILED: second cleanup verification read refused: " + ferr.Error()
 			return res, nil
 		}
-		final2 := oracle.SnapshotFrom(final2Read, in.Marker)
+		final2 := snapshotFrom(final2Read, in.Marker)
 		if !sameSnapshot(final, final2) {
 			res.CleanupDetail = "CLEANUP FAILED: cleanup verification reads disagree (stale replica, async worker or resurrection?); canary state is moving, manual cleanup required"
 			return res, nil
@@ -548,8 +551,8 @@ func Run(ctx context.Context, in Input) (Result, error) {
 	// inside the settle window. A GraphQL POST whose
 	// post-state explicitly nulls the object is the
 	// delete shape and still verifies.
-	gone := !post.MarkerPresent &&
-		(post.ObjectNull || (!post.Exists && (post.Status == 404 || post.Status == 410)))
+	gone := post.SoftDeleted || (!post.MarkerPresent &&
+		(post.ObjectNull || (!post.Exists && (post.Status == 404 || post.Status == 410))))
 	deleteShaped := method == "DELETE" || (method == "POST" && post.ObjectNull)
 	if gone && deleteShaped && !flapping {
 		res.CleanupVerified = true
@@ -558,6 +561,166 @@ func Run(ctx context.Context, in Input) (Result, error) {
 		res.CleanupDetail = "CLEANUP FAILED: canary object left altered, transferred, archived or unstable and no restore exchange was supplied; manual cleanup required"
 	}
 	return res, nil
+}
+
+// snapshotFrom wraps oracle.SnapshotFrom with the
+// soft-delete spellings the oracle snapshot does not
+// name — archived_at / is_archived / deleted_by on the
+// marker-bearing object (lane M). Without it an
+// already-archived baseline received the write and an
+// archive-delete confirmed only as a generic alteration.
+func snapshotFrom(res replay.Result, marker string) oracle.Snapshot {
+	snap := oracle.SnapshotFrom(res, marker)
+	if id := rawObjectID(res.Exchange.ResponseBody); id != "" {
+		// Exact literal id (lane M): the oracle's
+		// float64 rendering collapses a float-spelled
+		// snowflake neighbour (9007199254740993.0) onto
+		// the canary id, defeating the mismatch gate.
+		snap.ObjectID = id
+	}
+	if !snap.SoftDeleted && marker != "" &&
+		archivedMarkerObject(res.Exchange.ResponseBody, marker) {
+		snap.SoftDeleted = true
+	}
+	return snap
+}
+
+var rawIDFieldRe = regexp.MustCompile(`"(?i:id|_id|uuid|object_id|objectId)"\s*:\s*("[^"]*"|-?[0-9][0-9.eE+-]*)`)
+
+// rawObjectID extracts the first id field's exact
+// literal value, canonicalising exact-integer float /
+// scientific spellings without float64 rounding.
+func rawObjectID(body string) string {
+	m := rawIDFieldRe.FindStringSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	v := strings.TrimSpace(m[1])
+	if strings.HasPrefix(v, "\"") {
+		return strings.Trim(v, "\"")
+	}
+	if rat, ok := new(big.Rat).SetString(v); ok && rat.IsInt() {
+		return rat.Num().String()
+	}
+	return v
+}
+
+func archivedMarkerObject(body, marker string) bool {
+	var root any
+	if err := json.Unmarshal([]byte(body), &root); err != nil {
+		return false
+	}
+	var contains func(v any) bool
+	contains = func(v any) bool {
+		switch t := v.(type) {
+		case string:
+			if strings.Contains(t, marker) {
+				return true
+			}
+			decoded := t
+			for i := 0; i < 2; i++ {
+				un, err := url.PathUnescape(decoded)
+				if err != nil || un == decoded {
+					break
+				}
+				decoded = un
+				if strings.Contains(decoded, marker) {
+					return true
+				}
+			}
+			for _, enc := range []*base64.Encoding{
+				base64.StdEncoding, base64.RawStdEncoding,
+				base64.URLEncoding, base64.RawURLEncoding,
+			} {
+				if strings.Contains(t, enc.EncodeToString([]byte(marker))) {
+					return true
+				}
+			}
+			return false
+		case map[string]any:
+			for _, val := range t {
+				if contains(val) {
+					return true
+				}
+			}
+		case []any:
+			for _, e := range t {
+				if contains(e) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	found := false
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			if contains(t) && archiveFieldsSet(t) {
+				found = true
+			}
+			for _, val := range t {
+				walk(val)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e)
+			}
+		}
+	}
+	walk(root)
+	return found
+}
+
+func archiveFieldsSet(obj map[string]any) bool {
+	for _, k := range []string{"archived_at", "archivedAt", "deleted_by", "deletedBy", "discarded_at", "discardedAt", "removed_at", "removedAt", "deleted_at", "deletedAt", "deleted_on", "trashed_at", "archived_by", "archivedBy"} {
+		switch ts := obj[k].(type) {
+		case string:
+			t := strings.ToLower(strings.TrimSpace(ts))
+			// Zero-time / epoch / -1 sentinels are not
+			// deletions (lane M wave2, bfla parity).
+			if t != "" && t != "0" && t != "null" && t != "none" && t != "false" &&
+				t != "-1" && !strings.HasPrefix(t, "0001-01-01") &&
+				!strings.HasPrefix(t, "1970-01-01") {
+				return true
+			}
+		case float64:
+			if ts > 0 {
+				return true
+			}
+		case bool:
+			if ts {
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"is_archived", "isArchived", "trashed", "discarded", "is_deleted", "isDeleted", "deleted", "is_trashed", "archived", "isTrashed"} {
+		switch t := obj[k].(type) {
+		case bool:
+			if t {
+				return true
+			}
+		case string:
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "true", "1", "yes", "on":
+				return true
+			}
+		case float64:
+			if t > 0 {
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"status", "state"} {
+		if str, ok := obj[k].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "archived", "deleted", "trashed", "removed", "soft_deleted", "soft-deleted":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // writeClass mirrors oracle.JudgeWrite's method ->
@@ -1255,33 +1418,80 @@ func nestedSwapTarget(readURL, writeURL string) bool {
 	return differingIDs == 1
 }
 
+// bodyIDFieldValues returns every id-shaped field /
+// GraphQL argument value in body: JSON keys and bare
+// arguments whose name is id, *_id, *-id or *Id
+// (note_id, target_id, noteId — lane M: the substring
+// key list missed *_id JSON keys, so a mutation naming
+// a foreign object beside a decoy ref bound anyway).
+var unicodeEscapeRe = regexp.MustCompile(`\\u([0-9a-fA-F]{4})`)
+
+func bodyIDFieldValues(body string) []string {
+	// A JSON server decodes \u0069d to id (lane M
+	// wave2): scan the decoded spelling too.
+	body = unicodeEscapeRe.ReplaceAllStringFunc(body, func(m string) string {
+		n, err := strconv.ParseInt(m[2:], 16, 32)
+		if err != nil {
+			return m
+		}
+		return string(rune(n))
+	})
+	var out []string
+	isIDKey := func(key string) bool {
+		lower := strings.ToLower(key)
+		return lower == "id" || lower == "_id" || lower == "uuid" ||
+			strings.HasSuffix(lower, "_id") || strings.HasSuffix(lower, "-id") ||
+			strings.HasSuffix(key, "Id") || strings.HasSuffix(lower, "objectid")
+	}
+	seen := map[string]bool{}
+	add := func(v string) {
+		switch v {
+		case "", "ID", "String", "Int", "Float", "Boolean":
+			return
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, m := range jsonBodyKeyRe.FindAllStringSubmatchIndex(body, -1) {
+		key := body[m[2]:m[3]]
+		if !isIDKey(key) {
+			continue
+		}
+		rest := strings.TrimLeft(body[m[1]:], " \t\r\n:\"")
+		end := 0
+		for end < len(rest) {
+			c := rest[end]
+			if c == '-' || c == '_' || c == '.' ||
+				(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+				(c >= 'A' && c <= 'Z') {
+				end++
+				continue
+			}
+			break
+		}
+		if end > 0 {
+			add(rest[:end])
+		}
+	}
+	// Bare GraphQL arguments: deleteNote(note_id: 999).
+	for _, m := range bareIDArgRe.FindAllStringSubmatch(body, -1) {
+		if isIDKey(m[1]) {
+			add(m[2])
+		}
+	}
+	return out
+}
+
+var bareIDArgRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*"?([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
 // bodyNamesForeignID reports whether body carries an
 // id-shaped field/argument naming an id other than want.
 func bodyNamesForeignID(body, want string) bool {
-	lower := strings.ToLower(body)
-	for _, key := range []string{`"id"`, `"objectid"`, `"object_id"`, "id:", "id =", `"noteid"`, `"documentid"`} {
-		for from := 0; ; {
-			idx := strings.Index(lower[from:], key)
-			if idx < 0 {
-				break
-			}
-			rest := body[from+idx+len(key):]
-			rest = strings.TrimLeft(rest, " \t\r\n:\"")
-			end := 0
-			for end < len(rest) {
-				c := rest[end]
-				if c == '-' || c == '_' || c == '.' ||
-					(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-					(c >= 'A' && c <= 'Z') {
-					end++
-					continue
-				}
-				break
-			}
-			if end > 0 && rest[:end] != want {
-				return true
-			}
-			from += idx + len(key)
+	for _, v := range bodyIDFieldValues(body) {
+		if v != want {
+			return true
 		}
 	}
 	return false
@@ -1457,7 +1667,17 @@ func graphqlEqualPathBinding(read, write models.Exchange) bool {
 		ua.Path != ub.Path || ua.RawQuery != "" || ub.RawQuery != "" {
 		return false
 	}
-	writeIDs := bodyIDValues(write.RequestBody)
+	// Object id must match read; owner-identity fields
+	// (ownerId etc, the second-identifier shape) may
+	// differ — they name the actor, not the target.
+	writeIDs := map[string]bool{}
+	for _, kv := range bodyIDPairs(write.RequestBody) {
+		lk := strings.ToLower(kv[0])
+		if strings.Contains(lk, "owner") || strings.Contains(lk, "user") || strings.Contains(lk, "author") || strings.Contains(lk, "actor") || strings.Contains(lk, "account") {
+			continue
+		}
+		writeIDs[kv[1]] = true
+	}
 	if len(writeIDs) != 1 {
 		return false
 	}
@@ -1471,37 +1691,24 @@ func graphqlEqualPathBinding(read, write models.Exchange) bool {
 
 func bodyIDValues(body string) map[string]bool {
 	out := map[string]bool{}
-	lower := strings.ToLower(body)
-	for _, key := range []string{`"id"`, "id:", "id ="} {
-		for from := 0; ; {
-			idx := strings.Index(lower[from:], key)
-			if idx < 0 {
-				break
-			}
-			rest := strings.TrimLeft(body[from+idx+len(key):], " \t\r\n:\"")
-			end := 0
-			for end < len(rest) {
-				c := rest[end]
-				if c == '-' || c == '_' || c == '.' ||
-					(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-					(c >= 'A' && c <= 'Z') {
-					end++
-					continue
-				}
-				break
-			}
-			if end > 0 {
-				v := rest[:end]
-				// GraphQL variable declarations
-				// ($id: ID!) name a type, not an object.
-				switch v {
-				case "ID", "String", "Int", "Float", "Boolean":
-				default:
-					out[v] = true
-				}
-			}
-			from += idx + len(key)
+	for _, v := range bodyIDFieldValues(body) {
+		out[v] = true
+	}
+	return out
+}
+
+func bodyIDPairs(body string) [][2]string {
+	var out [][2]string
+	for _, m := range regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)"?\s*[:=]\s*"?([A-Za-z0-9][A-Za-z0-9_.-]*)`).FindAllStringSubmatch(body, -1) {
+		lk := strings.ToLower(m[1])
+		if !(lk == "id" || lk == "_id" || lk == "uuid" || strings.HasSuffix(lk, "_id") || strings.HasSuffix(lk, "-id") || strings.HasSuffix(m[1], "Id") || strings.HasSuffix(lk, "objectid")) {
+			continue
 		}
+		switch m[2] {
+		case "", "ID", "String", "Int", "Float", "Boolean":
+			continue
+		}
+		out = append(out, [2]string{m[1], m[2]})
 	}
 	return out
 }

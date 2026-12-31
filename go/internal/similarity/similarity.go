@@ -498,8 +498,35 @@ func renderedText(body string) string {
 			b.WriteString(rest)
 			break
 		}
+		if !closing {
+			// Placeholder and alt text render on the page
+			// (lane D 2026-12-31); other attribute values
+			// (href, data-*, title tooltip) do not.
+			for _, v := range visibleAttrValues(rest[j:end]) {
+				b.WriteByte(' ')
+				b.WriteString(v)
+				b.WriteByte(' ')
+			}
+		}
+		attrs := parseAttrs(rest[j:end])
 		i += end + 1
 		switch {
+		case !closing && hiddenElement(attrs):
+			// Hidden content renders nowhere (lane D
+			// 2026-12-31): the hidden attribute and
+			// display:none / visibility:hidden styles.
+			i = skipElement(body, i, name)
+			b.WriteByte(' ')
+		case !closing && name == "details" && !hasAttr(attrs, "open"):
+			// A closed details shows only its summary.
+			closeStart, after := findElementClose(body, i, name)
+			b.WriteByte(' ')
+			b.WriteString(summaryText(body[i:closeStart]))
+			b.WriteByte(' ')
+			i = after
+		case !closing && name == "dialog" && !hasAttr(attrs, "open"):
+			i = skipElement(body, i, name)
+			b.WriteByte(' ')
 		case !closing && name == "template":
 			// Template content is inert: parsed into a
 			// separate fragment, rendered nowhere until
@@ -540,6 +567,227 @@ func renderedText(body string) string {
 		}
 	}
 	return b.String()
+}
+
+// parseAttrs parses a tag's attribute text into
+// lower-cased name -> value (first spelling wins).
+func parseAttrs(attrs string) map[string]string {
+	out := map[string]string{}
+	for i := 0; i < len(attrs); {
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t' ||
+			attrs[i] == '\n' || attrs[i] == '\r' || attrs[i] == '/') {
+			i++
+		}
+		start := i
+		for i < len(attrs) && attrs[i] != '=' && attrs[i] != ' ' &&
+			attrs[i] != '\t' && attrs[i] != '\n' && attrs[i] != '\r' &&
+			attrs[i] != '/' {
+			i++
+		}
+		name := strings.ToLower(attrs[start:i])
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		value := ""
+		if i < len(attrs) && attrs[i] == '=' {
+			i++
+			for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+				i++
+			}
+			if i < len(attrs) && (attrs[i] == '"' || attrs[i] == '\'') {
+				quote := attrs[i]
+				i++
+				vstart := i
+				for i < len(attrs) && attrs[i] != quote {
+					i++
+				}
+				value = attrs[vstart:i]
+				if i < len(attrs) {
+					i++
+				}
+			} else {
+				vstart := i
+				for i < len(attrs) && attrs[i] != ' ' && attrs[i] != '\t' &&
+					attrs[i] != '\n' && attrs[i] != '\r' {
+					i++
+				}
+				value = attrs[vstart:i]
+			}
+		}
+		if name != "" {
+			if _, seen := out[name]; !seen {
+				out[name] = value
+			}
+		}
+	}
+	return out
+}
+
+func hasAttr(attrs map[string]string, name string) bool {
+	_, ok := attrs[name]
+	return ok
+}
+
+// hiddenElement reports the hidden attribute or a
+// display:none / visibility:hidden inline style.
+func hiddenElement(attrs map[string]string) bool {
+	if hasAttr(attrs, "hidden") {
+		return true
+	}
+	style := strings.NewReplacer(" ", "", "\t", "", "\n", "", "\r", "").
+		Replace(strings.ToLower(attrs["style"]))
+	return strings.Contains(style, "display:none") ||
+		strings.Contains(style, "visibility:hidden")
+}
+
+// findElementClose returns the start of the close tag
+// matching an element whose content starts at i, and the
+// index just past it, counting nested same-name
+// elements. Comments and quoted attribute values cannot
+// forge a close; unterminated swallows the rest.
+func findElementClose(body string, i int, name string) (int, int) {
+	depth := 1
+	for i < len(body) {
+		lt := strings.IndexByte(body[i:], '<')
+		if lt < 0 {
+			return len(body), len(body)
+		}
+		i += lt
+		rest := body[i:]
+		if strings.HasPrefix(rest, "<!--") {
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				return len(body), len(body)
+			}
+			i += 4 + end + 3
+			continue
+		}
+		j := 1
+		closing := false
+		if j < len(rest) && rest[j] == '/' {
+			closing = true
+			j++
+		}
+		nameStart := j
+		for j < len(rest) && (rest[j] >= 'a' && rest[j] <= 'z' ||
+			rest[j] >= 'A' && rest[j] <= 'Z' ||
+			rest[j] >= '0' && rest[j] <= '9' || rest[j] == '-') {
+			j++
+		}
+		tag := strings.ToLower(rest[nameStart:j])
+		var quote byte
+		end := -1
+		for k := j; k < len(rest); k++ {
+			c := rest[k]
+			switch {
+			case quote != 0:
+				if c == quote {
+					quote = 0
+				}
+			case c == '"' || c == 39:
+				quote = c
+			case c == '>':
+				end = k
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return len(body), len(body)
+		}
+		if tag == name {
+			switch {
+			case closing:
+				depth--
+				if depth == 0 {
+					return i, i + end + 1
+				}
+			case !strings.HasSuffix(strings.TrimSpace(rest[:end]), "/"):
+				depth++
+			}
+		}
+		i += end + 1
+	}
+	return len(body), len(body)
+}
+
+func skipElement(body string, i int, name string) int {
+	_, after := findElementClose(body, i, name)
+	return after
+}
+
+// summaryText renders the first <summary> inside a
+// closed details element: the one part a browser shows.
+func summaryText(content string) string {
+	lower := strings.ToLower(content)
+	open := strings.Index(lower, "<summary")
+	if open < 0 {
+		return ""
+	}
+	gt := strings.IndexByte(content[open:], '>')
+	if gt < 0 {
+		return ""
+	}
+	if hiddenElement(parseAttrs(content[open+len("<summary") : open+gt])) {
+		return ""
+	}
+	inner := content[open+gt+1:]
+	closeStart, _ := findElementClose(inner, 0, "summary")
+	return renderedText(inner[:closeStart])
+}
+
+// visibleAttrValues returns the placeholder/alt
+// attribute values in a tag's attribute text, in order.
+func visibleAttrValues(attrs string) []string {
+	var out []string
+	for i := 0; i < len(attrs); {
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t' ||
+			attrs[i] == '\n' || attrs[i] == '\r' || attrs[i] == '/') {
+			i++
+		}
+		start := i
+		for i < len(attrs) && attrs[i] != '=' && attrs[i] != ' ' &&
+			attrs[i] != '\t' && attrs[i] != '\n' && attrs[i] != '\r' &&
+			attrs[i] != '/' {
+			i++
+		}
+		name := strings.ToLower(attrs[start:i])
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		if i >= len(attrs) || attrs[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		var value string
+		if i < len(attrs) && (attrs[i] == '"' || attrs[i] == '\'') {
+			quote := attrs[i]
+			i++
+			vstart := i
+			for i < len(attrs) && attrs[i] != quote {
+				i++
+			}
+			value = attrs[vstart:i]
+			if i < len(attrs) {
+				i++
+			}
+		} else {
+			vstart := i
+			for i < len(attrs) && attrs[i] != ' ' && attrs[i] != '\t' &&
+				attrs[i] != '\n' && attrs[i] != '\r' {
+				i++
+			}
+			value = attrs[vstart:i]
+		}
+		if name == "placeholder" || name == "alt" {
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 // skipTemplate returns the index just past the
@@ -615,6 +863,39 @@ func skipTemplate(body string, i int) int {
 	return len(body)
 }
 
+// foldRenderedSpellings folds spellings that render as
+// the same letters — fullwidth, mathematical alphanumeric
+// styles, circled letters — for the enforcement detector
+// only (lane D 2026-12-31: a login page spelled ｌｏｇｉｎ
+// or 𝐥𝐨𝐠𝐢𝐧 evaded the detector). Tokens deliberately
+// do not fold these (pinned: no NFKC in the similarity
+// token set), so this fold lives in denyMatch alone.
+func foldRenderedSpellings(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= '\uff21' && r <= '\uff3a':
+			return 'a' + r - '\uff21'
+		case r >= '\uff41' && r <= '\uff5a':
+			return 'a' + r - '\uff41'
+		case r >= '\uff10' && r <= '\uff19':
+			return '0' + r - '\uff10'
+		case r >= '\U0001d400' && r <= '\U0001d6a3':
+			off := (r - '\U0001d400') % 52
+			if off < 26 {
+				return 'a' + off
+			}
+			return 'a' + off - 26
+		case r >= '\U0001d7ce' && r <= '\U0001d7ff':
+			return '0' + (r-'\U0001d7ce')%10
+		case r >= '\u24b6' && r <= '\u24cf':
+			return 'a' + r - '\u24b6'
+		case r >= '\u24d0' && r <= '\u24e9':
+			return 'a' + r - '\u24d0'
+		}
+		return r
+	}, s)
+}
+
 func (f Flagger) denyMatch(body string) bool {
 	// Character references render as the characters they
 	// name ("log&#105;n" is "login" on the page), so decode
@@ -624,9 +905,9 @@ func (f Flagger) denyMatch(body string) bool {
 	// it, and stays unmatched. Decoding first also lets
 	// the folds below see an encoded uppercase or
 	// zero-width character.
-	lower := foldInvisible(foldCase(html.UnescapeString(renderedText(body))))
+	lower := foldInvisible(foldCase(foldRenderedSpellings(html.UnescapeString(renderedText(body)))))
 	for _, p := range f.cfg.DenyPatterns {
-		if strings.Contains(lower, foldInvisible(foldCase(p))) {
+		if strings.Contains(lower, foldInvisible(foldCase(foldRenderedSpellings(p)))) {
 			return true
 		}
 	}

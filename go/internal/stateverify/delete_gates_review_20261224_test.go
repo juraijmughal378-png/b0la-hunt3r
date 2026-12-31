@@ -107,7 +107,9 @@ func deleteDecision() oracle.Decision {
 	return oracle.Decision{
 		Verdict: oracle.Confirmed, Class: oracle.ClassObjectDelete,
 		Rule: oracle.RuleStateDeleted, OwnerLabel: "alice",
-		AccessedAs: "bob", MarkerHash: "hash-1",
+		// Hex shape: ConfirmTwice binds only hex proof
+		// hashes (wave3 lane A).
+		AccessedAs: "bob", MarkerHash: "aaaa1111",
 		Reason: "removed",
 	}
 }
@@ -122,7 +124,7 @@ func TestDeleteGatesConfirmTwiceBinding(t *testing.T) {
 		t.Fatalf("identical pair not reportable: %+v", got)
 	}
 	mutate := map[string]func(*oracle.Decision){
-		"different marker":   func(d *oracle.Decision) { d.MarkerHash = "hash-2" },
+		"different marker":   func(d *oracle.Decision) { d.MarkerHash = "bbbb2222" },
 		"empty marker":       func(d *oracle.Decision) { d.MarkerHash = "" },
 		"alter class":        func(d *oracle.Decision) { d.Class = oracle.ClassObjectWrite; d.Rule = oracle.RuleStateAltered },
 		"different rule":     func(d *oracle.Decision) { d.Rule = oracle.RuleStateAltered },
@@ -165,7 +167,7 @@ func TestDeleteGatesCombineMarkerlessBinding(t *testing.T) {
 		"swapped identities": func(d *oracle.Decision) { d.OwnerLabel, d.AccessedAs = "bob", "alice" },
 		"other owner":        func(d *oracle.Decision) { d.OwnerLabel = "carol" },
 		"self delete":        func(d *oracle.Decision) { d.AccessedAs = "alice" },
-		"marker appears":     func(d *oracle.Decision) { d.MarkerHash = "hash-1" },
+		"marker appears":     func(d *oracle.Decision) { d.MarkerHash = "aaaa1111" },
 		"field drift":        func(d *oracle.Decision) { d.Field = "quantity" },
 	}
 	for name, fn := range mutate {

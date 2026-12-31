@@ -762,6 +762,7 @@ func Validate(cases []Case) error {
 func foldCaseID(id string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(id) {
+		r = foldRenderedID(r)
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
@@ -781,6 +782,34 @@ var latinBase = map[rune]string{
 	'ò': "o", 'ó': "o", 'ô': "o", 'õ': "o", 'ö': "o", 'ø': "o",
 	'œ': "oe", 'ù': "u", 'ú': "u", 'û': "u", 'ü': "u",
 	'ý': "y", 'þ': "th", 'ÿ': "y", 'ß': "ss", 'ł': "l", 'đ': "d",
+}
+
+// foldRenderedID folds spellings that render as the
+// same letters — fullwidth, mathematical alphanumeric
+// styles, circled letters (lane K wave 4) — so an ID
+// in any of them duplicates its plain spelling.
+func foldRenderedID(r rune) rune {
+	switch {
+	case r >= '\uff21' && r <= '\uff3a':
+		return 'a' + r - '\uff21'
+	case r >= '\uff41' && r <= '\uff5a':
+		return 'a' + r - '\uff41'
+	case r >= '\uff10' && r <= '\uff19':
+		return '0' + r - '\uff10'
+	case r >= '\U0001d400' && r <= '\U0001d6a3':
+		off := (r - '\U0001d400') % 52
+		if off < 26 {
+			return 'a' + off
+		}
+		return 'a' + off - 26
+	case r >= '\U0001d7ce' && r <= '\U0001d7ff':
+		return '0' + (r-'\U0001d7ce')%10
+	case r >= '\u24b6' && r <= '\u24cf':
+		return 'a' + r - '\u24b6'
+	case r >= '\u24d0' && r <= '\u24e9':
+		return 'a' + r - '\u24d0'
+	}
+	return r
 }
 
 // canaryDuplicateKey is the canary as JudgeEnforcement
@@ -855,4 +884,103 @@ var knownRules = map[string]bool{
 	soft200.RuleRefusalWithData:      true,
 	soft200.RuleOwnerDataInRefusal:   true,
 	soft200.RuleCanaryDeclaredPublic: true,
+}
+
+// Summary renders the report as a short deterministic
+// scorecard (lane K 2026-12-31, mirroring
+// differcorpus.Report.Summary): one line per family
+// plus the total, mismatch lines bounded by the
+// headline failures, and caller-supplied strings
+// flattened to one line. A hand-built Report can carry
+// impossible figures, so counts clamp to the headline
+// and accuracy derives from the counts, never the
+// stored fields. An all-correct corpus covering only
+// one expected verdict names the verdicts it never
+// tested instead of reading as full calibration.
+func (r Report) Summary() string {
+	clamp := func(total, correct int) (int, int, float64) {
+		if total < 0 {
+			total = 0
+		}
+		correct = min(max(correct, 0), total)
+		accuracy := 0.0
+		if total > 0 {
+			accuracy = float64(correct) / float64(total)
+		}
+		return total, correct, accuracy
+	}
+	total, correct, accuracy := clamp(r.Total, r.Correct)
+	_, _, verdictAccuracy := clamp(total, r.VerdictCorrect)
+	var out strings.Builder
+	fmt.Fprintf(&out, "soft200 corpus: %d/%d correct (accuracy %.3f, verdict accuracy %.3f)\n",
+		correct, total, accuracy, verdictAccuracy)
+	familyBudget := total
+	for _, score := range r.ByFamily {
+		t, c, a := clamp(score.Total, score.Correct)
+		if t > familyBudget {
+			t, c, a = clamp(familyBudget, c)
+		}
+		familyBudget -= t
+		fmt.Fprintf(&out, "  %s %d/%d correct (accuracy %.3f)\n",
+			oneLine(string(score.Family)), c, t, a)
+	}
+	mismatchLines := total - correct
+	for _, m := range r.Mismatches {
+		if mismatchLines == 0 {
+			break
+		}
+		if m.ExpectedVerdict == m.GotVerdict &&
+			m.ExpectedRule == m.GotRule &&
+			m.ExpectedSoft200 == m.GotSoft200 {
+			continue
+		}
+		mismatchLines--
+		fmt.Fprintf(&out, "  MISMATCH %s (%s): expected %s/%s/soft200=%v, got %s/%s/soft200=%v\n",
+			oneLine(m.ID), oneLine(string(m.Family)),
+			oneLine(string(m.ExpectedVerdict)), oneLine(m.ExpectedRule),
+			m.ExpectedSoft200,
+			oneLine(string(m.GotVerdict)), oneLine(m.GotRule),
+			m.GotSoft200)
+	}
+	if total > 0 && correct == total {
+		rows := []struct {
+			verdict string
+			count   int
+		}{
+			{"enforced", r.Confusion.ExpectedEnforcedGotEnforced +
+				r.Confusion.ExpectedEnforcedGotBypassed +
+				r.Confusion.ExpectedEnforcedGotInconclusive},
+			{"bypassed", r.Confusion.ExpectedBypassedGotEnforced +
+				r.Confusion.ExpectedBypassedGotBypassed +
+				r.Confusion.ExpectedBypassedGotInconclusive},
+			{"inconclusive", r.Confusion.ExpectedInconclusiveGotEnforced +
+				r.Confusion.ExpectedInconclusiveGotBypassed +
+				r.Confusion.ExpectedInconclusiveGotInconclusive},
+		}
+		present, missing := []string{}, []string{}
+		for _, row := range rows {
+			if row.count > 0 {
+				present = append(present, row.verdict)
+			} else {
+				missing = append(missing, row.verdict)
+			}
+		}
+		if len(present) == 1 && r.Confusion.ExpectedUnknown == 0 {
+			fmt.Fprintf(&out, "  note: only %s cases; %s verdicts untested\n",
+				present[0], strings.Join(missing, "/"))
+		}
+	}
+	return out.String()
+}
+
+// oneLine replaces every invisible/control character
+// with a space so a caller-supplied string in Summary
+// stays on its own line.
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if invisibleIDChar(r) {
+			return ' '
+		}
+		return r
+	}, s)
 }

@@ -128,11 +128,14 @@ type Report struct {
 }
 
 func clean(s string) bool {
-	if len(s) > 512 {
+	// Wave3 lane C: invalid UTF-8 was accepted and then
+	// silently mangled by JSON marshalling, renaming the
+	// identity the report claimed to name.
+	if len(s) > 512 || !utf8.ValidString(s) {
 		return false
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 			return false
 		}
 	}
@@ -144,10 +147,54 @@ func scrubPath(p string) string {
 	}
 	return p
 }
+
+// stateChanging: only the safe methods are reads
+// (lane G, 2026-12-31). A four-method allowlist counted
+// PURGE/PROPFIND/MKCOL violations as reads, burying
+// mutating access in the read count; an unknown method
+// is state-changing until proven safe.
 func stateChanging(m string) bool {
 	switch m {
-	case "POST", "PUT", "PATCH", "DELETE":
-		return true
+	case "GET", "HEAD", "OPTIONS", "TRACE", "QUERY":
+		return false
+	}
+	return true
+}
+
+// secretShaped marks credential-shaped material in a
+// field the report would echo (reader, owner, object,
+// path). Session labels are never emitted, so they are
+// not checked here.
+func secretShaped(s string) bool {
+	// Wave3 lane C: scan the folded spelling too —
+	// homoglyph/fullwidth/zero-width "tоken=" and
+	// percent-encoded "token%3D" are the same label a
+	// reader sees, and must not smuggle a credential
+	// past the hint list into an echoed field.
+	folded := proofcontract.FoldIdentityLabel(s)
+	pct := strings.NewReplacer(
+		"%3d", "=", "%3a", ":", "%20", " ",
+	).Replace(strings.ToLower(s))
+	for _, view := range []string{strings.ToLower(s), folded, pct} {
+		for _, hint := range []string{
+			"bearer ", "bearer:", "token=", "token:", "password", "passwd",
+			"secret", "api_key", "apikey", "api-key", "cookie=",
+			"cookie:", "set-cookie", "authorization", "b0la-canary-",
+			"ghp_", "gho_", "github_pat_", "sk_live_", "rk_live_",
+			"sk-", "aiza", "whsec_", "npm_", "hf_", "glpat-",
+			"xoxb-", "xoxp-", "akia", "-----begin", "private key",
+			"session=", "access_token", "auth_token", "eyj",
+		} {
+			if strings.Contains(view, hint) {
+				return true
+			}
+		}
+	}
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		if at := strings.Index(rest, "@"); at > 0 && strings.Contains(rest[:at], ":") {
+			return true
+		}
 	}
 	return false
 }
@@ -368,7 +415,8 @@ func Build(in Input, opts Options) (Report, error) {
 	for i, a := range in.Auth {
 		a.Session, a.Principal = strings.TrimSpace(a.Session), strings.TrimSpace(a.Principal)
 		a.Role = proofcontract.FoldIdentityLabel(a.Role)
-		if a.Session == "" || a.Principal == "" || !clean(a.Session) || !clean(a.Principal) || !clean(a.Role) {
+		if a.Session == "" || a.Principal == "" || !clean(a.Session) || !clean(a.Principal) || !clean(a.Role) ||
+			secretShaped(a.Principal) {
 			return Report{}, fmt.Errorf("telemetrybola: auth row %d has an empty or invalid field", i)
 		}
 		if prev, ok := auth[a.Session]; ok &&
@@ -389,7 +437,8 @@ func Build(in Input, opts Options) (Report, error) {
 		default:
 			return Report{}, fmt.Errorf("telemetrybola: ownership row %d has a non-canonical visibility", i)
 		}
-		if o.ObjectID == "" || o.Owner == "" || !clean(o.ObjectID) || !clean(o.Owner) {
+		if o.ObjectID == "" || o.Owner == "" || !clean(o.ObjectID) || !clean(o.Owner) ||
+			secretShaped(o.ObjectID) || secretShaped(o.Owner) {
 			return Report{}, fmt.Errorf("telemetrybola: ownership row %d has an empty or invalid field", i)
 		}
 		if len(o.SharedWith) > MaxAuth {
@@ -398,7 +447,7 @@ func Build(in Input, opts Options) (Report, error) {
 		shared := map[string]string{}
 		for _, s := range o.SharedWith {
 			s = strings.TrimSpace(s)
-			if s == "" || !clean(s) {
+			if s == "" || !clean(s) || secretShaped(s) {
 				return Report{}, fmt.Errorf("telemetrybola: ownership row %d has an invalid shared_with entry", i)
 			}
 			if _, ok := shared[proofcontract.FoldIdentityLabel(s)]; !ok {
@@ -432,6 +481,7 @@ func Build(in Input, opts Options) (Report, error) {
 		ac.Path = scrubPath(strings.TrimSpace(ac.Path))
 		if ac.Session == "" || ac.ObjectID == "" || ac.Method == "" || ac.Path == "" ||
 			!clean(ac.Session) || !clean(ac.ObjectID) || !clean(ac.Method) || !clean(ac.Path) ||
+			secretShaped(ac.ObjectID) || secretShaped(ac.Path) ||
 			!canonicalMethod(ac.Method) ||
 			ac.Status < 100 || ac.Status > 599 {
 			return Report{}, fmt.Errorf("telemetrybola: access row %d has an empty or invalid field", i)
@@ -465,12 +515,19 @@ func Build(in Input, opts Options) (Report, error) {
 		case proofcontract.FoldIdentityLabel(a.Principal) == proofcontract.FoldIdentityLabel(o.Owner):
 			row.Verdict, row.Reason = "expected_own", "reader owns the object"
 			rep.ExpectedOwn++
-		case o.Visibility == "public":
-			row.Verdict, row.Reason = "public", "object is recorded public"
-			rep.Public++
 		case a.Role == "admin":
 			row.Verdict, row.Reason = "expected_shared", "reader role is recorded admin; vertical access is expected here, not a horizontal violation"
 			rep.ExpectedShared++
+		case o.Visibility == "public" && row.StateChanging:
+			// Wave3 lane C: public readability does not
+			// authorise a stranger's write/delete; that
+			// was buried in the public bucket with the
+			// gate passing (fptriage already ruled this).
+			row.Verdict, row.Reason = "violation", "state-changing access to a public object by a non-owner; public readability does not authorise writes"
+			countViolation(&rep, row, readers, owners)
+		case o.Visibility == "public":
+			row.Verdict, row.Reason = "public", "object is recorded public"
+			rep.Public++
 		case o.Visibility == "shared" || contains(o.SharedWith, a.Principal):
 			// Shared-owner guard: legitimate sharing must not
 			// become a violation label.
@@ -583,6 +640,7 @@ var canonicalReasons = map[string][]string{
 	"violation": {
 		"successful cross-principal access to a privately owned object",
 		"shared object accessed by a principal outside shared_with",
+		"state-changing access to a public object by a non-owner; public readability does not authorise writes",
 	},
 	"expected_own": {"reader owns the object"},
 	"expected_shared": {
@@ -614,6 +672,9 @@ func ParseReport(raw []byte) (Report, error) {
 	if err := rejectAmbiguousKeys(raw); err != nil {
 		return Report{}, err
 	}
+	if err := requireReportShape(raw); err != nil {
+		return Report{}, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var rep Report
@@ -641,6 +702,7 @@ func ParseReport(raw []byte) (Report, error) {
 	for i, r := range rep.Rows {
 		if r.Index != i || r.ObjectID == "" || r.Method == "" || r.Path == "" || r.Status < 100 || r.Status > 599 ||
 			!clean(r.Reader) || !clean(r.Owner) || !clean(r.ObjectID) || !clean(r.Path) || scrubPath(r.Path) != r.Path ||
+			secretShaped(r.Reader) || secretShaped(r.Owner) || secretShaped(r.ObjectID) || secretShaped(r.Path) ||
 			r.Reader != strings.TrimSpace(r.Reader) || r.Owner != strings.TrimSpace(r.Owner) ||
 			r.ObjectID != strings.TrimSpace(r.ObjectID) || r.Path != strings.TrimSpace(r.Path) ||
 			!canonicalMethod(r.Method) ||
@@ -698,8 +760,8 @@ func ParseReport(raw []byte) (Report, error) {
 			}
 		case "public":
 			pub++
-			if !success || !distinct {
-				return Report{}, fmt.Errorf("telemetrybola: report row %d public is not a successful distinct-identity access", i)
+			if !success || !distinct || r.StateChanging {
+				return Report{}, fmt.Errorf("telemetrybola: report row %d public is not a successful distinct-identity read", i)
 			}
 		case "refused":
 			ref++
@@ -848,6 +910,90 @@ func gateReasonRank(reason string, rep Report) (int, int) {
 	return 3, -1 // max-violations reason (canonicality checked by caller)
 }
 
+// requireReportShape rejects missing or null top-level
+// (and gate) members (lane G, 2026-12-31): Build always
+// emits every member, and a nulled enumeration or
+// gate-reasons list must not decode as the empty list.
+func requireReportShape(raw []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil // strict decode reports the syntax error
+	}
+	check := func(obj map[string]json.RawMessage, keys []string, what string) error {
+		allowed := map[string]bool{}
+		for _, key := range keys {
+			allowed[key] = true
+			v, ok := obj[key]
+			if !ok {
+				return fmt.Errorf("telemetrybola: report %s is missing its %s member", what, key)
+			}
+			if string(v) == "null" {
+				return fmt.Errorf("telemetrybola: report %s %s member is null", what, key)
+			}
+		}
+		for key := range obj {
+			if !allowed[key] {
+				return fmt.Errorf("telemetrybola: report %s has a non-canonical key", what)
+			}
+		}
+		return nil
+	}
+	if err := check(top, []string{
+		"schema_version", "notice", "total_access", "violations",
+		"state_changing_violations", "read_violations", "expected_own",
+		"expected_shared", "public", "refused", "inconclusive",
+		"distinct_violation_readers", "distinct_violation_owners",
+		"rows", "enumeration", "gate",
+	}, "document"); err != nil {
+		return err
+	}
+	var gate map[string]json.RawMessage
+	if err := json.Unmarshal(top["gate"], &gate); err == nil {
+		if err := check(gate, []string{"tripped", "reasons"}, "gate"); err != nil {
+			return err
+		}
+	}
+	// Nested members (lane G, 2026-12-31): a deleted
+	// row/enumeration member must not decode as zero.
+	for _, spec := range []struct {
+		key  string
+		keys []string
+		what string
+	}{
+		{"rows", []string{"index", "object_id", "method", "path",
+			"status", "verdict", "state_changing", "reason"}, "row"},
+		{"enumeration", []string{"reader", "distinct_numeric_ids",
+			"longest_sequential_run", "distinct_owners", "flagged"},
+			"enumeration"},
+	} {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(top[spec.key], &arr); err != nil {
+			continue
+		}
+		for _, el := range arr {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(el, &obj); err != nil {
+				continue
+			}
+			for _, key := range spec.keys {
+				v, ok := obj[key]
+				if !ok {
+					return fmt.Errorf("telemetrybola: report %s is missing its %s member", spec.what, key)
+				}
+				if string(v) == "null" {
+					return fmt.Errorf("telemetrybola: report %s %s member is null", spec.what, key)
+				}
+			}
+			for key, v := range obj {
+				if string(v) == "null" {
+					return fmt.Errorf("telemetrybola: report %s %s member is null", spec.what, key)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func RenderText(rep Report) string {
 	var b strings.Builder
 	b.WriteString("B0LA-HUNT3R passive telemetry BOLA join (telemetry-bola)\n")
@@ -861,7 +1007,8 @@ func RenderText(rep Report) string {
 			continue
 		}
 		fmt.Fprintf(&b, "  #%d %s %s object %s reader %s owner %s status %d state_changing=%v\n",
-			r.Index, r.Method, r.Path, r.ObjectID, r.Reader, r.Owner, r.Status, r.StateChanging)
+			r.Index, cleanField(r.Method), cleanField(r.Path), cleanField(r.ObjectID),
+			cleanField(r.Reader), cleanField(r.Owner), r.Status, r.StateChanging)
 		shown++
 		if shown >= 50 {
 			b.WriteString("  ... (truncated in text; --json carries every row)\n")
@@ -874,17 +1021,43 @@ func RenderText(rep Report) string {
 	if len(rep.Enumeration) > 0 {
 		b.WriteString("\nENUMERATION SEQUENTIALITY (violation rows, numeric ids)\n")
 		for _, e := range rep.Enumeration {
-			fmt.Fprintf(&b, "  %s distinct=%d longest_run=%d owners=%d flagged=%v\n", e.Reader, e.DistinctIDs, e.LongestRun, e.DistinctOwner, e.Flagged)
+			fmt.Fprintf(&b, "  %s distinct=%d longest_run=%d owners=%d flagged=%v\n", cleanField(e.Reader), e.DistinctIDs, e.LongestRun, e.DistinctOwner, e.Flagged)
 		}
 	}
 	if rep.Gate.Tripped {
 		b.WriteString("\ngate: TRIPPED\n")
 		for _, r := range rep.Gate.Reasons {
-			b.WriteString("  - " + r + "\n")
+			b.WriteString("  - " + cleanField(r) + "\n")
 		}
 	} else {
 		b.WriteString("\ngate: PASS\n")
 	}
 	b.WriteString("\n" + Notice + "\n")
 	return b.String()
+}
+
+// cleanField strips terminal control/format characters
+// and redacts secret-shaped values whole (lane G,
+// 2026-12-31), like the other renderers: a hand-built
+// report must not inject escapes or leak credential
+// material through RenderText.
+func cleanField(s string) string {
+	if i := strings.IndexAny(s, "?#"); i >= 0 &&
+		(strings.HasPrefix(s, "/") || strings.Contains(s, "://")) {
+		s = s[:i]
+	}
+	if secretShaped(s) {
+		return "(redacted)"
+	}
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+			return '?'
+		}
+		return r
+	}, s)
+	if r := []rune(s); len(r) > 200 {
+		s = string(r[:200]) + "…"
+	}
+	return s
 }

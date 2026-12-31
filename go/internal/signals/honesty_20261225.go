@@ -286,6 +286,21 @@ var signalLabelFamilies = [][]string{
 	{"security", "phrase"}, {"jwt"}, {"ssn"},
 	{"iban"}, {"sort", "code"}, {"ntlm", "hash"},
 	{"cnic", "number"}, {"national", "insurance", "number"},
+	// 2026-12-31 (lane K) families: PII number/id
+	// variants of labels already covered bare, a bare
+	// passkey/seed, social-security, biometric/medical
+	// data and scratch/PUK codes. Count tails
+	// (seedCount, passkeyCount) and public identifiers
+	// (accountId, keyId) stay prose.
+	{"iban", "number"}, {"ssn", "number"},
+	{"passport", "id"}, {"drivers", "license", "number"},
+	{"driver", "license", "number"},
+	{"national", "id", "number"}, {"tax", "number"},
+	{"social", "security"}, {"passkey"}, {"seed"},
+	{"biometric", "data"}, {"medical", "record", "number"},
+	{"health", "record", "number"}, {"scratch", "code"},
+	{"puk", "code"}, {"backup", "phrase"},
+	{"insurance", "number"},
 }
 
 // signalLabelFamily reports whether the camel-split
@@ -310,7 +325,7 @@ func signalLabelFamily(camel string) bool {
 		"assertion", "ticket", "template", "answer",
 		"number", "id", "card", "birth", "date", "name",
 		"license", "account", "dsn", "verifier", "word",
-		"phrase", "jwt", "ssn", "iban":
+		"phrase", "jwt", "ssn", "iban", "passkey", "security":
 	default:
 		return false
 	}
@@ -488,8 +503,16 @@ func isAllSignalDigits(v string) bool {
 // spellings name their value too.
 func labelledPrevWord(prev3, prev2, prev, word string) bool {
 	label := strings.Trim(prev, "\"'([{<")
+	// Compound assignment glued to the label
+	// ("password+= …", lane K 2026-12-31) names its
+	// value in the strong form.
+	compound := signalCompoundOp(label)
+	if compound != "" {
+		label = label[:len(label)-len(compound)]
+	}
 	folded := foldSignalWord(label)
-	strong := strings.HasSuffix(folded, ":") || strings.HasSuffix(folded, "=")
+	strong := compound != "" ||
+		strings.HasSuffix(folded, ":") || strings.HasSuffix(folded, "=")
 	switch strings.TrimRight(folded, ":=") {
 	case "bearer", "basic", "digest", "negotiate", "ntlm":
 		strong = true // an auth scheme names its value
@@ -527,11 +550,19 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 			return true
 		}
 	}
-	// Separator-glued value: "pin =4829", "token :abc12345".
+	// Separator-glued value: "pin =4829", "token :abc12345",
+	// "password +=hunter2x9" (compound form, lane K).
 	if (strings.HasPrefix(word, "=") || strings.HasPrefix(word, ":")) &&
 		signalSensitiveLabel(label) &&
 		signalLabelledValue(label, word[1:], true) {
 		return true
+	}
+	for _, op := range signalCompoundOps {
+		if strings.HasPrefix(word, op) &&
+			signalSensitiveLabel(label) &&
+			signalLabelledValue(label, word[len(op):], true) {
+			return true
+		}
 	}
 	// Bare "key"/"marker" labels: only a secretish value
 	// folds, so "key: {id}" and "marker: observed" stay.
@@ -568,7 +599,7 @@ func labelledPrevWord(prev3, prev2, prev, word string) bool {
 		"webhook", "assertion", "ticket", "template",
 		"answer", "number", "id", "card", "birth",
 		"date", "name", "license", "account", "phrase",
-		"verifier", "word", "words":
+		"verifier", "word", "words", "security":
 		strongHead := strings.HasSuffix(folded, ":") ||
 			strings.HasSuffix(folded, "=")
 		if prev2 != "" {
@@ -645,6 +676,16 @@ func gluedLabelWord(word string) bool {
 			continue
 		}
 		end := i
+		// Compound assignment ("password+=…",
+		// "token||=…", lane K 2026-12-31): the operator
+		// prefix sits between label and "=", so step
+		// back over it before scanning the label.
+		if word[i] == '=' {
+			for end > 0 && strings.ContainsRune(
+				"+-*/%&|^?<", rune(word[end-1])) {
+				end--
+			}
+		}
 		for end > 0 && (word[end-1] == '"' || word[end-1] == '\'') {
 			end--
 		}
@@ -834,8 +875,14 @@ func neutraliseSignalClaims(s string) string {
 		return s
 	}
 	claimKey := func(key string) string {
+		// Compound assignment leaves its operator on
+		// the key ("isFinding+=true", "severity:=…",
+		// lane K 2026-12-31); strip it like the other
+		// key glue.
 		return strings.NewReplacer(
-			"-", "", "_", "", ".", "").Replace(
+			"-", "", "_", "", ".", "", "+", "", "*", "",
+			"/", "", "%", "", "&", "", "|", "", "^", "",
+			"?", "", ":", "", "<", "", ">", "").Replace(
 			foldSignalWord(strings.Trim(key, "\"'([{<")))
 	}
 	// claimValue maps a claimed value to its honest
@@ -937,6 +984,28 @@ func neutraliseSignalClaims(s string) string {
 					changed = true
 				}
 			}
+			// Percent/entity-encoded assignment
+			// ("isFinding%3Dtrue", lane K wave 5)
+			// claims the same once decoded; render
+			// the honest decoded form. Ordinary
+			// encoded assignments decode to no claim
+			// and stay byte-identical.
+			if words[i] == w && strings.ContainsAny(w, "%&") {
+			decodedLoop:
+				for _, decoded := range decodedSignalWords(w) {
+					for _, sep := range []string{"=", ":"} {
+						key, value, ok := strings.Cut(decoded, sep)
+						if !ok {
+							continue
+						}
+						if honest := claimValue(claimKey(key), value); honest != "" {
+							words[i] = key + sep + honest
+							changed = true
+							break decodedLoop
+						}
+					}
+				}
+			}
 		}
 		// Forged roll-up marker: "[adminpath] /admin …"
 		// mimics the text renderer's "[module] subject"
@@ -962,7 +1031,8 @@ func neutraliseSignalClaims(s string) string {
 	// assignment spans three: "isFinding = true",
 	// "finding : true".
 	for i := 0; i+2 < len(words); i++ {
-		if words[i+1] != "=" && words[i+1] != ":" {
+		if words[i+1] != "=" && words[i+1] != ":" &&
+			signalCompoundOp(words[i+1]) != words[i+1] {
 			continue
 		}
 		if honest := claimValue(claimKey(words[i]), words[i+2]); honest != "" {

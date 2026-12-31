@@ -188,6 +188,16 @@ func isSPAShell(lower, body string) bool {
 // bool/null state never mask.
 func rotationMaskFor(folded string, value any) bool {
 	switch folded {
+	case "viewer", "currentuser", "authenticatedas",
+		"actor", "principal", "subject", "identity":
+		// Identity echo (lane D 2026-12-31): who asked
+		// differs between fetches of the same object, so
+		// it must not defeat identical-body proof beside
+		// identical private content. Single-token only;
+		// a container or prose value is content.
+		s, ok := value.(string)
+		return ok && singleTokenValue(s) &&
+			!strings.Contains(s, "b0la-canary-")
 	case "deployid", "deploymentid", "releaseid":
 		s, ok := value.(string)
 		return ok && singleTokenValue(s)

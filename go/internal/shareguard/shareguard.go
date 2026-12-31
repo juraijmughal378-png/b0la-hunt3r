@@ -32,6 +32,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -670,7 +671,7 @@ var shadowRes = func() map[string][]*regexp.Regexp {
 			`\bcatch\s*\(\s*\{?\s*` + name + `\b`,
 			`\bimport\s*\{[^}]*\b` + name + `\b`,
 		} {
-			out[name] = append(out[name], regexp.MustCompile(pat))
+			out[name] = append(out[name], regexcache.MustCompile(pat))
 		}
 	}
 	return out
@@ -683,7 +684,7 @@ var shadowRes = func() map[string][]*regexp.Regexp {
 var methodParamRes = func() map[string]*regexp.Regexp {
 	out := map[string]*regexp.Regexp{}
 	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "Reflect"} {
-		out[name] = regexp.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + name + `\b[^)]*\)\s*\{`)
+		out[name] = regexcache.MustCompile(`\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + name + `\b[^)]*\)\s*\{`)
 	}
 	return out
 }()
@@ -691,7 +692,7 @@ var methodParamRes = func() map[string]*regexp.Regexp {
 var forBindingRes = func() map[string]*regexp.Regexp {
 	out := map[string]*regexp.Regexp{}
 	for _, name := range []string{"navigator", "window", "globalThis", "self", "top", "parent", "frames", "opener", "Reflect"} {
-		out[name] = regexp.MustCompile(`\bfor\s+(?:await\s+)?\(\s*(?:` + name + `\s+(?:of|in)\b|[\[{][^}\]]*\b` + name + `\b)`)
+		out[name] = regexcache.MustCompile(`\bfor\s+(?:await\s+)?\(\s*(?:` + name + `\s+(?:of|in)\b|[\[{][^}\]]*\b` + name + `\b)`)
 	}
 	return out
 }()

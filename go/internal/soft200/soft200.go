@@ -67,6 +67,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math/big"
 	"regexp"
 	"sort"
@@ -549,6 +550,14 @@ var metaKeys = map[string]bool{
 	"empty": true, "meta": true, "pagination": true,
 	"pageable": true, "sort": true, "links": true,
 	"extensions": true, "@odatacontext": true,
+	// Real error-envelope bookkeeping (lane D 2026-12-31):
+	// GitHub documentation_url, Twilio more_info, and the
+	// reason/cause/hint spellings read as data before, so
+	// a clean refusal judged inconclusive. Their values
+	// are content-checked in metaContentPresent, so
+	// private prose cannot hide under them.
+	"documentationurl": true, "moreinfo": true,
+	"reason": true, "cause": true, "hint": true,
 }
 
 // wrapperKeys hold the payload in envelope-style APIs:
@@ -916,7 +925,7 @@ func strongErrorIndicator(folded map[string]any) bool {
 // "you do not have permission") is boilerplate; any other
 // word makes it potential private content (R3).
 var genericEnvelopeWords = map[string]bool{
-	"a": true, "an": true, "the": true, "to": true, "of": true,
+	"a": true, "an": true, "the": true, "to": true, "of": true, "as": true,
 	"for": true, "you": true, "your": true, "do": true,
 	"does": true, "not": true, "no": true, "have": true,
 	"has": true, "is": true, "are": true, "was": true,
@@ -1011,7 +1020,7 @@ func nonGenericWordCount(s string) int {
 // ({"success":true}, {"status":"ok"}, {"code":200},
 // {"items":[],"total":0}) are not content.
 func metaContentPresent(folded map[string]any) bool {
-	for _, k := range []string{"message", "msg", "detail", "details", "title", "errordescription"} {
+	for _, k := range []string{"message", "msg", "detail", "details", "title", "errordescription", "reason", "cause", "hint"} {
 		v, present := folded[k]
 		if !present {
 			continue
@@ -1062,6 +1071,7 @@ func metaContentPresent(folded map[string]any) bool {
 	for _, k := range []string{
 		"type", "typename", "timestamp", "traceid",
 		"requestid", "correlationid", "path", "instance",
+		"documentationurl", "moreinfo",
 	} {
 		if s, isStr := folded[k].(string); isStr &&
 			strings.Contains(strings.TrimSpace(s), " ") &&
@@ -1477,6 +1487,7 @@ func collectAuthzStrings(v any, depth int, out *[]string) {
 			switch foldKey(k) {
 			case "error", "errors", "err", "message", "msg",
 				"detail", "details", "title", "code", "status",
+				"reason", "cause", "hint",
 				"errorcode", "statuscode", "errorscode",
 				"errordescription":
 				collectStringValues(val, depth+1, out)
@@ -1551,6 +1562,13 @@ func strongAuthzPhrase(s string) bool {
 // document merely containing the word "forbidden" is data.
 func plainTextRefusal(s string) bool {
 	if len(s) > 200 {
+		return false
+	}
+	// Structured-looking text is never a plain refusal
+	// (lane D 2026-12-31): a malformed JSON error
+	// envelope ({"error":"forbidden"}]) contains a refusal
+	// phrase but is undecidable evidence, not a refusal.
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
 		return false
 	}
 	lower := strings.ToLower(strings.Trim(s, " \t\r\n.\"'"))
@@ -1992,6 +2010,12 @@ var genericKeys = map[string]bool{
 	"admin": true, "public": true, "shared": true,
 	"visibility": true, "format": true, "version": true,
 	"method": true, "type": true, "status": true,
+	// Identity-echo fields (lane D 2026-12-31): who the
+	// viewer is, echoed back, is not the owner's private
+	// data, however substantive the spelling.
+	"viewer": true, "currentuser": true,
+	"authenticatedas": true, "identity": true,
+	"actor": true, "principal": true, "subject": true,
 }
 
 // distinctiveValue reports whether a parsed owner value is
@@ -2112,7 +2136,7 @@ func (st *distinctStats) walk(v any, depth int) {
 				// substantive non-boilerplate content
 				// (a private title/message, R3); generic
 				// and envelope fields never count.
-				if genericKeys[fk] {
+				if genericKeys[fk] || idLikeFoldedKey(fk) {
 					continue
 				}
 				if metaKeys[fk] &&
@@ -2121,7 +2145,8 @@ func (st *distinctStats) walk(v any, depth int) {
 				}
 				st.addString(s, false)
 			case json.Number:
-				if metaKeys[fk] || genericKeys[fk] {
+				if metaKeys[fk] || genericKeys[fk] ||
+					idLikeFoldedKey(fk) {
 					continue
 				}
 				digits := 0
@@ -2157,6 +2182,23 @@ func (st *distinctStats) walk(v any, depth int) {
 			}
 		}
 	}
+}
+
+// idLikeFoldedKey reports an object-identifier field:
+// its value may be echoed from the request itself, so it
+// never supplies identical-body distinctiveness (lane D
+// 2026-12-31: {"id":42,"viewer":"cross-identity",...}
+// manufactured proof from an echoed ID plus an identity
+// echo). A private field still qualifies on its own.
+func idLikeFoldedKey(fk string) bool {
+	switch fk {
+	case "id", "uuid", "guid", "userid", "accountid",
+		"ownerid", "objectid", "resourceid", "tenantid",
+		"orgid", "customerid", "profileid", "noteid",
+		"documentid":
+		return true
+	}
+	return false
 }
 
 // substantivePrivateValue: a private field value specific
@@ -2745,7 +2787,12 @@ func parseJSON(s string) (any, bool) {
 		return nil, false
 	}
 	// Trailing garbage means this was not a JSON body.
-	if dec.More() {
+	// dec.More() alone accepted a trailing ']' or '}'
+	// (lane D 2026-12-31: {"error":"forbidden"}] judged
+	// a clean enforced refusal on malformed evidence);
+	// a second decode must hit EOF exactly.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, false
 	}
 	return v, true
@@ -2758,6 +2805,20 @@ func parseJSON(s string) (any, bool) {
 // content keys are never folded for comparison, only for
 // shape/volatile classification.
 func foldKey(k string) string {
+	// Fast path (lane D 2026-12-31): an already-folded
+	// ASCII key needs no builder; the nested-collision
+	// shape folds hundreds of thousands of keys.
+	folded := true
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+			folded = false
+			break
+		}
+	}
+	if folded {
+		return k
+	}
 	var b strings.Builder
 	for _, r := range k {
 		switch {
@@ -2767,9 +2828,30 @@ func foldKey(k string) string {
 			r = r - '\uff41' + 'a'
 		case r >= '\uff10' && r <= '\uff19':
 			r = r - '\uff10' + '0'
+		case r >= '\U0001d400' && r <= '\U0001d6a3':
+			// Mathematical alphanumeric styles (bold,
+			// sans, monospace, ...): each style is a
+			// 52-rune A-Z/a-z block (lane D 2026-12-31).
+			off := (r - '\U0001d400') % 52
+			if off < 26 {
+				r = 'a' + off
+			} else {
+				r = 'a' + off - 26
+			}
+		case r >= '\U0001d7ce' && r <= '\U0001d7ff':
+			r = '0' + (r-'\U0001d7ce')%10
+		case r >= '\u24b6' && r <= '\u24cf':
+			r = 'a' + r - '\u24b6'
+		case r >= '\u24d0' && r <= '\u24e9':
+			r = 'a' + r - '\u24d0'
 		case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff':
 			continue
-		case r == '_' || r == '-' || r == ' ' || r == '.' || r == '\t':
+		case r == '_' || r == '-' || r == ' ' || r == '.' || r == '\t' ||
+			// Fullwidth and no-break separator spellings
+			// (lane D: error＿code and error code folded
+			// to keys no meta list knew).
+			r == '\uff3f' || r == '\uff0d' || r == '\u00a0' ||
+			r == '\u202f' || r == '\u3000':
 			continue
 		case r >= 'A' && r <= 'Z':
 			r = r - 'A' + 'a'
@@ -2811,6 +2893,24 @@ func canaryVariants(body string) []string {
 	}
 	if strings.Contains(body, "&") {
 		variants = append(variants, htmlEntityDecode(body))
+	}
+	if strings.Contains(body, "<") {
+		// A marker split by inline markup
+		// (canary-<b>7f3a</b>-marker) renders as the
+		// marker itself (lane D 2026-12-31).
+		var b strings.Builder
+		for i := 0; i < len(body); i++ {
+			if body[i] == '<' {
+				if end := strings.IndexByte(body[i:], '>'); end >= 0 {
+					i += end
+					continue
+				}
+			}
+			b.WriteByte(body[i])
+		}
+		if stripped := b.String(); stripped != body {
+			variants = append(variants, stripped)
+		}
 	}
 	return variants
 }
@@ -2872,9 +2972,17 @@ func containsCanary(body, canary string) bool {
 			return true
 		}
 	}
+	// Encoded forms are searched in every variant plus
+	// the whitespace-stripped body (lane D 2026-12-31:
+	// MIME line-wrapped and percent-encoded base64 are
+	// the same leaked marker as the plain encoding).
+	encodedIn := append(canaryVariants(body),
+		strings.Join(strings.Fields(body), ""))
 	for _, form := range encodedCanaryForms(canary) {
-		if strings.Contains(body, form) {
-			return true
+		for _, variant := range encodedIn {
+			if strings.Contains(variant, form) {
+				return true
+			}
 		}
 	}
 	return false
@@ -2896,6 +3004,20 @@ func weakCanaryEntropy(canary string) bool {
 	case "password123", "qwerty123", "abcd1234", "letmein123",
 		"admin1234", "welcome123":
 		return true
+	}
+	// A boilerplate word plus a digit suffix is the same
+	// weak marker one digit later (lane D 2026-12-31:
+	// qwerty1234, password1234, changeme123).
+	lower := strings.ToLower(canary)
+	word := strings.TrimRight(lower, "0123456789")
+	if word != lower && word != "" {
+		switch word {
+		case "password", "qwerty", "letmein", "changeme",
+			"welcome", "admin", "secret", "test", "default",
+			"login", "user", "guest", "demo", "sample",
+			"example", "placeholder", "abcd":
+			return true
+		}
 	}
 	distinct := map[rune]bool{}
 	allDigits, allLetters := true, true
@@ -2921,9 +3043,17 @@ func containsCanarySubstring(body, canary string) bool {
 			return true
 		}
 	}
+	// Encoded forms are searched in every variant plus
+	// the whitespace-stripped body (lane D 2026-12-31:
+	// MIME line-wrapped and percent-encoded base64 are
+	// the same leaked marker as the plain encoding).
+	encodedIn := append(canaryVariants(body),
+		strings.Join(strings.Fields(body), ""))
 	for _, form := range encodedCanaryForms(canary) {
-		if strings.Contains(body, form) {
-			return true
+		for _, variant := range encodedIn {
+			if strings.Contains(variant, form) {
+				return true
+			}
 		}
 	}
 	return false

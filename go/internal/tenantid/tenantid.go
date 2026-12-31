@@ -313,9 +313,39 @@ func bracketGroups(rest string) ([]string, bool) {
 }
 
 func isIDShaped(segment string) bool {
-	return numericRe.MatchString(segment) ||
+	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) {
+		return true
+	}
+	// Grouped/float snowflake spellings (lane M wave2)
+	// leaked verbatim and split the template.
+	digits := 0
+	for _, r := range segment {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case r == '_' || r == ',' || r == '.':
+		default:
+			return false
+		}
+	}
+	return digits >= 7 && strings.ContainsAny(segment, "_,.")
+}
+
+// isLoginBounce judges redirect Locations by path
+// segment (lane M wave2): /api/authors and
+// /login-history are resources, not login bounces.
+func isLoginBounce(loc string) bool {
+	for _, seg := range strings.FieldsFunc(strings.ToLower(loc), func(r rune) bool {
+		return r == '/' || r == '?' || r == '#' || r == '&' || r == '='
+	}) {
+		switch seg {
+		case "login", "signin", "sign-in", "auth", "oauth", "sso":
+			return true
+		}
+	}
+	return false
 }
 
 func templateOf(rawURL string) string {
@@ -339,7 +369,11 @@ func templateOfParsed(parsed *url.URL) string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		if decoded, err := url.PathUnescape(seg); err == nil {
+		for i := 0; i < 3; i++ {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil || decoded == seg {
+				break
+			}
 			seg = decoded
 		}
 		switch seg {
@@ -455,9 +489,42 @@ func parsePairs(raw string, plusAsSpace bool) [][2]string {
 		if err1 != nil || err2 != nil {
 			continue
 		}
+		// Double-encoded carriers (lane M): a
+		// twice-decoding stack reads %2574enant_id as
+		// tenant_id and %2531 as tenant 1. Later passes
+		// use PathUnescape so a decoded '+' stays a
+		// literal plus, not a space.
+		for i := 0; i < 2; i++ {
+			if decoded, err := url.PathUnescape(name); err == nil {
+				name = decoded
+			}
+			if decoded, err := url.PathUnescape(value); err == nil {
+				value = decoded
+			}
+		}
 		out = append(out, [2]string{name, value})
 	}
-	return out
+	// Encoded separators (lane M): ?tenant_id%3D2 and
+	// ?x=1%26tenant_id%3D2 smuggle a pair past the raw
+	// split; a twice-decoding stack reads the tenant.
+	expanded := make([][2]string, 0, len(out))
+	for _, pair := range out {
+		name, value := pair[0], pair[1]
+		if value == "" {
+			if n, v, ok := strings.Cut(name, "="); ok {
+				name, value = n, v
+			}
+		}
+		expanded = append(expanded, [2]string{name, value})
+		if strings.Contains(value, "&") {
+			for _, sub := range strings.Split(value, "&") {
+				if n, v, ok := strings.Cut(sub, "="); ok && n != "" {
+					expanded = append(expanded, [2]string{n, v})
+				}
+			}
+		}
+	}
+	return expanded
 }
 
 // formTenantFields returns tenant-shaped fields in a
@@ -514,7 +581,7 @@ func canonicalNumber(s string) string {
 		// and panicked in strings.Repeat. An exponent
 		// with more digits than the body cap allows
 		// sensibly keeps the raw literal.
-		if len(strings.TrimLeft(s[i+1:], "+-")) > 19 {
+		if len(strings.TrimLeft(strings.TrimLeft(s[i+1:], "+-"), "0")) > 19 {
 			return raw
 		}
 		n, ok := new(big.Int).SetString(s[i+1:], 10)
@@ -688,7 +755,15 @@ func bodyTenantFields(body string) map[string][]string {
 		switch v := value.(type) {
 		case *dupObject:
 			for i, key := range v.keys {
-				if field, ok := tenantFieldName(key); ok {
+				decodedKey := key
+				for round := 0; round < 2 && strings.Contains(decodedKey, "%"); round++ {
+					decoded, err := url.PathUnescape(decodedKey)
+					if err != nil || decoded == decodedKey {
+						break
+					}
+					decodedKey = decoded
+				}
+				if field, ok := tenantFieldName(decodedKey); ok {
 					// Scalar or array-of-scalars value:
 					// each element is a client-supplied
 					// tenant value.
@@ -833,6 +908,13 @@ func scrubTemplate(template string) string {
 // returned spelling is canonical (lowercase, x- prefix
 // dropped) so spellings aggregate into one entry.
 func tenantHeaderField(name string) (string, bool) {
+	for i := 0; i < 2 && strings.Contains(name, "%"); i++ {
+		decoded, err := url.PathUnescape(name)
+		if err != nil || decoded == name {
+			break
+		}
+		name = decoded
+	}
 	norm := normaliseField(name)
 	norm = strings.TrimPrefix(norm, "x")
 	switch norm {
@@ -866,6 +948,22 @@ var (
 // this way, string/query/form values did not). Generic
 // slug values stay byte- and case-sensitive.
 func canonicalTenantValue(value string) string {
+	if strings.Contains(value, "%") {
+		decoded := value
+		for i := 0; i < 2; i++ {
+			un, err := url.PathUnescape(decoded)
+			if err != nil || un == decoded {
+				break
+			}
+			decoded = un
+		}
+		// Only ID-shaped decodings fold (lane M): a
+		// literal %-slug stays a distinct tenant.
+		foldedDecoded := strings.Map(foldRune, decoded)
+		if decimalRe.MatchString(foldedDecoded) || uuidRe.MatchString(foldedDecoded) {
+			value = decoded
+		}
+	}
 	folded := strings.Map(foldRune, value)
 	v := folded
 	if strings.HasPrefix(v, "{") && strings.HasSuffix(v, "}") &&
@@ -877,6 +975,17 @@ func canonicalTenantValue(value string) string {
 	} else if strings.HasPrefix(lower, "uuid:") {
 		v = v[len("uuid:"):]
 	}
+	// Grouped / hex snowflake spellings (lane M wave2)
+	// fabricated a second tenant.
+	if strings.HasPrefix(strings.ToLower(v), "0x") {
+		if n, ok := new(big.Int).SetString(v[2:], 16); ok {
+			return n.String()
+		}
+	}
+	if grouped := strings.NewReplacer("_", "", ",", "").Replace(v); grouped != v &&
+		decimalRe.MatchString(grouped) {
+		return canonicalNumber(grouped)
+	}
 	switch {
 	case uuidRe.MatchString(v) || objectIDRe.MatchString(v) ||
 		hex32Re.MatchString(v):
@@ -885,6 +994,11 @@ func canonicalTenantValue(value string) string {
 		return canonicalNumber(v)
 	}
 	return value
+}
+
+func redirectLoc(ex models.Exchange) string {
+	loc, _ := models.HeaderValue(ex.ResponseHeaders, "Location")
+	return loc
 }
 
 // Analyze inventories client-supplied tenant identifiers in
@@ -899,7 +1013,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		identity map[string]bool
 	}
 	entries := map[string]*entryAgg{}
-	record := func(origin, template, field, location, identity, value string, status int, valueKnown bool) {
+	record := func(origin, template, field, location, identity, value string, status int, valueKnown bool, redirectLocation string) {
 		// An empty or whitespace-only value is no tenant
 		// at all, and padding around a value does not
 		// mint a second tenant.
@@ -948,7 +1062,15 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				// tenant is the check working, and
 				// another identity's success must not
 				// pool into this identity's verdict.
-				if status >= 200 && status < 300 {
+				acceptedStatus := status >= 200 && status < 300
+				if status == 301 || status == 302 || status == 303 ||
+					status == 307 || status == 308 {
+					// PRG redirect to the resource is
+					// acceptance; a login bounce is not
+					// (lane M outcome gate).
+					acceptedStatus = !isLoginBounce(redirectLocation)
+				}
+				if acceptedStatus {
 					if agg.accepted[identity] == nil {
 						agg.accepted[identity] = map[string]bool{}
 					}
@@ -976,7 +1098,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if parseErr == nil {
 			for _, pair := range parsePairs(parsed.RawQuery, true) {
 				if field, ok := tenantFieldName(pair[0]); ok {
-					record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true)
+					record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true, redirectLoc(ex))
 				}
 			}
 			// Matrix parameters (;tenant_id=2 on a path
@@ -986,7 +1108,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				if i := strings.Index(seg, ";"); i >= 0 {
 					for _, pair := range parsePairs(seg[i+1:], false) {
 						if field, ok := tenantFieldName(pair[0]); ok {
-							record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true)
+							record(origin, template, field, LocationQuery, ex.IdentityLabel, pair[1], ex.Status, true, redirectLoc(ex))
 						}
 					}
 				}
@@ -994,7 +1116,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		}
 		for field, values := range bodyTenantFields(ex.RequestBody) {
 			for _, value := range values {
-				record(origin, template, field, LocationBody, ex.IdentityLabel, value, ex.Status, true)
+				record(origin, template, field, LocationBody, ex.IdentityLabel, value, ex.Status, true, redirectLoc(ex))
 			}
 		}
 		// Header-carried tenant selectors, presence
@@ -1013,7 +1135,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				continue
 			}
 			seenHeader[field] = true
-			record(origin, template, field, LocationHeader, ex.IdentityLabel, "", ex.Status, false)
+			record(origin, template, field, LocationHeader, ex.IdentityLabel, "", ex.Status, false, redirectLoc(ex))
 		}
 	}
 	type row struct {

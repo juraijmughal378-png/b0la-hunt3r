@@ -27,6 +27,7 @@ package sessionvalues
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/url"
 	"regexp"
@@ -263,6 +264,19 @@ func extractFromJSON(value any, found *foundSet, depth int) {
 func extractJSONValue(value any, found *foundSet, depth int, inherited string) {
 	switch v := value.(type) {
 	case *jsonx.Object:
+		// Name/value carrier (lane L wave 15).
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := v.Values[nameKey].(string); ok &&
+				IsSessionField(name) {
+				for _, valueKey := range []string{"value", "data", "content"} {
+					if text, ok := scalarToStr(v.Values[valueKey]); ok &&
+						learnableValue(text) {
+						found.set(normaliseName(name), name,
+							strings.TrimSpace(text))
+					}
+				}
+			}
+		}
 		for _, key := range v.Keys {
 			item := v.Values[key]
 			if IsSessionField(key) {
@@ -353,7 +367,263 @@ func extractFromExchange(exchange models.Exchange) []foundValue {
 		return found.items()
 	}
 	extractFromHTML(body, found)
+	extractFromXMLYAML(body, found)
 	return found.items()
+}
+
+// XML/YAML session carriers (lane L 2026-12-31): an XML
+// element or attribute, or a YAML mapping line, naming a
+// session field carries the same value as the JSON member
+// or HTML input spelling.
+var (
+	xmlSessionElementRe = regexp.MustCompile(
+		`(?is)(<(?:[A-Za-z0-9_-]+:)?([A-Za-z0-9_-]+)(?:\s[^>]*)?>)(?:<!\[CDATA\[([^\]]*)\]\]>|([^<]*))(</(?:[A-Za-z0-9_-]+:)?[A-Za-z0-9_-]+\s*>)`)
+	xmlSessionAttrRe = regexp.MustCompile(
+		`(?i)\b([A-Za-z0-9_-]+)\s*=\s*("[^"]*"|'[^']*')`)
+	xmlNameValueRe = regexp.MustCompile(
+		`(?is)(<([A-Za-z][A-Za-z0-9_-]*)\b[^>]*\bname\s*=\s*["']([A-Za-z0-9_-]+)["'][^>]*\bvalue\s*=\s*["'])([^"']*)(["'])`)
+	xmlValueNameRe = regexp.MustCompile(
+		`(?is)(<([A-Za-z][A-Za-z0-9_-]*)\b[^>]*\bvalue\s*=\s*["'])([^"']*)(["'][^>]*\bname\s*=\s*["']([A-Za-z0-9_-]+)["'])`)
+	xmlEntryKeyRe = regexp.MustCompile(
+		`(?is)(<[^>]*\b(?:key|name|field)\s*=\s*["']([A-Za-z0-9_-]+)["'][^>]*>)(?:<!\[CDATA\[([^\]]*)\]\]>|([^<]*))(</[^>]+>)`)
+	yamlNameValueRe = regexp.MustCompile(
+		`(?im)^([ \t]*-?[ \t]*name[ \t]*:[ \t]*["']?([A-Za-z0-9_-]+)["']?[ \t]*\r?\n[ \t]*value[ \t]*:[ \t]*)([^\s\r\n]+)`)
+	yamlSessionLineRe = regexp.MustCompile(
+		`(?m)^([ \t]*-?[ \t]*\{?[ \t]*["']?([A-Za-z0-9_-]+)["']?[ \t]*:[ \t]*(?:&[A-Za-z0-9_-]+[ \t]+|!![A-Za-z]+[ \t]+)?)("[^"\r\n]*"|'[^'\r\n]*'|[^\s\r\n,}]+)([ \t]*(?:,.*|#.*)?)$`)
+)
+
+// inertXMLRe matches comment and raw-text blocks whose
+// session-shaped text is a lookalike, never a carrier
+// (lane L wave 2).
+var inertXMLRe = regexp.MustCompile(
+	`(?is)<!--.*?-->|<(script|style|template|textarea|title|xmp|iframe|noembed|noframes|svg|math)\b[^>]*>.*?</(script|style|template|textarea|title|xmp|iframe|noembed|noframes|svg|math)\s*>`)
+
+func extractFromXMLYAML(body string, found *foundSet) {
+	body = inertXMLRe.ReplaceAllString(body, " ")
+	for _, m := range xmlSessionElementRe.FindAllStringSubmatch(body, -1) {
+		value := m[3]
+		if value == "" {
+			value = m[4]
+		}
+		value = html.UnescapeString(value)
+		if IsSessionField(m[2]) && learnableValue(value) {
+			found.set(normaliseName(m[2]), m[2], strings.TrimSpace(value))
+		}
+	}
+	for _, m := range xmlNameValueRe.FindAllStringSubmatch(body, -1) {
+		// input/meta are judged by the HTML scanner with
+		// strict attribute roles; a name/value lookalike
+		// inside their other attributes is inert.
+		if strings.EqualFold(m[2], "input") || strings.EqualFold(m[2], "meta") {
+			continue
+		}
+		value := html.UnescapeString(m[4])
+		if IsSessionField(m[3]) && learnableValue(value) {
+			found.set(normaliseName(m[3]), m[3], strings.TrimSpace(value))
+		}
+	}
+	for _, m := range xmlValueNameRe.FindAllStringSubmatch(body, -1) {
+		if strings.EqualFold(m[2], "input") || strings.EqualFold(m[2], "meta") {
+			continue
+		}
+		value := html.UnescapeString(m[3])
+		if IsSessionField(m[5]) && learnableValue(value) {
+			found.set(normaliseName(m[5]), m[5], strings.TrimSpace(value))
+		}
+	}
+	for _, m := range xmlEntryKeyRe.FindAllStringSubmatch(body, -1) {
+		rawValue := m[3]
+		if rawValue == "" {
+			rawValue = m[4]
+		}
+		value := html.UnescapeString(rawValue)
+		if IsSessionField(m[2]) && learnableValue(value) {
+			found.set(normaliseName(m[2]), m[2], strings.TrimSpace(value))
+		}
+	}
+	for _, m := range xmlSessionAttrRe.FindAllStringSubmatch(body, -1) {
+		value := html.UnescapeString(strings.Trim(m[2], "\"'"))
+		if IsSessionField(m[1]) && learnableValue(value) {
+			found.set(normaliseName(m[1]), m[1], strings.TrimSpace(value))
+		}
+	}
+	// Form-encoded body (lane L wave 8): only a body
+	// shaped as a pair list, never prose or markup.
+	if trimmed := strings.TrimSpace(body); !strings.ContainsAny(trimmed, "<> \t\r\n") &&
+		strings.Contains(trimmed, "=") {
+		carrierName := ""
+		for _, pair := range strings.FieldsFunc(trimmed,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(repeatedlyQueryUnescape(name)) {
+			case "name", "key", "field":
+				if candidate := repeatedlyQueryUnescape(value); IsSessionField(candidate) {
+					carrierName = candidate
+				}
+			}
+		}
+		for _, pair := range strings.FieldsFunc(trimmed,
+			func(r rune) bool { return r == '&' || r == ';' }) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			name = repeatedlyQueryUnescape(name)
+			if open := strings.IndexByte(name, '['); open >= 0 &&
+				strings.HasSuffix(name, "]") && len(name) > open+2 {
+				name = name[open+1 : len(name)-1]
+			}
+			if decoded, err := url.QueryUnescape(value); err == nil {
+				value = decoded
+			}
+			if IsSessionField(name) && learnableValue(value) {
+				found.set(normaliseName(name), name, strings.TrimSpace(value))
+			}
+			if carrierName != "" && learnableValue(value) {
+				switch strings.ToLower(name) {
+				case "value", "data", "content":
+					found.set(normaliseName(carrierName), carrierName,
+						strings.TrimSpace(value))
+				}
+			}
+		}
+	}
+	for _, m := range yamlNameValueRe.FindAllStringSubmatch(body, -1) {
+		value := strings.Trim(m[3], "\"'")
+		if IsSessionField(m[2]) && learnableValue(value) {
+			found.set(normaliseName(m[2]), m[2], strings.TrimSpace(value))
+		}
+	}
+	for _, m := range yamlSessionLineRe.FindAllStringSubmatch(body, -1) {
+		value := strings.Trim(m[3], "\"'")
+		if IsSessionField(m[2]) && learnableValue(value) {
+			found.set(normaliseName(m[2]), m[2], strings.TrimSpace(value))
+		}
+	}
+}
+
+// xmlEscapeValue escapes a learned value for XML
+// element/attribute content (lane L wave 3).
+func xmlEscapeValue(v string) string {
+	return strings.NewReplacer(
+		"&", "&amp;", "<", "&lt;", ">", "&gt;",
+		`"`, "&quot;", "'", "&apos;").Replace(v)
+}
+
+// substituteXMLYAML refreshes session fields carried as
+// XML elements/attributes or YAML mapping lines,
+// preserving every other byte.
+func (s *SessionValueStore) substituteXMLYAML(body string) (string, bool) {
+	// Substitute only outside inert comment/script
+	// blocks: planting the fresh token inside one leaks
+	// it into the sent body (lane L wave 2).
+	var out strings.Builder
+	changed := false
+	last := 0
+	for _, loc := range inertXMLRe.FindAllStringIndex(body, -1) {
+		segment, segChanged := s.substituteXMLYAMLSegment(body[last:loc[0]])
+		out.WriteString(segment)
+		out.WriteString(body[loc[0]:loc[1]])
+		changed = changed || segChanged
+		last = loc[1]
+	}
+	segment, segChanged := s.substituteXMLYAMLSegment(body[last:])
+	out.WriteString(segment)
+	return out.String(), changed || segChanged
+}
+
+func (s *SessionValueStore) substituteXMLYAMLSegment(body string) (string, bool) {
+	changed := false
+	out := xmlSessionElementRe.ReplaceAllStringFunc(body, func(match string) string {
+		m := xmlSessionElementRe.FindStringSubmatch(match)
+		sv, ok := s.values[normaliseName(m[2])]
+		if !ok {
+			return match
+		}
+		changed = true
+		return m[1] + xmlEscapeValue(sv.Value) + m[5]
+	})
+	out = xmlNameValueRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := xmlNameValueRe.FindStringSubmatch(match)
+		if strings.EqualFold(m[2], "input") || strings.EqualFold(m[2], "meta") {
+			return match
+		}
+		sv, ok := s.values[normaliseName(m[3])]
+		if !ok {
+			return match
+		}
+		changed = true
+		return m[1] + xmlEscapeValue(sv.Value) + m[5]
+	})
+	out = xmlValueNameRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := xmlValueNameRe.FindStringSubmatch(match)
+		if strings.EqualFold(m[2], "input") || strings.EqualFold(m[2], "meta") {
+			return match
+		}
+		sv, ok := s.values[normaliseName(m[5])]
+		if !ok {
+			return match
+		}
+		changed = true
+		return m[1] + xmlEscapeValue(sv.Value) + m[4]
+	})
+	out = xmlEntryKeyRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := xmlEntryKeyRe.FindStringSubmatch(match)
+		sv, ok := s.values[normaliseName(m[2])]
+		if !ok {
+			return match
+		}
+		changed = true
+		return m[1] + xmlEscapeValue(sv.Value) + m[5]
+	})
+	out = xmlSessionAttrRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := xmlSessionAttrRe.FindStringSubmatch(match)
+		sv, ok := s.values[normaliseName(m[1])]
+		if !ok {
+			return match
+		}
+		changed = true
+		quote := m[2][:1]
+		return m[1] + "=" + quote + xmlEscapeValue(sv.Value) + quote
+	})
+	out = yamlNameValueRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := yamlNameValueRe.FindStringSubmatch(match)
+		sv, ok := s.values[normaliseName(m[2])]
+		if !ok {
+			return match
+		}
+		changed = true
+		return m[1] + sv.Value
+	})
+	out = yamlSessionLineRe.ReplaceAllStringFunc(out, func(match string) string {
+		m := yamlSessionLineRe.FindStringSubmatch(match)
+		sv, ok := s.values[normaliseName(m[2])]
+		if !ok {
+			return match
+		}
+		changed = true
+		value := sv.Value
+		if strings.HasPrefix(m[3], "\"") || strings.HasPrefix(m[3], "'") {
+			quote := m[3][:1]
+			if quote == "'" {
+				value = strings.ReplaceAll(value, "'", "''")
+			} else {
+				value = strings.NewReplacer(
+					`\`, `\\`, `"`, `\"`).Replace(value)
+			}
+			value = quote + value + quote
+		} else if strings.ContainsAny(value, " \t:#&*?|<>=!%@`\"'") ||
+			value == "" {
+			// A plain YAML scalar cannot carry these
+			// bytes without changing the mapping.
+			value = "'" + strings.ReplaceAll(value, "'", "''") + "'"
+		}
+		return m[1] + value + m[4]
+	})
+	return out, changed
 }
 
 // SessionValueStore is the latest session-bound values of one
@@ -611,6 +881,21 @@ func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
 		}
 	}
 	chunks = append(chunks, raw[start:])
+	// Name/value split carrier (lane L wave 19).
+	carrierValue := ""
+	for _, chunk := range chunks {
+		name, value, ok := strings.Cut(chunk, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(repeatedlyQueryUnescape(name)) {
+		case "name", "key", "field":
+			if sv, ok := s.values[normaliseName(
+				repeatedlyQueryUnescape(value))]; ok {
+				carrierValue = sv.Value
+			}
+		}
+	}
 	changed := false
 	for i, chunk := range chunks {
 		eq := strings.Index(chunk, "=")
@@ -631,8 +916,27 @@ func (s *SessionValueStore) substitutePairs(raw string) (string, bool) {
 		// store lookup decodes repeatedly (review
 		// 2026-12-29); the recorded name spelling is
 		// preserved verbatim in the replacement.
-		if sv, ok := s.values[normaliseName(
-			repeatedlyQueryUnescape(chunk[:eq]))]; ok {
+		lookup := repeatedlyQueryUnescape(chunk[:eq])
+		// Bracket-nested form name (user[csrf_token]):
+		// the inner name is the session field (lane L
+		// wave 5); the recorded spelling is preserved.
+		if open := strings.IndexByte(lookup, '['); open >= 0 &&
+			strings.HasSuffix(lookup, "]") && len(lookup) > open+2 {
+			lookup = lookup[open+1 : len(lookup)-1]
+		}
+		if carrierValue != "" {
+			switch strings.ToLower(lookup) {
+			case "value", "data", "content":
+				replacement = chunk[:eq] + "=" +
+					url.QueryEscape(carrierValue)
+				if replacement != chunk {
+					changed = true
+				}
+				chunks[i] = replacement
+				continue
+			}
+		}
+		if sv, ok := s.values[normaliseName(lookup)]; ok {
 			replacement = chunk[:eq] + "=" +
 				url.QueryEscape(sv.Value)
 			if replacement != chunk {
@@ -679,6 +983,9 @@ func (s *SessionValueStore) substituteBody(body string) string {
 	if refreshed, isMultipart := s.substituteMultipart(trimmed); isMultipart {
 		return refreshed
 	}
+	if refreshed, changed := s.substituteXMLYAML(trimmed); changed {
+		return refreshed
+	}
 	if refreshed, changed := s.substitutePairs(trimmed); changed {
 		return refreshed
 	}
@@ -694,8 +1001,27 @@ func (s *SessionValueStore) refreshJSON(value any, depth int) (any, bool) {
 	case *jsonx.Object:
 		changed := false
 		refreshed := &jsonx.Object{Keys: append([]string{}, v.Keys...), Values: make(map[string]any, len(v.Values))}
+		carrierValue := ""
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := v.Values[nameKey].(string); ok {
+				if sv, ok := s.values[normaliseName(name)]; ok {
+					carrierValue = sv.Value
+				}
+			}
+		}
 		for _, key := range v.Keys {
 			item := v.Values[key]
+			if carrierValue != "" {
+				switch key {
+				case "value", "data", "content":
+					if current, isScalar := scalarToStr(item); !isScalar ||
+						current != carrierValue {
+						changed = true
+					}
+					refreshed.Values[key] = carrierValue
+					continue
+				}
+			}
 			keyNorm := normaliseName(key)
 			if sv, ok := s.values[keyNorm]; ok {
 				if arr, isArray := item.([]any); isArray {

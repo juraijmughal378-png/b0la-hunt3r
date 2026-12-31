@@ -35,6 +35,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -322,7 +323,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			managers = managers[:64]
 		}
 		for _, mgr := range managers {
-			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(mgr.name) +
+			useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(mgr.name) +
 				`\s*\.\s*register\s*\(`)
 			for _, m := range useRe.FindAllStringIndex(code, -1) {
 				if m[0] > mgr.pos && boundaryBefore(code, m[0]) &&

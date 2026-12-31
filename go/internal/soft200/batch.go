@@ -171,7 +171,8 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 	laterBlockedWithOwnIDs := map[string]bool{}
 
 	for _, p := range probes {
-		if p.Status >= 500 || len(p.Elements) == 0 {
+		if p.Status >= 500 || len(p.Elements) == 0 ||
+			refusalStatusWithReturns(p) {
 			r.ProbesIgnored++
 			continue
 		}
@@ -329,9 +330,30 @@ func JudgeBatch(probes []BatchProbe) BatchResult {
 	return r
 }
 
+// refusalStatusWithReturns reports a probe whose status
+// refuses the batch (401/403/404) yet whose elements
+// claim returns (lane D 2026-12-31): the record is
+// inconsistent, so it manufactures no pattern and proves
+// no leak. A refusal-status probe with only blocked /
+// omitted elements is genuine first-element evidence and
+// still counts.
+func refusalStatusWithReturns(p BatchProbe) bool {
+	switch p.Status {
+	case 401, 403, 404:
+	default:
+		return false
+	}
+	for _, el := range p.Elements {
+		if el.Outcome == OutcomeReturned {
+			return true
+		}
+	}
+	return false
+}
+
 func anyForeignReturned(probes []BatchProbe) bool {
 	for _, p := range probes {
-		if p.Status >= 500 {
+		if p.Status >= 500 || refusalStatusWithReturns(p) {
 			continue
 		}
 		for _, el := range p.Elements {

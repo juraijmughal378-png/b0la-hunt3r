@@ -1,6 +1,7 @@
 package serviceworker
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"net/url"
 	"regexp"
 	"strings"
@@ -51,7 +52,7 @@ var review28bQualifierShadowRes = func() map[string][]*regexp.Regexp {
 			`(?:^|[;,{])\s*` + name + `\s*=(?:[^=>]|$)`,
 			`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`,
 		} {
-			out[name] = append(out[name], regexp.MustCompile(p))
+			out[name] = append(out[name], regexcache.MustCompile(p))
 		}
 	}
 	return out

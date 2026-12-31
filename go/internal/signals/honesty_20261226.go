@@ -309,6 +309,10 @@ var passphraseStopWords = map[string]bool{
 // may be passphrase continuation.
 func strongPasswordLabel(prev2, prev string) bool {
 	label := foldSignalWord(strings.Trim(prev, "\"'([{<"))
+	if op := signalCompoundOp(label); op != "" {
+		label = label[:len(label)-len(op)]
+		return label == "password" || label == "passphrase" || label == "passwd"
+	}
 	if strings.HasSuffix(label, ":") || strings.HasSuffix(label, "=") {
 		label = strings.TrimRight(label, ":=")
 		return label == "password" || label == "passphrase" || label == "passwd"
@@ -325,7 +329,32 @@ func isSignalSeparatorWord(w string) bool {
 	case ":", "=", "-", "->", "=>", "|":
 		return true
 	}
-	return false
+	// Compound assignment as its own word
+	// ("password += …", lane K 2026-12-31) separates a
+	// label from its value exactly as "=" does.
+	return signalCompoundOp(w) == w && w != ""
+}
+
+// signalCompoundOps are the assignment operators that
+// glue or separate a label and its value without being
+// a plain "=" or ":" (lane K 2026-12-31):
+// "password+=…", "token||=…", "secret??=…",
+// "isFinding:=true". Longest first so "||=" wins
+// over "|=".
+var signalCompoundOps = []string{
+	"<<=", ">>=", "||=", "&&=", "??=", ":=",
+	"+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+}
+
+// signalCompoundOp returns the compound assignment
+// operator s ends with, or "".
+func signalCompoundOp(s string) string {
+	for _, op := range signalCompoundOps {
+		if strings.HasSuffix(s, op) {
+			return op
+		}
+	}
+	return ""
 }
 
 // passphraseWord reports a plain alphabetic word that
@@ -365,7 +394,9 @@ func passphraseWord(w string) bool {
 // and "etag observed" keep their distinctions.
 func dedupeKey(s Signal) string {
 	dynamicLabel := func(w string) (string, bool) {
-		key := foldSignalWord(strings.Trim(w, "\"'([{<)]}>.,;:=?&"))
+		// Compound-assignment glue ("requestId+=…",
+		// lane K wave 3) trims like "=" glue.
+		key := foldSignalWord(strings.Trim(w, "\"'([{<)]}>.,;:=?&+-*/%|^"))
 		key = strings.NewReplacer("-", "", "_", "", ".", "").Replace(key)
 		switch key {
 		case "requestid", "xrequestid", "traceid",

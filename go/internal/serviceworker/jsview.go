@@ -2,6 +2,7 @@ package serviceworker
 
 import (
 	"fmt"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"net"
 	"net/url"
 	"regexp"
@@ -795,8 +796,8 @@ func rewriteAliases(body string) string {
 			use += memberOf("serviceWorker")
 		}
 		use += memberOf("register") + `\s*(?:\?\.)?\s*\(`
-		useRe := regexp.MustCompile(use)
-		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+		useRe := regexcache.MustCompile(use)
+		reassignRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 			`\s*(?:[+\-*/%&|^]?=|\+\+|--)`)
 		for _, m := range useRe.FindAllStringIndex(body, -1) {
 			if m[0] < a.from || precededByMember(body, m[0]) {
