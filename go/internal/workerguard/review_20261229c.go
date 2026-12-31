@@ -1,6 +1,7 @@
 package workerguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strconv"
@@ -565,7 +566,7 @@ func c29SourceAliases(code string, spans [][2]int, declared map[string]bool,
 	var aliases []c29Alias
 	byName := map[string]string{}
 	for _, src := range sources {
-		re := regexp.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*` +
+		re := regexcache.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*` +
 			`(?:(window|globalThis|self)\s*(?:\.|\?\.)\s*)?` + src +
 			`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
@@ -594,7 +595,7 @@ func c29SourceAliases(code string, spans [][2]int, declared map[string]bool,
 		}
 	}
 	// Copies of aliases, in source order.
-	copyRe := regexp.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
+	copyRe := regexcache.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
 		c29Ident + `)(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`)
 	for _, m := range copyRe.FindAllStringSubmatchIndex(code, -1) {
 		if c29InSpans(spans, m[0]) {
@@ -865,16 +866,16 @@ func c29ReflectGet(code string) string {
 			}
 		}
 	}
-	collect(regexp.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
+	collect(regexcache.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
 		`(?:(window|globalThis|self)\s*(?:\.|\?\.)\s*)?Reflect`+
 		`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`), "Reflect",
 		&reflectAliases, func(n string) { reflectByName[n] = true })
-	collect(regexp.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
+	collect(regexcache.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
 		`(?:(window|globalThis|self)\s*(?:\.|\?\.)\s*)?Reflect\s*(?:\.|\?\.)\s*get`+
 		`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`), "Reflect",
 		&getAliases, nil)
 	for name := range reflectByName {
-		collect(regexp.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
+		collect(regexcache.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
 			regexp.QuoteMeta(name)+`\s*(?:\.|\?\.)\s*get`+
 			`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`), "",
 			&getAliases, nil)
@@ -890,7 +891,7 @@ func c29ReflectGet(code string) string {
 		getNames[a.name] = a
 	}
 
-	candidateRe := regexp.MustCompile(
+	candidateRe := regexcache.MustCompile(
 		`(?:(window|globalThis|self)\s*(?:\.|\?\.)\s*)?Reflect\s*(?:\.|\?\.)\s*get\s*(?:\?\.)?\s*\(`)
 	for iter := 0; iter < 64; iter++ {
 		spans = c29LiteralSpans(code)
@@ -933,7 +934,7 @@ func c29ReflectGet(code string) string {
 		}
 		var cands []cand
 		for name, a := range reflectNames {
-			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*(?:\.|\?\.)\s*get\s*(?:\?\.)?\s*\(`)
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				if m[0] >= a.from && !c29InSpans(spans, m[0]) {
@@ -942,7 +943,7 @@ func c29ReflectGet(code string) string {
 			}
 		}
 		for name, a := range getNames {
-			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*(?:\?\.)?\s*\(`)
 			for _, m := range re.FindAllStringIndex(code, -1) {
 				if m[0] < a.from || c29InSpans(spans, m[0]) {
@@ -1039,7 +1040,7 @@ func c29MemberAliases(code string) string {
 	var cands []candidate
 	for _, member := range c29Members {
 		// const f = chain.member / const f = member
-		re := regexp.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
+		re := regexcache.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
 			c29Ident + `(?:\s*(?:\.|\?\.)\s*` + c29Ident + `)*)` +
 			`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`)
 		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
@@ -1075,7 +1076,7 @@ func c29MemberAliases(code string) string {
 				c29Alias{name, rhs, m[1], true}, m[0]})
 		}
 		// const {member: f} = chain
-		dre := regexp.MustCompile(`\{[^{}]*\b` + member + `\s*:\s*(` +
+		dre := regexcache.MustCompile(`\{[^{}]*\b` + member + `\s*:\s*(` +
 			c29Ident + `)[^{}]*\}\s*=\s*(?:\(\s*)*(` + c29Ident +
 			`(?:\s*(?:\.|\?\.)\s*` + c29Ident + `)*)(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`)
 		for _, m := range dre.FindAllStringSubmatchIndex(code, -1) {
@@ -1105,7 +1106,7 @@ func c29MemberAliases(code string) string {
 			byName[c.alias.name] = c.alias
 		}
 	}
-	copyRe := regexp.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
+	copyRe := regexcache.MustCompile(`(` + c29Ident + `)\s*=\s*(?:\(\s*)*(` +
 		c29Ident + `)(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`)
 	for _, m := range copyRe.FindAllStringSubmatchIndex(code, -1) {
 		if c29InSpans(spans, m[0]) {
@@ -1132,7 +1133,7 @@ func c29MemberAliases(code string) string {
 	}
 	var edits []edit
 	for _, a := range aliases {
-		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\b`)
+		re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) + `\b`)
 		for _, m := range re.FindAllStringIndex(code, -1) {
 			if m[0] < a.from || c29InSpans(spans, m[0]) {
 				continue

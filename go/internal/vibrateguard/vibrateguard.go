@@ -28,6 +28,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -229,10 +230,10 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				continue
 			}
 			fnAlias := strings.Contains(code[m[0]:m[1]], "vibrate")
-			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*\.\s*vibrate\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
 			if fnAlias {
-				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+				useRe = regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 					`\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
 			}
 			for _, u := range useRe.FindAllStringIndex(code, -1) {
@@ -257,7 +258,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if m[2] >= 0 {
 				name = code[m[2]:m[3]]
 			}
-			useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*(?:\.\s*(?:call|apply)\s*\(|\.\s*bind\s*\([^()]*\)\s*\(|\()`)
 			for _, u := range useRe.FindAllStringIndex(code, -1) {
 				if u[0] < m[1] || reassignedBetween(code, name, m[1], u[0]) {
@@ -286,11 +287,11 @@ func reassignedBetween(code, name string, from, to int) bool {
 		`[\[{][^\]}=]*\b` + quoted + `\b[^\]}=]*[\]}]\s*=`,
 		`\bfor\s*\(\s*` + quoted + `\s+(?:of|in)\b`,
 	} {
-		if regexp.MustCompile(pattern).MatchString(segment) {
+		if regexcache.MustCompile(pattern).MatchString(segment) {
 			return true
 		}
 	}
-	re := regexp.MustCompile(`\b` + quoted +
+	re := regexcache.MustCompile(`\b` + quoted +
 		`\s*(?:\?\?|&&|\|\||\*\*|<<|>>>|>>|[+\-*/%&|^])?=`)
 	for _, m := range re.FindAllStringIndex(segment, -1) {
 		if m[0] == 0 {

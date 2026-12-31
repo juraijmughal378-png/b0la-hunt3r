@@ -49,6 +49,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -1182,7 +1183,7 @@ func init() {
 		"Worker", "SharedWorker", "window", "self",
 		"globalThis", "top", "parent", "URL", "Reflect",
 	} {
-		shadowDeclRes[name] = regexp.MustCompile(
+		shadowDeclRes[name] = regexcache.MustCompile(
 			`(?:function|class|const|let|var)\s+` + name + `\b|` +
 				`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + name + `\b|` +
 				`\([^)]*\b` + name + `\b[^)]*\)\s*=>|` +

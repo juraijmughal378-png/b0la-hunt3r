@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -377,7 +378,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			events = append(events, aliasEvent{pos: m[0], name: alias, kind: 0, cat: catCred, fromCat: -1})
 			destructureSpans = append(destructureSpans, [2]int{m[0], m[1]})
 		}
-		qualifiedNav := regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*navigator\b`)
+		qualifiedNav := regexcache.MustCompile(`(?:window|globalThis|self)\s*\.\s*navigator\b`)
 		for _, m := range navAliasRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
@@ -391,7 +392,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			events = append(events, aliasEvent{pos: m[0], name: code[m[2]:m[3]], kind: 0, cat: catNav, fromCat: -1})
 			defPositions[m[0]] = true
 		}
-		qualifiedPKC := regexp.MustCompile(`(?:window|globalThis|self)\s*\.\s*PublicKeyCredential\b`)
+		qualifiedPKC := regexcache.MustCompile(`(?:window|globalThis|self)\s*\.\s*PublicKeyCredential\b`)
 		for _, m := range pkcAliasRe.FindAllStringSubmatchIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
 				continue
@@ -886,7 +887,7 @@ func shadowedGlobal(code, name string) bool {
 		`\bfor\s*\(\s*(?:const|let|var)\b[^)]*\b` + q + `\b[^)]*\b(?:of|in)\b`,
 	}
 	for _, pat := range decls {
-		if regexp.MustCompile(pat).MatchString(code) {
+		if regexcache.MustCompile(pat).MatchString(code) {
 			return true
 		}
 	}
@@ -894,7 +895,7 @@ func shadowedGlobal(code, name string) bool {
 	// followed by a block is not a method, and control-flow
 	// heads (if (navigator) { ... }) use the global, so
 	// those names never shadow.
-	methodRe := regexp.MustCompile(
+	methodRe := regexcache.MustCompile(
 		`(?:^|[{\s,;])(?:async\s+)?\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`)
 	for _, m := range methodRe.FindAllStringSubmatch(code, -1) {
 		switch m[1] {
@@ -903,14 +904,14 @@ func shadowedGlobal(code, name string) bool {
 			return true
 		}
 	}
-	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	assignRe := regexcache.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexcache.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true
 		}
 	}
-	destructureRe := regexp.MustCompile(
+	destructureRe := regexcache.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
 		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {

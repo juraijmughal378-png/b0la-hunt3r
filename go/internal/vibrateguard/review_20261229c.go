@@ -1,6 +1,7 @@
 package vibrateguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strconv"
@@ -332,7 +333,7 @@ func foldComputedKeyF(code string, literals []string) string {
 // alias of such a name), never reassigned or shadowed.
 func reflectGetNamesF(code string) map[string]bool {
 	names := map[string]bool{}
-	re := regexp.MustCompile(
+	re := regexcache.MustCompile(
 		`\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*` +
 			`(?:(?:window|globalThis|self)\s*\.\s*)?Reflect\b`)
 	for _, m := range re.FindAllStringSubmatch(code, -1) {
@@ -391,7 +392,7 @@ func foldReflectF(code string, literals []string) string {
 		sort.Strings(alts)
 		pattern += `|` + strings.Join(alts, "|")
 	}
-	re := regexp.MustCompile(`(?:` + pattern + `)\s*\(`)
+	re := regexcache.MustCompile(`(?:` + pattern + `)\s*\(`)
 	for restart := 0; restart < 64; restart++ {
 		folded := false
 		for _, m := range re.FindAllStringIndex(code, -1) {
@@ -458,7 +459,7 @@ var frameKnownReF = func() *regexp.Regexp {
 		return props[i] < props[j]
 	})
 	alt := strings.Join(props, "|")
-	return regexp.MustCompile(
+	return regexcache.MustCompile(
 		`\b((?:window|globalThis|self|top|parent|opener)\s*\.\s*)?frames\s*\.\s*(?:` +
 			alt + `)\s*\.\s*(` + alt +
 			`|top|parent|frames|opener)\b`)
@@ -545,7 +546,7 @@ func foldParenF(code string) string {
 			}
 		}
 		if repl == "" {
-			if m := regexp.MustCompile(`^` + identE +
+			if m := regexcache.MustCompile(`^` + identE +
 				`\s*=\s*(` + chainE + `)$`).
 				FindStringSubmatch(inner); m != nil {
 				repl = m[1] // assignment receiver
@@ -580,7 +581,7 @@ func foldArrayIndexF(code string) string {
 			continue
 		}
 		rest := code[close+1:]
-		m := regexp.MustCompile(`^\s*\[\s*([0-9]+)\s*\]`).
+		m := regexcache.MustCompile(`^\s*\[\s*([0-9]+)\s*\]`).
 			FindStringSubmatchIndex(rest)
 		if m == nil {
 			continue
@@ -610,7 +611,7 @@ func foldLiteralDestructureF(code string, literals []string) string {
 		(!strings.Contains(code, "{") && !strings.Contains(code, "[")) {
 		return code
 	}
-	objRe := regexp.MustCompile(
+	objRe := regexcache.MustCompile(
 		`\b(const|let|var)\s*\{([^{}]*)\}\s*=\s*\{`)
 	for restart := 0; restart < 16; restart++ {
 		folded := false
@@ -676,7 +677,7 @@ func foldLiteralDestructureF(code string, literals []string) string {
 	// A one-element string array literal reaches here
 	// lexer-folded to .name: const [k] = ['x'] is
 	// const [k] = .x, with 'x' still in the literal table.
-	dotRe := regexp.MustCompile(
+	dotRe := regexcache.MustCompile(
 		`\b(const|let|var)\s*\[\s*(` + identE +
 			`)\s*\]\s*=\s*\.(` + identE + `)`)
 	for _, m := range dotRe.FindAllStringSubmatchIndex(code, -1) {
@@ -690,7 +691,7 @@ func foldLiteralDestructureF(code string, literals []string) string {
 			}
 		}
 	}
-	arrRe := regexp.MustCompile(
+	arrRe := regexcache.MustCompile(
 		`\b(const|let|var)\s*\[([^\]]*)\]\s*=\s*\[`)
 	for restart := 0; restart < 16; restart++ {
 		folded := false
@@ -735,7 +736,7 @@ func foldLiteralDestructureF(code string, literals []string) string {
 func chainOrPlaceholderF(s string) bool {
 	s = stripOuterParensF(s)
 	return chainOnlyReE.MatchString(s) ||
-		regexp.MustCompile("^\x01[0-9]+\x02$").MatchString(s)
+		regexcache.MustCompile("^\x01[0-9]+\x02$").MatchString(s)
 }
 
 // foldObjectAliasF substitutes a proven object-property
@@ -752,7 +753,7 @@ func foldObjectAliasF(code string) string {
 		end   int
 	}
 	var binds []binding
-	re := regexp.MustCompile(
+	re := regexcache.MustCompile(
 		`(?:^|[;,{(\n])\s*(?:(?:const|let|var)\s+)?(` +
 			identE + `)\s*=\s*\{`)
 	for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
@@ -798,7 +799,7 @@ func foldObjectAliasF(code string) string {
 			`\bdelete\s+` + q + `\b`,
 			`\bObject\s*\.\s*(?:assign|defineProperty)\s*\(\s*` + q + `\b`,
 		} {
-			if regexp.MustCompile(p).MatchString(seg) {
+			if regexcache.MustCompile(p).MatchString(seg) {
 				return true
 			}
 		}
@@ -806,7 +807,7 @@ func foldObjectAliasF(code string) string {
 	}
 	for _, b := range binds {
 		// Destructuring from the object alias.
-		dre := regexp.MustCompile(
+		dre := regexcache.MustCompile(
 			`\b(const|let|var)\s*\{([^{}]*)\}\s*=\s*` +
 				regexp.QuoteMeta(b.name) + `\b`)
 		for restart := 0; restart < 8; restart++ {
@@ -847,7 +848,7 @@ func foldObjectAliasF(code string) string {
 			}
 		}
 		// Member uses o.prop.
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(b.name) +
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(b.name) +
 			`\s*\.\s*(` + identE + `)`)
 		for restart := 0; restart < 32; restart++ {
 			folded := false
@@ -941,7 +942,7 @@ func foldIIFEF(code string) string {
 			sub[param] = arg
 		}
 		if !valid || strings.Contains(body, "=>") ||
-			regexp.MustCompile(`\bfunction\b`).MatchString(body) {
+			regexcache.MustCompile(`\bfunction\b`).MatchString(body) {
 			continue
 		}
 		for param, arg := range sub {
@@ -958,16 +959,16 @@ func foldIIFEF(code string) string {
 // brace body must be a lone return).
 func parseCallableF(inner string) ([]string, string, bool) {
 	var paramsText, body string
-	if m := regexp.MustCompile(`^function\s*(?:` + identE +
+	if m := regexcache.MustCompile(`^function\s*(?:` + identE +
 		`)?\s*\(([^()]*)\)\s*\{([\s\S]*)\}$`).
 		FindStringSubmatch(inner); m != nil {
 		paramsText, body = m[1], m[2]
 		return finishCallableF(paramsText, body, true)
 	}
-	if m := regexp.MustCompile(`^\(([^()]*)\)\s*=>\s*([\s\S]+)$`).
+	if m := regexcache.MustCompile(`^\(([^()]*)\)\s*=>\s*([\s\S]+)$`).
 		FindStringSubmatch(inner); m != nil {
 		paramsText, body = m[1], m[2]
-	} else if m := regexp.MustCompile(`^(` + identE +
+	} else if m := regexcache.MustCompile(`^(` + identE +
 		`)\s*=>\s*([\s\S]+)$`).FindStringSubmatch(inner); m != nil {
 		paramsText, body = m[1], m[2]
 	} else {
@@ -995,7 +996,7 @@ func finishCallableF(paramsText, body string,
 	}
 	body = strings.TrimSpace(body)
 	if brace {
-		m := regexp.MustCompile(`^return\s+([\s\S]+?);?$`).
+		m := regexcache.MustCompile(`^return\s+([\s\S]+?);?$`).
 			FindStringSubmatch(body)
 		if m == nil {
 			return nil, "", false
@@ -1011,7 +1012,7 @@ func finishCallableF(paramsText, body string,
 // substituteNameF replaces uses of name (not a member name
 // or object key) with arg.
 func substituteNameF(body, name, arg string) string {
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+	re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 	var out strings.Builder
 	last := 0
 	for _, m := range re.FindAllStringIndex(body, -1) {

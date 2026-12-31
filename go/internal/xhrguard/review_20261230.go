@@ -1,6 +1,7 @@
 package xhrguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -79,14 +80,14 @@ func r30Aliases(code string, spans [][2]int,
 				code[m[2]:m[3]], "Reflect." + code[m[6]:m[7]], m[1], true})
 		}
 	}
-	collect(regexp.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
+	collect(regexcache.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
 		`(?:(window|globalThis|self)\s*(?:\.|\?\.)\s*)?Reflect\s*(?:\.|\?\.)\s*(apply|set)`+
 		`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`), "Reflect")
 	for name, a := range out {
 		if a.repl != "Reflect" {
 			continue
 		}
-		collect(regexp.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
+		collect(regexcache.MustCompile(`(`+c29Ident+`)\s*=\s*(?:\(\s*)*`+
 			`()(?:`+regexp.QuoteMeta(name)+`)\s*(?:\.|\?\.)\s*(apply|set)`+
 			`(?:\s*\))*\s*(?:[;,\]\)\}]|\r?\n|$)`), "")
 	}

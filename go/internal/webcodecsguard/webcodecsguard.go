@@ -32,6 +32,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -199,7 +200,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // in a global-object-qualified name (window.VideoEncoder),
 // which names the global even under a shadowed bare name.
 func ctorQualified(match, name string) bool {
-	return regexp.MustCompile(
+	return regexcache.MustCompile(
 		`(?:window|globalThis|self)\s*\.\s*` + regexp.QuoteMeta(name) + `$`).
 		MatchString(match)
 }
@@ -213,6 +214,15 @@ func ctorQualified(match, name string) bool {
 // shadow. Snippet-wide and scope-blind by design: the
 // FP-killer stance prefers quiet over guessing scopes.
 func shadowedGlobal(code, name string) bool {
+	// Every declaration shape below names the global, so
+	// a snippet that never spells the name cannot shadow
+	// it. The gate keeps non-JS bodies (the common case
+	// in a recording) out of the declaration scans
+	// entirely (wave3 lane D profile: this function was
+	// the top cumulative cost in the signals roll-up).
+	if !strings.Contains(code, name) {
+		return false
+	}
 	q := regexp.QuoteMeta(name)
 	decls := []string{
 		`\b(?:class|function)\s*\*?\s*` + q + `\b`,
@@ -228,13 +238,13 @@ func shadowedGlobal(code, name string) bool {
 		`\bfor\s*\(\s*(?:const|let|var)\b[^)]*\b` + q + `\b[^)]*\b(?:of|in)\b`,
 	}
 	for _, pat := range decls {
-		if regexp.MustCompile(pat).MatchString(code) {
+		if regexcache.MustCompile(pat).MatchString(code) {
 			return true
 		}
 	}
 	// Method parameters: class/object m(X) { ... }; control
 	// heads (if (X) { ... }) use the global.
-	methodRe := regexp.MustCompile(
+	methodRe := regexcache.MustCompile(
 		`(?:^|[{\s,;])(?:async\s+)?\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\([^)]*\b` + q + `\b[^)]*\)\s*\{`)
 	for _, m := range methodRe.FindAllStringSubmatch(code, -1) {
 		switch m[1] {
@@ -243,14 +253,14 @@ func shadowedGlobal(code, name string) bool {
 			return true
 		}
 	}
-	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
+	assignRe := regexcache.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexcache.MustCompile(`^\s*\(?\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true
 		}
 	}
-	destructureRe := regexp.MustCompile(
+	destructureRe := regexcache.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
 		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" {

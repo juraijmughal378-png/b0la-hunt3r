@@ -48,6 +48,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -1144,12 +1145,12 @@ func shadowedGlobal(code, name string) bool {
 		`\b(?:const|let|var)\s+` + q + `\s*(?:;|,|$)`,
 	}
 	for _, pat := range decls {
-		if regexp.MustCompile(pat).MatchString(code) {
+		if regexcache.MustCompile(pat).MatchString(code) {
 			return true
 		}
 	}
-	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(
+	assignRe := regexcache.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexcache.MustCompile(
 		`^\s*(?:\(\s*)*(?:window|globalThis|self|top|parent)` +
 			`(?:\s*\.\s*(?:window|globalThis|self|top|parent))*\s*\.\s*` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
@@ -1157,7 +1158,7 @@ func shadowedGlobal(code, name string) bool {
 			return true
 		}
 	}
-	destructureShadowRe := regexp.MustCompile(
+	destructureShadowRe := regexcache.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)(\s*\.)?`)
 	for _, m := range destructureShadowRe.FindAllStringSubmatch(code, -1) {
 		if m[2] != "" {

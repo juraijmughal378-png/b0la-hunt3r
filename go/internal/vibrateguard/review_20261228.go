@@ -1,6 +1,9 @@
 package vibrateguard
 
-import "regexp"
+import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
+	"regexp"
+)
 
 // Review 2026-12-28: a window/globalThis/self qualifier
 // bound locally (declaration, assignment, for-of/in) is
@@ -16,7 +19,7 @@ var qualifierShadowRes = func() map[string][]*regexp.Regexp {
 			`(?:^|[;,{])\s*` + name + `\s*=(?:[^=>]|$)`,
 			`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`,
 		} {
-			out[name] = append(out[name], regexp.MustCompile(p))
+			out[name] = append(out[name], regexcache.MustCompile(p))
 		}
 	}
 	return out

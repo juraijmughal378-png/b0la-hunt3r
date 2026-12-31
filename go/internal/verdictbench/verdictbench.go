@@ -344,6 +344,13 @@ func Run(cases []Case, cfg similarity.Config, iterations int, now Clock) (Report
 	}
 	seen := map[string]bool{}
 	for _, c := range cases {
+		if secretLabel(c.ID) {
+			// Never echo it (lane N 2026-12-31 wave2):
+			// duplicate/divergence errors quote case
+			// IDs, so a token pasted as an ID leaked
+			// into logs before Text ever redacted it.
+			return Report{}, errors.New("case ID is secret-shaped; IDs are labels, never secrets")
+		}
 		if c.ID == "" || !utf8.ValidString(c.ID) ||
 			utf8.RuneCountInString(c.ID) > MaxCaseIDRunes ||
 			strings.ContainsFunc(c.ID, unicode.IsSpace) ||
@@ -473,6 +480,13 @@ func clampElapsed(d time.Duration) time.Duration {
 	if d < 0 {
 		return 0
 	}
+	// Lane N2 2026-12-31: a hand-built MaxInt64
+	// elapsed printed as billions of ms. Judging is
+	// bounded by the case/iteration caps; a day is
+	// a generous ceiling no real run approaches.
+	if d > 24*time.Hour {
+		return 24 * time.Hour
+	}
 	return d
 }
 
@@ -496,6 +510,14 @@ var confusableFold = map[rune]rune{
 
 func foldConfusable(s string) string {
 	return strings.Map(func(r rune) rune {
+		// Lane N2 wave2: full-width spellings and
+		// combining marks are the same displayed ID.
+		if r >= '\uff01' && r <= '\uff5e' {
+			r -= 0xfee0
+		}
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+			return -1
+		}
 		if folded, ok := confusableFold[r]; ok {
 			return folded
 		}
@@ -513,6 +535,41 @@ func foldConfusable(s string) string {
 func reportUnsafe(r rune) bool {
 	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
 		r == '\u2028' || r == '\u2029'
+}
+
+// secretLabel reports a token-shaped label (lane N
+// 2026-12-31): Run refuses whitespace/control in case
+// IDs but a token pasted as an ID or sensitivity
+// label printed verbatim in Text. Such labels render
+// as {redacted}; ordinary IDs are untouched.
+func secretLabel(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(s, "@") {
+		return true
+	}
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "sk-", "sk_live_", "rk_live_",
+		"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+		"xoxs-", "xoxe-", "glpat-", "npm_", "hf_", "ya29.",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".") {
+		return true // JWT (lane N2 2026-12-31)
+	}
+	return len(s) >= 20 && (strings.HasPrefix(s, "AKIA") ||
+		strings.HasPrefix(s, "ASIA") ||
+		strings.HasPrefix(s, "AIza"))
+}
+
+func redactSecretLabel(s string) string {
+	if secretLabel(s) {
+		return "{redacted}"
+	}
+	return foldControls(s)
 }
 
 // foldControls replaces control characters so a hostile
@@ -649,6 +706,17 @@ func metricsLine(label string, m Metrics, corpus, vulnerable int) string {
 			// Perfect recall beside false negatives.
 		case *m.Recall == 0 && tp > 0:
 			// Zero recall beside true positives.
+		case tp+fn == 0 && vulnerable == 0:
+			// Recall stated with no vulnerable case
+			// it could be over: undefined, not a value.
+		case tp+fn > 0 && *m.Recall > float64(tp)/float64(tp+fn)+1e-9:
+			// Above TP/(TP+FN): no treatment scores a
+			// denominator smaller than TP+FN, so this
+			// recall contradicts its counts (lane N).
+		case vulnerable > 0 && *m.Recall < float64(tp)/float64(vulnerable)-1e-9:
+			// Below TP/vulnerable: no treatment scores
+			// a denominator larger than all vulnerable
+			// cases, so this recall is equally impossible.
 		default:
 			recall = m.Recall
 		}
@@ -680,15 +748,47 @@ func metricsLine(label string, m Metrics, corpus, vulnerable int) string {
 			flagsPerTP = m.FlagsPerTP
 		}
 	}
+	// Wilson intervals must be the interval of a
+	// denominator the counts allow (lane N
+	// 2026-12-31): containing the point estimate is
+	// not enough — TP=1/FP=1 carried a [0.490,0.510]
+	// "95% CI". Precision's denominator is exactly
+	// TP+FP; recall's lies between TP+FN and all
+	// vulnerable cases under every treatment.
 	precisionWilson := m.PrecisionWilson95
 	if precision == nil || precisionWilson != nil &&
 		(*precision < precisionWilson.Low-1e-9 || *precision > precisionWilson.High+1e-9) {
 		precisionWilson = nil
 	}
+	if precisionWilson != nil {
+		want := wilson95(tp, tp+fp)
+		if want == nil || math.Abs(precisionWilson.Low-want.Low) > 1e-9 ||
+			math.Abs(precisionWilson.High-want.High) > 1e-9 {
+			precisionWilson = nil
+		}
+	}
 	recallWilson := m.RecallWilson95
 	if recall == nil || recallWilson != nil &&
 		(*recall < recallWilson.Low-1e-9 || *recall > recallWilson.High+1e-9) {
 		recallWilson = nil
+	}
+	if recallWilson != nil {
+		plausible := false
+		lo, hi := tp+fn, vulnerable
+		if hi < lo {
+			hi = lo
+		}
+		for den := lo; den <= hi; den++ {
+			want := wilson95(tp, den)
+			if want != nil && math.Abs(recallWilson.Low-want.Low) <= 1e-9 &&
+				math.Abs(recallWilson.High-want.High) <= 1e-9 {
+				plausible = true
+				break
+			}
+		}
+		if !plausible {
+			recallWilson = nil
+		}
 	}
 	return fmt.Sprintf("  %s: TP %d, FP %d, FN %d, TN %d, indeterminate %d, precision %s%s, recall %s%s, F1 %s, flags/TP %s\n",
 		label, tp, fp, fn, tn, ind,
@@ -743,7 +843,21 @@ func (r Report) Text() string {
 		seenCase[key] = true
 		distinctCases = append(distinctCases, c)
 	}
+	if len(distinctCases) > MaxCases {
+		// Run refuses a corpus over MaxCases; a
+		// hand-built list longer than that renders
+		// the capped shape, not an unbounded appendix.
+		distinctCases = distinctCases[:MaxCases]
+	}
 	corpus := clampCount(r.CorpusSize)
+	if corpus > MaxCases {
+		// Lane N 2026-12-31: iterations already
+		// clamped to MaxIterations, but corpus did
+		// not clamp to MaxCases, so CorpusSize=MaxInt
+		// printed verbatim and TP+FP bounded by it
+		// overflowed negative in metricsLine.
+		corpus = MaxCases
+	}
 	if corpus < len(distinctCases) {
 		corpus = len(distinctCases)
 	}
@@ -770,11 +884,15 @@ func (r Report) Text() string {
 	b.WriteString(metricsLine("similarity baseline", r.Similarity, corpus, vulnerable))
 	b.WriteString(metricsLine("deterministic oracle", r.Oracle, corpus, vulnerable))
 	seenSensitivity := map[string]bool{}
+	printedSensitivity := 0
 	for _, row := range r.Sensitivity {
+		if printedSensitivity >= 16 {
+			break // lane N2: Run emits at most four rows
+		}
 		// Duplicate sensitivity rows print one line
 		// (lane Y 2026-12-29b): Run emits one row per
 		// treatment label.
-		label := foldControls(row.Label)
+		label := redactSecretLabel(row.Label)
 		// Folded duplicate rows print once (2026-12-29d):
 		// case/padding/separator spellings are one row.
 		key := strings.Map(func(r rune) rune {
@@ -782,11 +900,12 @@ func (r Report) Text() string {
 				return -1
 			}
 			return r
-		}, strings.ToLower(strings.TrimSpace(label)))
+		}, strings.ToLower(strings.TrimSpace(foldConfusable(label))))
 		if seenSensitivity[key] {
 			continue
 		}
 		seenSensitivity[key] = true
+		printedSensitivity++
 		b.WriteString(metricsLine(label, row.Metrics, corpus, vulnerable))
 	}
 	perCase := func(elapsed time.Duration) float64 {
@@ -809,9 +928,9 @@ func (r Report) Text() string {
 			gt = "yes"
 		}
 		fmt.Fprintf(&b, "    %-28s GT %-3s similarity %-14s (sim %s)  oracle %s/%s reportable=%v\n",
-			foldControls(c.ID), gt, foldControls(string(c.Similarity.Verdict)),
+			redactSecretLabel(c.ID), gt, redactSecretLabel(string(c.Similarity.Verdict)),
 			formatSimilarity(c.Similarity.Similarity),
-			foldControls(string(c.OracleVerdict)), foldControls(c.OracleRule),
+			redactSecretLabel(string(c.OracleVerdict)), redactSecretLabel(c.OracleRule),
 			c.OracleReportable)
 	}
 	b.WriteString("  note: second clean run re-judges the same recorded cross response (determinism model, not a live re-request); oracle timing therefore covers two judgements per case (plus a fresh-session replay where present) against one similarity judgement, so the per-case figures are not like-for-like unit costs; network and rate-limiter costs are not measured here.\n")

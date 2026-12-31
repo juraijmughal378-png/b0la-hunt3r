@@ -1,6 +1,7 @@
 package xhrguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -41,7 +42,7 @@ var (
 func wave7Declared(code, name string) bool {
 	re, ok := wave7DeclRe[name]
 	if !ok {
-		re = regexp.MustCompile(`\b(?:const|let|var|function|class)\s+` + name + `\b`)
+		re = regexcache.MustCompile(`\b(?:const|let|var|function|class)\s+` + name + `\b`)
 		wave7DeclRe[name] = re
 	}
 	return re.MatchString(code)
@@ -61,7 +62,7 @@ func wave7XhrRewrite(code string, literals []string) string {
 		if len(ends) != 1 {
 			continue
 		}
-		useRe := regexp.MustCompile(`(\.\s*open\s*\(\s*)\.\.\.\s*` +
+		useRe := regexcache.MustCompile(`(\.\s*open\s*\(\s*)\.\.\.\s*` +
 			regexp.QuoteMeta(name) + `\b`)
 		// Position-aware pass: use after def, no reassignment.
 		var out strings.Builder
@@ -71,7 +72,7 @@ func wave7XhrRewrite(code string, literals []string) string {
 				continue
 			}
 			segment := code[ends[0]:m[0]]
-			reassign := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			reassign := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*(?:\+=|-=|\*=|/=|%=|=(?:[^=>]|$)|[+][+]|--)`)
 			bad := false
 			for _, r := range reassign.FindAllStringIndex(segment, -1) {

@@ -69,6 +69,14 @@ ensure_go() {
 }
 
 do_install() {
+  # A control character in the install dir would ride
+  # into the printed PATH advice (terminal escapes, a
+  # forged second line to copy-paste); refuse it before
+  # building. Checked here, not at startup, so --help
+  # works whatever the environment holds.
+  if [[ "$INSTALL_DIR" =~ [[:cntrl:]] ]]; then
+    die "B0LA_INSTALL_DIR contains control characters; refusing."
+  fi
   [ -f "$SCRIPT_DIR/go/go.mod" ] && [ -d "$SCRIPT_DIR/go/cmd/b0la-hunt3r" ] ||
     die "Cannot find go/ next to install.sh ($SCRIPT_DIR). Run this from a full clone of the repository."
   ensure_go
@@ -149,7 +157,9 @@ case "${1:-}" in
   "")
     ;;
   *)
-    printf '%s[-] Unknown argument: %s (try ./install.sh --help)%s\n' "$RED" "$1" "$RESET" >&2
+    # The argument itself is never echoed: it is caller
+    # controlled and may carry terminal escapes.
+    printf '%s[-] Unknown argument (try ./install.sh --help)%s\n' "$RED" "$RESET" >&2
     exit 2
     ;;
 esac
@@ -169,5 +179,7 @@ case "$choice" in
   1) do_install ;;
   2) printf '%sBye.%s\n' "$CYAN" "$RESET" ;;
   "") die "No choice given (EOF?). Enter 1 to install or 2 to exit, or run ./install.sh --yes." ;;
-  *) die "Invalid choice: $choice. Enter 1 to install or 2 to exit." ;;
+  # The choice itself is never echoed: typed/piped input
+  # may carry terminal escapes or a forged line.
+  *) die "Invalid choice. Enter 1 to install or 2 to exit." ;;
 esac

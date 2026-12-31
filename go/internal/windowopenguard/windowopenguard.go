@@ -56,6 +56,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -144,11 +145,11 @@ var shadowDeclRes, shadowFromGlobalRes = func() (map[string]*regexp.Regexp, map[
 	decl := map[string]*regexp.Regexp{}
 	fromGlobal := map[string]*regexp.Regexp{}
 	for _, name := range []string{"window", "self", "globalThis", "top", "parent", "frames"} {
-		decl[name] = regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b` +
+		decl[name] = regexcache.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b` +
 			`|\bfunction\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\b` + name + `\b` +
 			`|\([^)]*\b` + name + `\b[^)]*\)\s*=>|\b` + name + `\s*=>` +
 			`|\b(?:const|let|var)\s*\{[^}]*\b` + name + `\b[^}]*\}\s*=`)
-		fromGlobal[name] = regexp.MustCompile(`\b(?:const|let|var)\s+` + name +
+		fromGlobal[name] = regexcache.MustCompile(`\b(?:const|let|var)\s+` + name +
 			`\s*=\s*(?:` + qualifierChain + `)(?:\s*\.\s*` + name + `)?\s*(?:;|,|\)|$)`)
 	}
 	return decl, fromGlobal
@@ -545,7 +546,7 @@ func scanAliases(code string, shadowed map[string]bool,
 	// copy is made after the source definition and
 	// before the source is rebound.
 	firstReassignOf := func(a alias) int {
-		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+		reassignRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 			`\s*(\+\+|--|[-+*/%&|^]=|=)`)
 		for _, loc := range reassignRe.FindAllStringSubmatchIndex(code[a.def:], -1) {
 			if code[a.def+loc[2]:a.def+loc[3]] == "=" {
@@ -562,7 +563,7 @@ func scanAliases(code string, shadowed map[string]bool,
 	for changed := true; changed; {
 		changed = false
 		for _, src := range aliases {
-			copyRe := regexp.MustCompile(
+			copyRe := regexcache.MustCompile(
 				`(?:\b(?:const|let|var)\s+|[,;]\s*|\b)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` +
 					regexp.QuoteMeta(src.name) + `\s*(?:;|,|\)|\n|$)`)
 			rebound := firstReassignOf(src)
@@ -584,13 +585,13 @@ func scanAliases(code string, shadowed map[string]bool,
 	for _, a := range aliases {
 		var useRe *regexp.Regexp
 		if a.fn {
-			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+			useRe = regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 				`(?:\s*\.\s*(call|apply))?\s*\(`)
 		} else {
-			useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+			useRe = regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 				`\s*\.\s*open(?:\s*\.\s*(call|apply))?\s*\(`)
 		}
-		reassignRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
+		reassignRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(a.name) +
 			`\s*(\+\+|--|[-+*/%&|^]=|=)`)
 		// The first reassignment after the definition,
 		// found in one pass: rescanning the prefix for
