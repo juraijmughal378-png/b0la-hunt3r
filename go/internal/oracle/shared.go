@@ -645,7 +645,12 @@ func sharingDeclOf(obj map[string]any) sharingDecl {
 				// {"sharing":["bob"]}: a bare sharee list.
 				collectSharingNames(t, &out, true)
 			}
-		case "linksharingenabled", "linksharing":
+		case "linksharingenabled", "linksharing",
+			// Lane C: anyone-with-the-link boolean
+			// spellings declare the same grant.
+			"anyonewithlink", "anyonewiththelink",
+			"linkaccessenabled", "sharelinkenabled",
+			"publiclinkenabled":
 			if truthySharingValue(v) {
 				out.Public = true
 				out.PublicWrite = true

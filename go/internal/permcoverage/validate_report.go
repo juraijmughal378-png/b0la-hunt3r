@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 )
@@ -151,8 +152,11 @@ func ValidateReport(rep Report) error {
 				return fmt.Errorf("permcoverage: coverage row %d method is not a canonical verb token", i)
 			}
 		}
-		if duplicateRef(row) {
-			return fmt.Errorf("permcoverage: coverage row %d duplicates an object ref", i)
+		if err := validateRefs(i, row); err != nil {
+			return err
+		}
+		if !detailOK(r) {
+			return fmt.Errorf("permcoverage: coverage row %d detail is not the derived detail for its state", i)
 		}
 		if row.OwnerLevel != nil && row.AccessedLevel != nil {
 			wantRelation := "equal_privilege"
@@ -279,10 +283,24 @@ func ValidateReport(rep Report) error {
 		if u.Index < 0 || u.Index > maxExecuted || unknownIdx[u.Index] {
 			return fmt.Errorf("permcoverage: coverage unknown entry %d has a duplicate or negative index", i)
 		}
+		// Account appends unknowns in execution order
+		// (lane G, 2026-12-31); a reordered list is a
+		// hand edit, and matched_row_id is set exactly
+		// for the two reasons that matched a plan row.
+		if i > 0 && u.Index < rep.Unknown[i-1].Index {
+			return fmt.Errorf("permcoverage: coverage unknown entries are not in execution order")
+		}
 		unknownIdx[u.Index] = true
 		switch u.Reason {
-		case "unrecognised_verdict", "row_id_not_in_plan", "row_id_tuple_mismatch",
-			"class_mismatch", "tuple_ambiguous_template", "tuple_not_in_plan":
+		case "row_id_tuple_mismatch", "class_mismatch":
+			if u.Matched == "" {
+				return fmt.Errorf("permcoverage: coverage unknown entry %d reason requires a matched row", i)
+			}
+		case "unrecognised_verdict", "row_id_not_in_plan",
+			"tuple_ambiguous_template", "tuple_not_in_plan":
+			if u.Matched != "" {
+				return fmt.Errorf("permcoverage: coverage unknown entry %d carries a matched row its reason never sets", i)
+			}
 		default:
 			return fmt.Errorf("permcoverage: coverage unknown entry %d has an unknown reason", i)
 		}
@@ -290,6 +308,45 @@ func ValidateReport(rep Report) error {
 	for i, u := range rep.Unknown {
 		if u.Matched != "" && !ids[u.Matched] {
 			return fmt.Errorf("permcoverage: coverage unknown entry %d matched_row_id is not a row of this report", i)
+		}
+		// Unknown records are stored scrubbed (lane G,
+		// 2026-12-31): secret-shaped or oversized fields
+		// were redacted whole, the path query stripped,
+		// and only an unrecognised verdict stays
+		// unnormalised.
+		rec := u.Record
+		if rec.Name != "(redacted)" && (len(rec.Name) > 80 || secretShaped(rec.Name)) {
+			return fmt.Errorf("permcoverage: coverage unknown entry %d record name is not in scrubbed form", i)
+		}
+		if rec.Path != "(redacted)" &&
+			(len(rec.Path) > 8192 || secretShaped(rec.Path) || strings.ContainsAny(rec.Path, "?#")) {
+			return fmt.Errorf("permcoverage: coverage unknown entry %d record path is not in scrubbed form", i)
+		}
+		for _, f := range []string{rec.Method, rec.Owner, rec.AccessedAs, rec.Rule, rec.Class, rec.RowID, rec.Verdict} {
+			if f != "(redacted)" && (len(f) > 160 || secretShaped(f)) {
+				return fmt.Errorf("permcoverage: coverage unknown entry %d record field is not in scrubbed form", i)
+			}
+		}
+		if u.Reason != "unrecognised_verdict" {
+			switch rec.Verdict {
+			case "CONFIRMED", "NOT_CONFIRMED", "INCONCLUSIVE":
+			default:
+				return fmt.Errorf("permcoverage: coverage unknown entry %d verdict is not canonical for its reason", i)
+			}
+		} else if rec.Verdict != "(redacted)" && normalizeVerdict(rec.Verdict) != "" {
+			return fmt.Errorf("permcoverage: coverage unknown entry %d verdict is recognised but filed unrecognised", i)
+		}
+	}
+	// Total executions recount against the input bound
+	// (lane G, 2026-12-31): per-row bounds alone let two
+	// rows claim 60000 executions each.
+	{
+		total := len(rep.Unknown)
+		for _, r := range rep.Rows {
+			total += r.Executions
+			if total > maxExecuted {
+				return fmt.Errorf("permcoverage: coverage executions exceed the executed-record bound")
+			}
 		}
 	}
 	for i, u := range rep.Untestable {
@@ -303,6 +360,29 @@ func ValidateReport(rep Report) error {
 			strings.TrimSpace(u.Reason) == "" ||
 			strings.TrimSpace(u.Method) == "" && u.Reason != "invalid_operation" {
 			return fmt.Errorf("permcoverage: coverage untestable entry %d has an empty method/path/reason field", i)
+		}
+		// Reason is the closed permplan set (lane G,
+		// 2026-12-31; "no_object_ref" is the spelling
+		// older hand-built plans carry), and no field
+		// carries secret-shaped or control material the
+		// renderer would echo.
+		switch u.Reason {
+		case permplan.ReasonNoObjectRef, "no_object_ref",
+			permplan.ReasonOptions, permplan.ReasonUnsupportedMethod,
+			permplan.ReasonInvalidOperation:
+		default:
+			return fmt.Errorf("permcoverage: coverage untestable entry %d has an unknown reason", i)
+		}
+		for _, f := range []string{u.Method, u.Path, u.Detail, u.OperationID} {
+			if secretShaped(f) || strings.ContainsFunc(f, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+			}) {
+				return fmt.Errorf("permcoverage: coverage untestable entry %d carries secret-shaped or control material", i)
+			}
+		}
+		if u.Reason != permplan.ReasonInvalidOperation &&
+			strings.ContainsAny(u.Path, "?#") {
+			return fmt.Errorf("permcoverage: coverage untestable entry %d path carries a query or fragment", i)
 		}
 	}
 	return nil
@@ -354,18 +434,105 @@ func validateVerdicts(i int, r RowResult) error {
 	return nil
 }
 
-// duplicateRef reports whether a row repeats an object
-// ref under the folded spelling permplan.Verify uses
-// (review 2026-12-30): {path,Id} and {path,id} are one
-// ref, not two.
-func duplicateRef(row permplan.Row) bool {
+// validateRefs checks a row's object refs when present
+// (lane G, 2026-12-31): locations are the closed
+// permplan set, names are never credential-shaped, only
+// path refs are inferred, a path ref names a parameter
+// of its own template, and refs are unique under the
+// folded spelling permplan.Verify uses. Rows from
+// hand-built plans may carry no refs at all.
+func validateRefs(i int, row permplan.Row) error {
 	seen := map[string]bool{}
 	for _, ref := range row.ObjectRefs {
+		switch ref.Location {
+		case permplan.LocationPath, permplan.LocationQuery,
+			permplan.LocationHeader, permplan.LocationBody,
+			permplan.LocationGraphQLVariable, permplan.LocationCookie:
+		default:
+			return fmt.Errorf("permcoverage: coverage row %d carries a ref with unknown location", i)
+		}
+		if ref.Name == "" || len([]rune(ref.Name)) > 1024 ||
+			credentialRefName(ref.Name) || secretShaped(ref.Name) ||
+			strings.ContainsFunc(ref.Name, func(r rune) bool {
+				return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r)
+			}) {
+			return fmt.Errorf("permcoverage: coverage row %d carries an invalid or credential-shaped ref name", i)
+		}
+		if ref.Inferred && ref.Location != permplan.LocationPath {
+			return fmt.Errorf("permcoverage: coverage row %d carries an inferred non-path ref", i)
+		}
+		if ref.Location == permplan.LocationPath &&
+			!strings.Contains(row.Path, "{"+ref.Name+"}") &&
+			!strings.Contains(row.Path, ":"+ref.Name) {
+			return fmt.Errorf("permcoverage: coverage row %d path ref names no parameter of its template", i)
+		}
 		k := strings.ToLower(ref.Location) + "\x00" + strings.ToLower(ref.Name)
 		if seen[k] {
-			return true
+			return fmt.Errorf("permcoverage: coverage row %d duplicates an object ref", i)
 		}
 		seen[k] = true
+	}
+	return nil
+}
+
+// credentialRefName mirrors permplan's credential-name
+// stoplist on the separator-folded spelling.
+func credentialRefName(name string) bool {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(name) {
+		if r == '-' || r == '_' || r == '.' || r == ' ' {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	n := b.String()
+	switch n {
+	case "authorization", "proxyauthorization", "cookie", "cookies",
+		"setcookie", "xapikey", "apikey", "apikeyv2", "xapikeyv2",
+		"xauthtoken", "authtoken", "accesstoken", "refreshtoken",
+		"bearertoken", "token", "jwt", "jwttoken", "csrftoken",
+		"xcsrftoken", "xsrftoken", "password", "passwd", "secret",
+		"clientsecret", "privatekey", "session", "sessionid",
+		"sessiontoken", "securitytoken", "xamzsecuritytoken",
+		"credential", "credentials", "auth":
+		return true
+	}
+	for _, suffix := range []string{
+		"password", "passwd", "secret", "apikey", "accesstoken",
+		"refreshtoken", "authtoken", "sessiontoken", "privatekey",
+		"authorization", "token", "secretkey", "sessionkey",
+		"authcode", "passcode",
+	} {
+		if len(n) > len(suffix) && strings.HasSuffix(n, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// detailOK reports whether r.Detail is exactly the
+// derived detail classify emits for r.State (lane G,
+// 2026-12-31); a confirmed row may carry the cleanup
+// suffix. Free-text detail could reassure or leak.
+func detailOK(r RowResult) bool {
+	switch r.State {
+	case StateUntested:
+		return r.Detail == "planned but no executed record — untested surface, not a pass"
+	case StateConflicting:
+		return r.Detail == "executions disagree on verdict — re-run and resolve; neither verdict is counted"
+	case StateDemoted:
+		return r.Detail == "CONFIRMED beside a known non-confirming rule or non-reportable class — demoted, not a finding"
+	case StateExpectedAccess:
+		return r.Detail == "proof recorded where the plan expects access to be allowed or policy-dependent — not counted as a finding without a policy saying otherwise"
+	case StateConfirmed:
+		base := "reportable confirmed execution recorded (authenticity not verified here; evidence pack carries the proof)"
+		return r.Detail == base || r.Detail == base+"; cleanup unverified for this finding"
+	case StateCandidate:
+		return r.Detail == "confirmed but not reportable in every record — candidate, needs a clean second run"
+	case StateNotConfirmed:
+		return r.Detail == "executed; cross-identity access not confirmed"
+	case StateInconclusive:
+		return r.Detail == "executed; verdict inconclusive — authorization may never have been judged"
 	}
 	return false
 }
@@ -380,4 +547,18 @@ func breakdownsEqual(a, b map[string]Breakdown) bool {
 		}
 	}
 	return true
+}
+
+// duplicateRef reports whether a row repeats an object
+// ref under the folded spelling (plan validation).
+func duplicateRef(row permplan.Row) bool {
+	seen := map[string]bool{}
+	for _, ref := range row.ObjectRefs {
+		k := strings.ToLower(ref.Location) + "\x00" + strings.ToLower(ref.Name)
+		if seen[k] {
+			return true
+		}
+		seen[k] = true
+	}
+	return false
 }

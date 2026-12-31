@@ -919,6 +919,10 @@ func ArtefactContentProblem(name string, data []byte) string {
 		return sanitizeEcho(name) +
 			" carries a raw canary marker; markers travel only as their SHA-256 hash"
 	}
+	if artefactCredentialProblem(data) {
+		return sanitizeEcho(name) +
+			" carries credential material; artefacts travel redacted only"
+	}
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
 	switch name {
 	case "report.html":
@@ -973,6 +977,326 @@ func ArtefactContentProblem(name string, data []byte) string {
 		}
 	}
 	return ""
+}
+
+// Exact credential names (lane F 2026-12-31): the
+// same carriers proofcontract binds in pack free
+// text and evidence scrubs from traces. A name must
+// end at the separator, so metadata compounds
+// (token_type, key_type) stay prose. The scan is a
+// hand-rolled exact-name pass, not a regex: the
+// alternation form took seconds over a
+// placeholder-dense artefact, and a hostile pack
+// may carry a 64 MiB report.
+var artefactCredNames = map[string]bool{
+	"access_token": true, "refresh_token": true,
+	"id_token": true, "client_secret": true,
+	"api_key": true, "apikey": true,
+	"private_key": true, "access_key": true,
+	"secret_key": true, "token": true,
+	"password": true, "passphrase": true,
+	"passwd": true, "pwd": true, "passcode": true,
+	"pass": true, "secret": true, "totp": true,
+	"otp": true, "pin": true, "jwt": true,
+	"sig": true, "csrf": true, "xsrf": true,
+	"authcode": true, "mfa_code": true,
+	"verification_code": true, "recovery_code": true,
+	"backup_code": true, "session": true,
+	"session_id": true, "sessionid": true,
+	"phpsessid": true, "jsessionid": true,
+	"sid": true, "cookie": true, "credential": true,
+	"credentials": true, "authorization": true,
+	"auth": true, "bearer": true, "signature": true,
+	"key": true, "hmac": true, "cvv": true,
+	"cvc": true, "assertion": true,
+	"client_assertion": true, "saml_response": true,
+	"refresh": true, "database_url": true,
+	"connection_string": true, "dsn": true,
+}
+
+// artefactCredentialProblem reports whether an
+// artefact carries a live credential value: an exact
+// credential assignment, an XML credential element,
+// a bearer/basic value, a known provider token, a
+// JWT or a PEM block. Placeholders the real
+// artefacts carry (REDACTED, [redacted], <redacted>,
+// ***, $ENV_VAR references, {{template}} slots) and
+// remediation prose ("password: required") are not
+// credentials.
+func artefactCredentialProblem(data []byte) bool {
+	s := string(data)
+	lower := strings.ToLower(s)
+	// Known-shape regexes run only behind a literal
+	// prefix gate: each shape requires one.
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "glpat-", "xox", "akia", "asia",
+		"abia", "acca", "aiza", "sk-", "rk_live",
+		"rk_test", "whsec_", "npm_", "sg.", "hf_",
+		"gocspx-", "ya29.", "xai-", "pypi-", "dop_v1_",
+		"shpat_", "sq0",
+	} {
+		if strings.Contains(lower, prefix) &&
+			echoKnownTokenRe.MatchString(s) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "private key") &&
+		echoPEMRe.MatchString(s) {
+		return true
+	}
+	if strings.Contains(s, "eyJ") && echoJWTRe.MatchString(s) {
+		return true
+	}
+	if (strings.Contains(lower, "hooks.slack") ||
+		strings.Contains(lower, "discord")) &&
+		echoWebhookRe.MatchString(s) {
+		return true
+	}
+	return artefactCredAssign(lower) ||
+		artefactCredXML(lower) ||
+		artefactBearer(lower)
+}
+
+// artefactCredAssign scans for name<sep>value where
+// name is an exact credential name. Separators are
+// ':', '=', and the disguised spellings %3d, &#61;
+// and &equals; a decoding reader sees as '='.
+func artefactCredAssign(s string) bool {
+	for i := 0; i < len(s); i++ {
+		sepLen := 0
+		switch {
+		case s[i] == ':' || s[i] == '=':
+			sepLen = 1
+		case strings.HasPrefix(s[i:], "%3d"):
+			sepLen = 3
+		case strings.HasPrefix(s[i:], "&#61;"):
+			sepLen = 5
+		case strings.HasPrefix(s[i:], "&equals;"):
+			sepLen = 8
+		default:
+			continue
+		}
+		// Name: the [a-z0-9_-] run before the
+		// separator, skipping spaces and one quote.
+		j := i - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+			j--
+		}
+		var quoteBeforeSep byte
+		if j >= 0 && (s[j] == '"' || s[j] == '\'') {
+			quoteBeforeSep = s[j]
+			j--
+		}
+		end := j + 1
+		for j >= 0 && (s[j] >= 'a' && s[j] <= 'z' ||
+			s[j] >= '0' && s[j] <= '9' ||
+			s[j] == '_' || s[j] == '-') {
+			j--
+		}
+		name := strings.ReplaceAll(s[j+1:end], "-", "_")
+		if !artefactCredName(name) {
+			continue
+		}
+		if j >= 1 && s[j] == '{' && s[j-1] == '$' {
+			// Shell parameter expansion
+			// (${B0LA_ACCESSED_AS_AUTH:?set …} in
+			// replay.sh): the value is an env-var
+			// reference, not a credential.
+			continue
+		}
+		if quoteBeforeSep == 0 && j >= 0 &&
+			(s[j] == '"' || s[j] == '\'') {
+			// The separator sits inside a quoted
+			// string that opens before the name
+			// (curl -H "Authorization: …" in
+			// replay.sh): the value is the text up
+			// to the closing quote, never the rest
+			// of the artefact. Reading the closing
+			// quote of an empty header
+			// (-H "Authorization:", the
+			// unauthenticated control leg) as the
+			// value's opening quote swallowed the
+			// following script and refused every
+			// legitimate pack (lane I 2026-12-31).
+			// A real value inside the quotes still
+			// refuses below.
+			if k := strings.IndexByte(
+				s[i+sepLen:], s[j]); k >= 0 {
+				raw := s[i+sepLen : i+sepLen+k]
+				if artefactCredentialValue(
+					artefactQuotedValue(raw)) {
+					return true
+				}
+				continue
+			}
+		}
+		value, _ := artefactValueAfter(s, i+sepLen)
+		// Authorization: Bearer <value> — the scheme
+		// word is not the credential; the next token
+		// is. A bare scheme with a placeholder after
+		// it stays clean.
+		switch value {
+		case "bearer", "basic", "token", "digest",
+			"apikey", "api_key", "api-key":
+			rest := s[i+sepLen:]
+			if k := strings.Index(rest, value); k >= 0 {
+				value, _ = artefactValueAfter(s,
+					i+sepLen+k+len(value))
+			}
+		}
+		if artefactCredentialValue(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// artefactQuotedValue extracts the credential value
+// from the text between a separator and its closing
+// quote: the first token, skipping an auth scheme
+// word (Authorization: Bearer <value> — the scheme is
+// not the credential, the next token is).
+func artefactQuotedValue(raw string) string {
+	value, _ := artefactValueAfter(raw, 0)
+	switch value {
+	case "bearer", "basic", "token", "digest",
+		"apikey", "api_key", "api-key":
+		if k := strings.Index(raw, value); k >= 0 {
+			value, _ = artefactValueAfter(raw,
+				k+len(value))
+		}
+	}
+	return value
+}
+
+// artefactCredName reports whether a normalised
+// name is an exact credential name or a compound
+// ending in one (x_signature, user_passphrase,
+// x_api_key); metadata compounds ending in a
+// non-credential word (token_type) stay prose.
+func artefactCredName(name string) bool {
+	for {
+		if artefactCredNames[name] {
+			return true
+		}
+		k := strings.IndexByte(name, '_')
+		if k < 0 {
+			return false
+		}
+		name = name[k+1:]
+	}
+}
+
+// artefactValueAfter extracts the value starting at
+// or after offset: spaces skipped, a quoted value
+// taken whole, a bare value to the first delimiter.
+func artefactValueAfter(s string, offset int) (string, int) {
+	i := offset
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) {
+		return "", i
+	}
+	if s[i] == '"' || s[i] == '\'' {
+		quote := s[i]
+		start := i + 1
+		for i = start; i < len(s) && s[i] != quote; i++ {
+		}
+		return s[start:i], i
+	}
+	start := i
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n', ',', ';', '}', ']',
+			'<', '"', '\'':
+			return s[start:i], i
+		}
+		i++
+	}
+	return s[start:i], i
+}
+
+// artefactCredXML scans for <name>value</name> with
+// an exact credential element name.
+func artefactCredXML(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '<' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' ||
+			s[j] >= '0' && s[j] <= '9' ||
+			s[j] == '_' || s[j] == '-') {
+			j++
+		}
+		name := strings.ReplaceAll(s[i+1:j], "-", "_")
+		if !artefactCredName(name) {
+			continue
+		}
+		gt := strings.IndexByte(s[j:], '>')
+		if gt < 0 {
+			return false
+		}
+		start := j + gt + 1
+		lt := strings.Index(s[start:], "</")
+		if lt < 0 {
+			continue
+		}
+		if artefactCredentialValue(
+			strings.TrimSpace(s[start : start+lt])) {
+			return true
+		}
+	}
+	return false
+}
+
+// artefactBearer scans for a bearer/basic scheme
+// word followed by a token-shaped value; the prose
+// "bearer scheme" is not a credential.
+func artefactBearer(s string) bool {
+	for _, scheme := range []string{"bearer", "basic"} {
+		for at := 0; ; {
+			k := strings.Index(s[at:], scheme)
+			if k < 0 {
+				break
+			}
+			k += at
+			at = k + len(scheme)
+			if k > 0 && (s[k-1] >= 'a' && s[k-1] <= 'z' ||
+				s[k-1] >= '0' && s[k-1] <= '9' ||
+				s[k-1] == '_') {
+				continue
+			}
+			value, _ := artefactValueAfter(s, at)
+			if len(value) >= 8 &&
+				artefactCredentialValue(value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func artefactCredentialValue(v string) bool {
+	v = strings.TrimSpace(strings.Trim(strings.TrimSpace(v), "\"'.,;()[]{}<>"))
+	if len(v) < 3 {
+		return false
+	}
+	lower := strings.ToLower(v)
+	if strings.Contains(lower, "redacted") ||
+		strings.Contains(v, "***") ||
+		strings.HasPrefix(v, "$") ||
+		strings.HasPrefix(v, "{{") {
+		return false
+	}
+	switch lower {
+	case "required", "minimum", "enabled", "disabled",
+		"placeholder", "example", "true", "false":
+		return false
+	}
+	return true
 }
 
 // containsRawCanaryMarker reports whether data carries
@@ -1401,20 +1725,26 @@ var (
 	// camelCase alternative requires the credential
 	// word capitalised, so monkey=/keyboard= stay prose.
 	echoAssignRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
+		`(?i)\b(password|passphrase|passwd|pwd|api[_-]?key|apikey|access[_-]?token|` +
 			`refresh[_-]?token|id[_-]?token|auth[_-]?token|client[_-]?secret|` +
 			`private[_-]?key|secret[_-]?key|jsessionid|phpsessid|` +
 			`session[_-]?id|token|secret|session|cookie|hmac|signature|sig|auth|key|` +
-			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session))` +
+			`totp|cvv|cvc|recovery[_-]?code|backup[_-]?code|assertion|` +
+			`client[_-]?assertion|saml[_-]?response|refresh|dsn|` +
+			`database[_-]?url|connection[_-]?string|` +
+			`(?:[a-z][a-z0-9]*[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|passphrase|assertion))` +
 			`(?:[_-]?[0-9]+)?` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)` +
-			`|(?-i:(\b[a-z][a-zA-Z0-9]*?(?:Password|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac)(?:[_-]?[0-9]+)?))` +
+			`|(?-i:(\b[a-z][a-zA-Z0-9]*?(?:Password|Passphrase|Passwd|Token|Secret|APIKey|ApiKey|Auth|Cookie|Session|Signature|Hmac|Assertion)(?:[_-]?[0-9]+)?))` +
 			`(\s*["']?\s*(?::|=|%3d)\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;})"']+)`)
 	echoQuerySecretRe = regexp.MustCompile(
 		`(?i)((?:[?&#;]|%26|%3f|%23)(?:access_token|refresh_token|id_token|api[_-]?key|apikey|` +
 			`client[_-]?secret|private[_-]?key|authorization|password|passwd|pwd|` +
 			`token|secret|auth|jsessionid|phpsessid|asp\.net_sessionid|` +
 			`connect\.sid|sessionid|session|cookie|signature|sig|key|hmac|` +
+			`passphrase|totp|cvv|cvc|recovery[_-]?code|backup[_-]?code|` +
+			`assertion|client[_-]?assertion|saml[_-]?response|refresh|` +
+			`dsn|database[_-]?url|connection[_-]?string|` +
 			`(?:[a-z0-9]+[_-])+(?:token|secret|key|cookie|hmac|password|passwd|pwd|session|auth|signature))` +
 			`(?:=|%3d))[^&\s#;]*`)
 	echoUserinfoRe = regexp.MustCompile(
@@ -1424,7 +1754,7 @@ var (
 	// echoed raw; prose compounds are excluded in
 	// sanitizeEcho as before.
 	echoDashSecretRe = regexp.MustCompile(
-		`(?i)\b(password|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key)([-_+.~])([A-Za-z0-9][^\s,;]{3,})`)
+		`(?i)\b(password|passphrase|passwd|pwd|secret|token|api[-_]?key|signature|sig|auth|key|totp|cvv|assertion|dsn|hmac|refresh)([-_+.~])([A-Za-z0-9][^\s,;]{3,})`)
 	echoPasswordIsRe = regexp.MustCompile(
 		`(?i)\b(password|passwd|pwd)(\s+is\s+)[^\s,;]+`)
 	echoPEMRe = regexp.MustCompile(
@@ -1506,7 +1836,10 @@ func markerHexTail(m string) string {
 // bare short name must be the whole name.
 var echoDisguisedAssignRe = regexp.MustCompile(
 	`\b(?:[a-z0-9]*(?:token|secret|password|passwd|authorization|cookie|api[-_]?key|session|credential|private[-_]?key|signature|hmac)(?:[_-]?[0-9]+)?` +
-		`|pin|pass|jwt|sig|otp|authcode|passcode|auth|key)` +
+		`|pin|pass|jwt|sig|otp|authcode|passcode|auth|key|` +
+		`passphrase|totp|cvv|cvc|recovery_code|backup_code|` +
+		`assertion|client_assertion|saml_response|refresh|dsn|` +
+		`database_url|connection_string|hmac|signature)` +
 		`[ \t]*["']?[ \t]*[:=][ \t]*(?:"([^"]*)"|'([^']*)'|([^\s,;})"']+))` +
 		`|\b(?:bearer|basic)[ \t]+([a-z0-9._~+/=-]+)`)
 

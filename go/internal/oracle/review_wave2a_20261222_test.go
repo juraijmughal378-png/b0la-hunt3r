@@ -18,7 +18,14 @@ func wave2aResult(status int, body string) replay.Result {
 	return replay.Result{
 		OwnerLabel: "alice", AccessedAs: "bob",
 		Exchange: models.Exchange{
-			IdentityLabel: "alice", Method: "GET",
+			// The replayed exchange is tagged with the
+			// presenting identity (replay engine sets
+			// IdentityLabel to as.Label); the owner is
+			// Result.OwnerLabel above. This fixture
+			// previously tagged it "alice", which Judge
+			// now refuses as an identity-binding
+			// mismatch (wave3 lane A).
+			IdentityLabel: "bob", Method: "GET",
 			URL: "http://x.test/notes/note-1", Status: status,
 			ResponseBody: body,
 		},

@@ -378,6 +378,12 @@ func requireReportShape(raw []byte) error {
 			return fmt.Errorf("permcoverage: coverage report has a non-canonical top-level key %s", fieldEcho(key))
 		}
 	}
+	// Nested members (lane G, 2026-12-31): a deleted
+	// nested member must not decode as its zero value
+	// (executions 0 is an untested row's genuine value).
+	if err := requireNestedShape(top); err != nil {
+		return err
+	}
 	var summary map[string]json.RawMessage
 	if err := json.Unmarshal(top["summary"], &summary); err != nil {
 		return nil
@@ -393,6 +399,97 @@ func requireReportShape(raw []byte) error {
 		}
 		if string(v) == "null" {
 			return fmt.Errorf("permcoverage: coverage summary %s member is null", key)
+		}
+	}
+	return nil
+}
+
+// requireNestedShape checks required members of nested
+// report objects. omitempty members may be absent, but
+// no present member may be null except object_refs,
+// which hand-built plans emit as null.
+func requireNestedShape(top map[string]json.RawMessage) error {
+	check := func(raw json.RawMessage, keys []string, what string) error {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil // strictDecode reports the type error
+		}
+		for _, key := range keys {
+			v, ok := obj[key]
+			if !ok {
+				return fmt.Errorf("permcoverage: coverage %s is missing its %s member", what, key)
+			}
+			if string(v) == "null" && key != "object_refs" {
+				return fmt.Errorf("permcoverage: coverage %s %s member is null", what, key)
+			}
+		}
+		for key, v := range obj {
+			if string(v) == "null" && key != "object_refs" {
+				return fmt.Errorf("permcoverage: coverage %s %s member is null", what, key)
+			}
+		}
+		return nil
+	}
+	each := func(raw json.RawMessage, what string, fn func(json.RawMessage) error) error {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(raw, &arr); err != nil {
+			return nil
+		}
+		for _, el := range arr {
+			if err := fn(el); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	rowResult := func(raw json.RawMessage) error {
+		if err := check(raw, []string{"row", "state", "executions"}, "row result"); err != nil {
+			return err
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil
+		}
+		return check(obj["row"], []string{
+			"id", "method", "path", "owner", "accessed_as", "relation",
+			"expectation", "class", "object_refs", "authz_matrix_kind",
+			"priority", "tier",
+		}, "row")
+	}
+	for _, key := range []string{"rows", "untested_rows"} {
+		if err := each(top[key], key, rowResult); err != nil {
+			return err
+		}
+	}
+	if err := each(top["unknown_executions"], "unknown", func(raw json.RawMessage) error {
+		if err := check(raw, []string{"index", "reason", "record"}, "unknown entry"); err != nil {
+			return err
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil
+		}
+		return check(obj["record"], []string{"verdict"}, "unknown record")
+	}); err != nil {
+		return err
+	}
+	if err := each(top["untestable_operations"], "untestable", func(raw json.RawMessage) error {
+		return check(raw, []string{"method", "path", "reason", "detail"}, "untestable entry")
+	}); err != nil {
+		return err
+	}
+	var summary map[string]json.RawMessage
+	if err := json.Unmarshal(top["summary"], &summary); err == nil {
+		for _, key := range []string{"by_class", "by_relation", "by_tier"} {
+			var buckets map[string]json.RawMessage
+			if err := json.Unmarshal(summary[key], &buckets); err != nil {
+				continue
+			}
+			for _, bucket := range buckets {
+				if err := check(bucket, []string{"planned", "executed", "untested"}, "breakdown bucket"); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

@@ -231,22 +231,7 @@ func Build(reports []permcoverage.Report, opts Options) (Trend, error) {
 		t.Histories = append(t.Histories, h)
 	}
 	sort.Slice(t.Histories, func(i, j int) bool {
-		a, b := t.Histories[i], t.Histories[j]
-		if a.ConfirmedFlap != b.ConfirmedFlap {
-			return a.ConfirmedFlap
-		}
-		if a.CoverageFlap != b.CoverageFlap {
-			return a.CoverageFlap
-		}
-		if a.Transitions != b.Transitions {
-			return a.Transitions > b.Transitions
-		}
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
-		}
-		ka := a.Method + " " + a.Path + " " + a.Owner + " " + a.AccessedAs
-		kb := b.Method + " " + b.Path + " " + b.Owner + " " + b.AccessedAs
-		return ka < kb
+		return historyLess(t.Histories[i], t.Histories[j])
 	})
 	for _, h := range t.Histories {
 		if h.ConfirmedFlap {

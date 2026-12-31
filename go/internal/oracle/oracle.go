@@ -201,6 +201,40 @@ func distinctIdentities(owner, accessed string) bool {
 	return owner != "" && accessed != "" && owner != accessed
 }
 
+// labelHasControls reports whether a label carries C0/C1
+// or DEL control characters. The registry refuses to
+// mint for such an owner label, so a Judge input naming
+// one can never match its marker and would otherwise
+// fall through to NOT_CONFIRMED — a false "enforced"
+// verdict from a malformed label, with the raw control
+// bytes riding into Decision reasons and finding titles
+// (wave3 lane A). Format/variation characters are not
+// controls here: the identity fold already drops them.
+func labelHasControls(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeFieldText neutralises control/format runes in
+// a recorded field name before it is stored on a
+// Decision: the proof (a private value in the body)
+// stands, but an ESC/newline in a JSON key must not
+// ride into evidence packs and terminal reports.
+func sanitizeFieldText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 // foldIdentityLabel is proofcontract.FoldIdentityLabel
 // plus the invisible filler runes it does not drop
 // (braille blank, Hangul fillers, Khmer inherent and
@@ -261,6 +295,13 @@ func Judge(in Input) Decision {
 		d.Reason = "owner and accessed-as must be distinct named identities; a self-replay proves nothing"
 		return d
 	}
+	if labelHasControls(ownerLabel) || labelHasControls(accessedAs) {
+		d.OwnerLabel = sanitizeFieldText(ownerLabel)
+		d.AccessedAs = sanitizeFieldText(accessedAs)
+		d.Verdict, d.Rule = Inconclusive, RuleSameIdentity
+		d.Reason = "identity labels carry control characters; the record cannot be judged or safely reported"
+		return d
+	}
 	if res.TransportErr != "" {
 		d.Verdict, d.Rule = Inconclusive, RuleTransportError
 		// The raw transport error carries the request URL
@@ -289,6 +330,25 @@ func Judge(in Input) Decision {
 		d.Reason = fmt.Sprintf("replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessedAs)
 		return d
 	}
+	// The exchange itself is tagged with the identity it
+	// was recorded under, and the result names the
+	// original owner. Either contradicting the Input
+	// labels is the same relabelling hole one field
+	// over: an exchange tagged as the owner, with
+	// Result.AccessedAs left empty, confirmed as the
+	// attacker's read (wave3 lane A).
+	if tagged := strings.TrimSpace(res.Exchange.IdentityLabel); tagged != "" &&
+		!sameIdentity(tagged, accessedAs) {
+		d.Verdict, d.Rule = Inconclusive, RuleSameIdentity
+		d.Reason = fmt.Sprintf("exchange was recorded under identity %q, not accessed-as %q; identity binding mismatch, no judgement", tagged, accessedAs)
+		return d
+	}
+	if recordedOwner := strings.TrimSpace(res.OwnerLabel); recordedOwner != "" &&
+		!sameIdentity(recordedOwner, ownerLabel) {
+		d.Verdict, d.Rule = Inconclusive, RuleSameIdentity
+		d.Reason = fmt.Sprintf("replay record names owner %q, not owner label %q; identity binding mismatch, no judgement", recordedOwner, ownerLabel)
+		return d
+	}
 
 	// A body recorded beside a status that carries no
 	// body (1xx interim, 204/205, 304) is an inconsistent
@@ -300,6 +360,16 @@ func Judge(in Input) Decision {
 		(status < 200 || status == 204 || status == 205 || status == 304) {
 		d.Verdict, d.Rule = Inconclusive, RuleTransportError
 		d.Reason = fmt.Sprintf("status %d carries no response body, but a body was recorded; inconsistent evidence record, cannot judge", status)
+		return d
+	}
+	// A HEAD response likewise carries no body by
+	// definition, whatever the status: a marker in a
+	// recorded HEAD body is merged/fabricated evidence
+	// of the same shape (wave3 lane A).
+	if strings.TrimSpace(body) != "" &&
+		strings.EqualFold(strings.TrimSpace(res.Exchange.Method), "HEAD") {
+		d.Verdict, d.Rule = Inconclusive, RuleTransportError
+		d.Reason = "HEAD response carries no body, but a body was recorded; inconsistent evidence record, cannot judge"
 		return d
 	}
 
@@ -388,7 +458,7 @@ func Judge(in Input) Decision {
 
 	// Owner-only private values next.
 	for _, pv := range sortedPrivate(in.PrivateValues) {
-		pv.Field = strings.TrimSpace(pv.Field)
+		pv.Field = sanitizeFieldText(strings.TrimSpace(pv.Field))
 		pv.Value = strings.TrimSpace(pv.Value)
 		// Same distinctiveness bar as extraction: a
 		// fieldless, placeholder, periodic or low-entropy
@@ -588,6 +658,8 @@ func ConfirmTwice(first, second Decision) Decision {
 			first.Class == "" || second.Class == "" || first.Class != second.Class ||
 			first.Rule == "" || second.Rule == "" || first.Rule != second.Rule ||
 			first.Field != second.Field || first.FieldPath != second.FieldPath ||
+			labelHasControls(first.OwnerLabel) || labelHasControls(first.AccessedAs) ||
+			labelHasControls(second.OwnerLabel) || labelHasControls(second.AccessedAs) ||
 			!validConfirmedRuleClass(first) || !validConfirmedRuleClass(second) ||
 			!markerBound(first, second)):
 		// Two different findings do not reproduce each
@@ -642,14 +714,38 @@ func ConfirmTwice(first, second Decision) Decision {
 // marker hashes, or — for markerless private-value
 // proofs (BFLA), which carry no hash — the same
 // non-empty bound field.
+// validProofHashShape reports whether s is a non-empty
+// hex string, the shape every proof hash in the system
+// carries (canary.Hash is SHA-256 hex; bfla's
+// validProofHash deliberately does not pin length, so
+// short hex hashes in older records still bind).
+// Anything else ("x", a padded or punctuated string)
+// is not a hash and binds nothing: two forged
+// decisions sharing MarkerHash "x" reproduced each
+// other into a reportable finding (wave3 lane A).
+func validProofHashShape(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'f' ||
+			'A' <= r && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 func markerBound(first, second Decision) bool {
 	if first.MarkerHash != "" || second.MarkerHash != "" {
 		// Hex case is spelling, not identity (every bound
 		// check EqualFolds it); a respelled hash still binds.
-		return strings.TrimSpace(first.MarkerHash) != "" &&
-			strings.EqualFold(strings.TrimSpace(first.MarkerHash), strings.TrimSpace(second.MarkerHash))
+		return validProofHashShape(first.MarkerHash) &&
+			validProofHashShape(second.MarkerHash) &&
+			strings.EqualFold(first.MarkerHash, second.MarkerHash)
 	}
-	return first.Field != "" && first.Field == second.Field
+	return first.Field != "" && first.Field == second.Field &&
+		!labelHasControls(first.Field)
 }
 
 // validConfirmedRuleClass reports whether a decision's
@@ -683,7 +779,10 @@ func validConfirmedRuleClass(d Decision) bool {
 func reportableFinding(d Decision, classes ...Class) bool {
 	if !d.Reportable || d.Verdict != Confirmed || d.Reproductions < 2 ||
 		!distinctIdentities(d.OwnerLabel, d.AccessedAs) ||
+		labelHasControls(d.OwnerLabel) || labelHasControls(d.AccessedAs) ||
+		labelHasControls(d.Field) ||
 		!validConfirmedRuleClass(d) ||
+		(d.MarkerHash != "" && !validProofHashShape(d.MarkerHash)) ||
 		(d.MarkerHash == "" && strings.TrimSpace(d.Field) == "") {
 		return false
 	}
@@ -1723,6 +1822,9 @@ func spellingTransforms(s string) []string {
 	}
 	if strings.Contains(s, `\`) {
 		out = append(out, repeatDecode(s, literalUnescape))
+		// CSS escapes (\62<space> is 'b') are how a style
+		// block carries the same text (lane C).
+		out = append(out, cssUnescape(s))
 		if joined, ok := jsonStrings(s); ok {
 			out = append(out, joined)
 		}
@@ -1787,6 +1889,44 @@ func percentDecodeOnce(s string) string {
 // (caf\xc3\xa9 is café). Wave 14C: a JSONP/plain-text
 // body spelling a slash or hyphen this way is the same
 // value in a control as in the replay body.
+// cssUnescape resolves CSS escapes: \HHHHHH (1-6 hex
+// digits, one optional whitespace terminator) is that code
+// point, \<char> is the char itself.
+func cssUnescape(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		j := i + 1
+		for j < len(s) && j <= i+6 &&
+			(s[j] >= '0' && s[j] <= '9' || s[j] >= 'a' && s[j] <= 'f' ||
+				s[j] >= 'A' && s[j] <= 'F') {
+			j++
+		}
+		if j > i+1 {
+			if v, err := strconv.ParseUint(s[i+1:j], 16, 32); err == nil &&
+				v > 0 && v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff) {
+				b.WriteRune(rune(v))
+				if j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				i = j - 1
+				continue
+			}
+		}
+		if s[i+1] == '\n' || s[i+1] == '\r' {
+			i++
+			continue
+		}
+		b.WriteByte(s[i+1])
+		i++
+	}
+	return b.String()
+}
+
 func literalUnescape(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -2095,6 +2235,10 @@ func ClassifyCache(plain, fresh Decision) Decision {
 	// "confirmation" excludes nothing.
 	sameFinding := fresh.Verdict == Confirmed &&
 		distinctIdentities(fresh.OwnerLabel, fresh.AccessedAs) &&
+		!labelHasControls(plain.OwnerLabel) &&
+		!labelHasControls(plain.AccessedAs) &&
+		!labelHasControls(fresh.OwnerLabel) &&
+		!labelHasControls(fresh.AccessedAs) &&
 		strings.TrimSpace(plain.OwnerLabel) == strings.TrimSpace(fresh.OwnerLabel) &&
 		strings.TrimSpace(plain.AccessedAs) == strings.TrimSpace(fresh.AccessedAs) &&
 		plain.Class != "" && plain.Class == fresh.Class &&

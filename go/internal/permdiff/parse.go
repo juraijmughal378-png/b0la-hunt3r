@@ -10,6 +10,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 )
 
 const maxDiffBytes = 16 << 20
@@ -120,7 +122,51 @@ func requireDiffShape(raw []byte) error {
 			return err
 		}
 	}
+	// Nested members (lane G, 2026-12-31): a deleted
+	// change/breakdown member must not decode as zero.
+	for _, spec := range []struct {
+		key  string
+		keys []string
+		what string
+	}{
+		{"changes", []string{"kind", "reason", "method", "path", "owner",
+			"accessed_as", "class", "relation", "tier", "priority"}, "change"},
+		{"by_class", breakdownKeys, "breakdown"},
+		{"by_relation", breakdownKeys, "breakdown"},
+		{"by_tier", breakdownKeys, "breakdown"},
+	} {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(top[spec.key], &arr); err != nil {
+			continue
+		}
+		for _, el := range arr {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(el, &obj); err != nil {
+				continue
+			}
+			for _, key := range spec.keys {
+				v, ok := obj[key]
+				if !ok {
+					return fmt.Errorf("permdiff: diff %s is missing its %s member", spec.what, key)
+				}
+				if string(v) == "null" {
+					return fmt.Errorf("permdiff: diff %s %s member is null", spec.what, key)
+				}
+			}
+			for key, v := range obj {
+				if string(v) == "null" {
+					return fmt.Errorf("permdiff: diff %s %s member is null", spec.what, key)
+				}
+			}
+		}
+	}
 	return nil
+}
+
+var breakdownKeys = []string{
+	"key", "baseline_planned", "current_planned",
+	"baseline_executed", "current_executed",
+	"baseline_untested", "current_untested",
 }
 
 // ValidateDiff recounts a diff against its own change
@@ -225,11 +271,60 @@ func ValidateDiff(d Diff) error {
 		return fmt.Errorf("permdiff: diff coverage delta disagrees with its percents")
 	}
 	kindCounts := map[string]int{}
+	matchedChanges := 0
+	currentIDs := map[string]bool{}
+	baselineIDs := map[string]bool{}
+	kindRank := map[string]int{
+		KindRegression: 0, KindDrift: 1, KindRemoved: 2, KindAdded: 3,
+		KindAmbiguous: 4, KindImprovement: 5, KindNeutral: 6,
+	}
+	lastKindRank := -1
 	stateDelta := map[string]int{}
 	newConfirmed := 0
 	conflictingNew := 0
 	addedUntested := 0
 	for i, ch := range d.Changes {
+		// Compare emits at most one change per matched
+		// row and orders kinds by rank (lane G,
+		// 2026-12-31): invented neutral changes net to
+		// zero in every headline, so only the matched
+		// bound recounts them.
+		if ch.BaselineState != "" && ch.CurrentState != "" {
+			matchedChanges++
+		}
+		if rank, ok := kindRank[ch.Kind]; ok {
+			if rank < lastKindRank {
+				return fmt.Errorf("permdiff: diff changes are not in kind-rank order")
+			}
+			lastKindRank = rank
+		}
+		if !changeReasonOK(ch) {
+			return fmt.Errorf("permdiff: diff change %d reason is not the derived reason for its kind and states", i)
+		}
+		// Row IDs are unique per side (lane G,
+		// 2026-12-31): coverage ids are unique in each
+		// snapshot, so a duplicated change invents a
+		// second row however the headlines are adjusted.
+		// Scrubbed "(redacted)" ids may legitimately
+		// collide and are exempt.
+		if ch.CurrentState != "" && ch.RowID != "(redacted)" {
+			if currentIDs[ch.RowID] {
+				return fmt.Errorf("permdiff: diff change %d duplicates a current row id", i)
+			}
+			currentIDs[ch.RowID] = true
+		}
+		if ch.BaselineState != "" {
+			baseID := ch.BaselineID
+			if ch.CurrentState == "" {
+				baseID = ch.RowID
+			}
+			if baseID != "" && baseID != "(redacted)" {
+				if baselineIDs[baseID] {
+					return fmt.Errorf("permdiff: diff change %d duplicates a baseline row id", i)
+				}
+				baselineIDs[baseID] = true
+			}
+		}
 		switch ch.Kind {
 		case KindRegression, KindImprovement, KindAmbiguous, KindDrift,
 			KindAdded, KindRemoved, KindNeutral:
@@ -280,6 +375,15 @@ func ValidateDiff(d Diff) error {
 		default:
 			return fmt.Errorf("permdiff: diff change %d has a non-canonical tier", i)
 		}
+		// Class recomputes from method and path (lane G,
+		// 2026-12-31), as in the snapshots the change
+		// came from; a redacted/truncated scrubbed path
+		// cannot recompute its mutating-verb class.
+		if ch.Path != "(redacted)" && !strings.HasSuffix(ch.Path, "…") {
+			if class, _, supported := permplan.Classify(ch.Method, ch.Path); !supported || class != ch.Class {
+				return fmt.Errorf("permdiff: diff change %d class does not recompute from its method and path", i)
+			}
+		}
 		// No duplicate-tuple check: change fields are
 		// scrubbed for display, so two genuine rows can
 		// legitimately scrub to the same displayed tuple.
@@ -300,7 +404,10 @@ func ValidateDiff(d Diff) error {
 				wantKind = KindAmbiguous
 			case ch.BaselineState == "":
 				wantKind = KindAdded
-			case ch.BaselineState == "confirmed":
+			case ch.BaselineState == "confirmed" ||
+				ch.BaselineState == "candidate" ||
+				ch.BaselineState == "demoted" ||
+				ch.BaselineState == "conflicting":
 				wantKind = KindRegression
 			default:
 				wantKind = KindRemoved
@@ -351,7 +458,21 @@ func ValidateDiff(d Diff) error {
 				return fmt.Errorf("permdiff: diff change %d is drift without drift fields", i)
 			}
 			seenField := map[string]bool{}
+			lastFieldRank := -1
+			fieldRank := map[string]int{
+				"row_id": 0, "class": 1, "relation": 2, "expectation": 3,
+				"owner_privilege": 4, "accessed_as_privilege": 5,
+				"requires_restore": 6, "object_refs": 7, "tier": 8,
+				"priority": 9, "operation_id": 10, "authz_matrix_kind": 11,
+				"class_reason": 12,
+			}
 			for _, field := range ch.DriftFields {
+				if rank, ok := fieldRank[field]; ok {
+					if rank <= lastFieldRank {
+						return fmt.Errorf("permdiff: diff change %d drift fields are not in canonical order", i)
+					}
+					lastFieldRank = rank
+				}
 				switch field {
 				case "row_id", "class", "relation", "expectation",
 					"owner_privilege", "accessed_as_privilege",
@@ -459,6 +580,9 @@ func ValidateDiff(d Diff) error {
 			drift++
 		}
 	}
+	if matchedChanges > d.MatchedRows {
+		return fmt.Errorf("permdiff: diff carries more matched changes than matched rows — refusing a hand-edited diff")
+	}
 	if kindCounts[KindRegression] != d.Regressions ||
 		kindCounts[KindImprovement] != d.Improvements ||
 		kindCounts[KindAmbiguous] != d.Ambiguous ||
@@ -501,6 +625,12 @@ func ValidateDiff(d Diff) error {
 		seenKey := map[string]bool{}
 		var basePlanned, curPlanned, baseExecuted, curExecuted int
 		for _, row := range breakdown.rows {
+			// breakdownDeltas emits buckets sorted by key
+			// and only for buckets a snapshot carries
+			// (lane G, 2026-12-31).
+			if row.BaselinePlanned == 0 && row.CurrentPlanned == 0 {
+				return fmt.Errorf("permdiff: diff %s breakdown carries an all-zero bucket", breakdown.name)
+			}
 			if !breakdown.keys[row.Key] || seenKey[row.Key] ||
 				row.BaselinePlanned < 0 || row.BaselinePlanned > 100000 ||
 				row.CurrentPlanned < 0 || row.CurrentPlanned > 100000 ||
@@ -511,6 +641,13 @@ func ValidateDiff(d Diff) error {
 				row.BaselinePlanned != row.BaselineExecuted+row.BaselineUntested ||
 				row.CurrentPlanned != row.CurrentExecuted+row.CurrentUntested {
 				return fmt.Errorf("permdiff: diff %s breakdown disagrees with itself — refusing a hand-edited diff", breakdown.name)
+			}
+			if len(seenKey) > 0 {
+				for prev := range seenKey {
+					if prev > row.Key {
+						return fmt.Errorf("permdiff: diff %s breakdown is not in key order", breakdown.name)
+					}
+				}
 			}
 			seenKey[row.Key] = true
 			basePlanned += row.BaselinePlanned
@@ -536,21 +673,52 @@ func ValidateDiff(d Diff) error {
 		if delta == 0 || delta < -100000 || delta > 100000 {
 			return fmt.Errorf("permdiff: diff unknown-reason delta carries a zero or out-of-bound entry")
 		}
+		// A reason cannot grow by more than the current
+		// unknown total, nor shrink by more than the
+		// baseline total it splits (lane G, 2026-12-31).
+		if delta > d.UnknownCurrent || delta < -d.UnknownBaseline {
+			return fmt.Errorf("permdiff: diff unknown-reason delta exceeds the unknown totals it splits")
+		}
 		reasonSum += delta
 	}
 	if reasonSum != d.Delta.UnknownExecs {
 		return fmt.Errorf("permdiff: diff unknown-reason delta does not sum to its unknown delta — refusing a hand-edited diff")
 	}
-	for _, movement := range [][]string{d.UntestableAdded, d.UntestableRemoved} {
-		seen := map[string]bool{}
-		for _, entry := range movement {
-			if entry == "" || seen[entry] || secretShaped(entry) ||
-				strings.ContainsFunc(entry, func(r rune) bool {
-					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
-				}) {
-				return fmt.Errorf("permdiff: diff untestable movement carries an empty, duplicate or secret-shaped entry")
+	{
+		// Movement is a sorted set difference (lane G,
+		// 2026-12-31): no entry both enters and leaves,
+		// and the net movement equals the listed-count
+		// delta it summarises.
+		addedSet := map[string]bool{}
+		for _, movement := range [][]string{d.UntestableAdded, d.UntestableRemoved} {
+			seen := map[string]bool{}
+			for i, entry := range movement {
+				if entry == "" || seen[entry] || secretShaped(entry) ||
+					strings.ContainsFunc(entry, func(r rune) bool {
+						return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+					}) {
+					return fmt.Errorf("permdiff: diff untestable movement carries an empty, duplicate or secret-shaped entry")
+				}
+				if i > 0 && movement[i-1] > entry {
+					return fmt.Errorf("permdiff: diff untestable movement is not in sorted order")
+				}
+				if !movementEntryOK(entry) {
+					return fmt.Errorf("permdiff: diff untestable movement entry is not in derived form")
+				}
+				seen[entry] = true
 			}
-			seen[entry] = true
+		}
+		for _, entry := range d.UntestableAdded {
+			addedSet[entry] = true
+		}
+		for _, entry := range d.UntestableRemoved {
+			if addedSet[entry] {
+				return fmt.Errorf("permdiff: diff untestable movement entry both enters and leaves")
+			}
+		}
+		if len(d.UntestableAdded)-len(d.UntestableRemoved) !=
+			d.UntestableListedCurrent-d.UntestableListedBaseline {
+			return fmt.Errorf("permdiff: diff untestable movement disagrees with its listed counts")
 		}
 	}
 	for _, reason := range d.Gate.Reasons {
@@ -721,6 +889,104 @@ func ValidateDiff(d Diff) error {
 		return fmt.Errorf("permdiff: diff gate tripped flag disagrees with its reasons")
 	}
 	return nil
+}
+
+// changeReasonOK reports whether ch.Reason is exactly
+// the derived reason Compare emits for its kind and
+// states (lane G, 2026-12-31). Free-text reasons could
+// reassure ("all fixed") beside a regression headline.
+func changeReasonOK(ch Change) bool {
+	switch {
+	case ch.BaselineState == "":
+		switch ch.CurrentState {
+		case "untested":
+			return ch.Reason == "new planned row is untested — new surface shipped without a recorded attempt"
+		case "confirmed":
+			return ch.Reason == "new planned row is already confirmed — a finding on surface the baseline never planned"
+		case "conflicting":
+			return ch.Reason == "new planned row is conflicting — executions disagree on surface the baseline never planned"
+		case "candidate", "demoted", "inconclusive":
+			return ch.Reason == "new planned row executed but verdict is not clean — judgement not settled"
+		case "expected_access":
+			return ch.Reason == "new planned row recorded as expected access — policy-dependent, not scored"
+		case "not_confirmed":
+			return ch.Reason == "new planned row, executed in current"
+		}
+		return false
+	case ch.CurrentState == "":
+		switch ch.BaselineState {
+		case "confirmed":
+			return ch.Reason == "confirmed row left the plan — not evidence it was fixed; the finding leaves the denominator"
+		case "candidate", "demoted", "conflicting":
+			return ch.Reason == "row carrying a confirmed leg left the plan — not evidence it was fixed; the unsettled finding leaves the denominator"
+		case "untested":
+			return ch.Reason == "untested row left the plan — denominator shrank; not evidence the surface was removed"
+		default:
+			return ch.Reason == "executed row left the plan — tested surface dropped from the denominator"
+		}
+	case ch.Kind == KindDrift:
+		return ch.Reason == "same tuple but plan meaning changed ("+
+			strings.Join(ch.DriftFields, ", ")+
+			") — incomparable, not scored as improvement or regression"
+	case ch.BaselineState == ch.CurrentState:
+		if ch.Kind == KindNeutral {
+			var from, to int
+			if n, err := fmt.Sscanf(ch.Reason, "same state, executions %d -> %d", &from, &to); err != nil || n != 2 {
+				return false
+			}
+			return from >= 0 && to >= 0 && from != to &&
+				ch.Reason == fmt.Sprintf("same state, executions %d -> %d", from, to)
+		}
+		return ch.Reason == "same state but verdict set changed — disagreement shape moved; re-run and resolve" ||
+			ch.Reason == "same state but recorded detail changed (for example cleanup verification) — detail text is not echoed; inspect the evidence pack"
+	default:
+		_, want := classifyTransition(ch.BaselineState, ch.CurrentState)
+		return ch.Reason == want
+	}
+}
+
+// movementEntryOK reports whether an untestable
+// movement entry is the derived "METHOD path [reason]"
+// form untestableMovement emits (lane G, 2026-12-31).
+// An invalid operation carries an empty method and the
+// redacted path; scrubbed fields may be "(redacted)".
+func movementEntryOK(entry string) bool {
+	if !strings.HasSuffix(entry, "]") {
+		return false
+	}
+	i := strings.LastIndex(entry, " [")
+	if i < 0 {
+		return false
+	}
+	reason := entry[i+2 : len(entry)-1]
+	switch reason {
+	case "no_object_reference", "no_object_ref",
+		"options_no_object_access", "unsupported_method",
+		"invalid_operation":
+	default:
+		return false
+	}
+	head := entry[:i]
+	sp := strings.Index(head, " ")
+	if sp < 0 {
+		return false
+	}
+	method, path := head[:sp], head[sp+1:]
+	if path == "" || strings.ContainsAny(path, "?#") {
+		return false
+	}
+	if method == "" {
+		return reason == "invalid_operation" && path == "<redacted>"
+	}
+	if method == "(redacted)" {
+		return true
+	}
+	for _, r := range method {
+		if !(r >= 'A' && r <= 'Z' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func unknownFieldName(err error) (string, bool) {

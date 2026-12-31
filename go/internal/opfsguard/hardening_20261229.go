@@ -1,6 +1,7 @@
 package opfsguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strings"
@@ -142,25 +143,25 @@ func h29Shadowed(code, name string) bool {
 		return true
 	}
 	q := regexp.QuoteMeta(name)
-	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+	if regexcache.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
 		return true
 	}
-	paramRe := regexp.MustCompile(
+	paramRe := regexcache.MustCompile(
 		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
 			`|\([^()]*\b` + q + `\b[^()]*\)\s*=>`)
 	if paramRe.MatchString(code) {
 		return true
 	}
-	real := regexp.MustCompile(`^(?:var|let|const)\s+` + q +
+	real := regexcache.MustCompile(`^(?:var|let|const)\s+` + q +
 		`\s*=\s*` + h29WindowName +
 		`(?:\s*\.\s*` + q + `)?\b`)
-	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	declRe := regexcache.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
 	for _, m := range declRe.FindAllStringIndex(code, -1) {
 		if loc := real.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
 			rest := strings.TrimSpace(code[m[0]+loc[1]:])
@@ -170,11 +171,11 @@ func h29Shadowed(code, name string) bool {
 		}
 		return true
 	}
-	destRe := regexp.MustCompile(
+	destRe := regexcache.MustCompile(
 		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q +
 			`\s*(?:[,}=])[^}]*\}\s*=`)
-	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
-	globalRe := regexp.MustCompile(`^` + h29WindowName + `\b`)
+	exactRe := regexcache.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexcache.MustCompile(`^` + h29WindowName + `\b`)
 	for _, m := range destRe.FindAllStringIndex(code, -1) {
 		rest := strings.TrimSpace(code[m[1]:])
 		if exactRe.MatchString(code[m[0]:]) {
@@ -192,7 +193,7 @@ func h29Shadowed(code, name string) bool {
 // name locally. The module specifier is a literal
 // placeholder in lexed code.
 func h29ImportBinds(code, name string) bool {
-	clauseRe := regexp.MustCompile(
+	clauseRe := regexcache.MustCompile(
 		`\bimport\s+(?:type\s+)?([^\x01;]*?)\s+from\s*\x01`)
 	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
 		clause := strings.TrimSpace(m[1])

@@ -1060,6 +1060,36 @@ func (p Plan) Verify() error {
 	invalid, duplicates := 0, 0
 	seenUntestable := map[string]bool{}
 	for _, u := range p.Untestable {
+		// Untestable entries are normalised operations
+		// with derived detail (lane G, 2026-12-31): a
+		// secret query, lowercase method or invented
+		// detail is hand-edited material Build never
+		// emits, and the renderer echoes these fields.
+		if normalizeMethod(u.Method) != u.Method || sanitizeID(u.OperationID) != u.OperationID ||
+			!untestableDetailOK(u) {
+			return fmt.Errorf("permplan: untestable entry is not in normalised derived form")
+		}
+		if u.Reason == ReasonInvalidOperation {
+			if u.Path != "<redacted>" || u.OperationID != "" {
+				return fmt.Errorf("permplan: invalid-operation entry is not in redacted form")
+			}
+		} else if path, ok := normalizePath(u.Path); !ok || path != u.Path {
+			return fmt.Errorf("permplan: untestable entry path is not a normalised template")
+		}
+		switch u.Reason {
+		case ReasonOptions:
+			if u.Method != "OPTIONS" {
+				return fmt.Errorf("permplan: options untestable entry method is not OPTIONS")
+			}
+		case ReasonUnsupportedMethod:
+			if _, _, supported := classify(u.Method, u.Path); supported || u.Method == "OPTIONS" {
+				return fmt.Errorf("permplan: unsupported-method entry method is supported")
+			}
+		case ReasonNoObjectRef:
+			if _, _, supported := classify(u.Method, u.Path); !supported || u.Method == "OPTIONS" {
+				return fmt.Errorf("permplan: no-object-ref entry method is not a supported non-OPTIONS method")
+			}
+		}
 		switch u.Reason {
 		case ReasonNoObjectRef, ReasonOptions, ReasonUnsupportedMethod:
 			// One entry per deduplicated operation: a
@@ -1093,6 +1123,13 @@ func (p Plan) Verify() error {
 			selfPairLines++
 		case ReasonSharedBaseline, ReasonAnonymousOwner:
 			skippedPairs++
+			wantDetail := "declared legitimately shared with the accessed-as identity; a sharee's access is indistinguishable from BOLA by response alone, so the pair is not planned as a test"
+			if sk.Reason == ReasonAnonymousOwner {
+				wantDetail = "the anonymous identity cannot own a canary object; it is planned as accessed-as against real owners instead"
+			}
+			if sk.Detail != wantDetail {
+				return fmt.Errorf("permplan: skipped pair detail is not the derived detail")
+			}
 			if !validLabel(sk.Owner) || !validLabel(sk.AccessedAs) {
 				return fmt.Errorf("permplan: skipped pair carries an invalid identity label")
 			}
@@ -1118,8 +1155,27 @@ func (p Plan) Verify() error {
 			identityLabels[foldLabel(sk.Owner)] = true
 			identityLabels[foldLabel(sk.AccessedAs)] = true
 		case ReasonSharedNoMatch:
+			// Derived detail and normalised fields only
+			// (lane G, 2026-12-31).
+			if sk.Detail != "sharing declaration matches no testable operation; it skips no pair — check the method/path spelling, or the operation may be untestable by swap" ||
+				normalizeMethod(sk.Method) != sk.Method || sk.Method == "" ||
+				!validLabel(sk.Owner) || sk.AccessedAs != "" {
+				return fmt.Errorf("permplan: shared-no-match skip is not in derived form")
+			}
+			if path, ok := normalizePath(sk.Path); !ok || path != sk.Path {
+				return fmt.Errorf("permplan: shared-no-match skip path is not a normalised template")
+			}
+			identityLabels[foldLabel(sk.Owner)] = true
 		case ReasonDuplicateRoute:
 			duplicates++
+			if sk.Owner != "" || sk.AccessedAs != "" ||
+				normalizeMethod(sk.Method) != sk.Method || sk.Method == "" ||
+				!duplicateDetailOK(sk) {
+				return fmt.Errorf("permplan: duplicate-route skip is not in derived form")
+			}
+			if path, ok := normalizePath(sk.Path); !ok || path != sk.Path {
+				return fmt.Errorf("permplan: duplicate-route skip path is not a normalised template")
+			}
 		default:
 			return fmt.Errorf("permplan: skipped entry carries an unknown reason")
 		}
@@ -1140,13 +1196,32 @@ func (p Plan) Verify() error {
 	if s.Baselines > 0 {
 		wantSelfLines = 1
 	}
+	for _, sk := range p.Skipped {
+		if sk.Reason == ReasonSelfPair &&
+			sk.Detail != fmt.Sprintf("%d owner==accessed-as pair(s) are the baseline legs every cross-identity row is compared against; counted in summary.baseline_self_pairs, not listed per operation", s.Baselines) {
+			return fmt.Errorf("permplan: self-pair accounting detail disagrees with the baseline count")
+		}
+		if sk.Reason == ReasonSelfPair &&
+			(sk.Method != "" || sk.Path != "" || sk.Owner != "" || sk.AccessedAs != "") {
+			return fmt.Errorf("permplan: self-pair accounting line carries operation or identity fields")
+		}
+	}
 	if selfPairLines != wantSelfLines {
 		return fmt.Errorf("permplan: skipped list carries %d self-pair accounting lines, want %d", selfPairLines, wantSelfLines)
 	}
+	seenUnknown := map[string]bool{}
 	for _, label := range p.UnknownPrivilege {
 		if !validLabel(label) {
 			return fmt.Errorf("permplan: unknown-privilege list carries an invalid identity label")
 		}
+		// Folded spellings are one account (lane G,
+		// 2026-12-31): "Alice" and "alice" in the list
+		// claim two unknown-privilege identities where
+		// Build resolved one.
+		if seenUnknown[foldLabel(label)] {
+			return fmt.Errorf("permplan: unknown-privilege list duplicates a folded identity label")
+		}
+		seenUnknown[foldLabel(label)] = true
 		identityLabels[foldLabel(label)] = true
 	}
 	if s.InvalidOperations != invalid {
@@ -1229,7 +1304,44 @@ func (p Plan) Verify() error {
 	}
 	seen := map[string]bool{}
 	seenTuple := map[string]bool{}
+	// Cross-row coherence (lane G, 2026-12-31): one
+	// identity carries one level and one label spelling,
+	// one operation carries one operation_id and ref set.
+	identityLevel := map[string]*int{}
+	identityLevelSeen := map[string]bool{}
+	identitySpelling := map[string]string{}
+	operationShape := map[string]string{}
 	for _, row := range p.Rows {
+		for _, side := range []struct {
+			label string
+			level *int
+		}{{row.Owner, row.OwnerLevel}, {row.AccessedAs, row.AccessedLevel}} {
+			folded := foldLabel(side.label)
+			if prev, ok := identitySpelling[folded]; ok && prev != side.label {
+				return fmt.Errorf("permplan: identity label spelled two ways across rows")
+			}
+			identitySpelling[folded] = side.label
+			if identityLevelSeen[folded] {
+				prev := identityLevel[folded]
+				if (prev == nil) != (side.level == nil) ||
+					prev != nil && side.level != nil && *prev != *side.level {
+					return fmt.Errorf("permplan: identity carries two privilege levels across rows")
+				}
+			} else {
+				identityLevelSeen[folded] = true
+				identityLevel[folded] = side.level
+			}
+		}
+		var refParts []string
+		for _, ref := range row.ObjectRefs {
+			refParts = append(refParts, fmt.Sprintf("%s:%s:%v", ref.Location, ref.Name, ref.Inferred))
+		}
+		opKey := row.Method + "\x00" + row.Path
+		opShape := row.OperationID + "\x00" + strings.Join(refParts, ",")
+		if prev, ok := operationShape[opKey]; ok && prev != opShape {
+			return fmt.Errorf("permplan: operation carries two operation_ids or ref sets across its pairs")
+		}
+		operationShape[opKey] = opShape
 		if foldLabel(row.Owner) == foldLabel(row.AccessedAs) {
 			return fmt.Errorf("permplan: row %s is a self-pair", row.ID)
 		}
@@ -1380,6 +1492,9 @@ func (p Plan) Verify() error {
 				return fmt.Errorf("permplan: row %s priority does not recompute from its class and relation", row.ID)
 			}
 		}
+		if !rowNotesOK(row) {
+			return fmt.Errorf("permplan: row %s notes are not the derived note set", row.ID)
+		}
 		byClass[row.Class]++
 		byRelation[row.Relation]++
 		byTier[row.Tier]++
@@ -1396,6 +1511,39 @@ func (p Plan) Verify() error {
 	// summary's identity count.
 	if len(identityLabels) > s.Identities {
 		return fmt.Errorf("permplan: plan names %d distinct identity labels, summary identities %d", len(identityLabels), s.Identities)
+	}
+	// An orphan ref names no usable operation (lane G,
+	// 2026-12-31): one naming a planned or
+	// no-object-ref operation would have attached to
+	// that operation, so it is hand-edited accounting.
+	{
+		usable := map[string]bool{}
+		for _, row := range p.Rows {
+			usable[routeKey(row.Method, row.Path)] = true
+		}
+		for _, u := range p.Untestable {
+			if u.Reason == ReasonNoObjectRef {
+				usable[routeKey(u.Method, u.Path)] = true
+			}
+		}
+		for _, sk := range p.Skipped {
+			if sk.Reason == ReasonSharedBaseline || sk.Reason == ReasonAnonymousOwner {
+				usable[routeKey(sk.Method, sk.Path)] = true
+			}
+		}
+		for _, ref := range p.OrphanObjectRefs {
+			if usable[routeKey(ref.Method, ref.Path)] {
+				return fmt.Errorf("permplan: orphan object ref names a planned operation")
+			}
+		}
+	}
+	for _, label := range p.UnknownPrivilege {
+		if lvl, ok := identityLevel[foldLabel(label)]; ok && lvl != nil {
+			return fmt.Errorf("permplan: unknown-privilege identity carries a declared level in its rows")
+		}
+		if prev, ok := identitySpelling[foldLabel(label)]; ok && prev != label {
+			return fmt.Errorf("permplan: unknown-privilege label spelling disagrees with its rows")
+		}
 	}
 	// With two or more identities every testable
 	// operation carries exactly identities x
@@ -1415,6 +1563,121 @@ func (p Plan) Verify() error {
 		}
 	}
 	return nil
+}
+
+// untestableDetailOK reports whether u.Detail is the
+// derived detail BuildRequest emits for u.Reason
+// (lane G, 2026-12-31).
+func untestableDetailOK(u Untestable) bool {
+	switch u.Reason {
+	case ReasonInvalidOperation:
+		return u.Detail == "operation has an empty method or a path that is empty, oversized, or carries control/format characters, a query, or a fragment; it is not copied into the plan"
+	case ReasonOptions:
+		return u.Detail == "OPTIONS describes the route, it does not access an object; no identity swap can test it"
+	case ReasonUnsupportedMethod:
+		return u.Detail == "method is not QUERY/GET/HEAD/POST/PUT/PATCH/DELETE; its object-access semantics are unknown, so no pair is planned"
+	case ReasonNoObjectRef:
+		if u.Detail == "operation carries no known object reference (no explicit object_ref and no object-like path parameter); an identity swap has nothing to swap — collection/function-level checks are a different plan" ||
+			u.Detail == "no explicit object_ref declared and path inference is disabled; an identity swap has nothing to swap" {
+			return true
+		}
+		const pre = "only non-object path parameter(s) "
+		const suf = " and no explicit object_ref; an identity swap has nothing to swap"
+		if strings.HasPrefix(u.Detail, pre) && strings.HasSuffix(u.Detail, suf) {
+			names := u.Detail[len(pre) : len(u.Detail)-len(suf)]
+			return names != "" && !credentialShape(names) &&
+				!strings.ContainsFunc(names, func(r rune) bool {
+					return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+				})
+		}
+	}
+	return false
+}
+
+// rowNotesOK reports whether row.Notes is exactly the
+// derived note set makeRow appends, in order (lane G,
+// 2026-12-31). A custom-labelled anonymous accessed-as
+// is indistinguishable from a level-0 account in the
+// row alone, so at level 0 the anonymous note is
+// optional, mirroring the priority rule above.
+func rowNotesOK(row Row) bool {
+	var want []string
+	anonNote := "unauthenticated access attempt: success with the owner's canary content is the strongest form of this row"
+	anonOptional := false
+	switch {
+	case isAnonymousLabel(row.AccessedAs):
+		want = append(want, anonNote)
+	case row.AccessedLevel != nil && *row.AccessedLevel == privAnonymous:
+		anonOptional = true
+	}
+	if row.Relation == RelationHigher {
+		want = append(want, "accessed-as outranks owner: access may be legitimate policy; planned so the policy is observed, not assumed")
+	}
+	if row.Relation == RelationUnknown {
+		want = append(want, "privilege level undeclared for owner and/or accessed-as: declare levels to separate horizontal from vertical surface")
+	}
+	if len(row.ObjectRefs) > 1 {
+		want = append(want, "multiple object references: swap one at a time (nested parent/child swaps prove different things)")
+	}
+	if row.Class == ClassDelete {
+		want = append(want, "destructive: needs restore/re-plant or a second fresh object, else a confirmed row stays candidate-only")
+	}
+	if len(row.Notes) == len(want) {
+		for i := range want {
+			if row.Notes[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if anonOptional && len(row.Notes) == len(want)+1 && row.Notes[0] == anonNote {
+		for i := range want {
+			if row.Notes[i+1] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// duplicateDetailOK reports whether a duplicate-route
+// skip detail is the derived form naming the kept
+// canonical spelling, with an optional distinct
+// operation_id note (lane G, 2026-12-31).
+func duplicateDetailOK(sk Skipped) bool {
+	const pre = "same route as "
+	const mid = " with renamed parameters or spelling variants; planned once under the canonical spelling"
+	if !strings.HasPrefix(sk.Detail, pre) {
+		return false
+	}
+	rest := sk.Detail[len(pre):]
+	if !strings.HasPrefix(rest, sk.Method+" ") {
+		return false
+	}
+	rest = rest[len(sk.Method)+1:]
+	i := strings.Index(rest, mid)
+	if i <= 0 {
+		return false
+	}
+	keptPath := rest[:i]
+	if path, ok := normalizePath(keptPath); !ok || path != keptPath {
+		return false
+	}
+	tail := rest[i+len(mid):]
+	if tail == "" {
+		return true
+	}
+	const opPre = "; duplicate operation_id "
+	const opSuf = " is not planned separately"
+	if !strings.HasPrefix(tail, opPre) || !strings.HasSuffix(tail, opSuf) {
+		return false
+	}
+	quoted := tail[len(opPre) : len(tail)-len(opSuf)]
+	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
+		return false
+	}
+	return sanitizeID(quoted[1:len(quoted)-1]) == quoted[1:len(quoted)-1]
 }
 
 func countsEqual(a, b map[string]int) bool {
@@ -2413,6 +2676,24 @@ var mutatingWords = map[string]bool{
 	"hide": true, "unhide": true, "flag": true,
 	"recharge": true, "topup": true, "refill": true,
 	"buy": true, "purchase": true, "renew": true,
+	// Wave3 lane C: camelCase probe — makeAdmin,
+	// unarchive, reopen and unpin planned as reads
+	// while their counterparts (setAdmin, archive,
+	// close, pin) and sibling un- reversals
+	// (undelete, unpublish, unmute) were writes.
+	"make": true, "unarchive": true, "reopen": true,
+	"unpin": true, "unblock": true, "unflag": true,
+	"unstar": true, "unshare": true, "unassign": true,
+	// Second probe: lifecycle/ops verbs with the same
+	// shape (reactivate beside activate/deactivate,
+	// provision beside deprovision, restart beside
+	// run/deploy) also planned as reads.
+	"reactivate": true, "reinstate": true,
+	"provision": true, "resend": true, "restart": true,
+	"shutdown": true, "reboot": true, "rename": true,
+	"enroll": true, "unenroll": true, "dispatch": true,
+	"disconnect": true, "attach": true,
+	"rollback": true, "authorize": true,
 }
 
 // destructiveSegment returns the most destructive action

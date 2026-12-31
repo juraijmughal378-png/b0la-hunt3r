@@ -43,6 +43,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -442,7 +443,7 @@ func formKind(pagePath, action, innerHTML string) string {
 		for _, phrase := range probe.phrases {
 			// Word boundaries: "registered" is not "register",
 			// but "registering"/"signups" still count.
-			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(phrase) + `(?:s|ing)?\b`)
+			re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(phrase) + `(?:s|ing)?\b`)
 			if re.MatchString(normalized) {
 				return probe.kind
 			}
@@ -527,12 +528,12 @@ func validPattern(pattern string) bool {
 	// JS unicode-escape spellings compile in the
 	// browser; judge the RE2 translation (2026-12-29b).
 	pattern = jsPatternForRE2(pattern)
-	if _, err := regexp.Compile(pattern); err == nil {
+	if _, err := regexcache.Compile(pattern); err == nil {
 		// A pattern matching empty and every single
 		// character (.*, [\s\S]*, .{0,}) constrains
 		// nothing (2026-12-26): it must not suppress
 		// the no-minlength signal or pose as strong.
-		if anchored, err := regexp.Compile(`^(?:` + pattern + `)$`); err == nil {
+		if anchored, err := regexcache.Compile(`^(?:` + pattern + `)$`); err == nil {
 			trivial := true
 			for _, probe := range []string{"", "a", "Z", "0", "!", " "} {
 				if !anchored.MatchString(probe) {

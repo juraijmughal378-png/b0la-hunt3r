@@ -214,10 +214,10 @@ func (e Entry) Detail() string {
 	var detail string
 	switch e.Verdict {
 	case VerdictImplicitFlowServed:
-		detail = fmt.Sprintf("%s: implicit/hybrid response_type served (2xx) — signal only, a login page looks identical and headers are not judged by this module; confirm live whether tokens are issued into the URL fragment, and if so migrate clients to authorisation code with PKCE",
+		detail = fmt.Sprintf("%s: implicit/hybrid response_type served (2xx/3xx) — signal only, a login page looks identical and headers are not judged by this module; confirm live whether tokens are issued into the URL fragment, and if so migrate clients to authorisation code with PKCE",
 			subject)
 	case VerdictPKCEMissingServed:
-		detail = fmt.Sprintf("%s: authorisation-code flow served (2xx) with no code_challenge on at least one exchange — signal only; confirm live whether PKCE is enforced at redemption, and require code_challenge (S256) for public clients if not",
+		detail = fmt.Sprintf("%s: authorisation-code flow served (2xx/3xx) with no code_challenge on at least one exchange — signal only; confirm live whether PKCE is enforced at redemption, and require code_challenge (S256) for public clients if not",
 			subject)
 	case VerdictExternalRedirectURIServed:
 		detail = fmt.Sprintf("%s: redirect_uri on an external host answered 2xx/3xx (host category only, value not recorded) — signal only, legitimate public clients look identical and no Location header is recorded; confirm live that the redirect_uri allowlist rejects unregistered hosts",
@@ -418,6 +418,18 @@ func newFlowParams() *flowParams {
 // client_secret and everything else are ignored here, so
 // their values cannot leak downstream.
 func (p *flowParams) add(name, value string) {
+	// Double-encoded carriers (lane M): judge the
+	// spelling a twice-decoding server routes on
+	// (%2574oken, %2563ode_challenge). PathUnescape
+	// keeps a decoded '+' literal.
+	for i := 0; i < 2; i++ {
+		if decoded, err := url.PathUnescape(name); err == nil {
+			name = decoded
+		}
+		if decoded, err := url.PathUnescape(value); err == nil {
+			value = decoded
+		}
+	}
 	switch normaliseParam(name) {
 	case "responsetype":
 		for _, token := range splitValues(value) {
@@ -444,7 +456,7 @@ func (p *flowParams) add(name, value string) {
 			return
 		}
 		p.redirectPresent = true
-		if category := redirectCategory(value); category != "" {
+		for _, category := range redirectCategoriesAll(value) {
 			p.redirectCategories[category] = true
 		}
 	case "codechallenge":
@@ -487,6 +499,17 @@ func splitValues(value string) []string {
 // from its query string and its request/response bodies.
 func paramsOf(parsed *url.URL, ex models.Exchange) *flowParams {
 	params := newFlowParams()
+	// Matrix carriers (lane M wave2):
+	// /authorize;response_type=token routes on stacks
+	// that read matrix parameters (tenantid precedent).
+	for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+		parts := strings.Split(seg, ";")
+		for _, part := range parts[1:] {
+			if name, value, ok := strings.Cut(part, "="); ok {
+				params.add(name, value)
+			}
+		}
+	}
 	query := strings.ReplaceAll(parsed.RawQuery, ";", "&")
 	// ParseQuery returns the well-formed pairs even when
 	// one pair is malformed; discarding them all would
@@ -569,7 +592,7 @@ func addBodyParams(params *flowParams, body string) {
 			switch node.kind {
 			case '{':
 				for _, pair := range node.pairs {
-					switch normaliseParam(pair.key) {
+					switch normaliseParam(decodeSegmentRepeated(pair.key)) {
 					case "responsetype", "granttype", "scope", "redirecturi", "postlogoutredirecturi", "redirecturl", "codechallenge", "codechallengemethod":
 						addJSONNodeValue(params, pair.key, pair.value)
 					}
@@ -770,7 +793,9 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		if (served2xx || served3xx) && (params.responseTypes["token"] || params.responseTypes["id_token"]) {
 			agg.implicit = true
 		}
-		if (served2xx || served3xx) && len(params.responseTypes) == 1 && params.responseTypes["code"] && !params.codeChallenge {
+		if (served2xx || served3xx) && params.responseTypes["code"] &&
+			!params.responseTypes["token"] && !params.responseTypes["id_token"] &&
+			!params.codeChallenge {
 			agg.pkceMissing = true
 		}
 		if (served2xx || served3xx) && params.redirectCategories[RedirectExternal] {
@@ -886,11 +911,25 @@ func hasFlowParams(params *flowParams) bool {
 
 // oauthSegmentPresent reports whether any path segment
 // is an OAuth/OIDC marker, ignoring the asset-tail rule.
+// decodeSegmentRepeated judges the spelling a
+// twice-decoding stack routes on (%2561uthorize,
+// %252foidc) for endpoint recognition (lane M).
+func decodeSegmentRepeated(seg string) string {
+	for i := 0; i < 2 && strings.Contains(seg, "%"); i++ {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil || decoded == seg {
+			break
+		}
+		seg = decoded
+	}
+	return seg
+}
+
 func oauthSegmentPresent(path string) bool {
 	for _, seg := range strings.FieldsFunc(path, func(r rune) bool {
 		return r == '/' || r == '\\'
 	}) {
-		seg = strings.ToLower(seg)
+		seg = strings.ToLower(decodeSegmentRepeated(seg))
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
@@ -898,7 +937,7 @@ func oauthSegmentPresent(path string) bool {
 			seg = seg[:dot]
 		}
 		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_'
+			return r == '-' || r == '_' || r == '/' || r == '\\'
 		}) {
 			if oauthSegments[part] {
 				return true
@@ -925,7 +964,7 @@ func pathSuggestsOAuth(path string) bool {
 		return false
 	}
 	for _, seg := range segments {
-		seg = strings.ToLower(seg)
+		seg = strings.ToLower(decodeSegmentRepeated(seg))
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i] // matrix parameter: oauth;jsessionid=…
 		}
@@ -933,7 +972,7 @@ func pathSuggestsOAuth(path string) bool {
 			seg = seg[:dot] // token.json, authorize.php, …
 		}
 		for _, part := range strings.FieldsFunc(seg, func(r rune) bool {
-			return r == '-' || r == '_'
+			return r == '-' || r == '_' || r == '/' || r == '\\'
 		}) {
 			if oauthSegments[part] {
 				return true
@@ -964,6 +1003,7 @@ func endpointTemplate(parsed *url.URL) string {
 			}
 			continue
 		}
+		seg = decodeSegmentRepeated(seg)
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
@@ -973,7 +1013,8 @@ func endpointTemplate(parsed *url.URL) string {
 		}
 		seg = strings.ToLower(seg)
 		if numericRe.MatchString(seg) || uuidRe.MatchString(seg) ||
-			objectIDRe.MatchString(seg) || shortIDSegment(seg) {
+			objectIDRe.MatchString(seg) || shortIDSegment(seg) ||
+			groupedNumericSegment(seg) {
 			segments = append(segments, "{id}")
 		} else {
 			segments = append(segments, models.FoldPathSegment(seg))
@@ -1236,6 +1277,23 @@ func cleanIdentity(label string) string {
 	return cleaned
 }
 
+// groupedNumericSegment spots grouped/float snowflake
+// spellings (1234_5678_…, 1,234,…, …789.0) that printed
+// verbatim in the endpoint (lane M wave2).
+func groupedNumericSegment(seg string) bool {
+	digits := 0
+	for _, r := range seg {
+		switch {
+		case r >= '0' && r <= '9':
+			digits++
+		case r == '_' || r == ',' || r == '.':
+		default:
+			return false
+		}
+	}
+	return digits >= 7 && strings.ContainsAny(seg, "_,.")
+}
+
 func shortIDSegment(seg string) bool {
 	// Canonical mount points are not IDs (review
 	// 2026-12-28): oauth2/auth0 folded to {id} pooled
@@ -1269,6 +1327,32 @@ func shortIDSegment(seg string) bool {
 // never returned or recorded. Protocol-relative and
 // backslash spellings (//host, /\host, \\host) are read
 // for their host, as a browser would.
+// redirectCategoriesAll unions the host category over
+// every decode layer (lane M): a decoy-loopback spelling
+// (evil.example%2f@127.0.0.1) reads loopback on the first
+// pass and external after one more decode; stopping at
+// the first non-empty category hid the external host.
+func redirectCategoriesAll(value string) []string {
+	seen := map[string]bool{}
+	var out []string
+	current := value
+	for i := 0; i < 4; i++ {
+		if category := redirectCategoryOnce(current); category != "" && !seen[category] {
+			seen[category] = true
+			out = append(out, category)
+		}
+		if !strings.Contains(current, "%") {
+			break
+		}
+		decoded, err := url.PathUnescape(current)
+		if err != nil || decoded == current {
+			break
+		}
+		current = decoded
+	}
+	return out
+}
+
 func redirectCategory(value string) string {
 	category := redirectCategoryOnce(value)
 	// Percent-encoded host spellings (http://%31%32%37…)

@@ -321,6 +321,11 @@ func JudgeMarkerlessDelete(in MarkerlessDeleteInput) Decision {
 	if !distinctIdentities(in.OwnerLabel, in.AccessedAs) {
 		return inconclusive("owner and accessed-as must be distinct named identities; a self-delete is not a finding")
 	}
+	if labelHasControls(in.OwnerLabel) || labelHasControls(in.AccessedAs) {
+		d.OwnerLabel = sanitizeFieldText(in.OwnerLabel)
+		d.AccessedAs = sanitizeFieldText(in.AccessedAs)
+		return inconclusive("identity labels carry control characters; the record cannot be judged or safely reported")
+	}
 	for _, volatile := range []string{"updatedat", "updated_at", "timestamp", "etag", "version", "modified"} {
 		if strings.Contains(strings.ToLower(in.ObjectToken), volatile) ||
 			strings.Contains(strings.ToLower(in.ControlToken), volatile) {
@@ -439,10 +444,21 @@ func CombineMarkerless(first, second Decision) Decision {
 		first.Class == ClassObjectDelete && second.Class == ClassObjectDelete &&
 		distinctIdentities(first.OwnerLabel, first.AccessedAs) &&
 		distinctIdentities(second.OwnerLabel, second.AccessedAs) &&
+		!labelHasControls(first.OwnerLabel) &&
+		!labelHasControls(first.AccessedAs) &&
+		!labelHasControls(second.OwnerLabel) &&
+		!labelHasControls(second.AccessedAs) &&
+		!labelHasControls(first.Field) &&
 		same(first.OwnerLabel, second.OwnerLabel) &&
 		same(first.AccessedAs, second.AccessedAs) &&
 		first.Rule == RuleStateDeleted && second.Rule == RuleStateDeleted &&
-		strings.EqualFold(strings.TrimSpace(first.MarkerHash), strings.TrimSpace(second.MarkerHash)) &&
+		// Markerless means no hash, or a real hex hash:
+		// a shared non-hex "hash" binds nothing
+		// (ConfirmTwice parity, wave3 lane A).
+		((first.MarkerHash == "" && second.MarkerHash == "") ||
+			(validProofHashShape(first.MarkerHash) &&
+				validProofHashShape(second.MarkerHash) &&
+				strings.EqualFold(first.MarkerHash, second.MarkerHash))) &&
 		first.Field == second.Field && first.FieldPath == second.FieldPath {
 		return Decision{
 			Verdict: Confirmed, Class: first.Class,

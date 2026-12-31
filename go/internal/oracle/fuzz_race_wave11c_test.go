@@ -23,7 +23,11 @@ import (
 // body alone — the same proof in the baseline, negative
 // control or unauthenticated body downgrades, never
 // confirms — and a single Judge is never reportable and
-// never echoes the raw proof into its Decision.
+// never echoes the raw proof into its Decision. A
+// bodyless status (1xx/204/205/304) with a recorded
+// body is INCONCLUSIVE by design, not a confirmation
+// (invariant updated lane I 2026-12-31; the 403 seed
+// is the positive control that error bodies confirm).
 func FuzzJudgeProofPlacement(f *testing.F) {
 	f.Add(200, `{"id":"1","body":"own note"}`, 0)
 	f.Add(403, `{"error":"denied"}`, 1)
@@ -32,6 +36,13 @@ func FuzzJudgeProofPlacement(f *testing.F) {
 	f.Add(0, ``, 1)
 	f.Add(200, `{"email":"x"}`, 5)
 	f.Add(302, `<html>login</html>`, 6)
+	// Bodyless statuses with a recorded body, and the
+	// 403-with-marker positive control (lane I
+	// 2026-12-31).
+	f.Add(130, `{"id":"1"}`, 1)
+	f.Add(204, `{"id":"1"}`, 1)
+	f.Add(304, `{"id":"1"}`, 5)
+	f.Add(403, `{"error":"denied"}`, 1)
 	reg := canary.NewRegistry()
 	minted, err := reg.MintFor("alice")
 	if err != nil {
@@ -78,6 +89,15 @@ func FuzzJudgeProofPlacement(f *testing.F) {
 			t.Fatalf("raw proof echoed in decision: %+v", d)
 		}
 		validStatus := status >= 100 && status <= 599
+		// A bodyless status (1xx interim, 204/205, 304)
+		// recorded with a body is an inconsistent
+		// evidence record: Judge is intentionally
+		// INCONCLUSIVE however clean the proof (lane C
+		// guard, 2026-12-31). The placement body always
+		// carries the proof, so it is never empty here.
+		// A 403 error body still leaks and confirms.
+		bodyless := status < 200 || status == 204 ||
+			status == 205 || status == 304
 		switch placement {
 		case 1, 5:
 			// A parser-ambiguous body (duplicate keys /
@@ -85,7 +105,11 @@ func FuzzJudgeProofPlacement(f *testing.F) {
 			// JSON noise with the proof appended) is
 			// not a clean placement: it downgrades
 			// (lane V second pass, 2026-12-29).
-			if validStatus && !jsonAmbiguousBody(body) && d.Verdict != Confirmed {
+			if validStatus && bodyless &&
+				d.Verdict != Inconclusive {
+				t.Fatalf("proof on bodyless status %d judged %s, want INCONCLUSIVE", status, d.Verdict)
+			}
+			if validStatus && !bodyless && !jsonAmbiguousBody(body) && d.Verdict != Confirmed {
 				t.Fatalf("clean proof placement %d status %d not confirmed: %+v", placement, status, d)
 			}
 			if !validStatus && d.Verdict != Inconclusive {

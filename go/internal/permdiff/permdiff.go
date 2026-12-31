@@ -358,6 +358,17 @@ func Compare(baseline, current permcoverage.Report, opts Options) (Diff, error) 
 		case permcoverage.StateConfirmed:
 			ch.Kind = KindRegression
 			ch.Reason = "confirmed row left the plan — not evidence it was fixed; the finding leaves the denominator"
+		case permcoverage.StateCandidate, permcoverage.StateDemoted,
+			permcoverage.StateConflicting:
+			// Wave3 lane C: these states carry a CONFIRMED
+			// leg (added/drift/same-state paths already
+			// count gaining one as new confirmed proof);
+			// removing the row must not score softer than
+			// removing a confirmed row, or the trend
+			// regression total — which sums Regressions,
+			// not Removed — waves the finding out.
+			ch.Kind = KindRegression
+			ch.Reason = "row carrying a confirmed leg left the plan — not evidence it was fixed; the unsettled finding leaves the denominator"
 		case permcoverage.StateUntested:
 			ch.Reason = "untested row left the plan — denominator shrank; not evidence the surface was removed"
 		default:

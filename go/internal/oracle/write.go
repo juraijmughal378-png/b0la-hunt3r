@@ -589,6 +589,13 @@ func JudgeWrite(in WriteInput) Decision {
 		d.Reason = "owner and accessed-as must be distinct named identities"
 		return d
 	}
+	if labelHasControls(owner) || labelHasControls(accessed) {
+		d.OwnerLabel = sanitizeFieldText(owner)
+		d.AccessedAs = sanitizeFieldText(accessed)
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = "identity labels carry control characters; the record cannot be judged or safely reported"
+		return d
+	}
 	switch method {
 	case "PUT", "PATCH", "DELETE", "POST":
 	default:
@@ -671,6 +678,23 @@ func JudgeWrite(in WriteInput) Decision {
 		!sameIdentity(presented, accessed) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("write replay was presented as %q, not accessed-as %q; identity binding mismatch, no judgement", presented, accessed)
+		return d
+	}
+	// Same binding for the exchange tag and the recorded
+	// owner as Judge (wave3 lane A): a write exchange
+	// recorded under the owner, or a result naming a
+	// different owner, cannot be relabelled into a
+	// cross-identity write proof.
+	if tagged := strings.TrimSpace(in.Write.Exchange.IdentityLabel); tagged != "" &&
+		!sameIdentity(tagged, accessed) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("write exchange was recorded under identity %q, not accessed-as %q; identity binding mismatch, no judgement", tagged, accessed)
+		return d
+	}
+	if recordedOwner := strings.TrimSpace(in.Write.OwnerLabel); recordedOwner != "" &&
+		!sameIdentity(recordedOwner, owner) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("write replay record names owner %q, not owner label %q; identity binding mismatch, no judgement", recordedOwner, owner)
 		return d
 	}
 	// Owner-session / throttling / redirect post-states

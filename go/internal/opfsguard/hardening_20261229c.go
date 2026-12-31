@@ -1,6 +1,7 @@
 package opfsguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -42,7 +43,7 @@ func h29cNormalizeReflectAliases(code string) string {
 	// is the global Reflect, unless that qualifier name
 	// is itself locally declared.
 	code = h29cRewrite(code, h29cQualifiedRe, func(sub []string) (string, bool) {
-		decl := regexp.MustCompile(`\b(?:const|let|var|function|class)\s+` + sub[1] + `\b`)
+		decl := regexcache.MustCompile(`\b(?:const|let|var|function|class)\s+` + sub[1] + `\b`)
 		if decl.MatchString(code) {
 			return "", false
 		}
@@ -86,13 +87,13 @@ func h29cNormalizeReflectAliases(code string) string {
 				continue
 			}
 			q := regexp.QuoteMeta(name)
-			bound := regexp.MustCompile(`\b` + q + `\s*\.\s*get\s*\.\s*bind\s*\([^()]*\)\s*\(`)
+			bound := regexcache.MustCompile(`\b` + q + `\s*\.\s*get\s*\.\s*bind\s*\([^()]*\)\s*\(`)
 			if next := h29cRewrite(code, bound, func([]string) (string, bool) {
 				return "Reflect.get(", true
 			}); next != code {
 				code, changed = next, true
 			}
-			plain := regexp.MustCompile(`\b` + q + `\s*\.\s*get\s*\(`)
+			plain := regexcache.MustCompile(`\b` + q + `\s*\.\s*get\s*\(`)
 			if next := h29cRewrite(code, plain, func([]string) (string, bool) {
 				return "Reflect.get(", true
 			}); next != code {
@@ -101,13 +102,13 @@ func h29cNormalizeReflectAliases(code string) string {
 		}
 		for name := range funcAliases {
 			q := regexp.QuoteMeta(name)
-			bound := regexp.MustCompile(`\b` + q + `\s*\.\s*bind\s*\([^()]*\)\s*\(`)
+			bound := regexcache.MustCompile(`\b` + q + `\s*\.\s*bind\s*\([^()]*\)\s*\(`)
 			if next := h29cRewrite(code, bound, func([]string) (string, bool) {
 				return "Reflect.get(", true
 			}); next != code {
 				code, changed = next, true
 			}
-			call := regexp.MustCompile(`\b` + q + `\s*\(`)
+			call := regexcache.MustCompile(`\b` + q + `\s*\(`)
 			if next := h29cRewrite(code, call, func([]string) (string, bool) {
 				return "Reflect.get(", true
 			}); next != code {
@@ -131,10 +132,10 @@ func h29cNormalizeReflectAliases(code string) string {
 // form; such an alias cannot be trusted at any use.
 func h29cReassigned(code, name string, objAliases, funcAliases map[string]bool) bool {
 	q := regexp.QuoteMeta(name)
-	if regexp.MustCompile(`\b` + q + `\s*(?:\+=|-=|\*=|/=|\+\+|--)`).MatchString(code) {
+	if regexcache.MustCompile(`\b` + q + `\s*(?:\+=|-=|\*=|/=|\+\+|--)`).MatchString(code) {
 		return true
 	}
-	assign := regexp.MustCompile(`\b` + q + `\s*(==|=>|=)\s*([A-Za-z_$][A-Za-z0-9_$]*)?(\s*\.\s*get\b)?`)
+	assign := regexcache.MustCompile(`\b` + q + `\s*(==|=>|=)\s*([A-Za-z_$][A-Za-z0-9_$]*)?(\s*\.\s*get\b)?`)
 	for _, m := range assign.FindAllStringSubmatchIndex(code, -1) {
 		if m[0] > 0 && code[m[0]-1] == '.' {
 			continue // member assignment binds no local

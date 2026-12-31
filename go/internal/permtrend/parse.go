@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permdiff"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permplan"
 )
 
 // permdiffScrub returns h with identity fields scrubbed
@@ -109,6 +110,53 @@ func requireTrendShape(raw []byte) error {
 	if err := json.Unmarshal(top["gate"], &gate); err == nil {
 		if err := check(gate, []string{"evaluated", "tripped", "reasons"}, "gate"); err != nil {
 			return err
+		}
+	}
+	// Nested members (lane G, 2026-12-31): a deleted
+	// snapshot/step/history member must not decode as
+	// its zero value.
+	for _, spec := range []struct {
+		key  string
+		keys []string
+		what string
+	}{
+		{"snapshots", []string{"index", "planned", "executed_rows",
+			"untested", "coverage_percent", "confirmed", "candidate",
+			"conflicting", "unknown_executions",
+			"untestable_operations", "complete"}, "snapshot"},
+		{"steps", []string{"from_index", "to_index",
+			"coverage_delta_percent", "regressions", "improvements",
+			"ambiguous", "drift", "added_rows", "removed_rows",
+			"new_confirmed_rows"}, "step"},
+		{"row_histories", []string{"method", "path", "owner",
+			"accessed_as", "class", "relation", "tier", "priority",
+			"state_changing", "states", "transitions",
+			"confirmed_flap", "coverage_flap", "ever_confirmed",
+			"final_state"}, "history"},
+	} {
+		var arr []json.RawMessage
+		if err := json.Unmarshal(top[spec.key], &arr); err != nil {
+			continue
+		}
+		for _, el := range arr {
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(el, &obj); err != nil {
+				continue
+			}
+			for _, key := range spec.keys {
+				v, ok := obj[key]
+				if !ok {
+					return fmt.Errorf("permtrend: trend %s is missing its %s member", spec.what, key)
+				}
+				if string(v) == "null" {
+					return fmt.Errorf("permtrend: trend %s %s member is null", spec.what, key)
+				}
+			}
+			for key, v := range obj {
+				if string(v) == "null" {
+					return fmt.Errorf("permtrend: trend %s %s member is null", spec.what, key)
+				}
+			}
 		}
 	}
 	return nil
@@ -258,6 +306,20 @@ func ValidateTrend(t Trend) error {
 		case "read", "write", "delete":
 		default:
 			return fmt.Errorf("permtrend: history %d has a non-canonical class", i)
+		}
+		// Class recomputes from method and path (lane G,
+		// 2026-12-31), as ValidateReport already demands
+		// of the snapshots: a GET read relabelled write
+		// (or a non-verb method) is hand-edited. A
+		// redacted/truncated scrubbed path cannot
+		// recompute its mutating-verb class, so only the
+		// method's supportedness is checked there.
+		if h.Path == "(redacted)" || strings.HasSuffix(h.Path, "…") {
+			if _, _, supported := permplan.Classify(h.Method, "/x/{id}"); !supported {
+				return fmt.Errorf("permtrend: history %d method is not a supported verb", i)
+			}
+		} else if class, _, supported := permplan.Classify(h.Method, h.Path); !supported || class != h.Class {
+			return fmt.Errorf("permtrend: history %d class does not recompute from its method and path", i)
 		}
 		switch h.Relation {
 		case "equal_privilege", "lower_privilege_access", "higher_privilege_access", "unknown_privilege":
@@ -409,6 +471,14 @@ func ValidateTrend(t Trend) error {
 		}
 		if h.Transitions >= 3 {
 			unstable++
+		}
+	}
+	// Histories stay in Build's canonical order (lane G,
+	// 2026-12-31): flap rows first, then transitions,
+	// priority and tuple.
+	for i := 1; i < len(t.Histories); i++ {
+		if historyLess(t.Histories[i], t.Histories[i-1]) {
+			return fmt.Errorf("permtrend: histories are not in canonical order at index %d", i)
 		}
 	}
 	if cf != t.ConfirmedFlaps || covf != t.CoverageFlaps || flapN != t.FlappingRows || ever != t.EverConfirmedRows || final != t.FinalConfirmedRows || scEver != t.StateChangingEverConfirmed || scFinal != t.StateChangingFinalConfirmed || unstable != t.UnstableRows {
@@ -587,6 +657,31 @@ func ValidateTrend(t Trend) error {
 		}
 	}
 	return nil
+}
+
+// historyLess is Build's history sort order, shared by
+// validation so a reordered artefact refuses.
+func historyLess(a, b RowHistory) bool {
+	if a.ConfirmedFlap != b.ConfirmedFlap {
+		return a.ConfirmedFlap
+	}
+	if a.CoverageFlap != b.CoverageFlap {
+		return a.CoverageFlap
+	}
+	if a.Transitions != b.Transitions {
+		return a.Transitions > b.Transitions
+	}
+	if a.Priority != b.Priority {
+		// Priority orders execution higher-first on
+		// every other surface (permplan, permcoverage
+		// untested, permdiff changes); ascending here
+		// buried P1 delete rows below P3 reads
+		// (wave3 lane C).
+		return a.Priority > b.Priority
+	}
+	ka := a.Method + " " + a.Path + " " + a.Owner + " " + a.AccessedAs
+	kb := b.Method + " " + b.Path + " " + b.Owner + " " + b.AccessedAs
+	return ka < kb
 }
 
 // exactTrendKeys is every key the trend schema spells,

@@ -584,9 +584,20 @@ func classMismatch(row permplan.Row, rec Executed) bool {
 		return false
 	}
 	allowed := map[string]map[string]bool{
-		"read":   {"object_read": true, "field_stripped_read": true},
-		"write":  {"object_write": true, "state_transition": true},
-		"delete": {"object_delete": true},
+		// cache_leak is a read-shaped class (matrixreport
+		// agrees): without it here a cache_leak record
+		// became unknown+untested and classify's demotion
+		// for it was dead code (wave3 lane C).
+		// function_level is orthogonal to the plan
+		// class (derived from method): a BFLA proof on
+		// GET/PUT/DELETE admin operations carries that
+		// class, and the tuple match already binds the
+		// exact method/path/identities. Without it a
+		// genuine function-level execution accounted as
+		// unknown + untested on every row.
+		"read":   {"object_read": true, "field_stripped_read": true, "cache_leak": true, "function_level": true},
+		"write":  {"object_write": true, "state_transition": true, "function_level": true},
+		"delete": {"object_delete": true, "function_level": true},
 	}
 	set, ok := allowed[normalizeClass(row.Class)]
 	if !ok {

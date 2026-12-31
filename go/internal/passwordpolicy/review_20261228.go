@@ -1,6 +1,7 @@
 package passwordpolicy
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -28,7 +29,7 @@ func patternAllowsShort(pattern string) bool {
 	if !ok {
 		return false
 	}
-	anchored, err := regexp.Compile(`^(?:` + main + `)$`)
+	anchored, err := regexcache.Compile(`^(?:` + main + `)$`)
 	if err != nil {
 		return false
 	}
@@ -38,7 +39,7 @@ func patternAllowsShort(pattern string) bool {
 	}
 	var compiled []constraint
 	for _, c := range constraints {
-		re, err := regexp.Compile(`^(?:` + c.body + `)`)
+		re, err := regexcache.Compile(`^(?:` + c.body + `)`)
 		if err != nil {
 			return false
 		}
