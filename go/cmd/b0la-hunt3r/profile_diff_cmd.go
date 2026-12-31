@@ -40,31 +40,51 @@ func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
 			files = append(files, arg)
 			continue
 		}
-		if seenFlag[arg] && arg != "--baseline" {
+		// Value flags accept --name=value (house rule,
+		// wave 12; glued form added lane I 2026-12-31).
+		// A glued value on --json stays a usage error.
+		name, gluedValue, glued := strings.Cut(arg, "=")
+		if seenFlag[name] && name != "--baseline" {
 			fmt.Fprintln(stderr, profileDiffUsage)
 			return 2
 		}
-		seenFlag[arg] = true
-		switch arg {
+		seenFlag[name] = true
+		value := gluedValue
+		if !glued && name != "--json" {
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+				fmt.Fprintln(stderr, profileDiffUsage)
+				return 2
+			}
+			value = argv[i+1]
+		}
+		switch name {
 		case "--baseline":
-			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+			if value == "" {
 				fmt.Fprintln(stderr, profileDiffUsage)
 				return 2
 			}
-			i++
-			baselineFiles = append(baselineFiles, argv[i])
+			if !glued {
+				i++
+			}
+			baselineFiles = append(baselineFiles, value)
 		case "--profile", "--content-type":
-			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+			if value == "" {
 				fmt.Fprintln(stderr, profileDiffUsage)
 				return 2
 			}
-			if arg == "--profile" {
-				profileName, profileSet = argv[i+1], true
+			if name == "--profile" {
+				profileName, profileSet = value, true
 			} else {
-				contentType, contentTypeSet = argv[i+1], true
+				contentType, contentTypeSet = value, true
 			}
-			i++
+			if !glued {
+				i++
+			}
 		case "--json":
+			if glued {
+				fmt.Fprintln(stderr, profileDiffUsage)
+				return 2
+			}
 			asJSON = true
 		default:
 			// Never echo the argument: an unknown

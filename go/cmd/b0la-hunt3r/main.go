@@ -156,7 +156,7 @@
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
 //	matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
 //	                           matrix JSON to client Markdown report
-//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
+//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
 //	                           evidence packs + matrix JSON to one client report (confirmed only)
 //	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
 //	                           batch write/delete authorization matrix
@@ -468,13 +468,14 @@
 //	verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--baseline <file> ...] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
-//	menu  interactive launcher [1]-[14] (CLI 198, 2026-12-23)
+//	menu  interactive launcher [1]-[15] (CLI 198, 2026-12-23)
 //	permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]  spec-driven role-pair permutation plan, planning only, no traffic sent (CLI 199, 2026-12-25)
 //	perm-coverage [--json] [--require-complete] [--emit-untested] <plan.json> <executed.json>  permutation plan execution-coverage accounting, untested rows explicit, offline (CLI 200, 2026-12-26)
 //	perm-diff [--json] [--fail-on-regression] [--fail-on-new-untested] [--fail-on-new-confirmed] [--min-coverage <pct>] [--max-change-percent <pct>] [--emit-worklist] <baseline-coverage.json> <current-coverage.json>  baseline-vs-current coverage diff, regression gate, offline (CLI 201, 2026-12-27)
 //	perm-trend [--json] [--fail-on-flap] [--fail-on-any-regression] [--fail-on-coverage-drop] [--fail-on-final-confirmed] [--min-final-coverage <pct>] <coverage1.json> <coverage2.json> <coverage3.json> [...]  multi-snapshot coverage trend, flapping rows, offline (CLI 202, 2026-12-28)
 //	telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>  passive access+auth+ownership join, violation labels, offline (CLI 203, 2026-12-29)
 //	fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>  false-positive triage: owner/attacker/unauthenticated marker proof, offline (CLI 204, 2026-12-30)
+//	norm-audit [--json] [--fail-on-dangerous] [--fail-on-risky] [--fail-on-unexplained] [--max-dangerous <n>] <cases.json>  normalisation audit: private paths never stripped before diffing, offline (CLI 205, 2026-12-31)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -718,6 +719,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdTelemetryBola(argv[1:], stdout, stderr)
 		case "fp-triage":
 			return cmdFPTriage(argv[1:], stdout, stderr)
+		case "norm-audit":
+			return cmdNormAudit(argv[1:], stdout, stderr)
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
@@ -1113,6 +1116,14 @@ func run(argv []string, stdout, stderr io.Writer) int {
 		case "round2-plan":
 			return cmdMutationPlan(argv[1:], stdout, stderr)
 		case "--version", "-version":
+			if len(argv) > 1 {
+				// Trailing arguments are never
+				// silently ignored (lane I
+				// 2026-12-31); the extra argument
+				// itself is not echoed.
+				fmt.Fprintln(stderr, "usage: b0la-hunt3r --version")
+				return 2
+			}
 			fmt.Fprintf(stdout, "B0LA-HUNT3R %s\n", version)
 			return 0
 		}
@@ -1127,6 +1138,18 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 	for _, a := range argv {
 		if strings.HasPrefix(a, "-") {
 			fmt.Fprintf(stderr, "unrecognised argument: %s\n", flagNameOnly(a))
+			return 2
+		}
+		if target != "" {
+			// Exactly one bare target is
+			// scope-checked; keeping only the
+			// last positional silently dropped
+			// an earlier (possibly out-of-scope)
+			// target or a mistyped subcommand
+			// (lane I 2026-12-31). The extra
+			// argument is not echoed: it may
+			// carry a credential in its query.
+			fmt.Fprintln(stderr, "ERROR: exactly one target URL may be given")
 			return 2
 		}
 		target = a
@@ -1199,7 +1222,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]")
@@ -1348,6 +1371,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r perm-trend [--json] [--fail-on-flap] [--fail-on-any-regression] [--fail-on-coverage-drop] [--fail-on-final-confirmed] [--min-final-coverage <pct>] <coverage1.json> <coverage2.json> <coverage3.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r norm-audit [--json] [--fail-on-dangerous] [--fail-on-risky] [--fail-on-unexplained] [--max-dangerous <n>] <cases.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -4725,6 +4749,15 @@ func cmdRecord(argv []string, stdout, stderr io.Writer) int {
 // flags and the positional seed URLs; it prints a usage line and
 // returns false on any problem.
 func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, creds, outDir, seedsFile string, urls []string, workers int, headers bool, ok bool) {
+	// Glued forms, duplicates and empty/flag-like
+	// values refuse like every other command
+	// (lane I 2026-12-31).
+	argv, ok = normalizeValueFlags(argv,
+		[]string{"--flows", "--creds", "--out-dir",
+			"--seeds-file", "--workers"}, usage, stderr)
+	if !ok {
+		return "", "", "", "", nil, 0, false, false
+	}
 	workers = 1
 	for i := 0; i < len(argv); i++ {
 		var dst *string
@@ -4738,6 +4771,10 @@ func parseRecordFlags(argv []string, usage string, stderr io.Writer) (flows, cre
 		case "--seeds-file":
 			dst = &seedsFile
 		case "--headers":
+			if headers {
+				fmt.Fprintln(stderr, usage)
+				return "", "", "", "", nil, 0, false, false
+			}
 			headers = true
 			continue
 		case "--workers":
@@ -4797,6 +4834,11 @@ func loadSeedsFile(path string) ([]string, error) {
 // parseLoginFlags extracts the three required --flows/--creds/--out
 // flags; it prints a usage line and returns false on any problem.
 func parseLoginFlags(argv []string, usage string, stderr io.Writer) (flows, creds, out string, ok bool) {
+	argv, ok = normalizeValueFlags(argv,
+		[]string{"--flows", "--creds", "--out"}, usage, stderr)
+	if !ok {
+		return "", "", "", false
+	}
 	for i := 0; i < len(argv); i++ {
 		var dst *string
 		switch argv[i] {
@@ -4854,11 +4896,21 @@ func writeIdentitiesFile(ids []models.Identity, path string) error {
 // identity (mirrors the Python `import-har` subcommand): the
 // capture's headers and cookies are dropped, never stored.
 func cmdImportHar(argv []string, stdout, stderr io.Writer) int {
+	const usage = "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]"
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--as", "--out"}, usage, stderr)
+	if !ok {
+		return 2
+	}
 	var file, label, out string
 	var headers bool
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
 		case "--headers":
+			if headers {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			headers = true
 		case "--as":
 			if i+1 >= len(argv) {

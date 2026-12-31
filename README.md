@@ -9,7 +9,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go"/>
   <img src="https://img.shields.io/badge/tests-11%2C199-brightgreen?style=for-the-badge" alt="Tests"/>
-  <img src="https://img.shields.io/badge/CLI-204_commands-FF3860?style=for-the-badge" alt="CLI"/>
+  <img src="https://img.shields.io/badge/CLI-205_commands-FF3860?style=for-the-badge" alt="CLI"/>
   <img src="https://img.shields.io/badge/license-MIT-D4AF37?style=for-the-badge" alt="MIT"/>
 </p>
 
@@ -29,7 +29,7 @@ git clone https://github.com/juraijmughal378-png/b0la-hunt3r.git
 cd b0la-hunt3r
 chmod +x install.sh
 ./install.sh        # press 1
-b0la-hunt3r menu    # select [1]-[14], 0 to exit
+b0la-hunt3r menu    # select [1]-[15], 0 to exit
 ```
 
 Try the bundled sample: menu **[1]** → `examples/sample-export.json`
@@ -67,7 +67,7 @@ flowchart LR
 
 ## 🧰 Inside
 
-204 CLI commands · 221 internal packages · 11,199 Go tests · permutation planner + coverage accounting + coverage-diff regression gate + coverage-trend flapping detection + passive telemetry BOLA join + false-positive triage for Autorize-style flags · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (198 tests)
+205 CLI commands · 223 internal packages · 11,739 Go tests · permutation planner + coverage accounting + coverage-diff regression gate + coverage-trend flapping detection + passive telemetry BOLA join + false-positive triage for Autorize-style flags + normalisation audit (private paths never stripped) · GraphQL paths · BFLA · mass assignment · JWT inventory · exposure detection · SARIF/HTML/Markdown reports · Autorize comparison harness · Python reference implementation (202 tests)
 
 ## 🗓️ The build
 

@@ -274,12 +274,25 @@ func cmdMutationShapePlan(argv []string, stdout, stderr io.Writer) int {
 	valueFlags["--body-kind"] = &bodyKind
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
-		if seen[arg] {
+		// Value flags accept --name=value (house
+		// rule, wave 12; glued form lane I
+		// 2026-12-31); a glued bool value or an
+		// empty glued value is a usage error.
+		name, gluedValue, glued := strings.Cut(arg, "=")
+		if seen[name] {
 			fmt.Fprintln(stderr, mutationPlanUsage)
 			return 2
 		}
-		seen[arg] = true
-		if dst, ok := valueFlags[arg]; ok {
+		seen[name] = true
+		if dst, ok := valueFlags[name]; ok {
+			if glued {
+				if gluedValue == "" {
+					fmt.Fprintln(stderr, mutationPlanUsage)
+					return 2
+				}
+				*dst = gluedValue
+				continue
+			}
 			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
 				fmt.Fprintln(stderr, mutationPlanUsage)
 				return 2
@@ -287,6 +300,10 @@ func cmdMutationShapePlan(argv []string, stdout, stderr io.Writer) int {
 			*dst = argv[i+1]
 			i++
 			continue
+		}
+		if glued {
+			fmt.Fprintln(stderr, mutationPlanUsage)
+			return 2
 		}
 		switch arg {
 		case "--shape":

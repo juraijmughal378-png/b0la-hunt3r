@@ -111,6 +111,9 @@ def _legacy_main(argv: list[str]) -> int:
         print("  b0la-hunt3r exposure --spec <spec.json> <export.json> [...]")
         print("  b0la-hunt3r jwt-claims <identities.yaml>")
         print("  b0la-hunt3r depgraph --spec <spec.json>")
+        print("  b0la-hunt3r import-har <file.har> --as <label> --out <export.json>")
+        print("  b0la-hunt3r ids <export.json> [...]")
+        print("  b0la-hunt3r spec-security --spec <spec.json>")
         print()
         print("Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
         return 0

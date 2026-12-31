@@ -644,3 +644,4 @@ alice's thing 42 content).
   empty-redacted / session-alias false positives,
   1 enforced, 1 inconclusive. Run:
   `b0la-hunt3r fp-triage examples/fp-triage.json`
+- `norm-audit.json` — normalisation audit example (5 cases).

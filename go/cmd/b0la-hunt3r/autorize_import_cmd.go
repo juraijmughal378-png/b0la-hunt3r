@@ -72,40 +72,87 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 		*dst = argv[i+1]
 		return true
 	}
+	// Value flags also accept --name=value (house
+	// rule, wave 12; glued form lane I 2026-12-31);
+	// an empty glued value is a missing value and a
+	// glued bool value is an unknown flag.
+	gluedFlag := func(value string, dst *string) bool {
+		if *dst != "" || value == "" {
+			return false
+		}
+		*dst = value
+		return true
+	}
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
-		switch a {
+		name, gluedValue, glued := strings.Cut(a, "=")
+		switch name {
 		case "--json":
+			if glued {
+				fmt.Fprintln(stderr, "ERROR: unknown flag (name withheld)")
+				return 2
+			}
 			if asJSON {
 				fmt.Fprintln(stderr, "ERROR: duplicate --json flag")
 				return 2
 			}
 			asJSON = true
 		case "--csv":
+			if glued {
+				fmt.Fprintln(stderr, "ERROR: unknown flag (name withheld)")
+				return 2
+			}
 			if asCSV {
 				fmt.Fprintln(stderr, "ERROR: duplicate --csv flag")
 				return 2
 			}
 			asCSV = true
 		case "--emit-truth":
+			if glued {
+				fmt.Fprintln(stderr, "ERROR: unknown flag (name withheld)")
+				return 2
+			}
 			if emitTruth {
 				fmt.Fprintln(stderr, "ERROR: duplicate --emit-truth flag")
 				return 2
 			}
 			emitTruth = true
 		case "--truth":
+			if glued {
+				if !gluedFlag(gluedValue, &truthPath) {
+					fmt.Fprintln(stderr, autorizeImportUsage)
+					return 2
+				}
+				continue
+			}
 			if !valueFlag(i, &truthPath) {
 				fmt.Fprintln(stderr, autorizeImportUsage)
 				return 2
 			}
 			i++
 		case "--truth-from-manifest":
+			if glued {
+				if !gluedFlag(gluedValue, &manifestPath) {
+					fmt.Fprintln(stderr, autorizeImportUsage)
+					return 2
+				}
+				continue
+			}
 			if !valueFlag(i, &manifestPath) {
 				fmt.Fprintln(stderr, autorizeImportUsage)
 				return 2
 			}
 			i++
 		case "--truth-seal":
+			if glued {
+				if truthSealGiven ||
+					!gluedFlag(gluedValue, &truthSeal) {
+					fmt.Fprintln(stderr, autorizeImportUsage)
+					return 2
+				}
+				truthSealGiven = true
+				continue
+			}
 			if truthSealGiven || !valueFlag(i, &truthSeal) {
 				fmt.Fprintln(stderr, autorizeImportUsage)
 				return 2
@@ -113,6 +160,15 @@ func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
 			truthSealGiven = true
 			i++
 		case "--manifest-seal":
+			if glued {
+				if manifestSealGiven ||
+					!gluedFlag(gluedValue, &manifestSeal) {
+					fmt.Fprintln(stderr, autorizeImportUsage)
+					return 2
+				}
+				manifestSealGiven = true
+				continue
+			}
 			if manifestSealGiven || !valueFlag(i, &manifestSeal) {
 				fmt.Fprintln(stderr, autorizeImportUsage)
 				return 2

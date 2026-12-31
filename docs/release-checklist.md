@@ -21,7 +21,8 @@ Update 2026-12-27: CLI 201 (`perm-diff`, menu [11]),
 218 internal packages. Update 2026-12-28: CLI 202
 (`perm-trend`, menu [12]), 219 internal packages. Update 2026-12-29: CLI 203
 (`telemetry-bola`, menu [13]), 220 internal packages. Update 2026-12-30: CLI 204
-(`fp-triage`, menu [14]), 221 internal packages; final test counts in that day's
+(`fp-triage`, menu [14]), 221 internal packages. Update 2026-12-31: CLI 205
+(`norm-audit`, menu [15]), 222 internal packages; final test counts in that day's
 `CHANGELOG.md` entry. This is a
 checklist of what stands between the current tree and a
 v1.0 release a client could be charged for. Nothing here

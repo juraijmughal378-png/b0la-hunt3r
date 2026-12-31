@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
@@ -64,7 +63,7 @@ func cmdPermCoverage(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	planRaw, err := os.ReadFile(positional[0])
+	planRaw, err := readBounded(positional[0], 16<<20)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot read plan: %s\n", errNoEcho(err, positional[0]))
 		return 2
@@ -74,7 +73,7 @@ func cmdPermCoverage(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
-	execRaw, err := os.ReadFile(positional[1])
+	execRaw, err := readBounded(positional[1], 16<<20)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot read executed record: %s\n", errNoEcho(err, positional[1]))
 		return 2

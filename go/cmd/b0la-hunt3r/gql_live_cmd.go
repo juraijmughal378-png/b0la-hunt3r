@@ -38,6 +38,15 @@ import (
 const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]"
 
 func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
+	// Value flags accept --name=value (house rule,
+	// wave 12; glued form lane I 2026-12-31).
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--mode", "--port", "--marker-file",
+			"--dvga-url", "--identities", "--owner", "--as",
+			"--identities-out"}, gqlLiveUsage, stderr)
+	if !ok {
+		return 2
+	}
 	mode := gqllab.Vulnerable
 	asJSON := false
 	serve := false

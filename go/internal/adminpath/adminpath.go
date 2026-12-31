@@ -109,9 +109,37 @@ var privilegedSegments = map[string]bool{
 }
 
 func isIDShaped(segment string) bool {
-	return numericRe.MatchString(segment) ||
+	if numericRe.MatchString(segment) ||
 		uuidRe.MatchString(segment) ||
-		objectIDRe.MatchString(segment)
+		objectIDRe.MatchString(segment) {
+		return true
+	}
+	// Grouped snowflake spellings (1234_5678_…, comma
+	// groups) and float spellings (…789.0) name the same
+	// object; printing them verbatim leaked the ID into
+	// the template and split aggregation (lane M).
+	trimmed := strings.TrimSuffix(segment, ".0")
+	if trimmed != segment && numericRe.MatchString(trimmed) {
+		return true
+	}
+	digits := strings.NewReplacer("_", "", ",", "").Replace(segment)
+	return len(digits) >= 7 && digits != segment && numericRe.MatchString(digits)
+}
+
+// unescapeRepeated decodes percent-escapes until stable
+// (bounded): a double-encoded spelling (%2561dmin,
+// %255fmethod, %2544ELETE) is what a twice-decoding
+// stack routes on, so the inventory judges that
+// spelling too (lane M, mirroring stateverify/bfla).
+func unescapeRepeated(s string) string {
+	for i := 0; i < 3 && strings.Contains(s, "%"); i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return s
 }
 
 func isRefusal(status int) bool {
@@ -187,6 +215,7 @@ func routeOf(rawURL string) (template, segment string) {
 		}
 		path = rest
 	}
+	path = unescapeRepeated(path)
 	segments := []string{}
 	for _, seg := range strings.FieldsFunc(foldLookalikes(path), func(r rune) bool {
 		return r == '/' || r == '\\'
@@ -391,6 +420,9 @@ func isAlnumRun(s string) bool {
 // segment: secret-shaped segments redact, the rest go
 // through the shared token/ID folding.
 func foldSegment(seg string) string {
+	if isIDShaped(seg) {
+		return "{id}"
+	}
 	if strings.Contains(seg, "@") {
 		return "{redacted}"
 	}
@@ -555,10 +587,11 @@ func pickOverride(values url.Values) string {
 	sort.Strings(keys)
 	for _, want := range []string{"_method", "method_override"} {
 		for _, key := range keys {
-			if strings.ToLower(foldLookalikes(key)) != want {
+			if strings.ToLower(foldLookalikes(unescapeRepeated(key))) != want {
 				continue
 			}
 			for _, value := range values[key] {
+				value = unescapeRepeated(value)
 				// An empty _method carries no verb; it must
 				// not block a real method_override (or a
 				// later duplicate) behind it (wave 37).
@@ -592,16 +625,89 @@ func effectiveMethod(ex models.Exchange, method string) string {
 			for _, want := range []string{"_method", "method_override"} {
 				for _, key := range keys {
 					var value string
-					if strings.ToLower(foldLookalikes(key)) == want &&
+					if strings.ToLower(foldLookalikes(unescapeRepeated(key))) == want &&
 						json.Unmarshal(obj[key], &value) == nil &&
-						strings.TrimSpace(foldLookalikes(value)) != "" {
-						override = value
+						strings.TrimSpace(foldLookalikes(unescapeRepeated(value))) != "" {
+						override = unescapeRepeated(value)
 						break jsonKeys
 					}
 				}
 			}
 		} else if form, err := url.ParseQuery(body); err == nil {
 			override = pickOverride(form)
+		}
+	}
+	if override == "" {
+		// Header-carried override (lane M): recordings do
+		// carry header values, and actionlevel already
+		// reads them; ignoring the header here let a
+		// tunnelled DELETE pool into a refused GET route.
+		for _, name := range []string{
+			"X-HTTP-Method-Override", "X-Method-Override", "X-HTTP-Method",
+		} {
+			for _, value := range models.HeaderValues(ex.RequestHeaders, name) {
+				if v := strings.TrimSpace(unescapeRepeated(value)); v != "" {
+					override = v
+					break
+				}
+			}
+			if override != "" {
+				break
+			}
+		}
+	}
+	if override == "" {
+		// Dispatch / matrix carriers (lane M wave2):
+		// ?action=delete and ;_method=DELETE exercised
+		// the write on a safe verb.
+		if parsed, err := url.Parse(cleanURL(ex.URL)); err == nil {
+			judge := func(name, value string) string {
+				name = strings.ToLower(unescapeRepeated(name))
+				value = unescapeRepeated(value)
+				if name == "_method" || name == "method_override" {
+					return value
+				}
+				switch name {
+				case "action", "op", "operation", "do", "cmd", "command":
+					for _, tok := range strings.FieldsFunc(strings.ToLower(value),
+						func(r rune) bool {
+							return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+						}) {
+						if adminWriteWords[tok] {
+							if tok == "delete" || tok == "trash" || tok == "destroy" ||
+								tok == "remove" || tok == "purge" {
+								return "DELETE"
+							}
+							return "POST"
+						}
+					}
+				}
+				return ""
+			}
+			for name, values := range parsed.Query() {
+				for _, v := range values {
+					if override = judge(name, v); override != "" {
+						break
+					}
+				}
+				if override != "" {
+					break
+				}
+			}
+			if override == "" {
+				for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+					for _, part := range strings.Split(seg, ";")[1:] {
+						if name, value, ok := strings.Cut(part, "="); ok {
+							if override = judge(name, value); override != "" {
+								break
+							}
+						}
+					}
+					if override != "" {
+						break
+					}
+				}
+			}
 		}
 	}
 	// A fullwidth/spaced override value spells the same
@@ -800,6 +906,14 @@ type Route struct {
 	// never prints it; it separates same-template routes
 	// on different surfaces and orders them deterministically.
 	origin string
+	// served lists identities actually served a success
+	// (lane M): Detail must not pool every route identity
+	// into the served set — the refused identity was
+	// named as served. servedKnown distinguishes Analyze
+	// output (possibly empty: unlabelled success) from a
+	// hand-built Route.
+	served      []string
+	servedKnown bool
 }
 
 // Detail explains the route in one sentence.
@@ -826,25 +940,33 @@ func (r Route) Detail() string {
 	if !privilegedSegments[segment] {
 		segment = "{redacted}"
 	}
-	identities := make([]string, 0, len(r.Identities))
+	servedSource := r.Identities
+	if r.servedKnown {
+		servedSource = r.served
+	}
+	identities := make([]string, 0, len(servedSource))
 	seenID := map[string]bool{}
-	for _, id := range r.Identities {
+	for _, id := range servedSource {
 		if label := normalizeLabel(id); label != "" && !seenID[label] {
 			seenID[label] = true
 			identities = append(identities, label)
 		}
 	}
+	servedTo := strings.Join(identities, ", ")
+	if servedTo == "" {
+		servedTo = "an unlabelled identity"
+	}
 	// Evidence guards (lane AC): a hand-built verdict whose
 	// own counts do not support it must not assert the signal.
 	switch {
-	case r.Verdict == VerdictOpen && r.Successes > 0 && r.Refusals == 0 && len(identities) > 0:
-		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "))
-	case r.Verdict == VerdictOpen && r.Successes > 0 && len(identities) > 0:
+	case r.Verdict == VerdictOpen && r.Successes > 0 && r.Refusals == 0 && (len(identities) > 0 || r.servedKnown):
+		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s with no refusal ever observed — no evidence of a role check; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, servedTo)
+	case r.Verdict == VerdictOpen && r.Successes > 0 && (len(identities) > 0 || r.servedKnown):
 		// Analyze's write-open shape: a refusal on one
 		// method/identity beside a served success. The
 		// refusal must be reported, not erased into
 		// "neither success nor refusal" (review 2026-12-28).
-		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s despite %d refusal(s) — the served path shows no evidence of the role check the refused path has; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, strings.Join(identities, ", "), r.Refusals)
+		return fmt.Sprintf("%s carries a privileged segment (%s) and served %d success(es) to %s despite %d refusal(s) — the served path shows no evidence of the role check the refused path has; recordings do not carry caller roles, so a low-privilege probe must confirm", template, segment, r.Successes, servedTo, r.Refusals)
 	case r.Verdict == VerdictRefused && r.Refusals > 0:
 		return fmt.Sprintf("%s carries a privileged segment (%s) and refused %d time(s) — some check exists on the route", template, segment, r.Refusals)
 	case r.Successes > 0 || r.Refusals > 0:
@@ -854,13 +976,63 @@ func (r Route) Detail() string {
 	}
 }
 
+// adminWriteWords mirrors actionlevel's write
+// vocabulary (lane M wave2): adminpath counted only 8
+// exact last segments, so GET …/share, …/export-and-trash
+// and …/delete/confirm successes pooled into refused.
+var adminWriteWords = map[string]bool{
+	"delete": true, "remove": true, "destroy": true, "update": true,
+	"edit": true, "modify": true, "save": true, "create": true,
+	"add": true, "approve": true, "reject": true, "cancel": true,
+	"share": true, "revoke": true, "publish": true, "unpublish": true,
+	"submit": true, "send": true, "pay": true, "transfer": true,
+	"archive": true, "unarchive": true, "restore": true,
+	"activate": true, "deactivate": true, "suspend": true,
+	"assign": true, "invite": true, "accept": true, "decline": true,
+	"confirm": true, "reset": true, "purge": true, "wipe": true,
+	"erase": true, "drop": true, "terminate": true, "disable": true,
+	"enable": true, "lock": true, "unlock": true, "unshare": true,
+	"trash": true, "undelete": true, "softdelete": true,
+	"discard": true, "deletion": true, "recover": true,
+	"quarantine": true, "hide": true, "suppress": true,
+	"tombstone": true, "retire": true, "bin": true,
+}
+
+func templateHasWriteWord(template string) bool {
+	for _, tok := range strings.FieldsFunc(strings.ToLower(template),
+		func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+		}) {
+		if adminWriteWords[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func isLoginBounceAdmin(ex models.Exchange) bool {
+	loc, _ := models.HeaderValue(ex.ResponseHeaders, "Location")
+	for _, seg := range strings.FieldsFunc(strings.ToLower(loc), func(r rune) bool {
+		return r == '/' || r == '?' || r == '#' || r == '&' || r == '='
+	}) {
+		switch seg {
+		case "login", "signin", "sign-in", "auth", "oauth", "sso":
+			return true
+		}
+	}
+	return false
+}
+
 // Analyze inventories privileged routes in the recordings,
 // in verdict-severity order, then template order.
 func Analyze(exchanges []models.Exchange) []Route {
 	type routeAgg struct {
 		route      Route
 		identities map[string]bool
+		served     map[string]bool
 		methods    map[string]bool
+		valKeys    map[string]bool
+		refKeys    map[string]bool
 	}
 	routes := map[string]*routeAgg{}
 	for _, ex := range exchanges {
@@ -873,9 +1045,12 @@ func Analyze(exchanges []models.Exchange) []Route {
 		agg, ok := routes[key]
 		if !ok {
 			agg = &routeAgg{
-				route:      Route{Template: template, Segment: segment, origin: origin},
+				route:      Route{Template: template, Segment: segment, origin: origin, servedKnown: true},
 				identities: map[string]bool{},
+				served:     map[string]bool{},
 				methods:    map[string]bool{},
+				valKeys:    map[string]bool{},
+				refKeys:    map[string]bool{},
 			}
 			routes[key] = agg
 		}
@@ -889,21 +1064,45 @@ func Analyze(exchanges []models.Exchange) []Route {
 		}
 		if isSuccess(ex.Status) {
 			agg.route.Successes++
-			if method == "PUT" || method == "PATCH" || method == "DELETE" || method == "POST" {
+			if label := normalizeLabel(ex.IdentityLabel); label != "" {
+				agg.served[label] = true
+			}
+			// PURGE and a state-changing subaction riding
+			// a safe verb (GET …/delete, the soft-delete
+			// shape) are write successes too (lane M): a
+			// refusal elsewhere must not mask them.
+			switch method {
+			case "PUT", "PATCH", "DELETE", "POST", "PURGE":
 				agg.route.WriteSuccesses++
+			default:
+				if templateHasWriteWord(template) {
+					agg.route.WriteSuccesses++
+				}
 			}
 		}
 		if isRefusal(ex.Status) {
 			agg.route.Refusals++
+			agg.refKeys[normalizeLabel(ex.IdentityLabel)+"\x00"+method] = true
 		}
 		if isValidationFailure(ex.Status) {
 			agg.route.ValidationFailures++
+			agg.valKeys[normalizeLabel(ex.IdentityLabel)+"\x00"+method] = true
+		}
+		if (ex.Status == 410 || ex.Status == 302 || ex.Status == 303) &&
+			(method == "PUT" || method == "PATCH" || method == "DELETE" ||
+				method == "POST" || method == "PURGE" ||
+				templateHasWriteWord(template)) &&
+			!isLoginBounceAdmin(ex) {
+			// Gone / PRG-redirect write evidence from an
+			// identity/method no refusal judged (lane M).
+			agg.valKeys[normalizeLabel(ex.IdentityLabel)+"\x00"+method] = true
 		}
 	}
 	out := []Route{}
 	for _, agg := range routes {
 		route := agg.route
 		route.Identities = sortedKeys(agg.identities)
+		route.served = sortedKeys(agg.served)
 		route.Methods = sortedKeys(agg.methods)
 		switch {
 		case route.WriteSuccesses > 0 || (route.Successes > 0 && route.Refusals == 0):
@@ -912,6 +1111,21 @@ func Analyze(exchanges []models.Exchange) []Route {
 			// not mask a write success — read guarded,
 			// write open is the BFLA shape.
 			route.Verdict = VerdictOpen
+		case func() bool {
+			for k := range agg.valKeys {
+				if !agg.refKeys[k] {
+					return true
+				}
+			}
+			return false
+		}():
+			// Validation evidence (400/409/422: passed
+			// authorisation, failed later) from an
+			// identity/method the refusal never judged
+			// must not pool into "some check exists"
+			// (lane M). Same identity+method validation
+			// beside its refusal stays refused (pinned).
+			route.Verdict = VerdictInconclusive
 		case route.Refusals > 0:
 			route.Verdict = VerdictRefused
 		default:

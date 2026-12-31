@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/coverage"
@@ -95,7 +94,7 @@ func cmdPermplan(argv []string, stdout, stderr io.Writer) int {
 		}
 		plan, err = permplan.Build(coverage.SpecOperations(spec), identities, nil)
 	case specPath == "" && len(positional) == 1 && len(identities) == 0:
-		raw, rerr := os.ReadFile(positional[0])
+		raw, rerr := readBounded(positional[0], 4<<20)
 		if rerr != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read request: %s\n", errNoEcho(rerr, positional[0]))
 			return 2

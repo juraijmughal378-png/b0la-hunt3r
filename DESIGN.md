@@ -3515,3 +3515,30 @@ counted separately. CI gates `--fail-on-confirmed`,
 ParseReport recount. Offline; records operator-supplied,
 authenticity not verified, a label is not an evidence
 pack.
+
+## 2026-12-31 — Normalisation audit (CLI 205, Week 5 day 2)
+
+`norm-audit` (`go/internal/normaudit`, menu [15]) audits
+the normalisation itself. Research 2026-12-31:
+normalising before diffing (CSRF, timestamps, request
+IDs, nonces, ETags, identity echo) kills false
+positives, but over-aggressive normalisation erases the
+leaked field (false negatives), and manual ignore-field
+rules are where that happens. The audit learns volatile
+paths from owner repeats, classifies every
+owner-vs-attacker differing JSON leaf (learned volatile,
+known volatile name, identity echo, operator-ignored,
+unexplained), and flags `dangerous_normalisation` when
+a declared private path or marker-bearing path would be
+stripped, `risky_normalisation` for uncorroborated
+ignore/single-repeat stripping, `unexplained_difference`
+for remaining diffs, `safe_normalisation` only when
+every diff is explained and no private path is stripped,
+and `inconclusive` for non-strict-JSON bodies.
+Similarity before/after is triage only and never
+confirms; marker proof stays with fp-triage/oracle.
+CI gates `--fail-on-dangerous`, `--fail-on-risky`,
+`--fail-on-unexplained`, `--max-dangerous`;
+`client-report --norm-audit` renders MD+HTML after
+strict ParseReport recount. Offline; records and rules
+operator-supplied, authenticity not verified.

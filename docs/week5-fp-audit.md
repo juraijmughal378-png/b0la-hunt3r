@@ -1,5 +1,18 @@
 # Week 5 (false-positive killers) — gap audit, 2026-12-22; updated 2026-12-26
 
+## Update 2026-12-31 — norm-audit (CLI 205)
+
+- `norm-audit` audits the normalisation itself: learned
+  volatile paths from owner repeats, known volatile
+  names, identity echo and operator ignore rules are
+  checked against declared private paths and
+  marker-bearing paths. Stripping private data is
+  `dangerous_normalisation`; uncorroborated
+  ignore/single-repeat stripping is
+  `risky_normalisation`; similarity never confirms.
+  Menu [15], client-report `--norm-audit`, bundled
+  5-case sample. Offline, operator records.
+
 ## Update 2026-12-26 — held-out pairs + learned variance
 
 - **Held-out hunt (~115 pairs, differ + soft200):**

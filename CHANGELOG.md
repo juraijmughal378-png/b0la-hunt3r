@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-31 (Week 5 day 2, local-only) — normalisation audit, adversarial waves
+
+- **norm-audit (CLI 205)**: audits whether response
+  normalisation (volatile-field stripping, similarity)
+  can hide a private leak: dangerous/risky/safe/
+  unexplained/inconclusive per case, similarity-after
+  never explains a dangerous case, CI gate, strict
+  ParseReport recount. Menu [15]; client-report
+  `--norm-audit` MD+HTML. Example 5 cases, 1 each class.
+- **Adversarial waves**: oracle identity binding
+  (exchange tag/owner label), HEAD-body inconclusive,
+  hex MarkerHash binding; replay nested-bracket and
+  purpose-credential carriers, scrubber DoS 100s->2.4s;
+  GraphQL fabricated cross-serve refusal; identities
+  same-principal JWT/Basic/cookie duplicate refusal;
+  fptriage truncated-search inconclusive; telemetry
+  public state-changing violation; perm diff/plan/
+  coverage/trend fixes; report calibration validation
+  and PII redaction order; regexcache bounded cache
+  applied to 1,071 dynamic compile sites (signals
+  stress 53.7s isolated -> 31.2s under parallel load,
+  30s bound still not met, not raised); menu/install
+  input hardening; Python parity 202 tests.
+- Tests: 11,739 Go tests, 205 fuzz, 134 benchmarks,
+  223 internal packages, CLI 205, Python 202.
+  Full suite: 220 packages ok; cmd/clipboard/differ
+  failures fixed or timing flakes re-verified isolated;
+  signals stress bound still red under load.
+
 ## 2026-12-30 (Week 5 day 1, local-only) — false-positive triage, adversarial waves
 
 - **fp-triage (CLI 204)**: offline triage of Autorize-style

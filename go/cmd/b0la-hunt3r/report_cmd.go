@@ -14,6 +14,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/normaudit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packsign"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/permcoverage"
@@ -37,7 +38,7 @@ func cmdPlanLint(argv []string, stdout, stderr io.Writer) int {
 	}
 	exit := 0
 	for _, path := range argv {
-		raw, err := os.ReadFile(path)
+		raw, err := readBounded(path, 16<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read plan: %s\n", errNoEcho(err, path))
 			return 2
@@ -123,7 +124,7 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 	if !fs.require("--owner", "--as", "--in") {
 		return 2
 	}
-	raw, err := os.ReadFile(fs.values["--in"])
+	raw, err := readBounded(fs.values["--in"], 32<<20)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: cannot read matrix input: %s\n", errNoEcho(err, fs.values["--in"]))
 		return 2
@@ -162,6 +163,15 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 // canary, and plan-lint it before any traffic.
 func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]"
+	// Glued forms, duplicates and empty/flag-like
+	// values refuse like every other command
+	// (lane I 2026-12-31: duplicates silently
+	// overwrote, a flag-like value was swallowed).
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--owner", "--peer", "--out"}, usage, stderr)
+	if !ok {
+		return 2
+	}
 	var owner, peer, out string
 	var exports []string
 	for i := 0; i < len(argv); i++ {
@@ -260,6 +270,11 @@ func cmdLabRecipes(argv []string, stdout, stderr io.Writer) int {
 // packs and validates each against the proof contract.
 func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>"
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--out"}, usage, stderr)
+	if !ok {
+		return 2
+	}
 	var out, dir string
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
@@ -272,6 +287,14 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 			out = argv[i]
 		default:
 			if len(argv[i]) > 0 && argv[i][0] == '-' {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
+			if dir != "" {
+				// Exactly one packs directory;
+				// keeping only the last silently
+				// dropped the earlier one
+				// (lane I 2026-12-31).
 				fmt.Fprintln(stderr, usage)
 				return 2
 			}
@@ -316,12 +339,21 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 // no traffic.
 func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]"
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--owner-id", "--other-id", "--out"}, usage, stderr)
+	if !ok {
+		return 2
+	}
 	var ownerID, otherID, out string
 	includeTypeConfusion := false
 	var exports []string
 	for i := 0; i < len(argv); i++ {
 		switch argv[i] {
 		case "--include-type-confusion":
+			if includeTypeConfusion {
+				fmt.Fprintln(stderr, usage)
+				return 2
+			}
 			// Opt-in Relay global-ID type-confusion
 			// probes, emitted under their own kind and
 			// never auto-confirmable.
@@ -421,9 +453,9 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
 func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	argv, ok := normalizeValueFlags(argv,
-		[]string{"--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--owner", "--as", "--format", "--out"},
+		[]string{"--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--owner", "--as", "--format", "--out"},
 		usage, stderr)
 	if !ok {
 		return 2
@@ -439,7 +471,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -465,7 +497,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		IncludeTaxonomy: includeTaxonomy,
 	}
 	for _, path := range packPaths {
-		raw, err := os.ReadFile(path)
+		raw, err := readBounded(path, 64<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read evidence pack: %s\n", errNoEcho(err, path))
 			return 2
@@ -480,7 +512,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			packIntegrityFor(path))
 	}
 	if values["--coverage"] != "" {
-		raw, err := os.ReadFile(values["--coverage"])
+		raw, err := readBounded(values["--coverage"], 16<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read coverage input: %s\n", errNoEcho(err, values["--coverage"]))
 			return 2
@@ -493,7 +525,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		in.Coverage = cov
 	}
 	if values["--coverage-diff"] != "" {
-		raw, err := os.ReadFile(values["--coverage-diff"])
+		raw, err := readBounded(values["--coverage-diff"], 16<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read coverage-diff input: %s\n", errNoEcho(err, values["--coverage-diff"]))
 			return 2
@@ -506,7 +538,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		in.CoverageDiff = diff
 	}
 	if values["--coverage-trend"] != "" {
-		raw, err := os.ReadFile(values["--coverage-trend"])
+		raw, err := readBounded(values["--coverage-trend"], 32<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read coverage-trend input: %s\n", errNoEcho(err, values["--coverage-trend"]))
 			return 2
@@ -519,7 +551,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		in.CoverageTrend = trend
 	}
 	if values["--telemetry"] != "" {
-		raw, err := os.ReadFile(values["--telemetry"])
+		raw, err := readBounded(values["--telemetry"], 32<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read telemetry input: %s\n", errNoEcho(err, values["--telemetry"]))
 			return 2
@@ -532,7 +564,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		in.Telemetry = tel
 	}
 	if values["--fp-triage"] != "" {
-		raw, err := os.ReadFile(values["--fp-triage"])
+		raw, err := readBounded(values["--fp-triage"], 32<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read fp-triage input: %s\n", errNoEcho(err, values["--fp-triage"]))
 			return 2
@@ -544,8 +576,21 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 		}
 		in.FPTriage = fp
 	}
+	if values["--norm-audit"] != "" {
+		raw, err := readBounded(values["--norm-audit"], 32<<20)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read norm-audit input: %s\n", errNoEcho(err, values["--norm-audit"]))
+			return 2
+		}
+		na, err := normAuditSummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.NormAudit = na
+	}
 	if values["--matrix"] != "" {
-		raw, err := os.ReadFile(values["--matrix"])
+		raw, err := readBounded(values["--matrix"], 32<<20)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: cannot read matrix input: %s\n", errNoEcho(err, values["--matrix"]))
 			return 2
@@ -778,6 +823,27 @@ func fpTriageSummaryFromJSON(raw []byte) (*clientreport.FPTriageSummary, error) 
 		if r.Verdict == "confirmed_leak" && len(sum.ConfirmedLines) < 50 {
 			sum.ConfirmedLines = append(sum.ConfirmedLines, fmt.Sprintf("#%d %s %s owner %s attacker %s markers %d/%d state_changing=%v",
 				r.Index, r.Method, r.Path, r.Owner, r.Attacker, r.MarkersInAtk, r.MarkersTotal, r.StateChanging))
+		}
+	}
+	return sum, nil
+}
+
+// normAuditSummaryFromJSON converts norm-audit --json
+// after strict ParseReport recount (CLI 205).
+func normAuditSummaryFromJSON(raw []byte) (*clientreport.NormAuditSummary, error) {
+	rep, err := normaudit.ParseReport(raw)
+	if err != nil {
+		return nil, fmt.Errorf("norm-audit input refused: %w", err)
+	}
+	sum := &clientreport.NormAuditSummary{
+		Total: rep.Total, Dangerous: rep.Dangerous, Risky: rep.Risky,
+		Safe: rep.Safe, Unexplained: rep.Unexplained, Inconclusive: rep.Inconclusive,
+		GateTripped: rep.Gate.Tripped, GateReasons: rep.Gate.Reasons,
+	}
+	for _, r := range rep.Rows {
+		if r.Verdict == "dangerous_normalisation" && len(sum.DangerousLine) < 50 {
+			sum.DangerousLine = append(sum.DangerousLine, fmt.Sprintf("#%d %s %s owner %s attacker %s dangerous paths %s",
+				r.Index, r.Method, r.Path, r.Owner, r.Attacker, strings.Join(r.DangerousPaths, ",")))
 		}
 	}
 	return sum, nil

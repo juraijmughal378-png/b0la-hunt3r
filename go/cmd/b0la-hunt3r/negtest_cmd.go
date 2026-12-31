@@ -97,24 +97,50 @@ func cmdNegtest(argv []string, stdout, stderr io.Writer) int {
 			files = append(files, a)
 			continue
 		}
-		if seenFlag[a] {
+		// --out-dir accepts --out-dir=<dir> (house
+		// rule, wave 12; glued form lane I
+		// 2026-12-31). A glued bool value is a
+		// usage error.
+		name, gluedValue, glued := strings.Cut(a, "=")
+		if seenFlag[name] {
 			fmt.Fprintln(stderr, negtestUsage)
 			return 2
 		}
-		seenFlag[a] = true
-		switch a {
+		seenFlag[name] = true
+		switch name {
 		case "--out-dir":
-			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+			if glued {
+				outDir = gluedValue
+			} else {
+				if i+1 >= len(argv) ||
+					strings.HasPrefix(argv[i+1], "--") {
+					fmt.Fprintln(stderr, negtestUsage)
+					return 2
+				}
+				outDir = argv[i+1]
+				i++
+			}
+			if outDir == "" {
 				fmt.Fprintln(stderr, negtestUsage)
 				return 2
 			}
-			outDir = argv[i+1]
-			i++
 		case "--workflow":
+			if glued {
+				fmt.Fprintln(stderr, negtestUsage)
+				return 2
+			}
 			workflow = true
 		case "--force":
+			if glued {
+				fmt.Fprintln(stderr, negtestUsage)
+				return 2
+			}
 			force = true
 		case "--json":
+			if glued {
+				fmt.Fprintln(stderr, negtestUsage)
+				return 2
+			}
 			asJSON = true
 		default:
 			// Never echo the argument: an unknown

@@ -1620,6 +1620,24 @@ redacted / session-alias / enforced / inconclusive,
 plain exit 0, `--fail-on-confirmed` exit 1, input
 errors exit 2. See `docs/fp-triage.md`.
 
+## 35. Normalisation audit: `norm-audit` (2026-12-31)
+
+Audit the normalisation rules before trusting a diff:
+learned volatile paths come from owner repeats, and any
+rule that would strip a declared private or
+marker-bearing path is `dangerous_normalisation`.
+
+```text
+/tmp/b0la-hunt3r norm-audit examples/norm-audit.json
+/tmp/b0la-hunt3r norm-audit --fail-on-dangerous examples/norm-audit.json; echo $?
+```
+
+Expected for the bundled sample (verified 2026-12-31):
+5 cases, one each dangerous / risky / safe /
+unexplained / inconclusive, plain exit 0,
+`--fail-on-dangerous` exit 1, input errors exit 2.
+See `docs/norm-audit.md`.
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.

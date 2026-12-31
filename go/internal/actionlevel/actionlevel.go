@@ -117,11 +117,11 @@ const (
 // verbPriority orders the state-changing verbs by observed
 // BOLA frequency (research-2026-12-08 §2): PUT first, then
 // PATCH, DELETE, and POST sub-actions last.
-var verbPriority = []string{"PUT", "PATCH", "DELETE", "POST"}
+var verbPriority = []string{"PUT", "PATCH", "DELETE", "POST", "PURGE"}
 
 func isWriteVerb(method string) bool {
 	switch method {
-	case "PUT", "PATCH", "DELETE", "POST":
+	case "PUT", "PATCH", "DELETE", "POST", "PURGE":
 		return true
 	}
 	return false
@@ -202,6 +202,15 @@ var writeActionWords = map[string]bool{
 	"start": true, "stop": true, "upsert": true,
 	"insert": true, "upvote": true, "downvote": true,
 	"mute": true, "unmute": true, "purchase": true,
+	// Soft-delete vocabulary (lane M): a read-like head
+	// laundered export-and-trash / search/undelete /
+	// validate/softdelete into reads.
+	"trash": true, "undelete": true, "softdelete": true,
+	"discard": true, "deletion": true, "recover": true,
+	"quarantine": true, "hide": true, "suppress": true,
+	"tombstone": true, "retire": true, "bin": true,
+	"unpublish": true, "unarchive": true, "recycle": true,
+	"shred": true, "expunge": true,
 }
 
 // actionTokens splits a sub-action spelling on
@@ -322,6 +331,107 @@ func isRefusal(status int) bool {
 
 func isSuccess(status int) bool {
 	return status >= 200 && status < 300
+}
+
+// isWriteSuccess: 2xx, or a 303 Post/Redirect/Get whose
+// Location is not a login bounce — the classic form-write
+// success the 2xx-only gate called inconclusive (lane M).
+func isWriteSuccess(t touch) bool {
+	if isSuccess(t.status) {
+		return true
+	}
+	if (t.status != 302 && t.status != 303) ||
+		strings.TrimSpace(t.location) == "" {
+		return false
+	}
+	return !isLoginBounce(t.location)
+}
+
+// isLoginBounce judges redirect Locations by path
+// segment (lane M wave2): /api/authors and
+// /login-history are resources, not login bounces.
+func isLoginBounce(loc string) bool {
+	for _, seg := range strings.FieldsFunc(strings.ToLower(loc), func(r rune) bool {
+		return r == '/' || r == '?' || r == '#' || r == '&' || r == '='
+	}) {
+		switch seg {
+		case "login", "signin", "sign-in", "auth", "oauth", "sso":
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchWriteMethod spots action=/op= dispatch
+// carriers (query, matrix, form/JSON body) naming a
+// write action (lane M wave2): GET …?action=delete and
+// POST …/export {"action":"delete"} exercised the
+// write while the inventory read a read.
+func dispatchWriteMethod(ex models.Exchange) string {
+	judge := func(name, value string) string {
+		switch strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(
+			unescapeRepeated(name))) {
+		case "action", "op", "operation", "do", "cmd", "command":
+		default:
+			return ""
+		}
+		for _, tok := range actionTokens(unescapeRepeated(value)) {
+			if writeActionWords[tok] {
+				switch tok {
+				case "delete", "trash", "destroy", "remove", "purge", "deletion", "discard":
+					return "DELETE"
+				default:
+					return "POST"
+				}
+			}
+		}
+		return ""
+	}
+	if parsed, err := url.Parse(normalizeRawURL(ex.URL)); err == nil {
+		for name, values := range parsed.Query() {
+			for _, v := range values {
+				if m := judge(name, v); m != "" {
+					return m
+				}
+			}
+		}
+		for _, seg := range strings.Split(parsed.EscapedPath(), "/") {
+			for _, part := range strings.Split(seg, ";")[1:] {
+				if name, value, ok := strings.Cut(part, "="); ok {
+					if m := judge(name, value); m != "" {
+						return m
+					}
+				}
+			}
+		}
+	}
+	body := strings.TrimSpace(strings.TrimPrefix(ex.RequestBody, "\ufeff"))
+	if len(body) > 1<<20 {
+		body = body[:1<<20]
+	}
+	if strings.HasPrefix(body, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(body), &obj) == nil {
+			for name, value := range obj {
+				if str, ok := value.(string); ok {
+					if m := judge(name, str); m != "" {
+						return m
+					}
+				}
+			}
+		}
+	} else if body != "" {
+		for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			if name, value, ok := strings.Cut(pair, "="); ok {
+				if m := judge(name, value); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // foldLookalikeRune folds fullwidth ASCII and Cyrillic/
@@ -506,6 +616,21 @@ func normalizeMethod(method string) string {
 // write nor make the result depend on map iteration order.
 // Override to a safe/junk verb only changes nothing — the
 // recorded verb stands.
+// unescapeRepeated decodes percent-escapes until stable
+// (bounded): double-encoded override carriers
+// (%255Fmethod, _method=%2544ELETE) are what a
+// twice-decoding stack routes on (lane M).
+func unescapeRepeated(s string) string {
+	for i := 0; i < 3 && strings.Contains(s, "%"); i++ {
+		decoded, err := url.QueryUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return s
+}
+
 func effectiveMethod(ex models.Exchange, method string) string {
 	if method != "GET" && method != "HEAD" && method != "POST" {
 		return method
@@ -530,8 +655,10 @@ func effectiveMethod(ex models.Exchange, method string) string {
 			sort.Strings(keys)
 			for _, wanted := range []string{"_method", "method_override"} {
 				for _, name := range keys {
-					if strings.EqualFold(name, wanted) {
-						candidates = append(candidates, query[name]...)
+					if strings.EqualFold(unescapeRepeated(name), wanted) {
+						for _, v := range query[name] {
+							candidates = append(candidates, unescapeRepeated(v))
+						}
 					}
 				}
 			}
@@ -557,15 +684,9 @@ func effectiveMethod(ex models.Exchange, method string) string {
 				// The parameter name itself may be encoded
 				// (%5Fmethod=DELETE is _method to a form
 				// parser); decode it before matching.
-				if decoded, err := url.QueryUnescape(name); err == nil {
-					name = decoded
-				}
+				name = unescapeRepeated(name)
 				if strings.EqualFold(name, "_method") || strings.EqualFold(name, "method_override") {
-					if decoded, err := url.QueryUnescape(value); err == nil {
-						candidates = append(candidates, decoded)
-					} else {
-						candidates = append(candidates, value)
-					}
+					candidates = append(candidates, unescapeRepeated(value))
 				}
 			}
 		}
@@ -580,7 +701,9 @@ func effectiveMethod(ex models.Exchange, method string) string {
 		for _, value := range models.HeaderValues(ex.RequestHeaders, name) {
 			// A combined header line ("DELETE, GET") is a
 			// list of values, not one verb.
-			candidates = append(candidates, strings.Split(value, ",")...)
+			for _, v := range strings.Split(value, ",") {
+				candidates = append(candidates, unescapeRepeated(v))
+			}
 		}
 	}
 	if verb, ok := firstWrite(candidates); ok {
@@ -617,9 +740,10 @@ func jsonOverrideCandidates(body string) []string {
 		if err := decoder.Decode(&value); err != nil {
 			break
 		}
-		if strings.EqualFold(key, "_method") || strings.EqualFold(key, "method_override") {
+		if strings.EqualFold(unescapeRepeated(key), "_method") ||
+			strings.EqualFold(unescapeRepeated(key), "method_override") {
 			if verb, ok := value.(string); ok {
-				candidates = append(candidates, verb)
+				candidates = append(candidates, unescapeRepeated(verb))
 			}
 		}
 	}
@@ -704,10 +828,25 @@ func pathSegments(rawURL string) []string {
 		if i := strings.Index(seg, ";"); i >= 0 {
 			seg = seg[:i]
 		}
-		if strings.Contains(seg, "%") {
-			if decoded, err := url.PathUnescape(seg); err == nil {
-				seg = decoded
+		doubleSep := strings.Contains(strings.ToLower(seg), "%252f") ||
+			strings.Contains(strings.ToLower(seg), "%255c")
+		for i := 0; i < 3 && strings.Contains(seg, "%"); i++ {
+			decoded, err := url.PathUnescape(seg)
+			if err != nil || decoded == seg {
+				break
 			}
+			seg = decoded
+		}
+		if doubleSep {
+			// A double-encoded separator is a disguised
+			// route boundary (documents%252f9); a single
+			// %2F stays segment data (pinned above).
+			for _, sub := range strings.FieldsFunc(seg, func(r rune) bool {
+				return r == '/' || r == '\\'
+			}) {
+				out = append(out, sub)
+			}
+			continue
 		}
 		seg = strings.Map(func(r rune) rune {
 			if r < 0x20 || r == 0x7f {
@@ -918,6 +1057,25 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 			}
 		}
 	}
+	// Grouped (1234_5678_…, comma groups) and float
+	// (…789.0, trailing dot) snowflake spellings name the
+	// plain integer object (lane M); bounded to long
+	// digit runs so versions (1.0) stay route structure.
+	if trimmed := strings.TrimSuffix(seg, "."); trimmed != seg &&
+		len(trimmed) >= 7 && numericRe.MatchString(trimmed) {
+		return strings.TrimLeft(trimmed, "0"), "", true
+	}
+	if i := strings.Index(seg, "."); i >= 7 && numericRe.MatchString(seg[:i]) &&
+		strings.Trim(seg[i+1:], "0") == "" && seg[i+1:] != "" {
+		return strings.TrimLeft(seg[:i], "0"), "", true
+	}
+	if digits := strings.NewReplacer("_", "", ",", "").Replace(seg); digits != seg &&
+		len(digits) >= 7 && numericRe.MatchString(digits) {
+		return strings.TrimLeft(digits, "0"), "", true
+	}
+	if id, ok := scientificIntegerID(seg); ok {
+		return id, "", true
+	}
 	switch {
 	case numericRe.MatchString(seg):
 		id = strings.TrimLeft(seg, "0")
@@ -979,6 +1137,51 @@ func canonicalObjectID(segment string) (id, suffix string, ok bool) {
 		return seg, "", true
 	}
 	return "", "", false
+}
+
+// scientificIntegerID canonicalises an exact-integer
+// scientific spelling (1.234567890123456789e18) to the
+// plain snowflake integer it names (lane M). Inexact or
+// short forms stay opaque: precision must never merge
+// neighbouring objects.
+func scientificIntegerID(seg string) (string, bool) {
+	i := strings.IndexAny(seg, "eE")
+	if i <= 0 || i == len(seg)-1 {
+		return "", false
+	}
+	mantissa, expStr := seg[:i], seg[i+1:]
+	exp, err := strconv.Atoi(expStr)
+	if err != nil || exp < 0 || exp > 64 {
+		return "", false
+	}
+	intPart, fracPart, _ := strings.Cut(mantissa, ".")
+	if !numericRe.MatchString(intPart) ||
+		(fracPart != "" && !numericRe.MatchString(fracPart)) {
+		return "", false
+	}
+	digits := intPart + fracPart
+	shift := exp - len(fracPart)
+	switch {
+	case shift > 0:
+		if len(digits)+shift > 64 {
+			return "", false
+		}
+		digits += strings.Repeat("0", shift)
+	case shift < 0:
+		if -shift >= len(digits) ||
+			strings.Trim(digits[len(digits)+shift:], "0") != "" {
+			return "", false
+		}
+		digits = digits[:len(digits)+shift]
+	}
+	if len(digits) < 7 {
+		return "", false
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		digits = "0"
+	}
+	return digits, true
 }
 
 // displaySegment renders one template segment: secret
@@ -1276,7 +1479,7 @@ func (f Family) Detail() string {
 		// hand-built VerbStat is not write-coverage
 		// evidence (review 2026-12-30 second pass).
 		switch verb := normalizeMethod(v.Verb); verb {
-		case "PUT", "PATCH", "DELETE", "POST":
+		case "PUT", "PATCH", "DELETE", "POST", "PURGE":
 			if !seenVerbs[verb] {
 				seenVerbs[verb] = true
 				verbs = append(verbs, verb)
@@ -1400,6 +1603,7 @@ type touch struct {
 	identity string
 	method   string
 	status   int
+	location string
 }
 
 // Analyze inventories the action-level record of every object
@@ -1421,23 +1625,45 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if !ok {
 			continue
 		}
-		if method == "POST" && isReadLikeSubaction(subaction) {
+		if dispatch := dispatchWriteMethod(ex); dispatch != "" &&
+			(isReadVerb(method) || method == "POST") {
+			method = dispatch
+		} else if method == "POST" && isReadLikeSubaction(subaction) {
 			method = "GET" // read-like custom action, not a write
+		}
+		if isReadVerb(method) && subaction != "" {
+			// A state-changing subaction riding a safe
+			// verb (GET /9/delete, the soft-delete shape)
+			// exercised that write (lane M).
+			for _, tok := range actionTokens(subaction) {
+				if !writeActionWords[tok] {
+					continue
+				}
+				switch tok {
+				case "delete", "trash", "destroy", "remove", "purge", "deletion", "discard":
+					method = "DELETE"
+				default:
+					method = "POST"
+				}
+				break
+			}
 		}
 		familyKey := origin + "\x00" + template
 		key := familyKey + "\x00" + objectID
 		identity := normalizeLabel(ex.IdentityLabel)
+		location, _ := models.HeaderValue(ex.ResponseHeaders, "Location")
 		touches = append(touches, touch{
 			family:   familyKey,
 			object:   key,
 			identity: identity,
 			method:   method,
 			status:   ex.Status,
+			location: location,
 		})
 		collections[familyKey] = collection
 		// Touch must succeed (review 2026-12-27): a
 		// 500/302/400 touch is not ownership evidence.
-		if identity != "" && ex.Status >= 200 && ex.Status < 300 {
+		if identity != "" && (ex.Status >= 200 && ex.Status < 300 || ex.Status == 304) {
 			if objectIdentities[key] == nil {
 				objectIdentities[key] = map[string]bool{}
 			}
@@ -1489,7 +1715,10 @@ func Analyze(exchanges []models.Exchange) []Family {
 		}
 		if isReadVerb(t.method) {
 			fa.family.Reads++
-			if t.identity != "" && isSuccess(t.status) {
+			if t.identity != "" && (isSuccess(t.status) || t.status == 304 || t.status == 404 || t.status == 410) {
+				// A 404/410 owner re-read after a cross
+				// delete verifies the deletion exactly as
+				// a readable soft-deleted row does (lane M).
 				for writer := range crossWriters[t.object] {
 					if writer != t.identity {
 						fa.family.RereadAfterCrossWrite = true
@@ -1509,7 +1738,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		if t.identity != "" {
 			va.identities[t.identity] = true
 		}
-		if isSuccess(t.status) {
+		if isWriteSuccess(t) {
 			va.stat.Successes++
 		}
 		if isRefusal(t.status) {
@@ -1531,7 +1760,7 @@ func Analyze(exchanges []models.Exchange) []Family {
 		}
 		fa.family.CrossWrites++
 		va.stat.CrossAttempts++
-		if isSuccess(t.status) {
+		if isWriteSuccess(t) {
 			fa.family.CrossWriteSuccesses++
 			va.stat.CrossSuccesses++
 			if crossWriters[t.object] == nil {

@@ -73,15 +73,28 @@ func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
 	dir := ""
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
-		switch arg {
+		// Value flags accept --name=value (house rule,
+		// wave 12; glued form added lane I 2026-12-31).
+		// A glued value on a bool flag stays a usage
+		// error via the default branch.
+		name, gluedValue, glued := strings.Cut(arg, "=")
+		switch name {
 		case "--write-manifest", "--force", "--json", "--sign", "--keygen",
 			"--signature", "--signature-out", "--pubkey", "--key-out":
-			if seenFlag[arg] {
+			if seenFlag[name] {
 				fmt.Fprintln(stderr, verifyPackUsage)
 				return 2
 			}
-			seenFlag[arg] = true
-			switch arg {
+			seenFlag[name] = true
+			if glued {
+				switch name {
+				case "--write-manifest", "--force", "--json",
+					"--sign", "--keygen":
+					fmt.Fprintln(stderr, verifyPackUsage)
+					return 2
+				}
+			}
+			switch name {
 			case "--write-manifest":
 				writeManifest = true
 			case "--force":
@@ -94,21 +107,32 @@ func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
 				keygen = true
 			case "--signature", "--signature-out", "--pubkey", "--key-out":
 				// Value flags: the value is never echoed,
-				// including on a usage error.
-				if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "--") {
+				// including on a usage error. An empty
+				// glued or spaced value is a missing
+				// value.
+				value := gluedValue
+				if !glued {
+					if i+1 >= len(argv) ||
+						strings.HasPrefix(argv[i+1], "--") {
+						fmt.Fprintln(stderr, verifyPackUsage)
+						return 2
+					}
+					i++
+					value = argv[i]
+				}
+				if value == "" {
 					fmt.Fprintln(stderr, verifyPackUsage)
 					return 2
 				}
-				i++
-				switch arg {
+				switch name {
 				case "--signature":
-					signaturePath = argv[i]
+					signaturePath = value
 				case "--signature-out":
-					signatureOut = argv[i]
+					signatureOut = value
 				case "--pubkey":
-					pubkeyHex = argv[i]
+					pubkeyHex = value
 				case "--key-out":
-					keyOut = argv[i]
+					keyOut = value
 				}
 			}
 		default:

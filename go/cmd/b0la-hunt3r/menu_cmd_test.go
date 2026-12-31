@@ -94,12 +94,12 @@ func TestMenuExitChoice(t *testing.T) {
 }
 
 func TestMenuInvalidChoice(t *testing.T) {
-	for _, input := range []string{"15\n", "-1\n", "x\n", "\n", "  \n"} {
+	for _, input := range []string{"16\n", "-1\n", "x\n", "\n", "  \n"} {
 		code, out, _ := runMenu(input)
 		if code != 1 {
 			t.Errorf("input %q: exit = %d, want 1", input, code)
 		}
-		if !strings.Contains(out, "Invalid choice. Please enter 1 to 14 (0 to exit).") {
+		if !strings.Contains(out, "Invalid choice. Please enter 1 to 15 (0 to exit).") {
 			t.Errorf("input %q: missing invalid-choice message:\n%s", input, out)
 		}
 	}
@@ -373,5 +373,16 @@ func TestMenu14FPTriage(t *testing.T) {
 	}
 	if !strings.Contains(out, "[14] False-positive triage (fp-triage)") || !strings.Contains(out, "false-positive triage") {
 		t.Fatalf("[14] output:\n%s", out)
+	}
+}
+
+// [15] routes to norm-audit (CLI 205).
+func TestMenu15NormAudit(t *testing.T) {
+	code, out, errOut := runMenu("15\n../../../examples/norm-audit.json\n")
+	if code != 0 {
+		t.Fatalf("[15] exit=%d stderr=%s\n%s", code, errOut, out)
+	}
+	if !strings.Contains(out, "[15] Normalisation audit (norm-audit)") || !strings.Contains(out, "normalisation audit") {
+		t.Fatalf("[15] output:\n%s", out)
 	}
 }

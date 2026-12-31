@@ -80,7 +80,9 @@ coverage trend, flapping rows, offline) joined
 2026-12-28; `telemetry-bola` (203rd, passive
 access+auth+ownership join, offline) joined
 2026-12-29; `fp-triage` (204th, false-positive triage
-with marker proof, offline) joined 2026-12-30. (Historical dev-log ordinals call
+with marker proof, offline) joined 2026-12-30;
+`norm-audit` (205th, normalisation audit, offline)
+joined 2026-12-31. (Historical dev-log ordinals call
 `signed-url` the "52nd CLI" because `signals` — added
 2026-12-08 as the unified roll-up — was never given an
 ordinal, and every later total counted only the other
@@ -109,9 +111,9 @@ output and `cli-catalogue.md` by
 | Bench | 4 | `bench`, `similarity-bench`, `bench-manifest`, `autorize-import` |
 | ML ranking | 2 | `ml-export`, `ml-rank` (order only, oracle confirms) |
 | Proof core (live, scope-guarded) | 7 | `plant-canary`, `replay`, `verify-write`, `verify-action`, `authz-matrix`, `gql-live` (controlled local GraphQL lab), `delete-live` (controlled local DELETE lab) |
-| Proof-core offline tools | 16 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu`, `permplan`, `perm-coverage`, `perm-diff`, `perm-trend`, `telemetry-bola`, `fp-triage` |
+| Proof-core offline tools | 17 | `draft-plan`, `plan-lint`, `matrix-report`, `lab-recipes`, `evidence-index`, `mutate-plan`, `client-report`, `gql-paths`, `round2-plan`, `menu`, `permplan`, `perm-coverage`, `perm-diff`, `perm-trend`, `telemetry-bola`, `fp-triage`, `norm-audit` |
 | Client deliverables & triage (offline) | 6 | `taxonomy`, `negtest`, `report-lint`, `soft200-judge`, `verify-pack`, `profile-diff` |
-| **Total** | **204** | |
+| **Total** | **205** | |
 
 Full usage lines: [cli-catalogue.md](cli-catalogue.md).
 Report workflow: [usage-signals-reports.md](usage-signals-reports.md).

@@ -253,3 +253,15 @@ triage-only.
   state-changing confirmed counts, CI gates, and
   `client-report --coverage-trend` (MD+HTML). Offline;
   order/authenticity not verified, absent is not fixed.
+- `telemetry-bola` (CLI 203, 2026-12-29) passively joins
+  access/auth/ownership records; violation labels are
+  not evidence packs.
+- `fp-triage` (CLI 204, 2026-12-30) triages
+  Autorize-style flags; only private-marker proof
+  confirms a leak.
+- `norm-audit` (CLI 205, 2026-12-31) audits the
+  normalisation rules themselves so private paths are
+  never stripped before diffing; similarity never
+  confirms, and `client-report --norm-audit` renders
+  the accounting (MD+HTML). Offline; records and rules
+  operator-supplied, authenticity not verified.

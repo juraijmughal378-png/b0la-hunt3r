@@ -45,6 +45,11 @@ func deleteLabModeNames() []string {
 }
 
 func cmdDeleteLive(argv []string, stdout, stderr io.Writer) int {
+	argv, ok := normalizeValueFlags(argv,
+		[]string{"--mode"}, deleteLiveUsage, stderr)
+	if !ok {
+		return 2
+	}
 	mode := stateverify.DeleteLabVulnerable
 	modeSet, all, listModes, asJSON := false, false, false, false
 	seenFlag := map[string]bool{}

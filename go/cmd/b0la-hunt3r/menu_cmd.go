@@ -8,6 +8,35 @@ import (
 	"strings"
 )
 
+// menuMaxLine bounds one menu input line. A choice is
+// two characters and a file path is far shorter than
+// this; the bound exists so a hostile or accidental
+// endless line on stdin (a pasted binary, a redirected
+// recording) cannot grow memory without limit through
+// an unbounded ReadString (wave3 lane D).
+const menuMaxLine = 8192
+
+// readMenuLine reads one line, retaining at most
+// menuMaxLine bytes and discarding the rest of the
+// line, so the next prompt still starts at a line
+// boundary. EOF without a newline returns what arrived,
+// exactly as the previous ReadString call did.
+func readMenuLine(r *bufio.Reader) string {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if room := menuMaxLine - len(buf); room > 0 {
+			if len(chunk) > room {
+				chunk = chunk[:room]
+			}
+			buf = append(buf, chunk...)
+		}
+		if err != bufio.ErrBufferFull {
+			return string(buf)
+		}
+	}
+}
+
 // cmdMenuArgs is the dispatch entry point: menu takes no
 // arguments, so any extra arg is a usage error (exit 2) rather
 // than silently ignored.
@@ -20,7 +49,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[14] menu, reads one choice from stdin, and routes it. It is
+// [1]-[15] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -51,15 +80,14 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[12] Permutation trend (perm-trend)"+reset)
 	fmt.Fprintln(stdout, cyan+"[13] Telemetry BOLA join (telemetry-bola)"+reset)
 	fmt.Fprintln(stdout, cyan+"[14] False-positive triage (fp-triage)"+reset)
+	fmt.Fprintln(stdout, cyan+"[15] Normalisation audit (norm-audit)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
-	choice, _ := r.ReadString('\n')
-	choice = strings.TrimSpace(choice)
+	choice := strings.TrimSpace(readMenuLine(r))
 	ask := func(p string) string {
 		fmt.Fprint(stdout, yellow+p+reset)
-		s, _ := r.ReadString('\n')
-		return strings.TrimSpace(s)
+		return strings.TrimSpace(readMenuLine(r))
 	}
 	switch choice {
 	case "1":
@@ -109,10 +137,13 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	case "14":
 		// fp-triage (CLI 204): recorded cases file.
 		return cmdFPTriage([]string{ask("FP triage cases file: ")}, stdout, stderr)
+	case "15":
+		// norm-audit (CLI 205): recorded cases file.
+		return cmdNormAudit([]string{ask("Norm audit cases file: ")}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 14 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 15 (0 to exit)."+reset)
 		return 1
 	}
 }
