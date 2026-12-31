@@ -54,6 +54,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 // wsStripReplacer strips ASCII whitespace; hoisted
@@ -327,7 +328,7 @@ var (
 // name, making a bare use ambiguous for this scan.
 func nameShadowed(code, name string) bool {
 	q := regexp.QuoteMeta(name)
-	re := regexp.MustCompile(`\b(?:const|let|var|function|class)\s+` + q + `\b` +
+	re := regexcache.MustCompile(`\b(?:const|let|var|function|class)\s+` + q + `\b` +
 		`|\bcatch\s*\(\s*` + q + `\b|\([^)]*\b` + q + `\b[^)]*\)\s*=>|\b` + q + `\s*=>` +
 		`|\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\([^)]*\b` + q + `\b`)
 	return re.MatchString(code)
@@ -429,7 +430,7 @@ func constStrings(code string, literals []string,
 		// anywhere makes resolution ambiguous. (The
 		// const declaration itself is not a shadow.)
 		q := regexp.QuoteMeta(name)
-		re := regexp.MustCompile(`\b(?:let|var|function|class)\s+` + q + `\b` +
+		re := regexcache.MustCompile(`\b(?:let|var|function|class)\s+` + q + `\b` +
 			`|\bcatch\s*\(\s*` + q + `\b|\([^)]*\b` + q + `\b[^)]*\)\s*=>|\b` + q + `\s*=>` +
 			`|\bfunction\s*\*?\s*(?:[A-Za-z_$][\w$]*\s*)?\([^)]*\b` + q + `\b`)
 		if re.MatchString(code) {
@@ -485,7 +486,7 @@ func constStrings(code string, literals []string,
 			}
 			return "", false
 		}
-		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+		killRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))`)
 		if killRe.MatchString(code[found.end:pos]) {
 			return "", false
@@ -612,7 +613,7 @@ func scanCode(code string, literals []string, page *url.URL,
 			strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}")
 	}
 	liveEnd := func(d aliasDef) int {
-		killRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+		killRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 			`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|=(?:[^=>]|$))` +
 			`|(?:\+\+|--)\s*` + regexp.QuoteMeta(d.name) + `\b`)
 		if loc := killRe.FindStringIndex(code[d.defEnd:]); loc != nil {
@@ -754,13 +755,13 @@ func scanCode(code string, literals []string, page *url.URL,
 			var re *regexp.Regexp
 			switch d.method {
 			case "":
-				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				re = regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 					`\s*\.\s*(pushState|replaceState)(\s*\.\s*bind\s*\()`)
 			case "window":
-				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				re = regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 					`\s*\.\s*history\s*\.\s*(pushState|replaceState)(\s*\.\s*bind\s*\()`)
 			default:
-				re = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				re = regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 					`(\s*\.\s*bind\s*\()`)
 			}
 			for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
@@ -825,10 +826,10 @@ func scanCode(code string, literals []string, page *url.URL,
 			if d.method == "window" {
 				// Named child frames off a window alias:
 				// f.child.history.pushState(...).
-				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				useRe = regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 					`((?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\.\s*history\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
 			} else {
-				useRe = regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+				useRe = regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 					`()\s*\.\s*(pushState|replaceState)\s*(?:\.\s*(call|apply)\s*)?\(`)
 			}
 			for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
@@ -843,7 +844,7 @@ func scanCode(code string, literals []string, page *url.URL,
 			}
 			continue
 		}
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(d.name) +
 			`(?:\s*\.\s*(call|apply)\s*)?\s*\(`)
 		for _, m := range useRe.FindAllStringSubmatchIndex(code, -1) {
 			if live(m[0]) {
@@ -855,7 +856,7 @@ func scanCode(code string, literals []string, page *url.URL,
 					argsAt: m[1], mode: mode, preset: d.preset})
 			}
 		}
-		reflectRe := regexp.MustCompile(
+		reflectRe := regexcache.MustCompile(
 			`Reflect\s*\.\s*apply\s*\(\s*` + regexp.QuoteMeta(d.name) + `\b`)
 		for _, m := range reflectRe.FindAllStringIndex(code, -1) {
 			if live(m[0]) {
@@ -958,7 +959,7 @@ func scanCode(code string, literals []string, page *url.URL,
 			if !invoked {
 				if loc := bindAssignRe.FindStringSubmatchIndex(code[:m[0]]); loc != nil {
 					name := code[:m[0]][loc[2]:loc[3]]
-					invoked = regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+					invoked = regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 						`\s*\(`).MatchString(code[end:])
 				}
 			}

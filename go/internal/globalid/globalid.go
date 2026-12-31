@@ -775,6 +775,14 @@ func ScanQuery(query string) []Reference {
 	}
 	for _, call := range scanFields(clean) {
 		field, args := call.field, call.args
+		// A duplicated argument/input-field name is a
+		// first-wins/last-wins differential (lane H
+		// 2026-12-31): harvest neither spelling from
+		// this field, matching the inventory's refusal
+		// of the same document.
+		if duplicateArgName(args) {
+			continue
+		}
 		isNode := field == "node" || field == "nodes"
 		for offset := 0; offset < len(args); {
 			loc := argRe.FindStringSubmatchIndex(args[offset:])
@@ -825,6 +833,22 @@ func ScanQuery(query string) []Reference {
 	}
 	// Variable default values: query($id: ID = "...") carries
 	// the ID in the document even when variables omit it.
+	// A duplicated variable definition is a differential
+	// (lane H 2026-12-31): neither default is harvested.
+	dupVarDefault := map[string]bool{}
+	{
+		seen := map[string]bool{}
+		for _, m := range varDefaultRe.FindAllStringSubmatchIndex(clean, -1) {
+			if insideString(m[0]) {
+				continue
+			}
+			name := clean[m[2]:m[3]]
+			if seen[name] {
+				dupVarDefault[name] = true
+			}
+			seen[name] = true
+		}
+	}
 	for offset := 0; offset < len(clean); {
 		loc := varDefaultRe.FindStringSubmatchIndex(clean[offset:])
 		if loc == nil {
@@ -838,7 +862,7 @@ func ScanQuery(query string) []Reference {
 		raw := clean[rawStart:rawEnd]
 		start := offset + loc[0]
 		offset = rawEnd
-		if insideString(start) {
+		if insideString(start) || dupVarDefault[name] {
 			continue
 		}
 		if raw != "" && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9') &&
@@ -1245,6 +1269,15 @@ func ScanBody(body string) []Reference {
 	if trimmed == "" {
 		return nil
 	}
+	// A duplicated key inside variables is a
+	// first-wins/last-wins differential (lane H
+	// 2026-12-31): encoding/json would silently keep
+	// the last spelling, so harvest neither. (A
+	// duplicated envelope "query" key keeps the wave-38
+	// last-wins pin.)
+	if duplicateVariablesKey(body) {
+		return nil
+	}
 	decode := func(data string, v any) error {
 		dec := json.NewDecoder(strings.NewReader(data))
 		dec.UseNumber()
@@ -1567,4 +1600,77 @@ func maskForScan(query string) string {
 		}
 	}
 	return string(b)
+}
+
+// duplicateArgName reports whether an argument list
+// names the same argument or input field twice.
+func duplicateArgName(args string) bool {
+	seen := map[string]bool{}
+	for _, m := range argRe.FindAllStringSubmatch(args, -1) {
+		if seen[m[1]] {
+			return true
+		}
+		seen[m[1]] = true
+	}
+	return false
+}
+
+// duplicateVariablesKey reports whether the variables
+// object (at any depth inside it, batch envelopes
+// included) repeats a key. Invalid JSON reports false;
+// the caller's decode rejects it on its own terms. The
+// walk propagates token errors: dec.More() stays true
+// on malformed input, so a walk that swallowed the
+// error looped forever on "[\x00" (lane H fuzz,
+// 2026-12-31).
+func duplicateVariablesKey(body string) bool {
+	dec := json.NewDecoder(strings.NewReader(body))
+	// walk returns (duplicate, ok): ok false on any
+	// token error, which stops every enclosing loop.
+	var walk func(inVariables bool) (bool, bool)
+	walk = func(inVariables bool) (bool, bool) {
+		tok, err := dec.Token()
+		if err != nil {
+			return false, false
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			return false, true
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return false, false
+				}
+				key, _ := keyTok.(string)
+				if inVariables {
+					if seen[key] {
+						return true, true
+					}
+					seen[key] = true
+				}
+				if dup, ok := walk(inVariables || key == "variables"); dup || !ok {
+					return dup, ok
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return false, false
+			}
+		case '[':
+			for dec.More() {
+				if dup, ok := walk(inVariables); dup || !ok {
+					return dup, ok
+				}
+			}
+			if _, err := dec.Token(); err != nil {
+				return false, false
+			}
+		}
+		return false, true
+	}
+	dup, _ := walk(false)
+	return dup
 }

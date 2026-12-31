@@ -39,9 +39,106 @@ func foldLookalikesCasePreserving(s string) string {
 		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
+		if expanded, ok := foldExpansionCasePreserving(r); ok {
+			out = append(out, []rune(expanded)...)
+			continue
+		}
 		out = append(out, foldDecoratedCasePreserving(r))
 	}
 	return string(out)
+}
+
+// foldExpansionCasePreserving maps one rune that
+// displays as a letter sequence (or a plain letter
+// in another encoding) to that sequence, preserving
+// case (lane F 2026-12-31): precomposed accented
+// letters fold to their base exactly as their NFD
+// spelling does when the combining mark drops
+// (josé == jose+acute), ligatures to their letters,
+// Kelvin/Angstrom signs to K/A, Roman numerals,
+// subscript digits and halfwidth katakana to the
+// plain spelling. Without it each such twin split
+// one hole into two findings.
+func foldExpansionCasePreserving(r rune) (string, bool) {
+	switch {
+	case r >= 0xc0 && r <= 0xc5, r == 0x212b:
+		return "A", true
+	case r >= 0xe0 && r <= 0xe5:
+		return "a", true
+	case r == 0xc6:
+		return "AE", true
+	case r == 0xe6:
+		return "ae", true
+	case r == 0xc7:
+		return "C", true
+	case r == 0xe7:
+		return "c", true
+	case r >= 0xc8 && r <= 0xcb:
+		return "E", true
+	case r >= 0xe8 && r <= 0xeb:
+		return "e", true
+	case r >= 0xcc && r <= 0xcf:
+		return "I", true
+	case r >= 0xec && r <= 0xef:
+		return "i", true
+	case r == 0xd0:
+		return "D", true
+	case r == 0xf0:
+		return "d", true
+	case r == 0xd1:
+		return "N", true
+	case r == 0xf1:
+		return "n", true
+	case r >= 0xd2 && r <= 0xd6 || r == 0xd8:
+		return "O", true
+	case r >= 0xf2 && r <= 0xf6 || r == 0xf8:
+		return "o", true
+	case r == 0x152:
+		return "OE", true
+	case r == 0x153:
+		return "oe", true
+	case r >= 0xd9 && r <= 0xdc:
+		return "U", true
+	case r >= 0xf9 && r <= 0xfc:
+		return "u", true
+	case r == 0xdd:
+		return "Y", true
+	case r == 0xfd || r == 0xff:
+		return "y", true
+	case r == 0xde:
+		return "TH", true
+	case r == 0xfe:
+		return "th", true
+	case r == 0xdf:
+		return "ss", true
+	case r == 0x212a:
+		return "K", true
+	case r >= 0x2080 && r <= 0x2089:
+		return string(rune('0' + (r - 0x2080))), true
+	case r >= 0x2160 && r <= 0x216b:
+		return []string{"I", "II", "III", "IV", "V", "VI",
+			"VII", "VIII", "IX", "X", "XI", "XII"}[r-0x2160], true
+	case r >= 0x2170 && r <= 0x217b:
+		return []string{"i", "ii", "iii", "iv", "v", "vi",
+			"vii", "viii", "ix", "x", "xi", "xii"}[r-0x2170], true
+	case r >= 0xff66 && r <= 0xff9d:
+		return string([]rune("ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン")[r-0xff66]), true
+	}
+	switch r {
+	case 0xfb00:
+		return "ff", true
+	case 0xfb01:
+		return "fi", true
+	case 0xfb02:
+		return "fl", true
+	case 0xfb03:
+		return "ffi", true
+	case 0xfb04:
+		return "ffl", true
+	case 0xfb05, 0xfb06:
+		return "st", true
+	}
+	return "", false
 }
 
 func foldDecoratedCasePreserving(r rune) rune {

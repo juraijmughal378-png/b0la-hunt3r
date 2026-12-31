@@ -167,6 +167,85 @@ var confusables = map[rune]rune{
 }
 var ligatureTail = map[rune]string{'ﬁ': "i", 'ﬂ': "l", 'ﬀ': "f", 'ﬃ': "fi", 'ﬄ': "fl"}
 
+// foldCompatRune maps a compatibility/invisible spelling
+// to the plain text a reader sees (lane C 2026-12-31,
+// mirroring oracle/proofcontract): invisible fillers,
+// variation selectors and combining marks vanish (so NFD
+// and NFC spellings fold together), mathematical and
+// circled letters become ASCII, and precomposed accented
+// Latin letters become their base letter. ok=false means
+// keep the rune as-is.
+func foldCompatRune(r rune) (string, bool) {
+	if r < 0x80 {
+		return "", false // every folded form is non-ASCII
+	}
+	switch r {
+	case 0x2800, 0x115f, 0x1160, 0x3164, 0xffa0, 0x17b4,
+		0x17b5, 0x180b, 0x180c, 0x180d, 0x180f, 0xfffe, 0xffff:
+		return "", true
+	case 'ı':
+		return "i", true
+	case 'ς':
+		return "σ", true
+	case '。', '｡':
+		return ".", true
+	}
+	if r >= 0xfe00 && r <= 0xfe0f || r >= 0xe0100 && r <= 0xe01ef {
+		return "", true
+	}
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+		return "", true
+	}
+	// Mathematical alphanumeric styles: 52-rune blocks
+	// (A-Z then a-z) from U+1D400, digits from U+1D7CE.
+	if r >= 0x1d400 && r <= 0x1d6a3 {
+		off := (r - 0x1d400) % 52
+		if off < 26 {
+			return string(rune('a' + off)), true
+		}
+		return string(rune('a' + off - 26)), true
+	}
+	if r >= 0x1d7ce && r <= 0x1d7ff {
+		return string(rune('0' + (r-0x1d7ce)%10)), true
+	}
+	switch {
+	case r >= 0x24b6 && r <= 0x24cf: // circled capitals
+		return string(rune('a' + r - 0x24b6)), true
+	case r >= 0x24d0 && r <= 0x24e9: // circled small
+		return string(rune('a' + r - 0x24d0)), true
+	case r >= 0x249c && r <= 0x24b5: // parenthesised small
+		return string(rune('a' + r - 0x249c)), true
+	}
+	// Precomposed accented Latin-1 (input lower-cased by
+	// the caller where it matters; handle both cases).
+	lr := unicode.ToLower(r)
+	switch {
+	case lr >= 0xe0 && lr <= 0xe5:
+		return "a", true
+	case lr == 0xe6:
+		return "ae", true
+	case lr == 0xe7:
+		return "c", true
+	case lr >= 0xe8 && lr <= 0xeb:
+		return "e", true
+	case lr >= 0xec && lr <= 0xef:
+		return "i", true
+	case lr == 0xf0:
+		return "d", true
+	case lr == 0xf1:
+		return "n", true
+	case lr >= 0xf2 && lr <= 0xf6 || lr == 0xf8:
+		return "o", true
+	case lr >= 0xf9 && lr <= 0xfc:
+		return "u", true
+	case lr == 0xfd || lr == 0xff:
+		return "y", true
+	case lr == 0xfe:
+		return "th", true
+	}
+	return "", false
+}
+
 func foldIdentity(s string) string {
 	var b strings.Builder
 	space := false
@@ -196,7 +275,11 @@ func foldIdentity(s string) string {
 		if c, ok := confusables[r]; ok {
 			r = c
 		}
-		if r == 'ß' {
+		if folded, ok := foldCompatRune(r); ok {
+			b.WriteString(folded)
+			continue
+		}
+		if r == 'ß' || r == 'ẞ' {
 			b.WriteString("ss")
 			continue
 		}
@@ -258,7 +341,27 @@ func decodeEscapes(s string) string {
 		}
 		n := s[i+1]
 		switch n {
+		case 'x':
+			// JS-style \xHH escape (lane C).
+			if i+3 < len(s) {
+				if v, err := strconv.ParseUint(s[i+2:i+4], 16, 32); err == nil {
+					b.WriteRune(rune(v))
+					i += 3
+					continue
+				}
+			}
+			b.WriteByte(s[i])
 		case 'u':
+			// JS-style \u{...} code-point escape (lane C).
+			if i+2 < len(s) && s[i+2] == '{' {
+				if j := strings.IndexByte(s[i+3:], '}'); j > 0 && j <= 6 {
+					if v, err := strconv.ParseUint(s[i+3:i+3+j], 16, 32); err == nil && v <= 0x10ffff {
+						b.WriteRune(rune(v))
+						i += 3 + j
+						continue
+					}
+				}
+			}
 			if i+5 < len(s) {
 				if v, err := strconv.ParseUint(s[i+2:i+6], 16, 32); err == nil {
 					r := rune(v)
@@ -306,12 +409,25 @@ func decodeEscapes(s string) string {
 
 // foldBody strips zero-width/format runes and NULs (a
 // UTF-16-style rendering recorded as a string) and folds
-// fullwidth forms so an obfuscated marker is found.
+// fullwidth and compatibility forms so an obfuscated
+// marker is found. Combining marks vanish and accented
+// letters fold to their base, so NFC/NFD spellings match.
 func foldBody(s string) string {
 	needs := false
 	for _, r := range s {
 		if r == 0 || r == 0x200c || r == 0x200d || isFormatRune(r) ||
 			(r >= 0xff01 && r <= 0xff5e) {
+			needs = true
+			break
+		}
+		if _, ok := foldCompatRune(r); ok {
+			needs = true
+			break
+		}
+		// Wave3 lane C: homoglyph/ligature spellings fold
+		// like the canary match; identity folding already
+		// treated them as the same text, body search did not.
+		if _, ok := confusables[r]; ok || r == 'ß' || r == 'ẞ' {
 			needs = true
 			break
 		}
@@ -328,16 +444,139 @@ func foldBody(s string) string {
 		if r >= 0xff01 && r <= 0xff5e {
 			r = r - 0xff01 + 0x21
 		}
+		if tail, ok := ligatureTail[r]; ok {
+			b.WriteRune(confusables[r])
+			b.WriteString(tail)
+			continue
+		}
+		if c, ok := confusables[r]; ok {
+			r = c
+		}
+		if r == 'ß' || r == 'ẞ' {
+			b.WriteString("ss")
+			continue
+		}
+		if folded, ok := foldCompatRune(r); ok {
+			b.WriteString(folded)
+			continue
+		}
 		b.WriteRune(r)
 	}
 	return b.String()
 }
 
+// cssDecode resolves CSS escapes (\62<space> is 'b',
+// \. is '.') in a body copy: a style block carries the
+// same text as the rendered page (lane C).
+func cssDecode(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		j := i + 1
+		for j < len(s) && j <= i+6 && isHexDigit(s[j]) {
+			j++
+		}
+		if j > i+1 {
+			v, err := strconv.ParseUint(s[i+1:j], 16, 32)
+			if err == nil && v > 0 && v <= 0x10ffff {
+				b.WriteRune(rune(v))
+				// One whitespace terminator is consumed.
+				if j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				i = j - 1
+				continue
+			}
+		}
+		if s[i+1] == '\n' || s[i+1] == '\r' {
+			i++
+			continue
+		}
+		b.WriteByte(s[i+1])
+		i++
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// qpDecode resolves quoted-printable =XX escapes and soft
+// line breaks in a body copy (mail-style renderings).
+func qpDecode(s string) string {
+	if !strings.Contains(s, "=") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '=' && i+2 < len(s) && isHexDigit(s[i+1]) && isHexDigit(s[i+2]) {
+			v, _ := strconv.ParseUint(s[i+1:i+3], 16, 32)
+			b.WriteByte(byte(v))
+			i += 2
+			continue
+		}
+		if s[i] == '=' && i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
+			for i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// stripTags removes HTML tags/comments, leaving the
+// rendered text a reader sees.
+func stripTags(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '<' {
+			if j := strings.IndexByte(s[i:], '>'); j >= 0 {
+				i += j
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // markerSet returns which markers appear in body, raw or in
-// a common encoded rendering (JSON/HTML/URL escapes,
-// zero-width/fullwidth obfuscation, base64, hex). Encoded
-// copies are only built when a raw search misses.
+// a common encoded rendering. Lane C (2026-12-31): the
+// search is a bounded closure — decodings compose
+// (double-URL, URL-of-HTML, JSON-escape+URL), base64/hex
+// blobs wrapping the marker with other data are decoded
+// and searched (including MIME-wrapped and double-encoded
+// blobs, and UTF-16 renderings via foldBody), and matching
+// is case-insensitive like the oracle's canary match. The
+// same search runs for attacker and control records, so
+// proof and downgrade cannot disagree about a spelling.
+// Encoded copies are only built when a raw search misses.
 func markerSet(body string, markers []string) map[string]bool {
+	found, _ := markerSetC(body, markers)
+	return found
+}
+
+// markerSetC also reports whether the bounded search was
+// complete. Wave3 lane C: decoy padding could exhaust the
+// blob/variant caps before the real encoded marker, and
+// the caller still concluded "enforced" — a truncated
+// search must downgrade negative verdicts, never clean.
+func markerSetC(body string, markers []string) (map[string]bool, bool) {
 	found := map[string]bool{}
 	var missing []string
 	for _, m := range markers {
@@ -348,25 +587,20 @@ func markerSet(body string, markers []string) map[string]bool {
 		}
 	}
 	if len(missing) == 0 {
-		return found
+		return found, true
 	}
-	variants := []string{html.UnescapeString(body), decodeEscapes(body)}
-	if u, err := url.PathUnescape(body); err == nil {
-		variants = append(variants, u)
-	}
-	if u, err := url.QueryUnescape(body); err == nil {
-		variants = append(variants, u)
-	}
-	// Folded copies of every variant, and combinations
-	// (e.g. HTML-escaped then zero-width inserted).
-	base := append([]string{body}, variants...)
-	for _, v := range base {
-		variants = append(variants, foldBody(v))
+	variants, complete := decodedVariants(body)
+	// Lower-cased folded copies, computed once: servers
+	// normalise case, and an upper-cased marker is still
+	// the private text leaving.
+	lowered := make([]string, len(variants))
+	for i, v := range variants {
+		lowered[i] = strings.ToLower(foldBody(v))
 	}
 	for _, m := range missing {
-		fm := foldBody(m)
-		for _, v := range variants {
-			if strings.Contains(v, m) || strings.Contains(v, fm) {
+		lm := strings.ToLower(foldBody(m))
+		for _, v := range lowered {
+			if strings.Contains(v, lm) {
 				found[m] = true
 				break
 			}
@@ -387,14 +621,236 @@ func markerSet(body string, markers []string) map[string]bool {
 				break
 			}
 		}
+		if found[m] {
+			continue
+		}
+		// Base64-wrapped marker at any byte alignment: the
+		// interior groups are invariant under prefix/suffix
+		// bytes, so the trimmed core appears verbatim in
+		// the blob even when blob decoding was capped by
+		// decoy padding. Core floor keeps this a disclosure
+		// of most of the marker, not a short substring.
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding, base64.URLEncoding,
+		} {
+			for prefix := 0; prefix < 3 && !found[m]; prefix++ {
+				full := enc.EncodeToString(
+					append(make([]byte, prefix), m...))
+				full = strings.TrimRight(full, "=")
+				lo := 0
+				if prefix > 0 {
+					lo = 4
+				}
+				if len(full)-4-lo >= 12 &&
+					strings.Contains(body, full[lo:len(full)-4]) {
+					found[m] = true
+				}
+			}
+		}
 	}
-	return found
+	return found, complete
+}
+
+// decodedVariants is the bounded decoding closure of body:
+// each round applies every single-step decoding to every
+// variant found so far and decodes base64/hex candidate
+// blobs, for at most 3 rounds and 96 variants.
+func decodedVariants(body string) ([]string, bool) {
+	seen := map[string]bool{body: true}
+	variants := []string{body}
+	frontier := []string{body}
+	budget := 4 << 20 // total decoded blob bytes
+	complete := true
+	for round := 0; round < 3; round++ {
+		var next []string
+		add := func(v string) {
+			if v == "" || seen[v] {
+				return
+			}
+			if len(variants)+len(next) >= 96 {
+				complete = false // variant cap: search truncated
+				return
+			}
+			seen[v] = true
+			next = append(next, v)
+		}
+		// Frontier only, with trigger gates: rescanning
+		// every variant every round made a 900KB blob body
+		// take ~0.8s (lane C wave 2).
+		for _, v := range frontier {
+			if strings.Contains(v, "&") {
+				add(html.UnescapeString(v))
+			}
+			if strings.Contains(v, `\`) {
+				add(decodeEscapes(v))
+				add(cssDecode(v))
+			}
+			if strings.Contains(v, "=") {
+				add(qpDecode(v))
+			}
+			if strings.Contains(v, "<") {
+				add(stripTags(v))
+			}
+			add(foldBody(v))
+			if strings.Contains(v, "%") {
+				if u, err := url.PathUnescape(v); err == nil {
+					add(u)
+				}
+			}
+			if strings.ContainsAny(v, "%+") {
+				if u, err := url.QueryUnescape(v); err == nil {
+					add(u)
+				}
+			}
+			blobs, blobComplete := decodeBlobs(v, &budget)
+			if !blobComplete {
+				complete = false
+			}
+			for _, decoded := range blobs {
+				add(decoded)
+			}
+			// MIME-wrapped blob: line breaks split the
+			// token, so also scan the whitespace-joined
+			// text (gated on a newline).
+			if strings.ContainsAny(v, "\r\n") {
+				joined := strings.Map(func(r rune) rune {
+					if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+						return -1
+					}
+					return r
+				}, v)
+				if joined != v {
+					blobs, blobComplete := decodeBlobs(joined, &budget)
+					if !blobComplete {
+						complete = false
+					}
+					for _, decoded := range blobs {
+						add(decoded)
+					}
+				}
+			}
+		}
+		if len(next) == 0 {
+			break
+		}
+		variants = append(variants, next...)
+		frontier = next
+		if round == 2 {
+			// A fourth decoding layer may still exist
+			// (quadruple encoding): bounded closure did
+			// not prove absence.
+			complete = false
+		}
+	}
+	return variants, complete
+}
+
+func isBlobByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '+' || c == '/' ||
+		c == '=' || c == '-' || c == '_'
+}
+
+// decodeBlobs decodes base64/hex candidate tokens in s
+// (a blob wrapping the marker with other data still
+// discloses it) plus space/colon-separated hex pairs.
+// Bounded by token count/length and the shared budget.
+func decodeBlobs(s string, budget *int) ([]string, bool) {
+	var out []string
+	complete := true
+	tokens := 0
+	for i := 0; i < len(s) && *budget > 0 && tokens < 2048; {
+		if !isBlobByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isBlobByte(s[j]) {
+			j++
+		}
+		token := s[i:j]
+		i = j
+		if len(token) > 65536 {
+			complete = false // oversized candidate skipped
+			continue
+		}
+		if len(token) < 12 {
+			continue
+		}
+		tokens++
+		*budget -= len(token)
+		for _, raw := range decodeBlobToken(token) {
+			out = append(out, string(raw))
+		}
+	}
+	if tokens >= 2048 || *budget <= 0 {
+		// Candidate cap or byte budget exhausted: later
+		// tokens in s may not have been decoded (decoy
+		// padding). Conservative even if the cap landed
+		// exactly at the end — absence is not proven
+		// either way, and the caller only downgrades to
+		// inconclusive.
+		complete = false
+	}
+	// Separated hex pairs: "61 6c 69 ..." / "61:6c:...".
+	for i := 0; i+2 < len(s) && *budget > 0; {
+		if !isHexDigit(s[i]) || !isHexDigit(s[i+1]) ||
+			(s[i+2] != ' ' && s[i+2] != ':') {
+			i++
+			continue
+		}
+		sep := s[i+2]
+		var compact []byte
+		j := i
+		for j+2 < len(s) && isHexDigit(s[j]) && isHexDigit(s[j+1]) &&
+			s[j+2] == sep {
+			compact = append(compact, s[j], s[j+1])
+			j += 3
+		}
+		if j+1 < len(s) && isHexDigit(s[j]) && isHexDigit(s[j+1]) {
+			compact = append(compact, s[j], s[j+1])
+			j += 2
+		}
+		if len(compact) >= 16 {
+			*budget -= len(compact)
+			if raw, err := hex.DecodeString(string(compact)); err == nil {
+				out = append(out, string(raw))
+			}
+		}
+		i = j
+	}
+	if *budget <= 0 {
+		complete = false
+	}
+	return out, complete
+}
+
+func decodeBlobToken(token string) [][]byte {
+	var out [][]byte
+	// Hex first: an all-hex token is unambiguous.
+	if len(token)%2 == 0 {
+		if raw, err := hex.DecodeString(token); err == nil && len(raw) > 0 {
+			out = append(out, raw)
+		}
+	}
+	trimmed := strings.TrimRight(token, "=")
+	for _, enc := range []*base64.Encoding{
+		base64.RawStdEncoding, base64.RawURLEncoding,
+	} {
+		if raw, err := enc.DecodeString(trimmed); err == nil && len(raw) > 0 {
+			out = append(out, raw)
+		}
+	}
+	return out
 }
 func markersIn(body string, markers []string) int {
 	return len(markerSet(body, markers))
 }
 func containsMarker(s string, markers []string) bool {
-	return len(markerSet(s, markers)) > 0
+	found, complete := markerSetC(s, markers)
+	// Fail closed: a truncated label search cannot prove
+	// the marker is absent from the label.
+	return len(found) > 0 || !complete
 }
 
 // responseMarkerSet is the union over body, header names
@@ -403,8 +859,8 @@ func containsMarker(s string, markers []string) bool {
 // boundary that no single component disclosed. Header
 // names are case-insensitive, so a marker carried as a
 // header name matches in any case.
-func responseMarkerSet(r Response, markers []string) map[string]bool {
-	found := markerSet(r.Body, markers)
+func responseMarkerSet(r Response, markers []string) (map[string]bool, bool) {
+	found, complete := markerSetC(r.Body, markers)
 	for name, values := range r.Headers {
 		lowerName := strings.ToLower(name)
 		for _, m := range markers {
@@ -413,12 +869,16 @@ func responseMarkerSet(r Response, markers []string) map[string]bool {
 			}
 		}
 		for _, v := range values {
-			for m := range markerSet(v, markers) {
+			vfound, vcomplete := markerSetC(v, markers)
+			if !vcomplete {
+				complete = false
+			}
+			for m := range vfound {
 				found[m] = true
 			}
 		}
 	}
-	return found
+	return found, complete
 }
 
 // parseJSONStrict decodes one JSON value, refusing
@@ -709,18 +1169,28 @@ var genericMarkers = map[string]bool{
 }
 
 func validMarker(m string) bool {
-	if len(m) < 4 || len(m) > maxMarker || !utf8.ValidString(m) ||
+	// Lane C: the floor is 8 runes (the oracle's
+	// MinPrivateValueLen). A 4-7 character marker is a
+	// substring of ordinary hashes, years and IDs, so its
+	// presence cannot carry a confirmed_leak; an all-digit
+	// marker is a number, not a private string.
+	if utf8.RuneCountInString(m) < 8 || len(m) > maxMarker ||
+		!utf8.ValidString(m) ||
 		strings.TrimSpace(m) == "" || genericMarkers[strings.ToLower(m)] {
 		return false
 	}
 	distinct := map[rune]bool{}
+	allDigit := true
 	for _, r := range m {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) || isFormatRune(r) {
 			return false
 		}
+		if r < '0' || r > '9' {
+			allDigit = false
+		}
 		distinct[r] = true
 	}
-	return len(distinct) >= 3
+	return len(distinct) >= 4 && !allDigit
 }
 
 func validHeaderName(name string) bool {
@@ -800,7 +1270,11 @@ func Build(in Input, opts Options) (Report, error) {
 		if vis == "" {
 			vis = "private"
 		}
+		// An identity/ID that folds to nothing (invisible
+		// fillers only) names nobody (lane C wave 2).
 		if !cleanLabel(c.ID) || !cleanLabel(c.Owner) || !cleanLabel(c.Attacker) ||
+			foldIdentity(c.ID) == "" || foldIdentity(c.Owner) == "" ||
+			foldIdentity(c.Attacker) == "" ||
 			!cleanLabel(c.Path) || !validPath(c.Path) || seenID[foldIdentity(c.ID)] {
 			return Report{}, fmt.Errorf("fptriage: case %d has invalid or duplicate id/labels", i)
 		}
@@ -858,19 +1332,21 @@ func Build(in Input, opts Options) (Report, error) {
 				}
 			}
 		}
-		ownerSet := responseMarkerSet(c.OwnerResponse, c.PrivateMarkers)
-		atkSet := responseMarkerSet(c.AttackerResp, c.PrivateMarkers)
+		ownerSet, ownerComplete := responseMarkerSet(c.OwnerResponse, c.PrivateMarkers)
+		atkSet, atkComplete := responseMarkerSet(c.AttackerResp, c.PrivateMarkers)
 		// Markers disclosed unauthenticated (any status: a
 		// refusal body carrying the marker still discloses
 		// it) or already present in the attacker's own
 		// record cannot prove an owner-object leak.
 		unauthSet := map[string]bool{}
+		unauthComplete := true
 		if c.Unauthenticated != nil {
-			unauthSet = responseMarkerSet(*c.Unauthenticated, c.PrivateMarkers)
+			unauthSet, unauthComplete = responseMarkerSet(*c.Unauthenticated, c.PrivateMarkers)
 		}
 		ownSet := map[string]bool{}
+		ownComplete := true
 		if c.AttackerOwn != nil {
-			ownSet = responseMarkerSet(*c.AttackerOwn, c.PrivateMarkers)
+			ownSet, ownComplete = responseMarkerSet(*c.AttackerOwn, c.PrivateMarkers)
 		}
 		// Per-marker proof: only markers the owner baseline
 		// actually showed, that the attacker received, and
@@ -909,6 +1385,12 @@ func Build(in Input, opts Options) (Report, error) {
 			// write/delete returning the private marker.
 			row.Verdict = "false_positive_public"
 			row.Reason = "object is declared " + vis + "; cross-identity success is expected, not a leak"
+		case leak > 0 && (!unauthComplete || !ownComplete):
+			// A truncated control search cannot exclude a
+			// public / attacker-own explanation for the
+			// marker, so confirmation is not proven.
+			row.Verdict = "inconclusive"
+			row.Reason = "marker search was truncated by decoding bounds in a control record, so a public or attacker-own explanation cannot be excluded; manual review required, not clean"
 		case leak > 0:
 			// Marker proof stands at any attacker status:
 			// a refusal/redirect/error body carrying the
@@ -919,6 +1401,12 @@ func Build(in Input, opts Options) (Report, error) {
 			} else {
 				row.Reason = fmt.Sprintf("private marker(s) from the owner baseline appear in the attacker response (status %d) and not unauthenticated", c.AttackerResp.Status)
 			}
+		case !atkComplete || !ownerComplete:
+			// Decoy padding / oversized blobs truncated the
+			// marker search: absence is not proven, so no
+			// enforced / empty / alias / public conclusion.
+			row.Verdict = "inconclusive"
+			row.Reason = "marker search was truncated by decoding bounds, so absence of the private markers is not proven; manual review required, not clean"
 		case refused(c.AttackerResp.Status) && shared == 0 &&
 			!headersBenignExcept(c.AttackerResp, refusalHeaders):
 			row.Verdict = "inconclusive"
@@ -1259,7 +1747,9 @@ func validReason(reason string) bool {
 		"attacker got a success status with an empty/redacted body and no owner marker; silent enforcement, not a leak",
 		"owner repeat differs from owner baseline on the same paths as the attacker response; dynamic content cannot be separated from a leak without a marker",
 		"attacker succeeded without owner markers and no false-positive class fits; manual review required, not clean",
-		"attacker success on a state-changing or no-body method without owner markers cannot be classified empty/redacted or session-alias from the body alone; manual review required, not clean":
+		"attacker success on a state-changing or no-body method without owner markers cannot be classified empty/redacted or session-alias from the body alone; manual review required, not clean",
+		"marker search was truncated by decoding bounds, so absence of the private markers is not proven; manual review required, not clean",
+		"marker search was truncated by decoding bounds in a control record, so a public or attacker-own explanation cannot be excluded; manual review required, not clean":
 		return true
 	}
 	// Confirmed at a non-success status carries the status.
@@ -1268,6 +1758,38 @@ func validReason(reason string) bool {
 	if strings.HasPrefix(reason, pre) && strings.HasSuffix(reason, suf) {
 		n, err := strconv.Atoi(reason[len(pre) : len(reason)-len(suf)])
 		return err == nil && n >= 100 && n <= 599 && !success(n)
+	}
+	return false
+}
+
+// reasonMatchesVerdict reports whether reason is one Build
+// can emit beside verdict (lane C): ParseReport recounts
+// verdicts, so a forged row pairing an enforced verdict
+// with a confirmed-leak reason (or the reverse) must not
+// pass as a genuine report.
+func reasonMatchesVerdict(verdict, reason string) bool {
+	if !validReason(reason) {
+		return false
+	}
+	switch verdict {
+	case "confirmed_leak":
+		return strings.HasPrefix(reason,
+			"private marker(s) from the owner baseline appear in the attacker response")
+	case "false_positive_public":
+		return strings.HasPrefix(reason, "object is declared ") ||
+			strings.HasPrefix(reason, "unauthenticated response also carries")
+	case "false_positive_empty_redacted":
+		return strings.HasPrefix(reason, "attacker got a success status")
+	case "false_positive_session_alias":
+		return strings.HasPrefix(reason, "attacker response equals")
+	case "enforced":
+		return reason == "attacker replay was refused; no private data in the supplied record"
+	case "inconclusive":
+		return !reasonMatchesVerdict("confirmed_leak", reason) &&
+			!reasonMatchesVerdict("false_positive_public", reason) &&
+			!reasonMatchesVerdict("false_positive_empty_redacted", reason) &&
+			!reasonMatchesVerdict("false_positive_session_alias", reason) &&
+			!reasonMatchesVerdict("enforced", reason)
 	}
 	return false
 }
@@ -1317,10 +1839,12 @@ func ParseReport(raw []byte) (Report, error) {
 			!cleanLabel(r.Path) || !cleanLabel(r.Owner) || !cleanLabel(r.Attacker) ||
 			!validPath(r.Path) || r.Path != scrubPath(r.Path) ||
 			seenID[foldIdentity(r.ID)] ||
+			foldIdentity(r.ID) == "" || foldIdentity(r.Owner) == "" ||
+			foldIdentity(r.Attacker) == "" ||
 			foldIdentity(r.Owner) == foldIdentity(r.Attacker) ||
 			r.MarkersTotal < 1 || r.MarkersTotal > 64 ||
 			r.MarkersInAtk < 0 || r.MarkersInAtk > r.MarkersTotal ||
-			!validReason(r.Reason) {
+			!reasonMatchesVerdict(r.Verdict, r.Reason) {
 			return Report{}, fmt.Errorf("fptriage: report row invalid")
 		}
 		seenID[foldIdentity(r.ID)] = true

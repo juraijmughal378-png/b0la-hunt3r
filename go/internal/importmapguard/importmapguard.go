@@ -86,30 +86,56 @@ type Entry struct {
 
 // Detail renders the human sentence for the entry.
 func (e Entry) Detail() string {
-	ids := strings.Join(e.Identities, ", ")
-	shapes := strings.Join(e.Shapes, ", ")
+	// Scrub identities at render time so a hand-built
+	// entry cannot leak a secret-shaped label
+	// (2026-12-31 lane E).
+	scrubbed := make([]string, 0, len(e.Identities))
+	for _, id := range e.Identities {
+		if id = normalizeLabel(id); id != "" {
+			scrubbed = append(scrubbed, id)
+		}
+	}
+	ids := strings.Join(scrubbed, ", ")
+	method := normalizeMethod(e.Method)
+	if len(method) > 16 || strings.ContainsAny(method, "=:/") {
+		method = "{redacted}"
+	}
+	template := e.Template
+	if strings.Contains(template, "://") ||
+		normalizeLabel(template) == "{redacted}" {
+		template = "{redacted}"
+	}
+	cleanShapes := make([]string, 0, len(e.Shapes))
+	for _, shape := range e.Shapes {
+		if laneEShapeRe.MatchString(shape) {
+			cleanShapes = append(cleanShapes, shape)
+		} else {
+			cleanShapes = append(cleanShapes, "{redacted}")
+		}
+	}
+	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictHTTPTarget:
 		return fmt.Sprintf("%s %s carries an import map (%s) whose target resolves over plain http — a network attacker can substitute the module code; %d hit(s), identities %s, statuses %v — signal only: a CSP may block it at runtime; fix if confirmed: serve every mapped module over https from a pinned origin",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictOpaqueTarget:
 		return fmt.Sprintf("%s %s carries an import map (%s) with a data:/blob: target — opaque inline code no URL review or host allowlist can pin; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: map specifiers to reviewed https URLs with integrity hashes",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictCrossOriginTarget:
 		return fmt.Sprintf("%s %s carries an import map (%s) handing module code to a cross-origin https target; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictMalformed:
 		return fmt.Sprintf("%s %s carries a malformed import map (%s) — browsers ignore it, so bare-specifier imports may fail or fall back unexpectedly; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	case VerdictSameOriginTarget:
 		return fmt.Sprintf("%s %s carries an import map (%s) with same-origin targets — the good shape; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	default:
 		// An empty/unknown verdict must not render as
 		// the good shape (2026-12-27): a zero Entry
 		// claimed same-origin safety it never measured.
 		return fmt.Sprintf("%s %s carries an import map (%s) with an unrecognised verdict; %d hit(s), identities %s, statuses %v",
-			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses)
+			method, template, shapes, e.Hits, ids, e.Statuses)
 	}
 }
 
@@ -117,10 +143,58 @@ func (e Entry) Detail() string {
 // so a non-string target is a malformed signal rather
 // than a decode failure for the whole map; integrity
 // keys are compared internally and never recorded.
+var laneEShapeRe = regexp.MustCompile(
+	`^(?:imports|scopes|importmap):[a-z][a-z-]*(?::[a-z][a-z-]*)*$`)
+
+var errMalformedIntegrity = &json.UnmarshalTypeError{}
+
 type importMap struct {
 	Imports   map[string]json.RawMessage            `json:"imports"`
 	Scopes    map[string]map[string]json.RawMessage `json:"scopes"`
 	Integrity map[string]json.RawMessage            `json:"integrity"`
+	// IntegrityOrdered keeps integrity entries in JSON
+	// order so duplicate keys that resolve to the same
+	// URL keep their last value (2026-12-31 lane E).
+	IntegrityOrdered []integrityEntry
+}
+
+type integrityEntry struct {
+	key string
+	raw json.RawMessage
+}
+
+// decodeIntegrityOrdered decodes the integrity object
+// preserving entry order, duplicates included.
+func decodeIntegrityOrdered(raw json.RawMessage) ([]integrityEntry, bool) {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		// null integrity: no entries, not malformed.
+		if tok == nil {
+			return nil, true
+		}
+		return nil, false
+	}
+	var out []integrityEntry
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, false
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, false
+		}
+		out = append(out, integrityEntry{key, value})
+	}
+	return out, true
 }
 
 // parseImportMap decodes one import map with exact JSON
@@ -143,6 +217,13 @@ func parseImportMap(content string) (importMap, bool) {
 			err = json.Unmarshal(raw, &im.Scopes)
 		case "integrity":
 			err = json.Unmarshal(raw, &im.Integrity)
+			if err == nil {
+				var ok bool
+				im.IntegrityOrdered, ok = decodeIntegrityOrdered(raw)
+				if !ok {
+					err = errMalformedIntegrity
+				}
+			}
 		}
 		if err != nil {
 			return importMap{}, false
@@ -267,14 +348,14 @@ func Analyze(exchanges []models.Exchange) []Entry {
 					// Loopback http is a secure context:
 					// quiet cross-origin inventory, not loud.
 					cover := "no-integrity"
-					if integrityCovers(base, im.Integrity, value) {
+					if integrityCovers(base, im.IntegrityOrdered, value) {
 						cover = "integrity"
 					}
 					add(ex, template, VerdictCrossOriginTarget, false,
 						shape+":"+t.Relation+":"+cover)
 				case t.Relation == "cross-origin":
 					cover := "no-integrity"
-					if integrityCovers(base, im.Integrity, value) {
+					if integrityCovers(base, im.IntegrityOrdered, value) {
 						cover = "integrity"
 					}
 					add(ex, template, VerdictCrossOriginTarget, false,
@@ -897,18 +978,39 @@ func urlLikeAddress(value string) bool {
 // integrityCovers reports whether an integrity entry names
 // the same resolved URL as the target: keys resolve
 // against the page, default ports and trailing dots fold.
-func integrityCovers(page *url.URL, integrity map[string]json.RawMessage, value string) bool {
+func integrityCovers(page *url.URL, integrity []integrityEntry, value string) bool {
 	target := resolvedURLKey(page, value)
 	if target == "" {
 		return false
 	}
-	for key := range integrity {
-		if resolvedURLKey(page, key) == target {
+	// Duplicate keys resolving to the same URL keep
+	// their last value, in JSON order.
+	var last json.RawMessage
+	found := false
+	for _, entry := range integrity {
+		if resolvedURLKey(page, entry.key) == target {
+			last, found = entry.raw, true
+		}
+	}
+	if !found {
+		return false
+	}
+	// An empty, non-string or unknown-algorithm
+	// integrity value pins nothing (2026-12-31 lane E).
+	var hash string
+	if json.Unmarshal(last, &hash) != nil {
+		return false
+	}
+	for _, token := range strings.Fields(hash) {
+		if integrityTokenRe.MatchString(token) {
 			return true
 		}
 	}
 	return false
 }
+
+var integrityTokenRe = regexp.MustCompile(
+	`^sha(?:256|384|512)-[A-Za-z0-9+/=_-]+(?:\?\S*)?$`)
 
 func resolvedURLKey(page *url.URL, raw string) string {
 	raw = cleanURLReference(raw)
@@ -1008,9 +1110,24 @@ func normalizeLabel(label string) string {
 		return r
 	}, label)
 	if fields := strings.Fields(label); len(fields) > 0 {
-		return fields[0]
+		label = fields[0]
+	} else {
+		return ""
 	}
-	return ""
+	// A secret-shaped label (password=…, Bearer …) is
+	// credential material, not an identity name
+	// (2026-12-31 lane E).
+	lower := strings.ToLower(label)
+	for _, prefix := range []string{
+		"password=", "passwd=", "pwd=", "token=", "secret=",
+		"api_key=", "apikey=", "session=", "cookie=", "otp=",
+		"bearer", "authorization", "sk-", "whsec_", "ghp_",
+	} {
+		if strings.Contains(lower, prefix) {
+			return "{redacted}"
+		}
+	}
+	return label
 }
 
 // normalizeMethod upper-cases a method and drops all

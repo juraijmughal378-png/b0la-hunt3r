@@ -1,6 +1,7 @@
 package locationguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strconv"
@@ -68,7 +69,7 @@ func declared29b(code, name string) bool {
 	if v, ok := declaredReCache29b.Load(name); ok {
 		return v.(*regexp.Regexp).MatchString(code)
 	}
-	re := regexp.MustCompile(
+	re := regexcache.MustCompile(
 		`\b(?:const|let|var|function|class)\s+` + name + `\b`)
 	if declaredReCacheSize29b.Add(1) <= 512 {
 		declaredReCache29b.Store(name, re)
@@ -162,7 +163,7 @@ func useValid29b(code, name string, defEnd, useStart int) bool {
 		return false
 	}
 	segment := code[defEnd:useStart]
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+	re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 		`\s*(?:\+=|-=|\*=|/=|%=|=(?:[^=>]|$)|[+][+]|--)`)
 	for _, m := range re.FindAllStringIndex(segment, -1) {
 		if m[0] > 0 && segment[m[0]-1] == '.' {
@@ -170,7 +171,7 @@ func useValid29b(code, name string, defEnd, useStart int) bool {
 		}
 		return false
 	}
-	return !regexp.MustCompile(`(?:[+][+]|--)\s*` +
+	return !regexcache.MustCompile(`(?:[+][+]|--)\s*` +
 		regexp.QuoteMeta(name) + `\b`).MatchString(segment)
 }
 
@@ -262,7 +263,7 @@ func substituteAliases29b(code string) string {
 	}
 	var edits []edit
 	for name, def := range aliases {
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if m[0] == def.namePos || !useValid29b(code, name, def.defEnd, m[0]) {
 				continue
@@ -285,7 +286,7 @@ func substituteAliases29b(code string) string {
 					start := strings.LastIndex(code[:m[0]], "[")
 					end := m[1] + strings.Index(code[m[1]:], "]") + 1
 					edits = append(edits, edit{start, end, "." + def.path})
-				case regexp.MustCompile(
+				case regexcache.MustCompile(
 					`Reflect\.get\([^()]*,$`).MatchString(before):
 					edits = append(edits, edit{m[0], m[1],
 						"'" + def.path + "'"})
@@ -332,7 +333,7 @@ func normalize20261229b(code string) string {
 		}
 		if !declared29b(code, "opener") {
 			code = rewrite29b(code,
-				regexp.MustCompile(`opener(\s*\.)`),
+				regexcache.MustCompile(`opener(\s*\.)`),
 				func(sub []string) string { return "window" + sub[1] })
 		}
 		code = substituteAliases29b(code)

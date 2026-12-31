@@ -1,6 +1,7 @@
 package importmapguard
 
 import (
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -46,6 +47,15 @@ func canonicalHost(host string) string {
 	}
 	if ip, ok := canonicalIPv4(host); ok {
 		return ip
+	}
+	// IPv6 spellings of one address ([::1] vs the
+	// expanded form) are one host (2026-12-31 lane E).
+	// A zone suffix stays distinct: browsers do not
+	// accept zone ids in URL hosts.
+	if strings.Contains(host, ":") && !strings.Contains(host, "%") {
+		if ip := net.ParseIP(host); ip != nil {
+			return ip.String()
+		}
 	}
 	return host
 }

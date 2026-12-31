@@ -1,6 +1,7 @@
 package indexeddbguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strconv"
 )
@@ -127,7 +128,7 @@ func reviewCBoundAliases(code string, live func(qual string) bool,
 		defs[alias] = append(defs[alias], def{m[1], code[m[8]:m[9]]})
 	}
 	for alias, ds := range defs {
-		callRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+		callRe := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 			`\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 		for _, m := range callRe.FindAllStringIndex(code, -1) {
 			if !boundaryBefore(code, m[0]) {
@@ -150,7 +151,7 @@ func reviewCUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	segment := code[defEnd:useStart]
-	reassignRe := regexp.MustCompile(
+	reassignRe := regexcache.MustCompile(
 		`\b` + regexp.QuoteMeta(alias) +
 			`\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
 			`|\+\+\s*` + regexp.QuoteMeta(alias) + `\b` +

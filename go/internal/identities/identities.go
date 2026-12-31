@@ -42,6 +42,7 @@ package identities
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
@@ -181,9 +182,44 @@ func ParseIdentities(data any) ([]models.Identity, error) {
 	if !ok {
 		return nil, configError("Identities config must be a mapping with an 'identities' list.")
 	}
+	// Credential material parked at the top level is not
+	// read either (lane L 2026-12-31): a global api_key
+	// beside the identities list would be silently
+	// ignored while every identity rides without it.
+	for _, nameKey := range []string{"name", "key", "field"} {
+		if name, ok := m[nameKey].(string); ok &&
+			unreadAuthField(normaliseFieldName(name)) {
+			return nil, configError(
+				"Identities config contains a name/value credential carrier, which the loader does not read; refusing to silently ignore credential material — use 'auth_headers' or 'cookies' on each identity.")
+		}
+	}
+	for key := range m {
+		ks, ok := key.(string)
+		if !ok || ks == "identities" {
+			continue
+		}
+		if ks == "<<" {
+			return nil, configError(
+				"Identities config contains a YAML merge key '<<', which the loader does not expand; refusing to silently ignore merged fields — spell the fields out.")
+		}
+		if unreadAuthField(normaliseFieldName(ks)) {
+			return nil, configError(
+				"Identities config contains field %q, which the loader does not read; refusing to silently ignore credential material — use 'auth_headers' or 'cookies' on each identity.",
+				safeFieldEcho(ks))
+		}
+	}
 	entries, ok := m["identities"].([]any)
 	if !ok {
 		return nil, configError("Identities config must be a mapping with an 'identities' list.")
+	}
+	if len(entries) > 256 {
+		// Bounded material (wave3 lane B): the
+		// distinct-credentials check is pairwise over
+		// candidates, and a real provisioning file holds
+		// a handful of accounts; thousands of entries is
+		// a hostile or corrupted file, not a test matrix.
+		return nil, configError(
+			"Too many identities (%d, over the 256 cap); refusing a config no cross-identity matrix needs.", len(entries))
 	}
 	if len(entries) < MinIdentities {
 		return nil, configError(
@@ -271,8 +307,8 @@ func checkDistinctCredentials(ids []models.Identity) error {
 			if !ok && !hasPrincipal {
 				if parts := strings.SplitN(p, "\x00", 3); len(parts) == 3 &&
 					parts[0] == "h" {
-					switch parts[1] {
-					case "x-api-key", "api-key", "apikey":
+					switch strings.NewReplacer("_", "-", ".", "-").Replace(parts[1]) {
+					case "x-api-key", "api-key", "apikey", "x-apikey":
 						name, value, ok = "API key", parts[2], true
 					}
 				}
@@ -416,6 +452,54 @@ func cookiePair(name, value string) string {
 	return "c\x00" + name + "\x00" + canonicalCookieValue(value)
 }
 
+// jwtPrincipal reduces a JWT to the principal it names:
+// issuer + subject. Two tokens for one account differ in
+// signature and expiry on every refresh, so comparing
+// whole tokens loaded one account as two identities and
+// a cross-identity replay between them would read the
+// owner's own data as a confirmed BOLA (wave3 lane B;
+// Basic/Digest already reduce to their username). Only
+// the standard sub claim counts; a token without one
+// keeps its whole-token comparison.
+func jwtPrincipal(v string) (string, bool) {
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 || len(v) > 8192 {
+		return "", false
+	}
+	payload := parts[1]
+	if payload == "" {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		raw, err = base64.URLEncoding.DecodeString(
+			payload + strings.Repeat("=", (4-len(payload)%4)%4))
+		if err != nil {
+			return "", false
+		}
+	}
+	var claims map[string]any
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.UseNumber()
+	if dec.Decode(&claims) != nil {
+		return "", false
+	}
+	// sub is a string in OIDC, but some issuers emit a
+	// numeric subject; it names the same principal.
+	sub := ""
+	switch v := claims["sub"].(type) {
+	case string:
+		sub = v
+	case json.Number:
+		sub = v.String()
+	}
+	if strings.TrimSpace(sub) == "" {
+		return "", false
+	}
+	iss, _ := claims["iss"].(string)
+	return "jwt\x00" + strings.TrimSpace(iss) + "\x00" + strings.TrimSpace(sub), true
+}
+
 // canonicalAuthValue reduces an Authorization value
 // to the credential it carries: a token scheme
 // (Bearer/Token/JWT/API-Key) or a bare token is the
@@ -434,7 +518,11 @@ func canonicalAuthValue(v string) string {
 		if len(fields) == 1 {
 			return ""
 		}
-		return trimTokenPadding(strings.Trim(fields[1], "\"'"))
+		tok := trimTokenPadding(strings.Trim(fields[1], "\"'"))
+		if principal, ok := jwtPrincipal(tok); ok {
+			return principal
+		}
+		return tok
 	case "basic":
 		if len(fields) == 1 {
 			return ""
@@ -448,6 +536,11 @@ func canonicalAuthValue(v string) string {
 		if raw, err := base64.StdEncoding.DecodeString(
 			blob + strings.Repeat("=", (4-len(blob)%4)%4)); err == nil {
 			if user, _, found := strings.Cut(string(raw), ":"); found && user != "" {
+				// DOMAIN\\alice and alice are one account
+				// on Windows-auth stacks (wave3 lane B).
+				if i := strings.LastIndex(user, "\\"); i >= 0 {
+					user = user[i+1:]
+				}
 				return "basic\x00" + strings.ToLower(user)
 			}
 		}
@@ -465,7 +558,11 @@ func canonicalAuthValue(v string) string {
 		return ""
 	}
 	if len(fields) == 1 {
-		return trimTokenPadding(strings.Trim(fields[0], "\"'"))
+		tok := trimTokenPadding(strings.Trim(fields[0], "\"'"))
+		if principal, ok := jwtPrincipal(tok); ok {
+			return principal
+		}
+		return tok
 	}
 	return scheme + " " + strings.Join(fields[1:], " ")
 }
@@ -544,10 +641,18 @@ func canonicalTokenValue(v string) string {
 			if len(fields) == 1 {
 				return ""
 			}
-			return trimTokenPadding(strings.Trim(fields[1], "\"'"))
+			tok := trimTokenPadding(strings.Trim(fields[1], "\"'"))
+			if principal, ok := jwtPrincipal(tok); ok {
+				return principal
+			}
+			return tok
 		}
 	}
-	return trimTokenPadding(strings.Trim(v, "\"'"))
+	tok := trimTokenPadding(strings.Trim(v, "\"'"))
+	if principal, ok := jwtPrincipal(tok); ok {
+		return principal
+	}
+	return tok
 }
 
 // trimTokenPadding drops base64 padding: a JWT or
@@ -572,7 +677,15 @@ func canonicalCookieValue(value string) string {
 	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 		v = v[1 : len(v)-1]
 	}
-	if decoded, err := url.PathUnescape(v); err == nil {
+	// Bounded multi-layer decode (wave3 lane B): a
+	// double-encoded session value is the same session
+	// to a decode-then-read stack, exactly as the
+	// single-encoded spelling already folded.
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(v)
+		if err != nil || decoded == v {
+			break
+		}
 		v = decoded
 	}
 	var b strings.Builder
@@ -583,7 +696,11 @@ func canonicalCookieValue(value string) string {
 		}
 		b.WriteByte(c)
 	}
-	return trimTokenPadding(strings.TrimSpace(b.String()))
+	out := trimTokenPadding(strings.TrimSpace(b.String()))
+	if principal, ok := jwtPrincipal(out); ok {
+		return principal
+	}
+	return out
 }
 
 // cookieAttrTail reports whether every ';'-separated
@@ -671,7 +788,7 @@ func principalPair(p string) (string, string, bool) {
 // header deliberately does not count: one app key
 // shared by two sessions stays allowed.
 func principalHeaderName(lower string) bool {
-	name := strings.ReplaceAll(lower, "_", "-")
+	name := strings.NewReplacer("_", "-", ".", "-").Replace(lower)
 	if strings.Contains(name, "csrf") || strings.Contains(name, "xsrf") {
 		return false
 	}
@@ -690,7 +807,15 @@ func principalHeaderName(lower string) bool {
 		// assertion spellings named the same principal
 		// without the x- prefix.
 		"user-id", "userid", "x-user", "remote-user",
-		"forwarded-user", "account-id", "x-account-id":
+		"forwarded-user", "account-id", "x-account-id",
+		// Assertion spellings naming the same principal
+		// (lane L 2026-12-31).
+		"x-impersonate-user", "impersonate-user",
+		"x-authenticated-user", "authenticated-user",
+		"x-actor-id", "actor-id",
+		"x-principal-id", "principal-id",
+		"x-subject-id", "subject-id", "on-behalf-of",
+		"x-switch-user", "switch-user", "x-act-as", "act-as":
 		return true
 	}
 	return strings.HasSuffix(name, "-token") ||
@@ -754,7 +879,11 @@ func principalCookieName(name string) bool {
 		".aspnetcore.cookies", ".aspnet.applicationcookie",
 		// Review 2026-12-29: cookie-session / koa-session
 		// defaults carry no session/token word either.
-		"express:sess", "koa:sess":
+		"express:sess", "koa:sess",
+		// Unsigned identity-assertion cookies (lane L
+		// wave 11).
+		"user_id", "userid", "user-id", "account_id",
+		"accountid", "actor_id", "principal_id":
 		return true
 	}
 	return strings.HasSuffix(lower, ".sid") ||
@@ -881,8 +1010,8 @@ func hasUsableCredential(id models.Identity) bool {
 		parts := strings.SplitN(p, "\x00", 3)
 		if len(parts) == 3 && parts[0] == "h" &&
 			strings.TrimSpace(parts[2]) != "" {
-			switch parts[1] {
-			case "x-api-key", "api-key", "apikey":
+			switch strings.NewReplacer("_", "-", ".", "-").Replace(parts[1]) {
+			case "x-api-key", "api-key", "apikey", "x-apikey":
 				return true
 			}
 		}
@@ -964,6 +1093,10 @@ func CheckFunctionRoles(admin, low models.Identity) error {
 		role string
 		id   models.Identity
 	}{{"admin", admin}, {"low-privilege", low}} {
+		if len(side.id.AuthHeaders) > 128 || len(side.id.Cookies) > 128 {
+			return configError(
+				"%s identity '%s' carries oversized credential material; refusing before traffic", side.role, safeLabel(side.id.Label))
+		}
 		if !hasUsableCredential(side.id) || emptyPrincipal(side.id) {
 			return configError(
 				"%s identity '%s' carries no usable credential; refusing before traffic (provision a real account for this side)",
@@ -1006,6 +1139,12 @@ func labelKey(label string) string {
 		}
 		if latin, ok := homoglyphFold[r]; ok {
 			r = latin
+		} else if base, ok := accentFoldLabel[r]; ok {
+			// alicé and alice are one label to replay's
+			// normalizeLabel and the GraphQL inventory;
+			// loading both provisioned a pair no replay
+			// could ever run (wave3 lane B).
+			r = base
 		} else {
 			r = foldLabelRune(r)
 		}
@@ -1013,6 +1152,33 @@ func labelKey(label string) string {
 	}
 	return strings.Join(strings.Fields(b.String()), " ")
 }
+
+// accentFoldLabel folds precomposed accented Latin
+// letters to their base letter for labelKey.
+var accentFoldLabel = func() map[rune]rune {
+	m := map[rune]rune{}
+	for _, group := range []string{
+		"àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặa", "ÀÁÂÃÄÅĀĂĄǍȀȂẠẢẤẦẨẪẬẮẰẲẴẶA",
+		"çćĉċčc", "ÇĆĈĊČC", "ďđd", "ĎĐD",
+		"èéêëēĕėęěȅȇẹẻẽếềểễệe", "ÈÉÊËĒĔĖĘĚȄȆẸẺẼẾỀỂỄỆE",
+		"ĝğġģg", "ĜĞĠĢG", "ĥħh", "ĤĦH",
+		"ìíîïĩīĭįıǐȉȋịỉi", "ÌÍÎÏĨĪĬĮİǏȈȊỊỈI",
+		"ĵj", "ĴJ", "ķk", "ĶK", "ĺļľŀłl", "ĹĻĽĿŁL",
+		"ñńņňn", "ÑŃŅŇN",
+		"òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợo", "ÒÓÔÕÖØŌŎŐǑȍȏỌỎỐỒỔỖỘỚỜỞỠỢO",
+		"ŕŗřr", "ŔŖŘR", "śŝşšșs", "ŚŜŞŠȘS",
+		"ţťŧțt", "ŢŤŦȚT",
+		"ùúûüũūŭůűųǔȕȗụủứừửữựu", "ÙÚÛÜŨŪŬŮŰŲǓȔȖỤỦỨỪỬỮỰU",
+		"ýÿŷy", "ÝŶŸY", "źżžz", "ŹŻŽZ",
+	} {
+		runes := []rune(group)
+		base := runes[len(runes)-1]
+		for _, r := range runes[:len(runes)-1] {
+			m[r] = base
+		}
+	}
+	return m
+}()
 
 var ligatureFold = map[rune]string{
 	'\ufb00': "ff", '\ufb01': "fi", '\ufb02': "fl",
@@ -1215,6 +1381,9 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 	if !ok {
 		return nil, configError("%s must be a mapping of name to value.", where)
 	}
+	if len(m) > 128 {
+		return nil, configError("%s has too many entries (over the 128 cap); refusing unbounded credential material.", where)
+	}
 	seen := make(map[string]bool, len(m))
 	for key, val := range m {
 		ks, ok := key.(string)
@@ -1234,6 +1403,9 @@ func parseStrMap(value any, where string, headers bool) (map[string]string, erro
 		}
 		seen[strings.ToLower(ks)] = true
 		vs, ok := val.(string)
+		if ok && len(vs) > 16384 {
+			return nil, configError("%s['%s'] is too large (over the 16384-byte cap); refusing unbounded credential material.", where, safeFieldEcho(ks))
+		}
 		if !ok || strings.TrimSpace(vs) == "" {
 			return nil, configError("%s['%s'] must be a non-empty string.", where, safeFieldEcho(ks))
 		}
@@ -1418,6 +1590,16 @@ func hashableYAMLKey(k any) bool {
 // ignored as before.
 func checkTypoFields(m map[any]any, where string) error {
 	known := []string{"label", "role", "auth_headers", "cookies"}
+	// Name/value credential parked on the entry
+	// (lane L wave 17).
+	for _, nameKey := range []string{"name", "key", "field"} {
+		if name, ok := m[nameKey].(string); ok &&
+			unreadAuthField(normaliseFieldName(name)) {
+			return configError(
+				"%s contains a name/value credential carrier, which the loader does not read; refusing to silently ignore credential material — use 'auth_headers' or 'cookies'.",
+				where)
+		}
+	}
 	for key := range m {
 		ks, ok := key.(string)
 		if !ok {
@@ -1486,9 +1668,17 @@ func checkTypoFields(m map[any]any, where string) error {
 // spellings operators mix up (auth_headers /
 // authHeaders / auth-headers / auth headers).
 func normaliseFieldName(name string) string {
+	// Percent-encoded spelling (lane L wave 30).
+	for i := 0; i < 3; i++ {
+		decoded, err := url.QueryUnescape(name)
+		if err != nil || decoded == name {
+			break
+		}
+		name = decoded
+	}
 	var b strings.Builder
 	for _, r := range strings.ToLower(name) {
-		if r == '-' || r == '_' || r == ' ' {
+		if r == '-' || r == '_' || r == ' ' || r == '[' || r == ']' || r == '.' {
 			continue
 		}
 		b.WriteRune(r)
@@ -1535,6 +1725,11 @@ var unreadAuthFields = map[string]bool{
 	"authheader": true, "cookieheader": true,
 	"sessioncookie": true, "bearertoken": true,
 	"xapikey": true,
+	// Compound carrier spellings (lane L 2026-12-31).
+	"authcookie": true, "cookievalue": true,
+	"sessionvalue": true, "logincookie": true,
+	"authvalue": true, "bearervalue": true,
+	"sessionheader": true,
 }
 
 func editDistance(a, b string) int {

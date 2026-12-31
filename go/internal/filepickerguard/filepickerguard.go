@@ -35,6 +35,7 @@ import (
 	"sync"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -260,7 +261,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				aliasDef{code[m[2]:m[3]], m[1]})
 		}
 		for alias, defs := range aliasDefs {
-			useRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+			useRe := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 				`(?:\s*\.\s*(?:call|apply)\s*\(|\s*\.\s*bind\s*\([^()]*\)\s*\(|\s*\()`)
 			for _, m := range useRe.FindAllStringIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) {
@@ -558,17 +559,17 @@ func shadowResFor(name string) *shadowRes {
 	}
 	q := regexp.QuoteMeta(name)
 	res := &shadowRes{
-		realAssign: regexp.MustCompile(
+		realAssign: regexcache.MustCompile(
 			`^(?:var|let|const)\s+` + q +
 				`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + q + `\b`),
-		classFn: regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`),
-		catchRe: regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`),
-		arrowRe: regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`),
-		paramRe: regexp.MustCompile(
+		classFn: regexcache.MustCompile(`\b(?:class|function)\s+` + q + `\b`),
+		catchRe: regexcache.MustCompile(`\bcatch\s*\(\s*` + q + `\b`),
+		arrowRe: regexcache.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`),
+		paramRe: regexcache.MustCompile(
 			`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
 				`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`),
-		declRe: regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`),
-		destRe: regexp.MustCompile(
+		declRe: regexcache.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`),
+		destRe: regexcache.MustCompile(
 			`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`),
 	}
 	if !cacheable {
@@ -628,7 +629,7 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	q := regexp.QuoteMeta(alias)
-	reassignRe := regexp.MustCompile(
+	reassignRe := regexcache.MustCompile(
 		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
 			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
 	segment := code[defEnd:useStart]

@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -630,13 +631,13 @@ func shadowedGlobal(code, name string) bool {
 	var real *regexp.Regexp
 	switch name {
 	case "window":
-		real = regexp.MustCompile(`^(?:var|let|const)\s+window\s*=\s*(?:globalThis|self)\b`)
+		real = regexcache.MustCompile(`^(?:var|let|const)\s+window\s*=\s*(?:globalThis|self)\b`)
 	case "globalThis":
-		real = regexp.MustCompile(`^(?:var|let|const)\s+globalThis\s*=\s*(?:window|self)\b`)
+		real = regexcache.MustCompile(`^(?:var|let|const)\s+globalThis\s*=\s*(?:window|self)\b`)
 	case "self":
-		real = regexp.MustCompile(`^(?:var|let|const)\s+self\s*=\s*(?:window|globalThis)\b`)
+		real = regexcache.MustCompile(`^(?:var|let|const)\s+self\s*=\s*(?:window|globalThis)\b`)
 	default:
-		real = regexp.MustCompile(`^(?:var|let|const)\s+` + name +
+		real = regexcache.MustCompile(`^(?:var|let|const)\s+` + name +
 			`\s*=\s*(?:window|globalThis|self)\s*\.\s*` + name + `\b`)
 	}
 	return shadowedName(code, name, real)
@@ -659,25 +660,25 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		return true
 	}
 	q := regexp.QuoteMeta(name)
-	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+	if regexcache.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
 		return true
 	}
 	// [^()] not [^)]: a call argument list containing
 	// the name and a later arrow (call(navigator, ()=>{}))
 	// is not a parameter list.
-	paramRe := regexp.MustCompile(
+	paramRe := regexcache.MustCompile(
 		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
 			`|\([^()]*\b` + q + `\b[^()]*\)\s*=>`)
 	if paramRe.MatchString(code) {
 		return true
 	}
-	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	declRe := regexcache.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
 	for _, m := range declRe.FindAllStringIndex(code, -1) {
 		if realAssign != nil {
 			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
@@ -689,10 +690,10 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		}
 		return true
 	}
-	destRe := regexp.MustCompile(
+	destRe := regexcache.MustCompile(
 		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
-	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
-	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	exactRe := regexcache.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexcache.MustCompile(`^(?:window|globalThis|self)\b`)
 	for _, m := range destRe.FindAllStringIndex(code, -1) {
 		rest := strings.TrimSpace(code[m[1]:])
 		if exactRe.MatchString(code[m[0]:]) {
@@ -714,7 +715,7 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 // import binds nothing. The module specifier is a
 // literal placeholder in lexed code.
 func importBindsName(code, name string) bool {
-	clauseRe := regexp.MustCompile(
+	clauseRe := regexcache.MustCompile(
 		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
 	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
 		clause := strings.TrimSpace(m[1])

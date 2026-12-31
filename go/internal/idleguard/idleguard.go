@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -312,7 +313,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			return rest == "" || strings.HasPrefix(rest, ";") ||
 				strings.HasPrefix(rest, ",") || strings.HasPrefix(rest, ")") ||
 				strings.HasPrefix(rest, "]") || strings.HasPrefix(rest, "}") ||
-				regexp.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
+				regexcache.MustCompile(`^\.\s*bind\s*\(`).MatchString(rest)
 		}
 		bindings := collectBindings(code, frameShadowed,
 			func(rhs string, live map[string]string) string {
@@ -427,9 +428,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			if !isMethod {
 				continue
 			}
-			callRe := regexp.MustCompile(regexp.QuoteMeta(name) +
+			callRe := regexcache.MustCompile(regexp.QuoteMeta(name) +
 				`(?:\s*\.\s*(?:call|apply)\s*)?\s*\(`)
-			reflectRe := regexp.MustCompile(
+			reflectRe := regexcache.MustCompile(
 				`Reflect\s*\.\s*apply\s*\(\s*` + regexp.QuoteMeta(name) + `\b`)
 			for _, re := range []*regexp.Regexp{callRe, reflectRe} {
 				for _, m := range re.FindAllStringIndex(code, -1) {
@@ -509,21 +510,21 @@ func shadowedGlobal(code, name string) bool {
 	}
 
 	for _, pat := range decls {
-		for _, m := range regexp.MustCompile(pat).FindAllString(code, -1) {
+		for _, m := range regexcache.MustCompile(pat).FindAllString(code, -1) {
 			if strings.Contains(m, "(if") || methodKeywordRe.MatchString(m) {
 				continue
 			}
 			return true
 		}
 	}
-	assignRe := regexp.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
-	selfRe := regexp.MustCompile(`^\s*\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+` + q + `\b`)
+	assignRe := regexcache.MustCompile(`\b(?:const|let|var)\s+` + q + `\s*=`)
+	selfRe := regexcache.MustCompile(`^\s*\(?\s*(?:(?:window|globalThis|self|top|parent|frames|opener)(?:\s*\[\s*[0-9]+\s*\])*\s*\.\s*)+` + q + `\b`)
 	for _, m := range assignRe.FindAllStringIndex(code, -1) {
 		if !selfRe.MatchString(code[m[1]:]) {
 			return true
 		}
 	}
-	destructureRe := regexp.MustCompile(
+	destructureRe := regexcache.MustCompile(
 		`\{[^{}]*\b` + q + `\s*(?:=[^,}]*)?(?:,|\})\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)`)
 	for _, m := range destructureRe.FindAllStringSubmatch(code, -1) {
 		if m[1] != "window" && m[1] != "globalThis" && m[1] != "self" &&

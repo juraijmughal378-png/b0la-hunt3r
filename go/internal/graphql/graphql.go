@@ -143,6 +143,12 @@ func detailSafe(s string) string {
 }
 
 func detailSafeList(in []string) []string {
+	// Bounded narration (wave3 lane B): a hand-built
+	// Entry with a million ServedTo names must not make
+	// Detail join a million names into one log line.
+	if len(in) > 64 {
+		in = in[:64]
+	}
 	out := make([]string, 0, len(in))
 	for _, s := range in {
 		if s = detailSafe(s); s != "" {
@@ -152,6 +158,11 @@ func detailSafeList(in []string) []string {
 	return out
 }
 
+// Served-claiming verdicts beside refusals need served
+// evidence (lane H 2026-12-31): a count or field name
+// beside only refusals must not narrate a serve, and
+// refused_only yields to ServedTo evidence.
+//
 // Detail explains the verdict and carries the fix an
 // operator would apply if the oracle later confirms it.
 // A hand-built Entry whose counts refute its verdict is
@@ -189,15 +200,15 @@ func (e Entry) Detail() string {
 	}
 	switch e.Verdict {
 	case VerdictGlobalIDCrossServed:
-		if e.CrossGlobalIDValues == 0 {
+		if e.CrossGlobalIDValues == 0 || (e.Refused > 0 && !servedEvidence) {
 			e.Verdict = fallback
 		}
 	case VerdictCrossIDServed:
-		if e.CrossIDValues == 0 {
+		if e.CrossIDValues == 0 || (e.Refused > 0 && !servedEvidence) {
 			e.Verdict = fallback
 		}
 	case VerdictTypeConfusion:
-		if e.TypeConfusionLocals == 0 {
+		if e.TypeConfusionLocals == 0 || (e.Refused > 0 && !servedEvidence) {
 			e.Verdict = fallback
 		}
 	case VerdictIntrospectionServed, VerdictNodeGlobalIDServed,
@@ -206,7 +217,7 @@ func (e Entry) Detail() string {
 			e.Verdict = fallback
 		}
 	case VerdictSensitiveServed:
-		if len(e.SensitiveFields) == 0 {
+		if len(e.SensitiveFields) == 0 || (e.Refused > 0 && !servedEvidence) {
 			e.Verdict = fallback
 		}
 	case VerdictMutationMulti:
@@ -218,7 +229,7 @@ func (e Entry) Detail() string {
 			e.Verdict = fallback
 		}
 	case VerdictRefusedOnly:
-		if e.Refused == 0 || e.Served > 0 {
+		if e.Refused == 0 || servedEvidence {
 			e.Verdict = fallback
 		}
 	case VerdictInconclusive:
@@ -505,6 +516,14 @@ func parseExchange(ex models.Exchange) []operation {
 		if decoded, ok := decodeExact(body); ok {
 			switch v := decoded.(type) {
 			case []any:
+				if len(v) > 1000 {
+					// Bounded inventory (wave3 lane B): a
+					// batching-attack recording must not
+					// expand into unbounded operation rows;
+					// judge none of it rather than a
+					// truncated prefix.
+					return nil
+				}
 				batch := []envelope{}
 				for _, item := range v {
 					if env, ok := envelopeOf(item); ok {
@@ -612,6 +631,9 @@ func parseExchange(ex models.Exchange) []operation {
 			// remaining operations.
 			response = nil
 		}
+		if len(env.Query) > 1<<20 {
+			continue // oversized document: judge nothing
+		}
 		if strings.TrimSpace(env.Query) == "" {
 			// Only a persistedQuery extension is a
 			// persisted query; tracing/other extensions
@@ -619,11 +641,21 @@ func parseExchange(ex models.Exchange) []operation {
 			if _, ok := env.Ext["persistedQuery"]; !ok {
 				continue
 			}
+			// The persisted document is unknown, but its
+			// ID variables are still the probe surface:
+			// inventory them (outcome stays inconclusive,
+			// so no cross verdict can ride on them)
+			// instead of reporting an empty ID set
+			// (wave3 lane B).
+			persistedIDs := map[string][]string{}
+			for _, ref := range collectIDVariables(env.Variables) {
+				persistedIDs[ref.leaf] = append(persistedIDs[ref.leaf], ref.value)
+			}
 			ops = append(ops, operation{
 				typ: "persisted", rootField: "(persisted-query)",
 				endpoint: endpoint, origin: origin,
 				identity: displayID, identityK: keyID,
-				ids: map[string][]string{}, outcome: "inconclusive",
+				ids: persistedIDs, outcome: "inconclusive",
 			})
 			continue
 		}
@@ -788,6 +820,14 @@ func parseExchange(ex models.Exchange) []operation {
 			for _, m := range varDefNameRe.FindAllStringSubmatch(maskedHeader, -1) {
 				definedVars[m[1]] = true
 			}
+		}
+		// A variable defined only by an unselected
+		// operation is defined, not undeclared: the
+		// undeclared convention must not lend it to the
+		// selected operation's sole root (lane H
+		// 2026-12-31).
+		for name := range definedVariableNames(env.Query) {
+			definedVars[name] = true
 		}
 		binds := func(top string) bool {
 			return !definedVars[top] || usedVars[top]
@@ -971,21 +1011,43 @@ func envelopeOf(v any) (envelope, bool) {
 		return envelope{}, false
 	}
 	var env envelope
-	if q, ok := obj["query"].(string); ok {
+	// A present-but-wrong-typed field is a request a
+	// server refuses, not a field to silently drop:
+	// operationName:123 dropped to "" chose the first
+	// operation, and variables:"notjson" dropped to
+	// defaults, each fabricating a serve (wave3 lane
+	// B). Null stays absent, as GraphQL-over-HTTP
+	// allows it for every envelope field.
+	if raw, present := obj["query"]; present && raw != nil {
+		q, ok := raw.(string)
+		if !ok {
+			return envelope{}, false
+		}
 		env.Query = q
 	}
-	if name, ok := obj["operationName"].(string); ok {
+	if raw, present := obj["operationName"]; present && raw != nil {
+		name, ok := raw.(string)
+		if !ok {
+			return envelope{}, false
+		}
 		env.OperationName = name
 	}
 	switch vars := obj["variables"].(type) {
+	case nil:
 	case map[string]any:
 		env.Variables = vars
 	case string:
-		if decoded, ok := decodeExact(vars); ok {
-			if m, ok := decoded.(map[string]any); ok {
-				env.Variables = m
-			}
+		decoded, ok := decodeExact(vars)
+		if !ok {
+			return envelope{}, false
 		}
+		m, ok := decoded.(map[string]any)
+		if !ok {
+			return envelope{}, false
+		}
+		env.Variables = m
+	default:
+		return envelope{}, false
 	}
 	if ext, ok := obj["extensions"].(map[string]any); ok {
 		env.Ext = ext
@@ -1216,8 +1278,16 @@ func foldLabelText(label string) string {
 			return ' '
 		case isFormatRune(r):
 			return -1
+		case unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r):
+			// NFD spelling: the combining mark is not a
+			// second identity (wave3 lane B; replay's
+			// normalizeLabel folds the same way).
+			return -1
 		case r >= 0xff01 && r <= 0xff5e:
 			return r - 0xfee0
+		}
+		if base, ok := accentBase[r]; ok {
+			return base
 		}
 		if folded, ok := lookalikeFold[r]; ok {
 			return folded
@@ -1240,6 +1310,35 @@ func foldLabelText(label string) string {
 	}
 	return ""
 }
+
+// accentBase folds precomposed accented Latin letters
+// to their base letter, so alicé (NFC), alice+combining
+// acute (NFD, mark dropped above) and alice are one
+// identity in the aggregation key (wave3 lane B).
+var accentBase = func() map[rune]rune {
+	m := map[rune]rune{}
+	for _, group := range []string{
+		"àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặa", "ÀÁÂÃÄÅĀĂĄǍȀȂẠẢẤẦẨẪẬẮẰẲẴẶA",
+		"çćĉċčc", "ÇĆĈĊČC", "ďđd", "ĎĐD",
+		"èéêëēĕėęěȅȇẹẻẽếềểễệe", "ÈÉÊËĒĔĖĘĚȄȆẸẺẼẾỀỂỄỆE",
+		"ĝğġģg", "ĜĞĠĢG", "ĥħh", "ĤĦH",
+		"ìíîïĩīĭįıǐȉȋịỉi", "ÌÍÎÏĨĪĬĮİǏȈȊỊỈI",
+		"ĵj", "ĴJ", "ķk", "ĶK", "ĺļľŀłl", "ĹĻĽĿŁL",
+		"ñńņňn", "ÑŃŅŇN",
+		"òóôõöøōŏőǒȍȏọỏốồổỗộớờởỡợo", "ÒÓÔÕÖØŌŎŐǑȌȎỌỎỐỒỔỖỘỚỜỞỠỢO",
+		"ŕŗřr", "ŔŖŘR", "śŝşšșs", "ŚŜŞŠȘS",
+		"ţťŧțt", "ŢŤŦȚT",
+		"ùúûüũūŭůűųǔȕȗụủứừửữựu", "ÙÚÛÜŨŪŬŮŰŲǓȔȖỤỦỨỪỬỮỰU",
+		"ýÿŷy", "ÝŶŸY", "źżžz", "ŹŻŽZ",
+	} {
+		runes := []rune(group)
+		base := runes[len(runes)-1]
+		for _, r := range runes[:len(runes)-1] {
+			m[r] = base
+		}
+	}
+	return m
+}()
 
 var secretPrefixes = []string{
 	"sk-live-", "sk-proj-", "sk-", "ghp_", "gho_", "ghu_", "ghs_",
@@ -1391,6 +1490,28 @@ type defaultValue struct {
 
 var varDefNameRe = regexp.MustCompile(`\$\s*([A-Za-z_][A-Za-z0-9_]*)\s*:`)
 
+// definedVariableNames returns every variable name
+// defined by any operation in the document, selected
+// or not.
+func definedVariableNames(query string) map[string]bool {
+	masked := maskStringsAndComments(query)
+	out := map[string]bool{}
+	for _, m := range opDefRe.FindAllStringSubmatchIndex(masked, -1) {
+		if braceDepth(masked[:m[0]]) != 0 {
+			continue
+		}
+		open := selectionBrace(masked[m[1]:])
+		if open < 0 {
+			continue
+		}
+		header := masked[m[0] : m[1]+open]
+		for _, dm := range varDefNameRe.FindAllStringSubmatch(header, -1) {
+			out[dm[1]] = true
+		}
+	}
+	return out
+}
+
 // variableDefaults harvests ID-shaped variable default
 // values from the chosen operation's variable
 // definitions: query($id: ID = "42") sends 42 when no
@@ -1536,6 +1657,12 @@ func defaultLeaves(raw string) []defaultValue {
 				value = unquoteGraphQLString(raw[a[6]:a[7]])
 			case a[8] >= 0:
 				value = raw[a[8]:a[9]]
+			case len(a) > 11 && a[10] >= 0:
+				value = raw[a[10]:a[11]]
+				switch value {
+				case "true", "false", "null":
+					value = ""
+				}
 			}
 			if value == "" {
 				continue
@@ -1661,15 +1788,42 @@ func judgeRoot(status int, response any, root string, aliasFallback bool) string
 	if status == 401 || status == 403 || status == 404 {
 		return "refused"
 	}
-	if status < 200 || status >= 300 {
+	// GraphQL validation/coercion refusals ride 400/422
+	// with an errors payload on many servers; judging
+	// them inconclusive hid a refusal the recording
+	// proves (wave3 lane B). Other non-2xx stays
+	// inconclusive.
+	if (status < 200 || status >= 300) && status != 400 && status != 422 {
 		return "inconclusive"
 	}
 	obj, ok := response.(map[string]any)
 	if !ok {
 		return "inconclusive"
 	}
-	errs, hasErrors := obj["errors"].([]any)
-	hasErrors = hasErrors && len(errs) > 0
+	// errors in a non-list shape (object/string) is
+	// still a refusal payload, not an absent one.
+	errs, _ := obj["errors"].([]any)
+	hasErrors := false
+	switch e := obj["errors"].(type) {
+	case []any:
+		hasErrors = len(e) > 0
+	case map[string]any:
+		hasErrors = len(e) > 0
+	case string:
+		hasErrors = strings.TrimSpace(e) != ""
+	case nil:
+	default:
+		hasErrors = true
+	}
+	if status == 400 || status == 422 {
+		// A 400/422 with an errors payload is a refusal;
+		// without one it stays inconclusive even when a
+		// data shape rides along (pinned status boundary).
+		if hasErrors {
+			return "refused"
+		}
+		return "inconclusive"
+	}
 	data, hasData := obj["data"].(map[string]any)
 	if hasData {
 		// root is the response key (alias when aliased).
@@ -1870,6 +2024,14 @@ func parseDocumentSegments(query, opName string, skip func([]directiveUse) bool)
 		} else {
 			return "", nil, nil, nil, nil, nil, nil
 		}
+	}
+	// Several operation definitions with no
+	// operationName is a request a server must refuse
+	// (operationName is required to choose), so picking
+	// the first fabricated a serve/cross-serve from a
+	// document that never executed (wave3 lane B).
+	if opName == "" && len(defs) > 1 {
+		return "", nil, nil, nil, nil, nil, nil
 	}
 	chosen := defs[0]
 	if opName != "" {
@@ -2689,7 +2851,7 @@ func collectIDVariables(vars map[string]any) []idRef {
 }
 
 func collectIDValue(name, top string, value any, out []idRef, depth int) []idRef {
-	if depth <= 0 {
+	if depth <= 0 || len(out) >= 10000 {
 		return out
 	}
 	switch v := value.(type) {
@@ -2717,7 +2879,7 @@ func collectIDValue(name, top string, value any, out []idRef, depth int) []idRef
 // collectIDList walks an ID list, recursing into nested
 // lists ([["42"]]) and input objects.
 func collectIDList(name, top string, list []any, out []idRef, depth int) []idRef {
-	if depth <= 0 {
+	if depth <= 0 || len(out) >= 10000 {
 		return out
 	}
 	for _, item := range list {
@@ -2753,9 +2915,9 @@ func scalarID(v any) (string, bool) {
 
 // Block-string IDs (id: """2""") execute on a real
 // server exactly like quoted ones (2026-12-26).
-var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?))`)
+var inlineIDRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|([A-Za-z_][A-Za-z0-9_]*))`)
 var inlineIDListRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\[([^\]]*)\]`)
-var inlineStringRe = regexp.MustCompile(`"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`)
+var inlineStringRe = regexp.MustCompile(`"""((?:\\.|[^\\])*?)"""|"((?:\\.|[^"\\])*)"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_][A-Za-z0-9_]*`)
 
 // inlineStringValue decodes one inlineStringRe match.
 func inlineStringValue(m []string) string {
@@ -2765,6 +2927,12 @@ func inlineStringValue(m []string) string {
 	case strings.HasPrefix(m[0], `"`):
 		return unquoteGraphQLString(m[2])
 	default:
+		// Enum spellings harvest like string IDs; the
+		// Boolean/null keywords are not object refs.
+		switch m[0] {
+		case "true", "false", "null":
+			return ""
+		}
 		return m[0]
 	}
 }
@@ -2905,6 +3073,14 @@ func harvestInlineIDs(segments []docSegment, skip func([]directiveUse) bool) (ma
 				value = unquoteGraphQLString(args[a[6]:a[7]])
 			} else if a[8] >= 0 {
 				value = args[a[8]:a[9]]
+			} else if len(a) > 11 && a[10] >= 0 {
+				// Enum ID argument id: INV_42 executes
+				// exactly like id: "INV_42" (wave3 lane B).
+				value = args[a[10]:a[11]]
+				switch value {
+				case "true", "false", "null":
+					value = ""
+				}
 			}
 			sink(name, value, idNameRe.MatchString(name))
 		}

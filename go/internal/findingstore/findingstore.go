@@ -1374,14 +1374,15 @@ func kvSecretPattern(bareValue string) *regexp.Regexp {
 	// separator after it keep monkey=/keyboard= whole.
 	core := `(?:password|passwd|pwd|passphrase|passcode|api[-_.]?key|access[-_]?token|` +
 		`auth[-_]?token|refresh[-_]?token|id[-_]?token|client[-_]?secret|` +
-		`secret|token|session[-_]?id|session|sid|otp|totp|pin|cvv|` +
+		`secret|token|session[-_]?id|session|sid|otp|totp|pin|cvv|cvc|` +
 		`signature|auth[-_]?code|verification[-_]?code|authorization|auth|` +
 		`private[-_]?key|credentials?|csrf|xsrf|key|jsessionid|phpsessid|` +
 		`recovery[-_]?code|backup[-_]?code|database[-_]?url|` +
-		`connection[-_]?string|dsn)`
+		`connection[-_]?string|dsn|assertion|saml[-_]?response|` +
+		`refresh|code|hmac)`
 	label := `((?:[A-Za-z0-9]+[-_.])*` + core +
 		`(?:[-_.](?:key|value|hash|id|code|access|secret|token|password|credential|auth))*` +
-		`|[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|PrivateKey|AccessKey|SessionId|SessionID|Credential|Credentials)(?:Value|Hash|Id|ID|Key|Code)?)`
+		`|[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|PrivateKey|AccessKey|SessionId|SessionID|Credential|Credentials|Assertion|Refresh|Hmac)(?:Value|Hash|Id|ID|Key|Code)?)`
 	return regexp.MustCompile(`(?i)\b` + label +
 		`(?:(\s*["']?\s*[:=]\s*")([^"]*)"` +
 		`|(\s*["']?\s*[:=]\s*')([^']*)'` +
