@@ -29,13 +29,17 @@ func TestWave29CustomIdentityAuthAndAuthSpellings(t *testing.T) {
 		for _, n := range []string{"X-OAuth", "X-Hmac", "X-Sid", "Phpsessid", "Session2id", "Secret2key", "X-Access"} {
 			got[n] = r.Header.Get(n)
 		}
+		w.Header().Set("X-Note", "code=ENCMATRIXSECRET code=QSID code=QAUTHCODE")
 		fmt.Fprint(w, "ok")
 	}))
 	defer srv.Close()
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x;oauth=MATRIXSECRET;%63ode=ENCMATRIXSECRET?oauth=QOAUTH&digest=QHMAC&code=QSID&code=QAUTHCODE&saml=QSAML&view=full",
+		// code= spellings are refused as credential
+		// carriers since wave3 lane B; they ride the
+		// response header above for trace redaction.
+		URL: srv.URL + "/x;oauth=MATRIXSECRET?oauth=QOAUTH&digest=QHMAC&saml=QSAML&view=full",
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "X-OAuth", Present: true, Value: "OWNEROAUTH"},
 			{Name: "X-Hmac", Present: true, Value: "OWNERHMAC"},

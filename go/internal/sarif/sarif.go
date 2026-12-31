@@ -79,10 +79,14 @@ type Log struct {
 	Runs    []Run  `json:"runs"`
 }
 
-// Run is one tool run.
+// Run is one tool run. Properties carries the lane J
+// truncation disclosure when a cap omitted results,
+// runs or rules (see normalizeLog); absent on a complete
+// log, so a consumer can tell partial from whole.
 type Run struct {
-	Tool    Tool     `json:"tool"`
-	Results []Result `json:"results"`
+	Tool       Tool           `json:"tool"`
+	Results    []Result       `json:"results"`
+	Properties map[string]any `json:"properties,omitempty"`
 }
 
 // Tool is the tool component object.
@@ -215,10 +219,16 @@ func rules() []Rule {
 // (rule, URL, object/field) so the same analysis always renders
 // the same log.
 func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log {
+	// Lane J 2026-12-31: the scan cap is disclosed, not
+	// silent — omitted input is recorded on the run and
+	// normalizeLog carries it into the marshalled log.
+	omitted := 0
 	if len(flagged) > maxScanResults {
+		omitted += len(flagged) - maxScanResults
 		flagged = flagged[:maxScanResults]
 	}
 	if len(findings) > maxScanResults {
+		omitted += len(findings) - maxScanResults
 		findings = findings[:maxScanResults]
 	}
 	results := []Result{}
@@ -241,7 +251,8 @@ func BuildLog(flagged []FlaggedVerdict, findings []models.ExposureFinding) *Log 
 				FullDescription: Text{
 					"The verification-first BOLA / access-control testing agent. No finding without proof."},
 			}},
-			Results: results,
+			Results:    results,
+			Properties: truncationProperties(omitted, 0, 0),
 		}},
 	}
 }
@@ -392,7 +403,7 @@ func exposureResult(finding models.ExposureFinding) Result {
 	method := cleanMethod(finding.Method)
 	operation := cleanOperation(finding.Operation)
 	fieldPath := cleanLabel(finding.FieldPath, "unknown")
-	identities := cleanIdentities(finding.Identities)
+	identities, identitiesOmitted := cleanIdentities(finding.Identities)
 	occurrences := clampOccurrences(finding.Occurrences)
 	uri := artifactURI(finding.URL)
 	message := fmt.Sprintf("%s %s: field %s (%s), seen for %s, %d occurrence(s)",
@@ -420,6 +431,9 @@ func exposureResult(finding models.ExposureFinding) Result {
 			"kind":        kind,
 			"identities":  identities,
 			"occurrences": occurrences,
+			// Set below when the identity cap omitted
+			// entries; absent on a complete list.
+			"identitiesOmitted": identitiesOmitted,
 			// Lane AJ 2026-12-24: a field-path exposure
 			// observation is not an oracle-confirmed or
 			// authenticated finding.

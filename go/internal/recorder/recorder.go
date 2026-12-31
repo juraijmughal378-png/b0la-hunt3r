@@ -209,11 +209,20 @@ func NewRecorderWithClient(identity models.Identity, s *scope.Scope, client *htt
 				strings.EqualFold(req.URL.Scheme, "http")) {
 			for name := range req.Header {
 				switch http.CanonicalHeaderKey(name) {
-				case "Accept", "Accept-Language", "User-Agent", "Content-Type":
+				case "Accept", "Accept-Language", "User-Agent":
 				default:
 					delete(req.Header, name)
 				}
 			}
+			// A 307/308 hop would also forward the request
+			// body to the server-chosen host (lane L
+			// 2026-12-31): credential material and planted
+			// writes ride in bodies, so the body drops with
+			// the auth headers. Same-host hops keep it.
+			req.Body = nil
+			req.GetBody = nil
+			req.ContentLength = 0
+			req.TransferEncoding = nil
 		}
 		return nil
 	}
@@ -319,7 +328,39 @@ func (r *Recorder) Request(method, url string, headers map[string]string, body s
 			// (2026-12-29), not only the three above.
 			"x-http-method", "x-original-http-method", "x-method",
 			"method-override", "http-method-override",
-			"x-override-method", "override-method", "-method":
+			"x-override-method", "override-method", "-method",
+			// Identity-assertion and context-switching
+			// headers (lane L 2026-12-31): identities
+			// already treats these as principal material,
+			// so a per-request copy asserts a second
+			// principal beside this identity's session.
+			"auth", "x-user-id", "x-userid", "user-id", "userid",
+			"x-user", "x-forwarded-user", "forwarded-user",
+			"x-remote-user", "remote-user",
+			"x-authenticated-user", "authenticated-user",
+			"x-on-behalf-of", "on-behalf-of",
+			"x-impersonate", "x-impersonate-user",
+			"impersonate-user", "x-account-id", "account-id",
+			"x-switch-user", "switch-user", "x-act-as", "act-as",
+			"x-tenant-id", "tenant-id", "x-actor-id", "actor-id",
+			"x-principal-id", "principal-id",
+			"x-subject-id", "subject-id",
+			"x-org-id", "x-organization-id", "x-workspace-id",
+			"x-tenant", "tenant", "x-workspace", "workspace-id",
+			"x-org", "org-id", "organization-id", "x-organization",
+			// Forwarded/routing spoof headers (lane L
+			// wave 2): origin, scheme and client IP are
+			// authorisation inputs on proxied apps.
+			"x-original-host", "x-host", "x-forwarded-proto",
+			"x-forwarded-port", "x-forwarded-scheme",
+			"x-forwarded-server", "x-real-ip", "true-client-ip",
+			"cf-connecting-ip", "x-client-ip", "x-cluster-client-ip",
+			// Hop-by-hop headers (lane L wave 3): they
+			// describe this connection, not the request,
+			// and a spoofed set breaks/smuggles framing.
+			"connection", "proxy-connection", "keep-alive",
+			"te", "trailer", "transfer-encoding", "upgrade",
+			"expect", "proxy-authenticate":
 			continue
 		}
 		if identityAuth[normalizeHeaderName(name)] {
@@ -673,6 +714,26 @@ func scrubJSONCredentials(v any) bool {
 	changed := false
 	switch node := v.(type) {
 	case map[string]any:
+		// Name/value carrier (lane L wave 15):
+		// {"name":"password","value":"…"} names the
+		// credential in a sibling member.
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := node[nameKey].(string); ok &&
+				credentialKey(name) {
+				for _, valueKey := range []string{"value", "data", "content"} {
+					if value, ok := node[valueKey]; ok {
+						switch value.(type) {
+						case bool, nil:
+						default:
+							if value != "REDACTED" {
+								node[valueKey] = "REDACTED"
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
 		for key, value := range node {
 			if credentialKey(key) {
 				// An "authentication" object is a container
@@ -752,22 +813,144 @@ var (
 )
 
 var (
-	// XML element form: <password>…</password> (wave-7).
+	// XML element form: <password>…</password> (wave-7),
+	// namespace prefix, CDATA content and one generic
+	// nested value element included (lane L 2026-12-31:
+	// <ns:access_token>, <![CDATA[…]]> and
+	// <credentials><value>…</value></credentials> all
+	// exported verbatim).
 	bodyXMLElementRe = regexp.MustCompile(
-		`(?is)(<[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*(?:\s[^>]*)?>)[^<]*(</[a-z0-9_-]+>)`)
+		`(?is)(<(?:[a-z0-9_-]+:)?[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*(?:\s[^>]*)?>)(?:<!\[CDATA\[.*?\]\]>|<(?:[a-z0-9_-]+:)?(?:value|data|key)(?:\s[^>]*)?>[^<]*</(?:[a-z0-9_-]+:)?(?:value|data|key)>|[^<]*)(</(?:[a-z0-9_-]+:)?[a-z0-9_-]+>)`)
+	// XML/HTML attribute form: <user password="…"/> and
+	// the form-field spelling name="password" value="…"
+	// in either attribute order (lane L).
+	bodyXMLAttrRe = regexp.MustCompile(
+		`(?i)(\b[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|private[_-]?key|signing[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*\s*=\s*)(?:"[^"]*"|'[^']*')`)
+	bodyHTMLFormValueRe = regexp.MustCompile(
+		`(?is)(\bname\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|credential|api[_-]?key)[a-z0-9_-]*["'][^>]*?\b(?:value|content)\s*=\s*)(?:"[^"]*"|'[^']*')`)
+	bodyHTMLFormValueFirstRe = regexp.MustCompile(
+		`(?is)(\b(?:value|content)\s*=\s*)(?:"[^"]*"|'[^']*')(\s[^>]*?\bname\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|credential|api[_-]?key)[a-z0-9_-]*["'])`)
 	// Multipart field form: name="password" blank-line value.
+	// Password-input value in either attribute order
+	// (lane L wave 12).
+	bodyPasswordInputRe = regexp.MustCompile(
+		`(?is)(\btype\s*=\s*["']password["'][^>]*?\bvalue\s*=\s*)(?:"[^"]*"|'[^']*')`)
+	bodyPasswordInputFirstRe = regexp.MustCompile(
+		`(?is)(\bvalue\s*=\s*)(?:"[^"]*"|'[^']*')(\s[^>]*?\btype\s*=\s*["']password["'])`)
 	bodyMultipartRe = regexp.MustCompile(
+		`(?is)(name\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["'][^\r\n]*(?:\r\n|\n)(?:[A-Za-z-]+:[^\r\n]*(?:\r\n|\n))*(?:\r\n|\n))(?:[^\r\n]*(?:\r\n|\n))*?(--[^\r\n]*)`)
+	bodyMultipartLineRe = regexp.MustCompile(
 		`(?is)(name\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|authcode|auth|session|cookie|signature|credential|api[_-]?key|jwt|otp|refresh|access|magic[_-]?link|verification[_-]?code|reset[_-]?code)[a-z0-9_-]*["'][^\r\n]*(?:\r\n|\n)(?:[A-Za-z-]+:[^\r\n]*(?:\r\n|\n))*(?:\r\n|\n))[^\r\n]+`)
+	// YAML block scalar: the credential is the indented
+	// lines under "password: |", not the "|" itself.
+	bodyYAMLBlockRe = regexp.MustCompile(
+		`(?im)^([ \t]*["']?[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|signature|credential|api[_-]?key|private[_-]?key|signing[_-]?key)[a-z0-9_-]*["']?[ \t]*:[ \t]*[|>][+-]?[ \t]*\r?\n)(?:[ \t]+[^\r\n]*(?:\r?\n|$))+`)
+	// Quoted-key colon form with an unquoted value
+	// ("session": … in YAML), and the whole-line
+	// authorization/cookie colon form whose value is a
+	// scheme plus credential ("authorization: Token …").
+	bodyQuotedColonRe = regexp.MustCompile(
+		`(?i)(["'][a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|signature|credential|api[_-]?key|private[_-]?key|signing[_-]?key|csrf|xsrf)[a-z0-9_-]*["']\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,;\]}]+)`)
+	// Bracket-nested form carriers: user[password]=…
+	// (lane L wave 5).
+	bodyBracketPairRe = regexp.MustCompile(
+		`(?i)([a-z0-9_-]*\[[a-z0-9_-]*(?:token|secret|password|passwd|passphrase|passcode|auth|session|cookie|signature|credential|api[_-]?key|private[_-]?key)[a-z0-9_-]*\]\s*=\s*)[^\s&;,]+`)
+	// YAML name/value carrier across two lines.
+	bodyYAMLNameValueRe = regexp.MustCompile(
+		`(?im)^([ \t]*-?[ \t]*name[ \t]*:[ \t]*["']?[a-z0-9_-]*(?:token|secret|password|passwd|auth|session|cookie|credential|api[_-]?key)[a-z0-9_-]*["']?[ \t]*\r?\n[ \t]*value[ \t]*:[ \t]*)[^\r\n]+`)
+	// XML entry key carrier: <entry key="password">…
+	bodyXMLEntryRe = regexp.MustCompile(
+		`(?is)(<[^>]*\b(?:key|name|field)\s*=\s*["'][a-z0-9_-]*(?:token|secret|password|passwd|auth|session|cookie|credential|api[_-]?key)[a-z0-9_-]*["'][^>]*>)(?:<!\[CDATA\[.*?\]\]>|[^<]*)(</[^>]+>)`)
+	bodyAuthColonRe = regexp.MustCompile(
+		`(?im)\b((?:proxy-)?authorization|auth|cookie)(\s*:\s*)[^\r\n]+`)
 )
 
 func scrubTextCredentials(s string) string {
+	s = bodyYAMLNameValueRe.ReplaceAllString(s, "${1}REDACTED")
+	s = bodyYAMLBlockRe.ReplaceAllString(s, "${1}  REDACTED\n")
+	s = bodyXMLEntryRe.ReplaceAllString(s, "${1}REDACTED${2}")
 	s = bodyXMLElementRe.ReplaceAllString(s, "${1}REDACTED${2}")
-	s = bodyMultipartRe.ReplaceAllString(s, "${1}REDACTED")
+	s = bodyHTMLFormValueRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	s = bodyHTMLFormValueFirstRe.ReplaceAllString(s, `${1}"REDACTED"${2}`)
+	s = bodyPasswordInputRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	s = bodyPasswordInputFirstRe.ReplaceAllString(s, `${1}"REDACTED"${2}`)
+	s = bodyXMLAttrRe.ReplaceAllString(s, `${1}"REDACTED"`)
+	// Multiline value up to the next boundary, then the
+	// single-line form for a truncated part (lane L wave 3).
+	s = bodyMultipartRe.ReplaceAllString(s, "${1}REDACTED\r\n${2}")
+	s = bodyMultipartLineRe.ReplaceAllString(s, "${1}REDACTED")
 	s = allowlistedBearerRe.ReplaceAllString(s, "$1 REDACTED")
 	s = allowlistedPassPinPairRe.ReplaceAllString(s, "$1=REDACTED")
 	s = bodyJSONPairRe.ReplaceAllString(s, `${1}"REDACTED"`)
-	s = bodyColonPairRe.ReplaceAllString(s, "${1}REDACTED")
-	return allowlistedCredPairRe.ReplaceAllString(s, "$1=REDACTED")
+	s = bodyBracketPairRe.ReplaceAllString(s, "${1}REDACTED")
+	s = bodyQuotedColonRe.ReplaceAllString(s, "${1}REDACTED")
+	s = bodyAuthColonRe.ReplaceAllString(s, "${1}${2}REDACTED")
+	// Segment-bounded colon form (the allowlisted-value
+	// pattern): the older substring pattern missed
+	// authorization/session/private_key entirely and
+	// matched inside unrelated words.
+	s = allowlistedCredColonRe.ReplaceAllString(s, "$1: REDACTED")
+	s = allowlistedCredPairRe.ReplaceAllString(s, "$1=REDACTED")
+	return scrubEncodedPairs(s)
+}
+
+// scrubEncodedPairs redacts form pairs whose credential
+// name is percent-encoded (lane L wave 6):
+// user%5Bpassword%5D=… and pass%77ord=… decode to the
+// same carrier a form parser reads. The recorded name
+// spelling and ordinary pairs are preserved.
+func scrubEncodedPairs(s string) string {
+	if !strings.Contains(s, "=") {
+		return s
+	}
+	// Name/value split carrier (lane L wave 31).
+	carrierValue := false
+	for _, pair := range strings.FieldsFunc(s,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(decodePercentLayers(name)) {
+		case "name", "key", "field":
+			if credentialKey(decodePercentLayers(value)) {
+				carrierValue = true
+			}
+		}
+	}
+	var out strings.Builder
+	start := 0
+	flush := func(end int) {
+		chunk := s[start:end]
+		name, _, hasValue := strings.Cut(chunk, "=")
+		if hasValue {
+			decoded := decodePercentLayers(name)
+			judged := decoded
+			if open := strings.IndexByte(decoded, '['); open >= 0 &&
+				strings.HasSuffix(decoded, "]") && len(decoded) > open+2 {
+				judged = decoded[open+1 : len(decoded)-1]
+			}
+			if carrierValue {
+				switch strings.ToLower(decoded) {
+				case "value", "data", "content":
+					chunk = name + "=REDACTED"
+				}
+			}
+			if credentialKey(judged) || urlCodeParam(judged) {
+				chunk = name + "=REDACTED"
+			}
+		}
+		out.WriteString(chunk)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '&' || s[i] == ';' {
+			flush(i)
+			out.WriteByte(s[i])
+			start = i + 1
+		}
+	}
+	flush(len(s))
+	return out.String()
 }
 
 // DumpExchanges writes exchanges in the Recorder.Export format: a
@@ -1429,7 +1612,11 @@ func scrubCredentialPathSegments(raw string) string {
 		switch name {
 		case "reset-password", "reset", "magic-link", "magic",
 			"invite", "token", "session", "verify", "confirm",
-			"unsubscribe", "api-key", "auth":
+			"unsubscribe", "api-key", "auth",
+			// Compound purpose segments (lane L wave 2).
+			"password-reset", "forgot-password",
+			"accept-invite", "share", "activate",
+			"activation", "redeem", "claim", "join":
 			return true
 		}
 		return false
@@ -1503,7 +1690,14 @@ func scrubLoadedURL(raw string) string {
 func urlCodeParam(name string) bool {
 	for _, seg := range strings.FieldsFunc(strings.ToLower(name),
 		func(r rune) bool { return r == '_' || r == '-' || r == '.' }) {
-		if seg == "code" {
+		switch seg {
+		case "code",
+			// One-time purpose credentials (lane L
+			// wave 4): ?reset= / ?magic= / ?invite=
+			// values are live credentials in a URL.
+			"reset", "magic", "invite", "share",
+			"verification", "activate", "redeem",
+			"claim", "join":
 			return true
 		}
 	}
@@ -1517,10 +1711,19 @@ func urlCodeParam(name string) bool {
 // %74oken cannot dress past the check; the original
 // spelling and all other bytes are preserved.
 func scrubCredentialURLParams(raw string) string {
+	carrierValue := false
 	scrubPair := func(pair string) string {
 		name, _, hasValue := strings.Cut(pair, "=")
 		if hasValue {
 			decoded := decodePercentLayers(name)
+			// Name/value split across parameters
+			// (lane L wave 16).
+			if carrierValue {
+				switch strings.ToLower(decoded) {
+				case "value", "data", "content":
+					return name + "=REDACTED"
+				}
+			}
 			if credentialKey(decoded) || urlCodeParam(decoded) {
 				return name + "=REDACTED"
 			}
@@ -1547,6 +1750,20 @@ func scrubCredentialURLParams(raw string) string {
 		return pair
 	}
 	scrubList := func(list string, seps string) string {
+		carrierValue = false
+		for _, pair := range strings.FieldsFunc(list,
+			func(r rune) bool { return strings.ContainsRune(seps, r) }) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(decodePercentLayers(name)) {
+			case "name", "key", "field":
+				if credentialKey(decodePercentLayers(value)) {
+					carrierValue = true
+				}
+			}
+		}
 		var out strings.Builder
 		start := 0
 		for i := 0; i <= len(list); i++ {

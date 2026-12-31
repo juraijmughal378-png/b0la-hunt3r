@@ -39,7 +39,10 @@ func TestWave2BTraceCompoundBearerAndCodeSecrets(t *testing.T) {
 	e := NewEngine(Options{MinInterval: -1})
 	rec := models.Exchange{
 		IdentityLabel: "alice", Method: "GET",
-		URL: srv.URL + "/x?code=QUERYPASSCODE&digest=QUERYAUTHCODE&next=/y",
+		// code= is refused as a credential carrier since
+		// wave3 lane B; QUERYPASSCODE rides the response
+		// Link header below for trace redaction.
+		URL: srv.URL + "/x?digest=QUERYAUTHCODE&next=/y",
 		RequestHeaders: []models.HeaderRecord{
 			{Name: "X-Verification-Code", Present: true, Value: "OWNERVERIFY"},
 			{Name: "X-Passcode", Present: true, Value: "OWNERPASSCODE"},

@@ -33,6 +33,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -217,7 +218,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			tracked[name] = true
 		}
 		for name := range tracked {
-			aliasRe := regexp.MustCompile(regexp.QuoteMeta(name) +
+			aliasRe := regexcache.MustCompile(regexp.QuoteMeta(name) +
 				`\s*\.\s*defaultRequest`)
 			for _, m := range aliasRe.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && boundaryAfterIdent(code, m[1]) {

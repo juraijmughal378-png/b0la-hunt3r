@@ -628,6 +628,20 @@ func foldPrecomposed(r rune) (string, bool) {
 	case 0xfb05, 0xfb06:
 		return "st", true
 	}
+	// Lane F 2026-12-31: subscript digits, Roman
+	// numerals and halfwidth katakana display as the
+	// plain spelling (user\u2081 / \u217b / \uff71) but folded
+	// apart, so a self-replay under such a spelling
+	// of the owner label passed as distinct.
+	switch {
+	case r >= 0x2080 && r <= 0x2089:
+		return string(rune('0' + (r - 0x2080))), true
+	case r >= 0x2170 && r <= 0x217b:
+		return []string{"i", "ii", "iii", "iv", "v", "vi",
+			"vii", "viii", "ix", "x", "xi", "xii"}[r-0x2170], true
+	case r >= 0xff66 && r <= 0xff9d:
+		return string([]rune("ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン")[r-0xff66]), true
+	}
 	return "", false
 }
 

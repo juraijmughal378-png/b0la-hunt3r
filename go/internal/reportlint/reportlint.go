@@ -79,10 +79,14 @@ const (
 	CodeNonConfirmingRuleConfirmed = "non_confirming_rule_confirmed"
 	CodeConfirmingRuleNotConfirmed = "confirming_rule_not_confirmed"
 	CodeMissingTaxonomyFamily      = "missing_taxonomy_family"
-	CodePlaceholderText            = "placeholder_text"
-	CodeSecretShaped               = "secret_shaped_string"
-	CodeBlankEvidenceRef           = "blank_evidence_ref"
-	CodeMalformedEndpoint          = "malformed_endpoint"
+	// Wave3 lane C: a family label contradicting the
+	// finding class (function_level under API1/BOLA,
+	// object access under API5/BFLA) shipped clean.
+	CodeTaxonomyFamilyMismatch = "taxonomy_family_mismatch"
+	CodePlaceholderText        = "placeholder_text"
+	CodeSecretShaped           = "secret_shaped_string"
+	CodeBlankEvidenceRef       = "blank_evidence_ref"
+	CodeMalformedEndpoint      = "malformed_endpoint"
 	// Wave12B 2026-12-22: terminal/log injection and
 	// bidi-override content shipped clean in every field.
 	CodeControlCharacters = "control_or_format_characters"
@@ -563,6 +567,11 @@ func lintFinding(f Finding, add addFunc) {
 		if visibleText(f.TaxonomyFamily) == "" {
 			add(SeverityWarning, CodeMissingTaxonomyFamily, id,
 				"CONFIRMED finding has no taxonomy family")
+		} else if taxonomyFamilyMismatch(f) {
+			add(SeverityWarning, CodeTaxonomyFamilyMismatch, id,
+				"taxonomy family contradicts the finding class "+
+					"(object-level vs function-level); the printed "+
+					"mapping must match the proven check")
 		}
 		// Review 2026-12-26: the oracle downgrades
 		// cache-leak / field-stripped reads; shipping
@@ -627,7 +636,51 @@ func lintFinding(f Finding, add addFunc) {
 			add(SeverityWarning, CodeSeverityInconsistent, id,
 				"non-confirmed finding (%s) rated critical; severity should follow proof", verdict)
 		}
+		// Lane J 2026-12-31: a severity claim in the
+		// finding's own title/description ("Critical: …",
+		// "[High] …", "severity is high") that disagrees
+		// with the rated severity — the printed page and
+		// the severity table must not contradict.
+		for _, claim := range severityClaims(f.Title, f.Description) {
+			if claim != sev {
+				add(SeverityWarning, CodeSeverityInconsistent, id,
+					"finding text claims %s severity but is rated %s", claim, sev)
+				break
+			}
+		}
 	}
+}
+
+var (
+	severityTitleClaimRe = regexp.MustCompile(
+		`(?i)^\s*(?:\[(critical|high|medium|low|info)\]|` +
+			`(critical|high|medium|low|info)\s*[:\x{2014}])`)
+	severityTextClaimRe = regexp.MustCompile(
+		`(?i)\bseverity\s*(?:is|:|=)\s*(critical|high|medium|low|info)\b`)
+)
+
+// severityClaims extracts the narrow severity claims a
+// finding's title/description can make. Prose uses
+// ("high-level overview", "criticality") do not match:
+// the title form needs a bracket or colon/em-dash, the
+// text form needs the word "severity" itself.
+func severityClaims(title, description string) []string {
+	var claims []string
+	if m := severityTitleClaimRe.FindStringSubmatch(
+		normalizeForScan(title)); m != nil {
+		claim := m[1]
+		if claim == "" {
+			claim = m[2]
+		}
+		claims = append(claims, strings.ToLower(claim))
+	}
+	for _, text := range []string{title, description} {
+		for _, m := range severityTextClaimRe.FindAllStringSubmatch(
+			normalizeForScan(text), -1) {
+			claims = append(claims, strings.ToLower(m[1]))
+		}
+	}
+	return claims
 }
 
 func verdictOf(f Finding) string {
@@ -646,34 +699,84 @@ func canonicalSeverity(s string) (string, bool) {
 	return sev, ok
 }
 
-// actionOf derives read/write/delete/function from Action,
-// falling back to the class label.
+// actionOf derives read/write/delete/function from
+// Action and Class, taking the MORE severe of the two
+// (wave3 lane C): Action may refine a class upward
+// (object_read proven by a delete verb), but a
+// downgrading Action ("read" beside object_delete)
+// must not bypass the severity/fix consistency checks
+// the class alone would trigger.
 func actionOf(f Finding) string {
-	a := strings.ToLower(normalizeForScan(f.Action))
-	switch {
-	case strings.Contains(a, "delete") || strings.Contains(a, "destroy"):
-		return "delete"
-	case strings.Contains(a, "write") || strings.Contains(a, "update") ||
-		strings.Contains(a, "create") || strings.Contains(a, "modify"):
-		return "write"
-	case strings.Contains(a, "function") || strings.Contains(a, "admin"):
-		return "function"
-	case strings.Contains(a, "read") || strings.Contains(a, "view"):
-		return "read"
+	rank := map[string]int{
+		"other": 0, "read": 1, "write": 2, "function": 2, "delete": 3,
 	}
-	c := strings.ToLower(normalizeForScan(f.Class))
+	fromAction := deriveAction(strings.ToLower(normalizeForScan(f.Action)), true)
+	fromClass := deriveAction(strings.ToLower(normalizeForScan(f.Class)), false)
+	if rank[fromClass] > rank[fromAction] {
+		return fromClass
+	}
+	if fromAction != "other" {
+		return fromAction
+	}
+	return fromClass
+}
+
+func deriveAction(s string, isAction bool) string {
 	switch {
-	case strings.Contains(c, "delete"):
+	case strings.Contains(s, "delete") || strings.Contains(s, "destroy"):
 		return "delete"
-	case strings.Contains(c, "write") || strings.Contains(c, "state_transition"):
+	case strings.Contains(s, "write") || strings.Contains(s, "state_transition") ||
+		isAction && (strings.Contains(s, "update") ||
+			strings.Contains(s, "create") || strings.Contains(s, "modify")):
 		return "write"
-	case strings.Contains(c, "function"):
+	case strings.Contains(s, "function") ||
+		isAction && strings.Contains(s, "admin"):
 		return "function"
-	case strings.Contains(c, "read") || strings.Contains(c, "cache_leak"):
+	case strings.Contains(s, "read") || strings.Contains(s, "cache_leak") ||
+		isAction && strings.Contains(s, "view"):
 		return "read"
 	default:
 		return "other"
 	}
+}
+
+// taxonomyFamilyMismatch reports a clear object-level
+// vs function-level contradiction between the class
+// and the family label. Unrecognised family spellings
+// bind nothing (legacy labels stay allowed).
+func taxonomyFamilyMismatch(f Finding) bool {
+	family := strings.ToLower(normalizeForScan(f.TaxonomyFamily))
+	class := strings.ToLower(normalizeForScan(f.Class))
+	functionClass := strings.Contains(class, "function")
+	objectClass := strings.Contains(class, "object") ||
+		strings.Contains(class, "cache_leak") ||
+		strings.Contains(class, "field_stripped") ||
+		strings.Contains(class, "state_transition")
+	// API codes bind as whole numbers: API10 contains
+	// "api1" but is not the BOLA family.
+	functionFamily := containsAPICode(family, "api5") ||
+		strings.Contains(family, "bfla") ||
+		strings.Contains(family, "function level") ||
+		strings.Contains(family, "function-level")
+	objectFamily := containsAPICode(family, "api1") ||
+		strings.Contains(family, "bola") ||
+		strings.Contains(family, "object level") ||
+		strings.Contains(family, "object-level")
+	return functionClass && objectFamily && !functionFamily ||
+		objectClass && functionFamily && !objectFamily
+}
+
+func containsAPICode(family, code string) bool {
+	for i := 0; i+len(code) <= len(family); i++ {
+		if family[i:i+len(code)] != code {
+			continue
+		}
+		if i+len(code) == len(family) ||
+			family[i+len(code)] < '0' || family[i+len(code)] > '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // weakFixText reports whether a fix recommendation is
@@ -1019,6 +1122,14 @@ func normalizeForScan(s string) string {
 		}
 	}
 	if !needsWork {
+		// Lane J 2026-12-31: a leetspeak label is pure
+		// ASCII, so it took this fast path past every
+		// secret pattern ("passw0rd=…").
+		if strings.ContainsAny(s, "0@$13457") {
+			if folded := leetFoldTokens(s); folded != s {
+				return folded
+			}
+		}
 		return s
 	}
 	// Lane E 2026-12-23: fold fullwidth, undo escape and
@@ -1176,7 +1287,7 @@ var secretPatterns = []struct {
 			// a bare "secret=" shipped clean. Longer forms
 			// precede bare "secret" so secret_key= still
 			// matches whole.
-			`(?:password|passwd|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|` +
+			`(?:pass[-_ ]?word|pass[-_ ]?phrase|passwd|api[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|` +
 			`access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|` +
 			`private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|` +
 			// 2026-12-29c: code/phrase/exponent/cookie labels.
@@ -1199,7 +1310,8 @@ var secretPatterns = []struct {
 		// secret[_-]?access[_-]?key and client[_-]?secret.
 		// Bare "api"/"auth" needles would fire on every
 		// /api/ endpoint and "Authorization" mention.
-		[]string{"password", "passwd", "apikey", "api_key", "api-key",
+		[]string{"password", "pass-word", "pass word", "pass_word",
+			"passphrase", "pass-phrase", "pass phrase", "pass_phrase", "passwd", "apikey", "api_key", "api-key",
 			"secret", "accesstoken", "access_token", "access-token",
 			"authtoken", "auth_token", "auth-token",
 			"refreshtoken", "refresh_token", "refresh-token",

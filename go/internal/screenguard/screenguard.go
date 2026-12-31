@@ -35,6 +35,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -299,14 +300,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 				return false
 			}
-			exitRe := regexp.MustCompile(`\(?\s*` + q +
+			exitRe := regexcache.MustCompile(`\(?\s*` + q +
 				`\s*\)?\s*\.\s*(exitFullscreen|webkitExitFullscreen|mozCancelFullScreen|msExitFullscreen)(?:\s*\.\s*(?:call|apply|bind))?\s*\)?\s*\(`)
 			for _, m := range exitRe.FindAllStringSubmatchIndex(code, -1) {
 				if valid(m[0]) {
 					emit(VerdictExit, code[m[2]:m[3]])
 				}
 			}
-			handlerRe := regexp.MustCompile(`\(?\s*` + q +
+			handlerRe := regexcache.MustCompile(`\(?\s*` + q +
 				`\s*\)?\s*\.\s*on(fullscreenchange|webkitfullscreenchange|mozfullscreenchange|MSFullscreenChange)\s*=`)
 			for _, m := range handlerRe.FindAllStringSubmatchIndex(code, -1) {
 				if m[1] < len(code) && (code[m[1]] == '=' || code[m[1]] == '>') {
@@ -316,7 +317,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					emitEvent(code[m[2]:m[3]])
 				}
 			}
-			eventRe := regexp.MustCompile(`\(?\s*` + q +
+			eventRe := regexcache.MustCompile(`\(?\s*` + q +
 				`\s*\)?\s*\.\s*addEventListener(?:\s*\.\s*call\s*\(\s*[^,()]*,\s*|\s*\.\s*apply\s*\(\s*[^,()]*,\s*\[\s*|\s*\(\s*(?:\.\.\.\s*\[\s*)?)` +
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, m := range eventRe.FindAllStringSubmatchIndex(code, -1) {
@@ -585,22 +586,22 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		return false
 	}
 	q := regexp.QuoteMeta(name)
-	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+	if regexcache.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
 		return true
 	}
-	paramRe := regexp.MustCompile(
+	paramRe := regexcache.MustCompile(
 		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
 			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
 	if paramRe.MatchString(code) {
 		return true
 	}
-	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	declRe := regexcache.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
 	for _, m := range declRe.FindAllStringIndex(code, -1) {
 		if realAssign != nil {
 			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
@@ -612,10 +613,10 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		}
 		return true
 	}
-	destRe := regexp.MustCompile(
+	destRe := regexcache.MustCompile(
 		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
-	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
-	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	exactRe := regexcache.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexcache.MustCompile(`^(?:window|globalThis|self)\b`)
 	for _, m := range destRe.FindAllStringIndex(code, -1) {
 		rest := strings.TrimSpace(code[m[1]:])
 		if exactRe.MatchString(code[m[0]:]) {
@@ -638,7 +639,7 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	q := regexp.QuoteMeta(alias)
-	reassignRe := regexp.MustCompile(
+	reassignRe := regexcache.MustCompile(
 		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
 			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
 	segment := code[defEnd:useStart]

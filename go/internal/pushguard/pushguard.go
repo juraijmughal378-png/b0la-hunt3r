@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -218,7 +219,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			aliases[alias] = true
 		}
 		for alias := range aliases {
-			aliasRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+			aliasRe := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 				`\s*\.\s*(subscribe|getSubscription|permissionState)\s*\(`)
 			for _, m := range aliasRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {

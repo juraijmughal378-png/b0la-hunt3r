@@ -437,7 +437,7 @@ func methodTunnelVerb(rawURL, body string) string {
 	// A YAML body carries the override as a bare mapping
 	// entry (_method: DELETE) to frameworks that parse
 	// params from YAML (lane E 2026-12-30).
-	for _, m := range yamlMethodOverrideRe.FindAllStringSubmatch(body, -1) {
+	for _, m := range yamlMethodOverrideRe.FindAllStringSubmatch(yamlFlowLines(body), -1) {
 		v := strings.ToUpper(strings.TrimSpace(m[2]))
 		if strings.EqualFold(m[1], "method") && !stateChangingVerb(v) {
 			continue
@@ -462,10 +462,15 @@ func methodTunnelVerb(rawURL, body string) string {
 // method_override, http_method_override and the
 // x-*-method-override forms as tunnels, so replay must
 // gate the same names in every carrier shape.
-const tunnelParamAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method)`
+// Lane D 2026-12-31: the alternation also names the
+// x-original-method / x-method / override-method /
+// x-override-method spellings the pair form already
+// judged, so the JSON/XML/YAML/multipart shapes judge
+// the same names as the query form.
+const tunnelParamAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]http[-_]method|x[-_]override[-_]method|override[-_]method|x[-_]method)`
 
 var jsonMethodOverrideRe = regexp.MustCompile(
-	`(?i)["'](` + tunnelParamAlt + `|method)["']\s*:\s*["']([^"']+)["']`)
+	`(?i)["'](` + tunnelParamAlt + `|method)["']\s*:\s*(?:\[\s*)?["']([^"']+)["']`)
 
 var (
 	multipartMethodOverrideRe = regexp.MustCompile(
@@ -481,6 +486,23 @@ var attrMethodOverrideRe = regexp.MustCompile(
 
 var yamlMethodOverrideRe = regexp.MustCompile(
 	`(?im)^[ \t]*["']?(` + tunnelParamAlt + `|method)["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z-]*)`)
+
+// yamlFlowLines rewrites a YAML flow mapping
+// ({_method: DELETE, id: 42}) into block lines so the
+// line-anchored YAML carrier scans judge it (lane D
+// 2026-12-31: the flow spelling slipped the tunnel,
+// dispatch and credential scans alike). Only a body that
+// opens with '{' and is not valid JSON is rewritten, so
+// a JSON string merely mentioning a carrier stays data.
+// Judging only; the bytes sent are never rewritten.
+func yamlFlowLines(body string) string {
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") || json.Valid([]byte(trimmed)) {
+		return body
+	}
+	return strings.NewReplacer("{", "\n", ",", "\n", "}", "\n").
+		Replace(body)
+}
 
 var (
 	xmlCDATARe   = regexp.MustCompile(`(?s)<!\[CDATA\[(.*?)\]\]>`)
@@ -632,36 +654,37 @@ func graphQLCarrierUnsafe(rawURL, body string) bool {
 				// Bracketed spellings (query[]=…) name the
 				// same carrier (crawl's seed gate judged
 				// them; the shared gate must not judge less).
-				trimmedName := strings.TrimSpace(name)
-				if i := strings.IndexByte(trimmedName, '['); i >= 0 {
-					trimmedName = trimmedName[:i]
-				}
-				switch strings.ToLower(trimmedName) {
-				case "query":
-					docs = addUnique(docs, value)
-				case "mutation":
-					return true
-				case "operationname":
-					opNames = addUnique(opNames, value)
-				case "variables":
-					variables = addUnique(variables, value)
-				case "documentid", "document_id", "docid", "doc_id",
-					// The same persisted-operation reference
-					// carried as its own parameter instead of
-					// inside extensions (lane E 2026-12-30):
-					// persistedQuery / persisted_query /
-					// sha256Hash name an operation whose
-					// document never appears here.
-					"persistedquery", "persisted_query",
-					"persistedqueryhash", "persisted_query_hash",
-					"sha256hash", "sha256_hash":
-					return true
-				case "extensions":
-					flat := strings.NewReplacer("_", "", "-", "").
-						Replace(strings.ToLower(value))
-					if strings.Contains(flat, "persistedquery") ||
-						strings.Contains(flat, "sha256hash") {
+				// Nested spelling data[query]=mutation{…}
+				// names the same carrier (wave3 lane B):
+				// judge every segment, not only the base.
+				for _, segName := range paramSegments(strings.TrimSpace(name)) {
+					switch strings.ToLower(strings.TrimSpace(segName)) {
+					case "query":
+						docs = addUnique(docs, value)
+					case "mutation":
 						return true
+					case "operationname":
+						opNames = addUnique(opNames, value)
+					case "variables":
+						variables = addUnique(variables, value)
+					case "documentid", "document_id", "docid", "doc_id",
+						// The same persisted-operation reference
+						// carried as its own parameter instead of
+						// inside extensions (lane E 2026-12-30):
+						// persistedQuery / persisted_query /
+						// sha256Hash name an operation whose
+						// document never appears here.
+						"persistedquery", "persisted_query",
+						"persistedqueryhash", "persisted_query_hash",
+						"sha256hash", "sha256_hash":
+						return true
+					case "extensions":
+						flat := strings.NewReplacer("_", "", "-", "").
+							Replace(strings.ToLower(value))
+						if strings.Contains(flat, "persistedquery") ||
+							strings.Contains(flat, "sha256hash") {
+							return true
+						}
 					}
 				}
 			}
@@ -707,25 +730,33 @@ func tunnelVerbsIn(pairs string) []string {
 		}) {
 			name, value, _ := strings.Cut(pair, "=")
 			name = strings.TrimSpace(decodePercentLayers(name, true))
-			// Bracketed spellings (_method[], _method[verb])
-			// name the same override parameter (wave 9A).
-			if i := strings.IndexByte(name, '['); i >= 0 {
-				name = name[:i]
+			// Bracketed spellings (_method[], _method[verb],
+			// user[_method]) name the same override parameter
+			// (wave 9A; nested segment wave3 lane B): judge
+			// every segment the name carries.
+			bare := false
+			isTunnel := false
+			for _, seg := range paramSegments(name) {
+				// Every override spelling mutation judges as a
+				// tunnel (2026-12-29), separators folded; a bare
+				// method= counts only naming a known write verb,
+				// so ?method=listNotes stays an ordinary read.
+				folded := strings.NewReplacer("_", "-", ".", "-").
+					Replace(strings.ToLower(strings.TrimSpace(seg)))
+				switch folded {
+				case "-method", "method-override", "http-method-override",
+					"x-http-method-override", "x-method-override",
+					"x-http-method", "x-original-http-method",
+					"x-original-method", "x-method",
+					"x-override-method", "override-method":
+					isTunnel, bare = true, false
+				case "method":
+					if !isTunnel {
+						isTunnel, bare = true, true
+					}
+				}
 			}
-			// Every override spelling mutation judges as a
-			// tunnel (2026-12-29), separators folded; a bare
-			// method= counts only naming a known write verb,
-			// so ?method=listNotes stays an ordinary read.
-			folded := strings.NewReplacer("_", "-", ".", "-").
-				Replace(strings.ToLower(name))
-			bare := folded == "method"
-			switch folded {
-			case "-method", "method-override", "http-method-override",
-				"x-http-method-override", "x-method-override",
-				"x-http-method", "x-original-http-method",
-				"x-original-method", "x-method",
-				"x-override-method", "override-method", "method":
-			default:
+			if !isTunnel {
 				continue
 			}
 			value = decodePercentLayers(value, true)
@@ -1664,6 +1695,16 @@ func identitySecrets(as models.Identity) []string {
 	// Longest first, so a full "Bearer …" value is
 	// replaced before its token part.
 	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	// Bounded derivation (wave3 lane B): field-splitting
+	// 128 maximal header values derived thousands of
+	// secrets, and the scrubber scans the whole trace
+	// body once per secret — a crafted identity file
+	// turned one replay's trace into minutes of CPU.
+	// The longest 512 (whole values and token parts
+	// first) keep every realistic credential covered.
+	if len(out) > 512 {
+		out = out[:512]
+	}
 	return out
 }
 
@@ -1710,11 +1751,9 @@ type secretScrubber struct {
 type secretEntry struct {
 	secret   string
 	lower    string
-	echo     *regexp.Regexp // nil: literal replace only
 	hexLower string
 	hexUpper string
 	b64      []string
-	b64Space []*regexp.Regexp
 }
 
 func newSecretScrubber(secrets []string) *secretScrubber {
@@ -1738,19 +1777,13 @@ func newSecretScrubber(secrets []string) *secretScrubber {
 				}
 				seen[spelling] = true
 				entry.b64 = append(entry.b64, spelling)
-				// MIME/PEM wrapping (and spaced
-				// copies) break the spelling with
-				// whitespace a plain replace cannot
-				// see.
-				if re, err := regexp.Compile(
-					whitespaceTolerantPattern(spelling)); err == nil {
-					entry.b64Space = append(entry.b64Space, re)
-				}
 			}
 		}
-		if len(secret) <= 512 && utf8.ValidString(secret) {
-			entry.echo, _ = secretEchoPattern(secret)
-		}
+		// Echo/whitespace-tolerant patterns compile
+		// lazily in scrub, only when a cheap precheck
+		// says the spelling can be present: compiling
+		// hundreds of them per replay was itself the
+		// bottleneck (wave3 lane B).
 		sc.entries = append(sc.entries, entry)
 	}
 	return sc
@@ -1760,20 +1793,107 @@ func identityScrubber(as models.Identity) *secretScrubber {
 	return newSecretScrubber(identitySecrets(as))
 }
 
+// scrubHints are per-string prechecks computed once
+// per scrub call, so each secret's expensive patterns
+// run only when a spelling can actually be present
+// (wave3 lane B: 512 derived secrets over a 1 MiB body
+// took over a minute of regex scans for secrets that
+// were never there). Replacements only remove text, so
+// a spelling absent from the original cannot appear
+// later except joined across a redaction boundary.
+type scrubHints struct {
+	lower   string // case-folded original
+	compact string // whitespace-stripped original
+	ascii   bool
+}
+
 func (sc *secretScrubber) scrub(s string) string {
+	hints := scrubHints{
+		lower: strings.ToLower(s),
+		ascii: isASCII(s),
+	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		hints.compact = strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	s = sc.scrubEncodedContainersOnce(s)
 	for _, entry := range sc.entries {
-		s = entry.scrub(s)
+		s = entry.scrub(s, hints)
 	}
 	return s
 }
 
-func (entry secretEntry) scrub(s string) string {
+// scrubEncodedContainersOnce redacts base64/hex blobs
+// whose decoding carries any of the scrubber's secrets,
+// computing candidate tokens and their decodings once
+// per scrub call. Per-secret container scans over a
+// megabyte body were the scrubber's whole cost at
+// hundreds of derived secrets (wave3 lane B).
+func (sc *secretScrubber) scrubEncodedContainersOnce(s string) string {
+	if len(sc.entries) == 0 || len(s) < 16 {
+		return s
+	}
+	secrets := make([]string, 0, len(sc.entries))
+	for _, e := range sc.entries {
+		if len(e.secret) >= 8 {
+			secrets = append(secrets, e.secret)
+		}
+	}
+	if len(secrets) == 0 {
+		return s
+	}
+	carries := func(raw []byte) bool {
+		text := string(raw)
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				return true
+			}
+		}
+		return false
+	}
+	seen := map[string]bool{}
+	for _, tok := range base64CandidateRe.FindAllString(s, -1) {
+		if seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		trimmed := strings.TrimRight(tok, "=")
+		normalised := strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
+		if pad := len(normalised) % 4; pad != 0 {
+			normalised += strings.Repeat("=", 4-pad)
+		}
+		if raw, err := base64.StdEncoding.DecodeString(normalised); err == nil && carries(raw) {
+			s = strings.ReplaceAll(s, tok, "REDACTED")
+		}
+	}
+	for _, tok := range hexCandidateRe.FindAllString(s, -1) {
+		if seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		for _, cand := range []string{tok, tok[:len(tok)-1]} {
+			if len(cand)%2 != 0 {
+				continue
+			}
+			if raw, err := hex.DecodeString(cand); err == nil && carries(raw) {
+				s = strings.ReplaceAll(s, tok, "REDACTED")
+				break
+			}
+		}
+	}
+	return s
+}
+
+func (entry secretEntry) scrub(s string, hints scrubHints) string {
 	if len(entry.secret) >= 8 {
 		// An encoded spelling is never shorter than
 		// the secret, so a shorter string (a header
 		// name, a short value) cannot carry one.
 		if len(s) >= len(entry.hexLower) {
-			s = scrubEncodedContainers(s, entry.secret)
 			s = strings.ReplaceAll(s, entry.hexLower, "REDACTED")
 			s = strings.ReplaceAll(s, entry.hexUpper, "REDACTED")
 		}
@@ -1781,25 +1901,71 @@ func (entry secretEntry) scrub(s string) string {
 			if len(s) >= len(spelling) {
 				s = strings.ReplaceAll(s, spelling, "REDACTED")
 			}
-		}
-		if strings.ContainsAny(s, " \t\r\n") {
-			for _, re := range entry.b64Space {
-				s = re.ReplaceAllString(s, "REDACTED")
+			// MIME/PEM wrapping (and spaced copies)
+			// break the spelling with whitespace a
+			// plain replace cannot see; the compact
+			// precheck keeps the tolerant pattern off
+			// bodies that cannot carry it.
+			if hints.compact != "" && strings.Contains(hints.compact, spelling) {
+				if re, err := regexp.Compile(
+					whitespaceTolerantPattern(spelling)); err == nil {
+					s = re.ReplaceAllString(s, "REDACTED")
+				}
 			}
 		}
 	}
-	if entry.echo == nil {
+	if len(entry.secret) > 512 || !utf8.ValidString(entry.secret) {
 		return strings.ReplaceAll(s, entry.secret, "REDACTED")
 	}
-	// Fast path: with no encoding markers and no
-	// non-ASCII (fullwidth/homoglyph/zero-width
-	// spellings), only a literal or case-folded echo
-	// could hide.
-	if !strings.ContainsAny(s, "%&\\=+") && isASCII(s) &&
-		!strings.Contains(strings.ToLower(s), entry.lower) {
-		return s
+	// Echo precheck: a literal/case-folded echo needs
+	// the secret's opening run in the folded body; an
+	// encoded echo needs an encoding marker for its
+	// first byte/rune. Neither present, no echo.
+	prefix := entry.lower
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
 	}
-	return entry.echo.ReplaceAllString(s, "REDACTED")
+	if !strings.Contains(hints.lower, prefix) && !echoMarkerPresent(hints, entry.secret) {
+		return strings.ReplaceAll(s, entry.secret, "REDACTED")
+	}
+	echo, err := secretEchoPattern(entry.secret)
+	if err != nil {
+		return strings.ReplaceAll(s, entry.secret, "REDACTED")
+	}
+	return echo.ReplaceAllString(s, "REDACTED")
+}
+
+// echoMarkerPresent reports whether the body carries
+// any encoded spelling marker for the secret's first
+// rune: percent, quoted-printable, hex/unicode escape,
+// HTML entity, fullwidth or homoglyph form.
+func echoMarkerPresent(hints scrubHints, secret string) bool {
+	r, _ := utf8.DecodeRuneInString(secret)
+	if r == utf8.RuneError {
+		return true
+	}
+	markers := []string{
+		fmt.Sprintf("%%%02x", byte(r)),
+		fmt.Sprintf("=%02x", byte(r)),
+		fmt.Sprintf("\\x%02x", byte(r)),
+		fmt.Sprintf("&#%d;", r),
+		fmt.Sprintf("&#x%x;", r),
+	}
+	if r <= 0xffff {
+		markers = append(markers, fmt.Sprintf("\\u%04x", r))
+	}
+	for _, m := range markers {
+		if strings.Contains(hints.lower, m) {
+			return true
+		}
+	}
+	if !hints.ascii {
+		// Fullwidth/homoglyph/zero-width spellings need
+		// non-ASCII bytes; their presence keeps the
+		// echo pattern in play.
+		return true
+	}
+	return false
 }
 
 func isASCII(s string) bool {
@@ -1825,38 +1991,6 @@ var (
 	base64CandidateRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{16,}={0,2}`)
 	hexCandidateRe    = regexp.MustCompile(`[0-9a-fA-F]{16,}`)
 )
-
-// scrubEncodedContainers replaces a base64 or hex blob
-// whose decoding carries the secret — an app encoding a
-// whole JSON payload, not the credential alone. Only a
-// blob that actually decodes to the secret is touched;
-// unrelated encoded data stays readable.
-func scrubEncodedContainers(s, secret string) string {
-	s = base64CandidateRe.ReplaceAllStringFunc(s, func(tok string) string {
-		trimmed := strings.TrimRight(tok, "=")
-		normalised := strings.NewReplacer("-", "+", "_", "/").Replace(trimmed)
-		if pad := len(normalised) % 4; pad != 0 {
-			normalised += strings.Repeat("=", 4-pad)
-		}
-		raw, err := base64.StdEncoding.DecodeString(normalised)
-		if err == nil && strings.Contains(string(raw), secret) {
-			return "REDACTED"
-		}
-		return tok
-	})
-	return hexCandidateRe.ReplaceAllStringFunc(s, func(tok string) string {
-		for _, cand := range []string{tok, tok[:len(tok)-1]} {
-			if len(cand)%2 != 0 {
-				continue
-			}
-			if raw, err := hex.DecodeString(cand); err == nil &&
-				strings.Contains(string(raw), secret) {
-				return "REDACTED"
-			}
-		}
-		return tok
-	})
-}
 
 // secretEchoPattern builds a pattern matching the secret
 // with each rune spelled literally (any case, fullwidth
@@ -2957,8 +3091,19 @@ func validHeaderValue(value string) bool {
 // in a refusal: a verb is a short token, anything longer
 // is untrusted text that must not reach a log whole.
 func safeVerbEcho(verb string) string {
-	if len(verb) > 16 {
-		return verb[:16] + "…"
+	// A recorded verb is untrusted text headed for an
+	// error/log line: control and format characters
+	// (an embedded newline forging a second log line)
+	// flatten to spaces before the length bound
+	// (wave3 lane B).
+	verb = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, verb)
+	if runes := []rune(verb); len(runes) > 16 {
+		return string(runes[:16]) + "…"
 	}
 	return verb
 }
@@ -3037,8 +3182,30 @@ func validateIdentityMaterial(as models.Identity) error {
 			"if-none-match", "if-modified-since",
 			"if-unmodified-since", "idempotency-key",
 			"x-idempotency-key", "location", "set-cookie",
-			"www-authenticate", "refresh":
+			"www-authenticate", "refresh",
+			// Client-IP / vhost assertions and wire-format
+			// headers are the same steering/misjudging
+			// material replayUnsafeHeader already refuses
+			// from a recording (wave3 lane B): identity
+			// material must not smuggle them back in.
+			// Accept-Encoding: br disables the transport's
+			// gzip decompression and the oracle would judge
+			// compressed bytes as the representation.
+			"x-real-ip", "x-client-ip", "true-client-ip",
+			"cf-connecting-ip", "x-forwarded-port",
+			"x-forwarded-path", "x-forwarded-prefix",
+			"x-forwarded-server", "x-forwarded-ssl",
+			"x-original-host", "x-host",
+			"x-http-host-override", "via",
+			"accept-encoding", "content-encoding":
 			return fmt.Errorf("identity auth header %q is not auth material and cannot be sent", safeMaterialName(name))
+		}
+		if value == "" {
+			// An empty credential sends "Authorization:"
+			// and rides as anonymous under B's label; the
+			// anonymous leg is spelled with no material
+			// at all, never an empty value (wave3 lane B).
+			return fmt.Errorf("identity auth header %q has an empty value", safeMaterialName(name))
 		}
 		if MaskCanaries(value) != value {
 			// B's credential carrying the canary marker
@@ -3049,16 +3216,20 @@ func validateIdentityMaterial(as models.Identity) error {
 	}
 	seenCookies := map[string]bool{}
 	for name, value := range as.Cookies {
+		if value == "" {
+			return fmt.Errorf("identity cookie %q has an empty value", safeMaterialName(name))
+		}
 		if !validHeaderName(name) || !validCookieValue(value) {
 			return fmt.Errorf("identity cookie %q is not safe to send", safeMaterialName(name))
 		}
 		if MaskCanaries(value) != value {
 			return fmt.Errorf("identity cookie %q must not contain a canary marker", safeMaterialName(name))
 		}
-		if seenCookies[strings.ToLower(name)] {
+		cookieKey := strings.TrimPrefix(strings.ToLower(name), "$")
+		if seenCookies[cookieKey] {
 			return fmt.Errorf("identity cookie %q is duplicated in another case", safeMaterialName(name))
 		}
-		seenCookies[strings.ToLower(name)] = true
+		seenCookies[cookieKey] = true
 	}
 	// A Cookie auth header plus a Cookies map naming the
 	// same cookie sends both values; servers disagree on
@@ -3066,13 +3237,14 @@ func validateIdentityMaterial(as models.Identity) error {
 	// would be ambiguous (lane V). The same applies to a
 	// name repeated inside the Cookie header itself.
 	for name, value := range as.AuthHeaders {
-		if normalizedHeaderName(name) != "cookie" {
+		if normalized := normalizedHeaderName(name); normalized != "cookie" && normalized != "cookie2" {
 			continue
 		}
 		inHeader := map[string]bool{}
 		for _, pair := range strings.Split(value, ";") {
 			cookieName, _, _ := strings.Cut(strings.TrimSpace(pair), "=")
-			cookieName = strings.ToLower(strings.TrimSpace(cookieName))
+			cookieName = strings.TrimPrefix(
+				strings.ToLower(strings.TrimSpace(cookieName)), "$")
 			if cookieName == "" {
 				continue
 			}
@@ -3204,23 +3376,42 @@ func destructiveActionShape(rawURL string) bool {
 			name, value, _ := strings.Cut(pair, "=")
 			name = decodePercentLayers(name, true)
 			value = decodePercentLayers(value, true)
-			lname := strings.TrimLeft(strings.ToLower(strings.TrimSpace(name)), "_")
-			if i := strings.IndexByte(lname, '['); i >= 0 {
-				lname = lname[:i]
+			// Nested spelling user[action]=delete names
+			// the same dispatch (wave3 lane B).
+			lnames := []string{}
+			for _, seg := range paramSegments(name) {
+				lnames = append(lnames,
+					strings.TrimLeft(strings.ToLower(strings.TrimSpace(seg)), "_"))
 			}
-			if destructiveActionWords[lname] {
-				return true
+			// A destructive word as the parameter name
+			// with an explicitly off value (?delete=false,
+			// ?edit=0) is a mode flag, not a dispatch
+			// (lane D 2026-12-31); a truthy or object
+			// value still gates.
+			off := false
+			switch strings.ToLower(strings.TrimSpace(value)) {
+			case "false", "0", "no", "off":
+				off = true
 			}
-			for _, w := range actionWords(name) {
-				if destructiveActionWords[w] {
+			for _, ln := range lnames {
+				if !off && destructiveActionWords[ln] {
 					return true
 				}
 			}
-			switch lname {
-			case "action", "op", "operation", "cmd", "do", "verb",
-				"task", "event", "command", "intent":
-				if destructiveValue(value) {
-					return true
+			if !off {
+				for _, w := range actionWords(name) {
+					if destructiveActionWords[w] {
+						return true
+					}
+				}
+			}
+			for _, ln := range lnames {
+				switch ln {
+				case "action", "op", "operation", "cmd", "do", "verb",
+					"task", "event", "command", "intent":
+					if destructiveValue(value) {
+						return true
+					}
 				}
 			}
 		}
@@ -3258,11 +3449,11 @@ const dispatchParamAlt = `(?:_?action|op|operation|cmd|do|verb|task|event|comman
 
 var (
 	jsonDispatchRe = regexp.MustCompile(
-		`(?i)["']` + dispatchParamAlt + `["']\s*:\s*["']([^"']+)["']`)
+		`(?i)["']` + dispatchParamAlt + `["']\s*:\s*(?:\[\s*)?["']([^"']+)["']`)
 	multipartDispatchRe = regexp.MustCompile(
 		`(?is)name\s*=\s*["']?` + dispatchParamAlt + `["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z0-9_-]*)`)
 	yamlDispatchRe = regexp.MustCompile(
-		`(?im)^[ \t]*["']?` + dispatchParamAlt + `["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z0-9_-]*)`)
+		`(?im)^[ \t]*["']?` + dispatchParamAlt + `["']?[ \t]*:[ \t]*\[?[ \t]*["']?([A-Za-z][A-Za-z0-9_-]*)`)
 	attrDispatchRe = regexp.MustCompile(
 		`(?is)\b` + dispatchParamAlt + `\s*=\s*["']\s*([A-Za-z][A-Za-z0-9_-]*)\s*["']`)
 	xmlDispatchRe = regexp.MustCompile(
@@ -3291,16 +3482,15 @@ func destructiveBodyShape(body string) bool {
 			}
 			name = decodePercentLayers(name, true)
 			value = decodePercentLayers(value, true)
-			lname := strings.TrimLeft(
-				strings.ToLower(strings.TrimSpace(name)), "_")
-			if i := strings.IndexByte(lname, '['); i >= 0 {
-				lname = lname[:i]
-			}
-			switch lname {
-			case "action", "op", "operation", "cmd", "do",
-				"verb", "task", "event", "command", "intent":
-				if destructiveValue(value) {
-					return true
+			for _, seg := range paramSegments(name) {
+				lname := strings.TrimLeft(
+					strings.ToLower(strings.TrimSpace(seg)), "_")
+				switch lname {
+				case "action", "op", "operation", "cmd", "do",
+					"verb", "task", "event", "command", "intent":
+					if destructiveValue(value) {
+						return true
+					}
 				}
 			}
 		}
@@ -3311,7 +3501,7 @@ func destructiveBodyShape(body string) bool {
 			return true
 		}
 	}
-	for _, m := range yamlDispatchRe.FindAllStringSubmatch(body, -1) {
+	for _, m := range yamlDispatchRe.FindAllStringSubmatch(yamlFlowLines(body), -1) {
 		if destructiveValue(m[1]) {
 			return true
 		}
@@ -3330,16 +3520,131 @@ func destructiveBodyShape(body string) bool {
 	return false
 }
 
+// paramSegments returns every name a bracket-nested
+// parameter spelling carries: user[api_key],
+// a[0][password] and data[query] name the inner carrier
+// to Rails/PHP-style parsers exactly as the bare spelling
+// does, so every carrier gate judges each segment, not
+// only the base before the first '[' (wave3 lane B).
+// Dotted spellings (user.api_key) split the same way.
+func paramSegments(name string) []string {
+	name = strings.TrimSpace(name)
+	segs := []string{name}
+	base := name
+	if i := strings.IndexByte(base, '['); i >= 0 {
+		base = base[:i]
+	}
+	if base != name {
+		segs = append(segs, base)
+	}
+	for rest := name; ; {
+		open := strings.IndexByte(rest, '[')
+		if open < 0 {
+			break
+		}
+		close := strings.IndexByte(rest[open:], ']')
+		if close < 0 {
+			break
+		}
+		inner := strings.TrimSpace(rest[open+1 : open+close])
+		if inner != "" {
+			segs = append(segs, inner)
+		}
+		rest = rest[open+close+1:]
+	}
+	for _, part := range strings.Split(base, ".") {
+		if part != "" && part != base {
+			segs = append(segs, part)
+		}
+	}
+	// Every bracket-boundary part too: in
+	// user[profile[api_key]] the first ']' closes the
+	// inner bracket, so the pair scan above reads
+	// "profile[api_key" whole and never sees api_key.
+	for _, part := range strings.FieldsFunc(name, func(r rune) bool {
+		return r == '[' || r == ']' || r == '.'
+	}) {
+		if part != "" {
+			segs = append(segs, part)
+		}
+	}
+	return segs
+}
+
+// purposeCredentialParam reports whether a parameter
+// names a one-time purpose credential whose value
+// authenticates or consumes as its owner (wave3 lane B):
+// crawl's seed gate already refused reset/magic/invite/
+// share spellings while replay sent them, and the OAuth
+// code / CAS ticket / SAML assertion / PIN spellings are
+// the same carrier. Ambiguous names (code, share) gate
+// only on a token-length value, so ?code=US and
+// ?share=no stay ordinary reads; pin gates on any value.
+func purposeCredentialParam(name, value string) bool {
+	value = strings.TrimSpace(decodePercentLayers(value, true))
+	for _, seg := range paramSegments(name) {
+		flat := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").
+			Replace(strings.ToLower(strings.TrimSpace(seg)))
+		if flat == "pin" {
+			return value != ""
+		}
+		switch flat {
+		case "magic", "invite", "share", "reset", "claim",
+			"redeem", "activate", "verification", "ticket",
+			"assertion", "code", "join", "samlart", "cred",
+			"sso", "magiclink", "resetcode":
+			return len(value) >= 8
+		}
+	}
+	return false
+}
+
+// nameValueCarrier reports the name/value split carrier
+// in one pair list (wave3 lane B): name=api_key&value=…
+// (also key=/field= with data=/content=) parks the
+// credential under a benign pair name, the shape crawl's
+// seed gate already judged while replay sent it.
+func nameValueCarrier(pairs string) bool {
+	carrierName, hasValue := false, false
+	for _, expanded := range expandedPairLists(pairs) {
+		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
+			return r == '&' || r == ';'
+		}) {
+			name, value, ok := strings.Cut(pair, "=")
+			if !ok || value == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(decodePercentLayers(name, true))) {
+			case "name", "key", "field":
+				v := decodePercentLayers(value, true)
+				if credentialParamName(v) || purposeCredentialParam(v, "12345678") {
+					carrierName = true
+				}
+			case "value", "data", "content":
+				hasValue = true
+			}
+		}
+	}
+	return carrierName && hasValue
+}
+
 // credentialParamName reports whether a parameter name
 // names credential material in any common spelling
 // (review 2026-12-28): separators and case are folded
 // (api_key, api-key, apiKey, x-api-key) and the array
 // spelling (api_key[]) names the same parameter.
 func credentialParamName(name string) bool {
-	if i := strings.IndexByte(name, '['); i >= 0 {
-		name = name[:i]
+	for _, seg := range paramSegments(name) {
+		if credentialParamSegment(seg) {
+			return true
+		}
 	}
-	flat := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").
+	return false
+}
+
+func credentialParamSegment(name string) bool {
+	flat := strings.NewReplacer("_", "", "-", "", ".", "", " ", "",
+		"\x00", "", "\t", "", "\r", "", "\n", "").
 		Replace(strings.ToLower(strings.TrimSpace(name)))
 	switch flat {
 	case "apikey", "xapikey", "accesstoken", "authtoken",
@@ -3389,6 +3694,9 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 		if u.User != nil {
 			return true
 		}
+		if nameValueCarrier(u.RawQuery) {
+			return true
+		}
 		// Raw pairs, not u.Query(): Query drops
 		// ';'-separated pairs some servers parse, so
 		// ?x=1;api_key=... rode through (2026-12-28).
@@ -3400,7 +3708,8 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 				if !ok || value == "" {
 					continue
 				}
-				if credentialParamName(decodePercentLayers(name, true)) {
+				if credentialParamName(decodePercentLayers(name, true)) ||
+					purposeCredentialParam(decodePercentLayers(name, true), value) {
 					return true
 				}
 			}
@@ -3415,7 +3724,8 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 						if !ok || value == "" {
 							continue
 						}
-						if credentialParamName(decodePercentLayers(name, false)) {
+						if credentialParamName(decodePercentLayers(name, false)) ||
+							purposeCredentialParam(decodePercentLayers(name, false), value) {
 							return true
 						}
 					}
@@ -3433,7 +3743,8 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 				if !ok || value == "" {
 					continue
 				}
-				if credentialParamName(decodePercentLayers(name, false)) {
+				if credentialParamName(decodePercentLayers(name, false)) ||
+					purposeCredentialParam(decodePercentLayers(name, false), value) {
 					return true
 				}
 			}
@@ -3454,7 +3765,15 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			for _, w := range words {
 				switch w {
 				case "magic", "invite", "token", "auth",
-					"verify", "session", "reset", "apikey":
+					"verify", "session", "reset", "apikey",
+					// Purpose routes crawl's query gate
+					// already names (wave3 lane B):
+					// /share/<t>, /claim/<t>,
+					// /email-verification/<t> consume
+					// as their owner exactly like
+					// /magic/<t> does.
+					"share", "claim", "redeem", "activate",
+					"verification", "join", "confirm":
 					purpose = true
 				}
 			}
@@ -3467,10 +3786,14 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			}
 			switch strings.ToLower(next) {
 			case "", "login", "logout", "refresh", "callback",
-				"authorize", "token", "revoke", "userinfo":
+				"authorize", "token", "revoke", "userinfo",
+				"accept", "embed", "status", "success",
+				"complete", "pending", "expired", "signup",
+				"signin", "register", "forgot", "recover",
+				"settings", "profile", "security":
 				continue
 			}
-			if len(next) >= 8 {
+			if len(next) >= 6 {
 				return true
 			}
 		}
@@ -3479,7 +3802,7 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 	// keys carry the same fields (lane E 2026-12-30):
 	// api_key: <value> and {'api_key':'<value>'} slipped
 	// every scan below.
-	for _, m := range yamlCredentialRe.FindAllStringSubmatch(body, -1) {
+	for _, m := range yamlCredentialRe.FindAllStringSubmatch(yamlFlowLines(body), -1) {
 		if credentialParamName(m[1]) {
 			return true
 		}
@@ -3495,6 +3818,9 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 	// substring scan below knew api_key= but not
 	// api-key=, jsessionid= or access_key=, so those
 	// spellings replayed the owner's credential.
+	if nameValueCarrier(body) {
+		return true
+	}
 	for _, expanded := range expandedPairLists(body) {
 		for _, pair := range strings.FieldsFunc(expanded, func(r rune) bool {
 			return r == '&' || r == ';'
@@ -3503,7 +3829,8 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			if !ok || value == "" {
 				continue
 			}
-			if credentialParamName(decodePercentLayers(name, true)) {
+			if credentialParamName(decodePercentLayers(name, true)) ||
+				purposeCredentialParam(decodePercentLayers(name, true), value) {
 				return true
 			}
 		}
@@ -3572,6 +3899,13 @@ func recordedCredentialCarrier(rawURL, body string) bool {
 			strings.TrimSpace(m[1]) != "" {
 			return true
 		}
+		// A credential element carrying its value in an
+		// attribute (<token value="..."/>) is the same
+		// carrier (lane D 2026-12-31).
+		if m := xmlCredentialAttrRe.FindStringSubmatch(scanned); m != nil &&
+			strings.TrimSpace(m[1]) != "" {
+			return true
+		}
 	}
 	return false
 }
@@ -3590,3 +3924,6 @@ var (
 
 var xmlCredentialRe = regexp.MustCompile(
 	`(?is)<(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential|private[-_]?key|session[-_]?token|secret[-_]?key|access[-_]?key|api[-_]?secret|bearer[-_]?token|refresh|access)(?:\s[^>]*)?>\s*([^<]+?)\s*</(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential|private[-_]?key|session[-_]?token|secret[-_]?key|access[-_]?key|api[-_]?secret|bearer[-_]?token|refresh|access)\s*>`)
+
+var xmlCredentialAttrRe = regexp.MustCompile(
+	`(?is)<(?:[A-Za-z0-9_-]+:)?(?:password|passwd|token|api[-_]?key|secret|client[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|sessionid|session[-_]?id|authorization|credential|private[-_]?key|session[-_]?token|secret[-_]?key|access[-_]?key|api[-_]?secret|bearer[-_]?token|refresh|access)\b[^>]*\bvalue\s*=\s*["']([^"']+)["']`)

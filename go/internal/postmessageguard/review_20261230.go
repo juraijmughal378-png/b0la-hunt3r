@@ -1,6 +1,7 @@
 package postmessageguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strconv"
 	"strings"
@@ -147,16 +148,16 @@ func normalizeIndirect20261230(code string, literals []string) string {
 				continue
 			}
 			rest := code[m[1]:]
-			if regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+			if regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 				`\s*=(?:[^=>]|$)`).MatchString(rest) {
 				continue
 			}
 			quoted := regexp.QuoteMeta(name)
-			rest = regexp.MustCompile(`\b`+quoted+`\s*\.\s*call\s*\(\s*[^,()]+,`).
+			rest = regexcache.MustCompile(`\b`+quoted+`\s*\.\s*call\s*\(\s*[^,()]+,`).
 				ReplaceAllString(rest, alias.direct)
-			rest = regexp.MustCompile(`\b`+quoted+`\s*\.\s*apply\s*\(\s*[^,()]+,\s*\[([^\]]*)\]\s*\)`).
+			rest = regexcache.MustCompile(`\b`+quoted+`\s*\.\s*apply\s*\(\s*[^,()]+,\s*\[([^\]]*)\]\s*\)`).
 				ReplaceAllString(rest, alias.direct+"$1)")
-			rest = regexp.MustCompile(`\b`+quoted+`\s*\(`).
+			rest = regexcache.MustCompile(`\b`+quoted+`\s*\(`).
 				ReplaceAllString(rest, alias.direct)
 			code = code[:m[1]] + rest
 		}

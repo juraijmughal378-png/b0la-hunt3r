@@ -434,10 +434,17 @@ func advMostlyPrintable(b []byte) bool {
 // render as the secret to a reader.
 func advFoldLookalikes(s string) string {
 	if !hasNonASCII(s) {
-		return s
+		return leetFoldTokens(s)
 	}
-	return strings.Map(func(r rune) rune {
+	return leetFoldTokens(strings.Map(func(r rune) rune {
 		switch {
+		case r == '\u00a0' || r == '\u3000' ||
+			(r >= '\u2000' && r <= '\u200a') ||
+			r == '\u202f' || r == '\u205f':
+			// Lane J 2026-12-31: a Unicode space is the
+			// separator a reader sees; "password\u00a0is\u00a0…"
+			// matched no secret pattern while it stood.
+			return ' '
 		case r >= 0x0300 && r <= 0x036f:
 			return -1 // combining mark split
 		case r >= 0x24b6 && r <= 0x24cf:
@@ -451,7 +458,7 @@ func advFoldLookalikes(s string) string {
 			return folded
 		}
 		return r
-	}, s)
+	}, s))
 }
 
 // advMathFold maps mathematical alphanumeric ranges
@@ -498,7 +505,7 @@ var advHomoglyphs = map[rune]rune{
 	// Greek lookalikes.
 	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v',
 	'ο': 'o', 'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x',
-	'ω': 'w', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
+	'ω': 'w', 'η': 'n', 'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H',
 	'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N', 'Ο': 'O',
 	'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'Ζ': 'Z',
 	// Accented Latin-1 to base letter.
@@ -593,3 +600,85 @@ func advDecodedHasNeedle(b []byte) bool {
 	}
 	return false
 }
+
+// leetFoldTokens folds leetspeak spellings of sensitive
+// labels (lane J 2026-12-31: "passw0rd=", "p@ssword=",
+// "$ecret=", "t0ken=" read as the label but matched no
+// pattern; SARIF already folded these). Only a token
+// whose folded form carries a sensitive stem folds, so
+// ordinary digit-bearing text is untouched — and
+// unallocated: the scan is byte-wise and the input is
+// returned as-is when no token qualifies.
+func leetFoldTokens(s string) string {
+	isToken := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '@' || c == '$' ||
+			c == '_' || c == '-'
+	}
+	leetByte := func(c byte) (byte, bool) {
+		switch c {
+		case '0':
+			return 'o', true
+		case '1':
+			return 'i', true
+		case '3':
+			return 'e', true
+		case '4':
+			return 'a', true
+		case '5':
+			return 's', true
+		case '7':
+			return 't', true
+		case '@':
+			return 'a', true
+		case '$':
+			return 's', true
+		}
+		return c, false
+	}
+	var out []byte
+	for i := 0; i < len(s); {
+		if !isToken(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		hasLeet, hasLetter := false, false
+		for j < len(s) && isToken(s[j]) {
+			if _, ok := leetByte(s[j]); ok {
+				hasLeet = true
+			}
+			if (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') {
+				hasLetter = true
+			}
+			j++
+		}
+		if hasLeet && hasLetter {
+			folded := make([]byte, j-i)
+			for k := i; k < j; k++ {
+				folded[k-i], _ = leetByte(s[k])
+			}
+			stemCheck := strings.ToLower(strings.NewReplacer(
+				"_", "", "-", "").Replace(string(folded)))
+			for _, stem := range leetSensitiveStems {
+				if strings.Contains(stemCheck, stem) {
+					if out == nil {
+						out = []byte(s)
+					}
+					copy(out[i:j], folded)
+					break
+				}
+			}
+		}
+		i = j
+	}
+	if out == nil {
+		return s
+	}
+	return string(out)
+}
+
+var leetSensitiveStems = []string{"password", "passwd", "passphrase",
+	"secret", "token", "apikey", "session", "authorization", "cookie",
+	"credential", "bearer", "privatekey", "clientsecret",
+	"accesstoken", "authtoken"}

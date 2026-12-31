@@ -1,6 +1,7 @@
 package presentationguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strconv"
@@ -202,7 +203,7 @@ func stringAliasesE(code string,
 // assignedCountE counts plain assignments to name
 // (declaration included; ==, === and => excluded).
 func assignedCountE(code, name string) int {
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+	re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 		`\s*(?:\+\+|--|\+=|-=|\*=|/=|%=|\*\*=|<<=|>>=|>>>=` +
 		`|&=|\|=|\^=|\?\?=|\|\|=|&&=|=)`)
 	n := 0
@@ -225,12 +226,12 @@ func assignedCountE(code, name string) int {
 // an outer alias of the same name stays unproven inside
 // that scope, and the direct patterns still judge it).
 func paramShadowedE(code, name string) bool {
-	word := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+	word := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 	for _, re := range []*regexp.Regexp{
-		regexp.MustCompile(`\bfunction\s*\*?\s*(?:` + identE +
+		regexcache.MustCompile(`\bfunction\s*\*?\s*(?:` + identE +
 			`)?\s*\(([^()]*)\)`),
-		regexp.MustCompile(`\(([^()]*)\)\s*=>`),
-		regexp.MustCompile(`\bcatch\s*\(([^()]*)\)`),
+		regexcache.MustCompile(`\(([^()]*)\)\s*=>`),
+		regexcache.MustCompile(`\bcatch\s*\(([^()]*)\)`),
 	} {
 		for _, m := range re.FindAllStringSubmatch(code, -1) {
 			if word.MatchString(m[1]) {
@@ -238,7 +239,7 @@ func paramShadowedE(code, name string) bool {
 			}
 		}
 	}
-	return regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+	return regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 		`\s*=>`).MatchString(code)
 }
 
@@ -257,7 +258,7 @@ func headShadowedE(code, name string) bool {
 			`\s+(?:of|in)\b`,
 		`\bimport\s+` + q + `\b`,
 	} {
-		if regexp.MustCompile(p).MatchString(code) {
+		if regexcache.MustCompile(p).MatchString(code) {
 			return true
 		}
 	}
@@ -276,7 +277,7 @@ func foldComputedE(code string, literals []string) string {
 	// An array-wrapped key, obj[['prop']], reaches here
 	// as obj[.prop] (the lexer folded the inner bracket
 	// member); fold that spelling too.
-	code = regexp.MustCompile(`\[\s*\.\s*(`+identE+
+	code = regexcache.MustCompile(`\[\s*\.\s*(`+identE+
 		`)\s*\]`).ReplaceAllString(code, ".$1")
 	matches := computedReE.FindAllStringSubmatchIndex(code, -1)
 	if len(matches) == 0 {
@@ -397,7 +398,7 @@ func foldNamedFramesE(code string) string {
 // frame chain plus its remaining judged property path.
 func foldFrameChainE(head, rest string) (string, bool) {
 	segs := []string{head}
-	segRe := regexp.MustCompile(`\.\s*(` + identE +
+	segRe := regexcache.MustCompile(`\.\s*(` + identE +
 		`)|\[\s*([0-9]+)\s*\]`)
 	for _, s := range segRe.FindAllStringSubmatch(rest, -1) {
 		if s[1] != "" {
@@ -493,7 +494,7 @@ type aliasE struct {
 // destructuring pattern, where name = default is a
 // default value, not an assignment to name.
 func inDestructurePatternE(code string, pos int) bool {
-	re := regexp.MustCompile(
+	re := regexcache.MustCompile(
 		`\b(?:const|let|var)\s*[\[{][^\]}]*[\]}]\s*=`)
 	for _, m := range re.FindAllStringIndex(code, -1) {
 		if pos >= m[0] && pos < m[1] {
@@ -639,7 +640,7 @@ func parseChainRHSE(code string, pos int) (string, int, bool) {
 	for strings.HasPrefix(rest, "(") {
 		rest = strings.TrimLeft(rest[1:], " \t")
 	}
-	loc := regexp.MustCompile(`^` + chainE).FindStringIndex(rest)
+	loc := regexcache.MustCompile(`^` + chainE).FindStringIndex(rest)
 	if loc == nil {
 		return "", 0, false
 	}
@@ -715,11 +716,11 @@ func reassignedE(code, name string, from, to int) bool {
 		`\bfor\s*\(\s*(?:(?:const|let|var)\s+)?` + q +
 			`\s+(?:of|in)\b`,
 	} {
-		if regexp.MustCompile(p).MatchString(segment) {
+		if regexcache.MustCompile(p).MatchString(segment) {
 			return true
 		}
 	}
-	re := regexp.MustCompile(`\b` + q +
+	re := regexcache.MustCompile(`\b` + q +
 		`\s*(?:\?\?|&&|\|\||\*\*|<<|>>>|>>|[+\-*/%&|^])?=`)
 	for _, m := range re.FindAllStringIndex(segment, -1) {
 		if m[0] > 0 && segment[m[0]-1] == '.' {
@@ -754,7 +755,7 @@ func substituteAliasesE(code string, literals []string) string {
 		if rhsEnd < 0 || a.rhs == a.name {
 			continue
 		}
-		useRe := regexp.MustCompile(`\b` +
+		useRe := regexcache.MustCompile(`\b` +
 			regexp.QuoteMeta(a.name) + `\b`)
 		matches := useRe.FindAllStringIndex(code, -1)
 		var out strings.Builder
@@ -784,7 +785,7 @@ func substituteAliasesE(code string, literals []string) string {
 			// or compound assignment, ++/--, a
 			// destructuring/shorthand slot, or a
 			// for-of/in target.
-			if regexp.MustCompile(
+			if regexcache.MustCompile(
 				`^(?:\?\?|&&|\|\||\*\*|<<|>>>|>>|`+
 					`[+\-*/%&|^])?=`).MatchString(next) &&
 				!strings.HasPrefix(next, "==") &&
@@ -856,7 +857,7 @@ func substituteAliasesE(code string, literals []string) string {
 // Reflect.apply itself, the string-code globals and a
 // member lookalike chain are left alone.
 func foldCallApplyE(code string) string {
-	re := regexp.MustCompile(`(` + chainE +
+	re := regexcache.MustCompile(`(` + chainE +
 		`)\s*\.\s*(call|apply)\s*\(`)
 	matches := re.FindAllStringSubmatchIndex(code, -1)
 	if len(matches) == 0 {

@@ -750,7 +750,12 @@ func isCredentialName(name string) bool {
 		"csrf", "xsrf", "authcode", "passcode",
 		"accesskey", "secretkey", "privatekey", "sessionkey",
 		"clientsecret", "refreshtoken", "accesstoken",
-		"idtoken", "authtoken", "bearertoken":
+		"idtoken", "authtoken", "bearertoken",
+		// Lane F 2026-12-31 exact-name parity with
+		// findingstore/evidence/packverify.
+		"cvv", "cvc", "assertion", "client_assertion",
+		"saml_response", "refresh", "code", "database_url",
+		"connection_string", "dsn", "hmac":
 		return true
 	}
 	if strings.HasSuffix(normalised, "_token") ||
@@ -778,6 +783,8 @@ func isCredentialName(name string) bool {
 				strings.Contains(normalised, "verification") ||
 				strings.Contains(normalised, "reset") ||
 				strings.Contains(normalised, "magic") ||
+				strings.Contains(normalised, "recovery") ||
+				strings.Contains(normalised, "backup") ||
 				strings.Contains(normalised, "invite")) ||
 		strings.HasSuffix(normalised, "_value") &&
 			(strings.Contains(normalised, "token") ||
@@ -809,7 +816,8 @@ func isCredentialName(name string) bool {
 				"secret", "session", "auth", "authorization",
 				"cookie", "credential", "credentials",
 				"signature", "key", "jwt", "sig", "bearer",
-				"otp", "pin", "csrf", "xsrf":
+				"otp", "pin", "csrf", "xsrf",
+				"cvv", "cvc", "assertion", "refresh", "hmac", "dsn":
 				return true
 			case "hash", "code", "value":
 				// passwordHash / otpCode / cookieValue:
@@ -820,7 +828,7 @@ func isCredentialName(name string) bool {
 						"secret", "session", "auth", "cookie",
 						"credential", "credentials", "otp", "totp",
 						"mfa", "verification", "reset", "magic",
-						"invite":
+						"recovery", "backup", "invite":
 						return true
 					}
 				}
@@ -1071,7 +1079,9 @@ func Validate(pack Pack) Result {
 			wantIdentity = owner
 		}
 		if wantIdentity != "" && ex.Identity != wantIdentity {
-			add("%s.identity must be %q for role %s, got %q", where, wantIdentity, ex.Role, ex.Identity)
+			// Role is quoted: a hostile role spelling
+			// must not echo raw controls into Problems.
+			add("%s.identity must be %q for role %q, got %q", where, wantIdentity, ex.Role, ex.Identity)
 		}
 		method := strings.ToUpper(strings.TrimSpace(ex.Method))
 		if !validMethodToken(method) {
@@ -1231,6 +1241,16 @@ func Validate(pack Pack) Result {
 			// 2026-12-29).
 			add("%s must be valid UTF-8 text", field)
 		}
+		if textFieldHasControls(field, value) {
+			// proof.field already refused controls for
+			// riding into downstream reports; every
+			// other text field carried them just as
+			// far — an ANSI/newline title or tool
+			// version validated and would forge report
+			// lines wherever the pack is rendered
+			// (wave3 lane A).
+			add("%s must not contain control or invisible tag characters", field)
+		}
 		if containsRawMarker(value) {
 			add("%s must not contain a raw canary marker (hash only)", field)
 		}
@@ -1383,6 +1403,39 @@ func validateWrite(pack Pack, allowedMethods map[string]bool, add func(string, .
 			add("write pre/post state are identical but oracle.rule claims the state was deleted/altered")
 		}
 	}
+}
+
+// textFieldHasControls reports whether a pack text
+// field carries characters that must never ride into a
+// rendered report: C0/C1/DEL controls (ESC above all)
+// and invisible tag characters. Tab/newline/CR and
+// bidi format characters stay valid: a hostile
+// recorded method or label is data the evidence
+// builder seals and the renderers quote, escape and
+// strip (validMethodToken, evidence hardening), and
+// JSON encodes them safely. Long prose fields
+// (oracle.detail, remediation, write.cleanup_detail)
+// may keep variation selectors; single-line fields may
+// not — an identity spelled "alice<VS16>" renders as
+// alice but compares unequal to it everywhere
+// downstream.
+func textFieldHasControls(field, value string) bool {
+	long := field == "oracle.detail" || field == "remediation" ||
+		field == "write.cleanup_detail"
+	for _, r := range value {
+		switch {
+		case r == '\n' || r == '\t' || r == '\r':
+			// Recorded-data whitespace; renderers escape.
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+			return true
+		case r >= 0xe0000 && r <= 0xe007f:
+			return true
+		case !long && ((r >= 0xfe00 && r <= 0xfe0f) ||
+			(r >= 0xe0100 && r <= 0xe01ef)):
+			return true
+		}
+	}
+	return false
 }
 
 // packTextFields names every free-text string in the pack
@@ -1664,13 +1717,13 @@ var (
 	// password="correct horse ..." used to capture only
 	// the short first word and pass as prose.
 	credAssignShapeRe = regexp.MustCompile(
-		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer)["']?\s*[:=]\s*((?:"[^"]*")|(?:'[^']*')|[^\s",;}\]]+)`)
+		`(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer|signature|key|hmac|cvv|cvc|recovery[_-]?code|backup[_-]?code|assertion|client[_-]?assertion|saml[_-]?response|refresh|database[_-]?url|connection[_-]?string|dsn)["']?\s*[:=]\s*((?:"[^"]*")|(?:'[^']*')|[^\s",;}\]]+)`)
 	// An XML element carrying the value as its text
 	// (<password>...</password>) is the same carrier in
 	// another spelling (review 2026-12-29); the value
 	// may contain spaces (lane I 2026-12-30).
 	credXMLShapeRe = regexp.MustCompile(
-		`(?i)<(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer)>\s*([^<]+?)\s*</[a-z][a-z0-9_-]*>`)
+		`(?i)<(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|token|password|passphrase|passwd|pwd|passcode|pass|secret|totp|otp|pin|jwt|sig|csrf|xsrf|authcode|mfa[_-]?code|verification[_-]?code|session(?:[_-]?id)?|phpsessid|jsessionid|sid|cookie|credentials?|authorization|auth|bearer|signature|key|hmac|cvv|cvc|recovery[_-]?code|backup[_-]?code|assertion|client[_-]?assertion|saml[_-]?response|refresh|database[_-]?url|connection[_-]?string|dsn)>\s*([^<]+?)\s*</[a-z][a-z0-9_-]*>`)
 	bearerShapeRe = regexp.MustCompile(
 		`(?i)\b(?:bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{8,})`)
 	// Authorization schemes other than bearer/basic

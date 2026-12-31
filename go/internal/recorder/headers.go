@@ -254,7 +254,7 @@ var (
 	allowlistedBearerRe   = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	// Colon-shaped credential text ("password: …") in a
 	// policy value, with no '=' pair to key on (lane B).
-	allowlistedCredColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|authorization|auth|oauth|session|cookie|signature|hmac|jwt|otp|credential|refresh|access|pass|pin)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
+	allowlistedCredColonRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:password|passwd|passphrase|passcode|authcode|token|secret|api[_-]?key|private[_-]?key|signing[_-]?key|master[_-]?key|encryption[_-]?key|ssh[_-]?key|authorization|auth|oauth|session|cookie|signature|hmac|jwt|otp|csrf|xsrf|sid|credential|refresh|access|pass|pin)(?:[-_][a-z0-9]+)*)\s*:\s*(?:"[^"]*"|'[^']*'|[^\s;,>"']+)`)
 )
 
 // Segment-bounded pass/pin pairs ("pin=1234",
@@ -266,6 +266,9 @@ var allowlistedPassPinPairRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9]+[-_])*(?:p
 
 func scrubAllowlistedValue(v string) string {
 	v = canary.MaskMarkers(scrubUserinfo(v))
+	// XML/YAML-shaped credential text in a policy value
+	// is the same leak as in a body (lane L wave 2).
+	v = scrubTextCredentials(v)
 	v = allowlistedBearerRe.ReplaceAllString(v, "$1 REDACTED")
 	v = allowlistedPassPinPairRe.ReplaceAllString(v, "$1=REDACTED")
 	v = allowlistedCredPairRe.ReplaceAllString(v, "$1=REDACTED")

@@ -59,7 +59,9 @@ func signalRuleID(module, verdict string) string {
 // secret-shaped material, padding and input ordering
 // cannot reach or change the output.
 func BuildSignalLog(inputs []SignalInput) *Log {
+	omitted := 0
 	if len(inputs) > maxScanResults {
+		omitted = len(inputs) - maxScanResults
 		inputs = inputs[:maxScanResults]
 	}
 	ruleByID := map[string]Rule{}
@@ -163,7 +165,8 @@ func BuildSignalLog(inputs []SignalInput) *Log {
 				FullDescription: Text{
 					"The verification-first BOLA / access-control testing agent. No finding without proof."},
 			}},
-			Results: results,
+			Results:    results,
+			Properties: truncationProperties(omitted, 0, 0),
 		}},
 	}
 }

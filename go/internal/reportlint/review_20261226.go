@@ -33,17 +33,48 @@ import (
 // "5 confirmed findings", "no confirmed findings".
 // Wider prose ("confirmed broken object level
 // authorization issues") is not a count claim.
+const proseCountAlt = `(\d+|one|two|three|four|five|six|seven|eight|nine|ten|` +
+	`eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|` +
+	`eighteen|nineteen|twenty)`
+
 var (
 	proseConfirmedRe = regexp.MustCompile(
-		`(?i)\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|` +
-			`eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|` +
-			`eighteen|nineteen|twenty)\s+confirmed\s+findings?\b`)
+		`(?i)\b` + proseCountAlt + `\s+confirmed\s+findings?\b`)
 	// Lane R 2026-12-30: the colon form is the same claim.
+	// Lane J 2026-12-31: dash separators too.
 	proseConfirmedColonRe = regexp.MustCompile(
-		`(?i)\bconfirmed\s+findings?\s*[:=]\s*(\d+|one|two|three|four|five|six|seven|eight|nine|ten|` +
-			`eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|` +
-			`eighteen|nineteen|twenty)\b`)
+		`(?i)\bconfirmed\s+findings?\s*[:=\x{2014}\x{2013}]\s*` + proseCountAlt + `\b`)
 	proseNoConfirmedRe = regexp.MustCompile(`(?i)\b(?:no|zero)\s+confirmed\s+findings?\b`)
+	// Lane J 2026-12-31: the same claims in the forms a
+	// forged summary actually uses — an intervening word
+	// ("5 confirmed BOLA findings"), the passive form
+	// ("5 findings were confirmed"), total-count claims
+	// ("9 findings in total", "9 total findings"), "no
+	// findings" beside listed findings, and all/every
+	// findings confirmed beside an unconfirmed listing.
+	proseConfirmedMidRe = regexp.MustCompile(
+		`(?i)\b` + proseCountAlt +
+			`\s+confirmed\s+(?:[a-z][a-z-]*\s+){1,2}findings?\b`)
+	proseConfirmedPassiveRe = regexp.MustCompile(
+		`(?i)\b` + proseCountAlt +
+			`\s+findings?\s+(?:were|are|was|is)\s+confirmed\b`)
+	proseTotalRe = regexp.MustCompile(
+		`(?i)\b` + proseCountAlt +
+			`\s+(?:total\s+findings?|findings?\s+in\s+total)\b`)
+	proseNoFindingsRe = regexp.MustCompile(`(?i)\bno\s+findings?\b`)
+	// "no findings were confirmed" claims confirmed=0,
+	// not total=0; RE2 has no lookahead, so the suffix
+	// is checked by hand at the match site.
+	proseWereConfirmedRe = regexp.MustCompile(
+		`(?i)^\s+(?:were|are|was|is)\s+confirmed\b`)
+	proseAllConfirmedRe = regexp.MustCompile(
+		`(?i)\b(?:all|every)\s+findings?\s+(?:are|were|is|was)\s+confirmed\b`)
+	// Lane J wave 4: severity-count claims recount too.
+	proseSeverityCountRe = regexp.MustCompile(
+		`(?i)\b` + proseCountAlt +
+			`\s+(critical|high|medium|low|info)(?:[- ]severity)?\s+findings?\b`)
+	proseNoSeverityRe = regexp.MustCompile(
+		`(?i)\b(?:no|zero)\s+(critical|high|medium|low|info)(?:[- ]severity)?\s+findings?\b`)
 )
 
 var proseCountWords = map[string]int{
@@ -51,7 +82,7 @@ var proseCountWords = map[string]int{
 	"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
 	"eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
 	"fifteen": 15, "sixteen": 16, "seventeen": 17,
-	"eighteen": 18, "nineteen": 19, "twenty": 20,
+	"eighteen": 18, "nineteen": 19, "twenty": 20, "zero": 0,
 }
 
 // lintProseCounts compares confirmed-count claims in the
@@ -63,25 +94,32 @@ var proseCountWords = map[string]int{
 // are prose the gate already scans, so a count claim
 // there recounts too, and a digit string too large for
 // int is a mismatch, not a claim to skip on the Atoi
-// error.
+// error. Lane J 2026-12-31: total-count and
+// all/no-findings claims recount against the full list,
+// and the client and fix fields are prose too.
 func lintProseCounts(doc Document, confirmed int, add addFunc) {
+	total := len(doc.Findings)
+	parse := func(raw string) (int, bool) {
+		if n, ok := proseCountWords[strings.ToLower(raw)]; ok {
+			return n, true
+		}
+		n, err := strconv.Atoi(raw)
+		return n, err == nil
+	}
 	seen := map[int]bool{}
 	claim := func(raw string) {
-		n, ok := proseCountWords[strings.ToLower(raw)]
+		n, ok := parse(raw)
 		if !ok {
-			var err error
-			if n, err = strconv.Atoi(raw); err != nil {
-				// Digits only (the regex guarantees
-				// it), so the error is range: the
-				// claim exceeds any listable count.
-				if !seen[-1] {
-					seen[-1] = true
-					add(SeverityError, CodeCountsMismatch, "",
-						"report prose claims an implausibly large number of confirmed findings but %d are listed as CONFIRMED",
-						confirmed)
-				}
-				return
+			// Digits only (the regex guarantees
+			// it), so the error is range: the
+			// claim exceeds any listable count.
+			if !seen[-1] {
+				seen[-1] = true
+				add(SeverityError, CodeCountsMismatch, "",
+					"report prose claims an implausibly large number of confirmed findings but %d are listed as CONFIRMED",
+					confirmed)
 			}
+			return
 		}
 		if seen[n] {
 			return
@@ -93,23 +131,92 @@ func lintProseCounts(doc Document, confirmed int, add addFunc) {
 				n, confirmed)
 		}
 	}
-	texts := []string{doc.Title, doc.ExecutiveSummary, doc.Body}
+	seenTotal := map[int]bool{}
+	claimTotal := func(raw string) {
+		n, ok := parse(raw)
+		if !ok {
+			n = -1
+		}
+		if seenTotal[n] {
+			return
+		}
+		seenTotal[n] = true
+		if n != total {
+			add(SeverityError, CodeCountsMismatch, "",
+				"report prose claims %d total finding(s) but %d are listed",
+				n, total)
+		}
+	}
+	bySeverity := map[string]int{}
 	for _, f := range doc.Findings {
-		texts = append(texts, f.Title, f.Description)
+		if sev, ok := canonicalSeverity(f.Severity); ok {
+			bySeverity[sev]++
+		}
+	}
+	seenSeverity := map[string]bool{}
+	claimSeverity := func(rawCount, rawSeverity string) {
+		sev := strings.ToLower(rawSeverity)
+		n, ok := parse(rawCount)
+		if !ok {
+			n = -1
+		}
+		key := sev + "/" + rawCount
+		if seenSeverity[key] {
+			return
+		}
+		seenSeverity[key] = true
+		if n != bySeverity[sev] {
+			add(SeverityError, CodeCountsMismatch, "",
+				"report prose claims %d %s finding(s) but %d are listed",
+				n, sev, bySeverity[sev])
+		}
+	}
+	texts := []string{doc.Title, doc.Client, doc.ExecutiveSummary, doc.Body}
+	for _, f := range doc.Findings {
+		texts = append(texts, f.Title, f.Description, f.FixRecommendation)
 	}
 	for _, text := range texts {
 		normalised := normalizeForScan(text)
-		for _, m := range proseConfirmedRe.FindAllStringSubmatch(normalised, -1) {
-			claim(m[1])
+		for _, re := range []*regexp.Regexp{
+			proseConfirmedRe, proseConfirmedColonRe,
+			proseConfirmedMidRe, proseConfirmedPassiveRe,
+		} {
+			for _, m := range re.FindAllStringSubmatch(normalised, -1) {
+				claim(m[1])
+			}
 		}
-		for _, m := range proseConfirmedColonRe.FindAllStringSubmatch(normalised, -1) {
-			claim(m[1])
+		for _, m := range proseTotalRe.FindAllStringSubmatch(normalised, -1) {
+			claimTotal(m[1])
+		}
+		for _, m := range proseSeverityCountRe.FindAllStringSubmatch(normalised, -1) {
+			claimSeverity(m[1], m[2])
+		}
+		for _, m := range proseNoSeverityRe.FindAllStringSubmatch(normalised, -1) {
+			claimSeverity("zero", m[1])
 		}
 		if confirmed > 0 && proseNoConfirmedRe.MatchString(normalised) && !seen[0] {
 			seen[0] = true
 			add(SeverityError, CodeCountsMismatch, "",
 				"report prose claims no confirmed findings but %d are listed as CONFIRMED",
 				confirmed)
+		}
+		noFindings := false
+		for _, loc := range proseNoFindingsRe.FindAllStringIndex(normalised, -1) {
+			if !proseWereConfirmedRe.MatchString(normalised[loc[1]:]) {
+				noFindings = true
+			}
+		}
+		if total > 0 && noFindings && !seenTotal[0] {
+			seenTotal[0] = true
+			add(SeverityError, CodeCountsMismatch, "",
+				"report prose claims no findings but %d are listed", total)
+		}
+		if confirmed < total && proseAllConfirmedRe.MatchString(normalised) &&
+			!seen[-2] {
+			seen[-2] = true
+			add(SeverityError, CodeCountsMismatch, "",
+				"report prose claims all findings are confirmed but only %d of %d are listed as CONFIRMED",
+				confirmed, total)
 		}
 	}
 }

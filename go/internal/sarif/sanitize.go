@@ -722,9 +722,13 @@ func clampOccurrences(n int) int {
 }
 
 // cleanIdentities canonicalises an identity list: cleaned,
-// deduplicated, sorted and capped, never nil.
-func cleanIdentities(identities []string) []string {
+// deduplicated, sorted and capped, never nil. The second
+// return counts distinct identities the caps omitted
+// (lane J 2026-12-31: disclosed, never silent).
+func cleanIdentities(identities []string) ([]string, int) {
+	omitted := 0
 	if len(identities) > maxIdentityIn {
+		omitted += len(identities) - maxIdentityIn
 		identities = identities[:maxIdentityIn]
 	}
 	seen := map[string]bool{}
@@ -739,9 +743,10 @@ func cleanIdentities(identities []string) []string {
 	}
 	sort.Strings(out)
 	if len(out) > maxIdentities {
+		omitted += len(out) - maxIdentities
 		out = out[:maxIdentities]
 	}
-	return out
+	return out, omitted
 }
 
 // cleanPath renders a decoded URL path safe: token-shaped
@@ -1265,7 +1270,11 @@ func normalizeResult(result Result) Result {
 			LogicalLocations: []LogicalLocation{{Name: "UNKNOWN /", Kind: "function"}},
 		}}
 	}
+	// Lane J 2026-12-31: location caps disclose their
+	// omission on the result (below), never silently.
+	locationsOmitted := 0
 	if len(result.Locations) > 4 {
+		locationsOmitted += len(result.Locations) - 4
 		result.Locations = result.Locations[:4]
 	}
 	for i := range result.Locations {
@@ -1309,6 +1318,7 @@ func normalizeResult(result Result) Result {
 			location.LogicalLocations = []LogicalLocation{{Name: "UNKNOWN /", Kind: "function"}}
 		}
 		if len(location.LogicalLocations) > 4 {
+			locationsOmitted += len(location.LogicalLocations) - 4
 			location.LogicalLocations = location.LogicalLocations[:4]
 		}
 		for j := range location.LogicalLocations {
@@ -1362,6 +1372,14 @@ func normalizeResult(result Result) Result {
 	// claimed them under.
 	result.Properties["isFinding"] = false
 	result.Properties["authenticatedFinding"] = false
+	if locationsOmitted > 0 {
+		result.Properties["locationsOmitted"] = locationsOmitted
+	} else {
+		delete(result.Properties, "locationsOmitted")
+	}
+	if reportedOmittedCount(result.Properties, "identitiesOmitted") == 0 {
+		delete(result.Properties, "identitiesOmitted")
+	}
 	capHonestyLevelKind(&result)
 	return result
 }
@@ -1407,6 +1425,65 @@ func normalizeRule(rule Rule) Rule {
 	return rule
 }
 
+// truncationProperties is the run-level disclosure for
+// capped output (lane J 2026-12-31): nil when nothing
+// was omitted, so a complete log carries no claim.
+func truncationProperties(resultsOmitted, rulesOmitted, runsOmitted int) map[string]any {
+	if resultsOmitted <= 0 && rulesOmitted <= 0 && runsOmitted <= 0 {
+		return nil
+	}
+	props := map[string]any{"truncated": true}
+	if resultsOmitted > 0 {
+		props["resultsOmitted"] = resultsOmitted
+	}
+	if rulesOmitted > 0 {
+		props["rulesOmitted"] = rulesOmitted
+	}
+	if runsOmitted > 0 {
+		props["runsOmitted"] = runsOmitted
+	}
+	return props
+}
+
+// runsOmittedFor attaches the runs-cap disclosure to the
+// first emitted run only.
+func runsOmittedFor(runIdx, runsOmitted int) int {
+	if runIdx == 0 {
+		return runsOmitted
+	}
+	return 0
+}
+
+// reportedOmitted reads a builder-recorded resultsOmitted
+// count off a run's properties, clamped to a sane range.
+func reportedOmitted(props map[string]any) int {
+	return reportedOmittedCount(props, "resultsOmitted")
+}
+
+func reportedOmittedCount(props map[string]any, key string) int {
+	if props == nil {
+		return 0
+	}
+	var n float64
+	switch v := props[key].(type) {
+	case int:
+		n = float64(v)
+	case int64:
+		n = float64(v)
+	case float64:
+		n = v
+	default:
+		return 0
+	}
+	if n <= 0 || math.IsNaN(n) {
+		return 0
+	}
+	if n > 1e9 {
+		return 1000000000
+	}
+	return int(n)
+}
+
 func normalizeLog(log *Log) *Log {
 	out := &Log{
 		Version: "2.1.0",
@@ -1419,12 +1496,23 @@ func normalizeLog(log *Log) *Log {
 	if len(runs) == 0 {
 		runs = []Run{{}}
 	}
+	// Lane J 2026-12-31: every cap below was silent, so a
+	// partial log marshalled as if complete. Omitted
+	// counts are disclosed on the run properties; a
+	// builder-reported resultsOmitted (the builders cap
+	// their input before this stage) is carried through.
+	// A hand-built claim can only overstate omission —
+	// claiming less completeness, never more.
+	runsOmitted := 0
 	if len(runs) > 16 {
+		runsOmitted = len(runs) - 16
 		runs = runs[:16]
 	}
-	for _, run := range runs {
+	for runIdx, run := range runs {
+		resultsOmitted := reportedOmitted(run.Properties)
 		scanResults := run.Results
 		if len(scanResults) > maxScanResults {
+			resultsOmitted += len(scanResults) - maxScanResults
 			scanResults = scanResults[:maxScanResults]
 		}
 		results := make([]Result, 0, len(scanResults))
@@ -1435,12 +1523,15 @@ func normalizeLog(log *Log) *Log {
 		if len(results) > maxResultsPerRun {
 			// Bounded output even for a hand-built log;
 			// sort order makes the kept set deterministic.
+			resultsOmitted += len(results) - maxResultsPerRun
 			results = results[:maxResultsPerRun]
 		}
 
 		ruleByID := map[string]Rule{}
+		rulesOmitted := 0
 		scanRules := run.Tool.Driver.Rules
 		if len(scanRules) > maxScanRules {
+			rulesOmitted += len(scanRules) - maxScanRules
 			scanRules = scanRules[:maxScanRules]
 		}
 		for _, rule := range scanRules {
@@ -1471,6 +1562,7 @@ func normalizeLog(log *Log) *Log {
 		}
 		sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
 		if len(rules) > maxRulesPerRun {
+			rulesOmitted += len(rules) - maxRulesPerRun
 			// Keep every rule a kept result references
 			// first, then declared rules in ID order.
 			used := map[string]bool{}
@@ -1516,6 +1608,8 @@ func normalizeLog(log *Log) *Log {
 				FullDescription: Text{"The verification-first BOLA / access-control testing agent. No finding without proof."},
 			}},
 			Results: results,
+			Properties: truncationProperties(resultsOmitted,
+				rulesOmitted, runsOmittedFor(runIdx, runsOmitted)),
 		})
 	}
 	return out
@@ -1647,7 +1741,11 @@ func foldIfSensitive(s string) string {
 }
 
 func isWordRuneForFold(r rune) bool {
+	// Lane J 2026-12-31: circled letters are category So,
+	// not letters, so a circled label ("ⓟⓐⓢⓢ…") never
+	// formed a word for the folder and leaked its value.
 	return unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		(r >= 0x24b6 && r <= 0x24e9) ||
 		r == '-' || r == '_' || r == '.' || r == '@' || r == '$'
 }
 
@@ -1769,7 +1867,23 @@ var confusableLatin = map[rune]rune{
 	'\u0405': 'S', '\u0455': 's', '\u0408': 'J', '\u0458': 'j',
 	'\u04ba': 'H', '\u04bb': 'h', '\u0585': 'o', '\u03b2': 'B',
 	'\u03ba': 'k', '\u03bd': 'v', '\u03c5': 'u', '\u03c9': 'w',
-	'\u0433': 'r', '\u0454': 'e',
+	'\u0433': 'r', '\u0454': 'e', '\u03b7': 'n',
+	'\u0501': 'd',
+	// Accented Latin-1 to base letter (lane J).
+	'\u00e0': 'a', '\u00e1': 'a', '\u00e2': 'a', '\u00e3': 'a',
+	'\u00e4': 'a', '\u00e5': 'a', '\u00e8': 'e', '\u00e9': 'e',
+	'\u00ea': 'e', '\u00eb': 'e', '\u00ec': 'i', '\u00ed': 'i',
+	'\u00ee': 'i', '\u00ef': 'i', '\u00f2': 'o', '\u00f3': 'o',
+	'\u00f4': 'o', '\u00f5': 'o', '\u00f6': 'o', '\u00f9': 'u',
+	'\u00fa': 'u', '\u00fb': 'u', '\u00fc': 'u', '\u00fd': 'y',
+	'\u00ff': 'y', '\u00f1': 'n', '\u00e7': 'c',
+	'\u00c0': 'A', '\u00c1': 'A', '\u00c2': 'A', '\u00c3': 'A',
+	'\u00c4': 'A', '\u00c5': 'A', '\u00c8': 'E', '\u00c9': 'E',
+	'\u00ca': 'E', '\u00cb': 'E', '\u00cc': 'I', '\u00cd': 'I',
+	'\u00ce': 'I', '\u00cf': 'I', '\u00d2': 'O', '\u00d3': 'O',
+	'\u00d4': 'O', '\u00d5': 'O', '\u00d6': 'O', '\u00d9': 'U',
+	'\u00da': 'U', '\u00db': 'U', '\u00dc': 'U', '\u00dd': 'Y',
+	'\u00d1': 'N', '\u00c7': 'C',
 }
 
 func foldLookalikes(s string) (string, bool) {

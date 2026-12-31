@@ -210,17 +210,25 @@ func prepareCalibration(calibration []Calibration) ([]cleanCalibration, int) {
 		if i >= maxCalibrationRows {
 			break
 		}
+		tp, fp, fn, tn := clampCount(c.TP), clampCount(c.FP),
+			clampCount(c.FN), clampCount(c.TN)
 		rows = append(rows, cleanCalibration{
 			// A calibration label is not a finding claim
 			// either (wave-7 2026-12-26).
-			label:     neutraliseClaims(neutraliseClaimLabel(cached(c.Label, "(no label)"))),
-			precision: cached(c.Precision, "—"),
-			recall:    cached(c.Recall, "—"),
-			f1:        cached(c.F1, "—"),
-			tp:        clampCount(c.TP),
-			fp:        clampCount(c.FP),
-			fn:        clampCount(c.FN),
-			tn:        clampCount(c.TN),
+			label: neutraliseClaims(neutraliseClaimLabel(cached(c.Label, "(no label)"))),
+			// Wave3 lane C: metric strings were echoed
+			// after scrubbing only, so "1.000" beside
+			// FP>0 (or free claim text) printed as a
+			// scorecard figure. Validate shape and
+			// arithmetic against the counts; anything
+			// else renders as an em dash, never a claim.
+			precision: cleanMetric(c.Precision, ratio(tp, fp)),
+			recall:    cleanMetric(c.Recall, ratio(tp, fn)),
+			f1:        cleanMetric(c.F1, f1Ratio(tp, fp, fn)),
+			tp:        tp,
+			fp:        fp,
+			fn:        fn,
+			tn:        tn,
 		})
 	}
 	truncated := 0
@@ -635,6 +643,17 @@ var labelStoplist = map[string]bool{
 // fixed placeholders. It assumes normalised input
 // (single-spaced, decoded spellings).
 func scrubSecrets(s string) string {
+	// Wave3 lane C: email/userinfo shapes first — the
+	// sensitive-word fold below leet-mangled an address
+	// containing a sensitive word
+	// (alice.private@example.test ->
+	// aliceprivateaexampletest), destroying the email
+	// shape before emailRe could redact it and leaving
+	// the readable local part in the report.
+	if strings.Contains(s, "@") {
+		s = userinfoRe.ReplaceAllString(s, "[redacted]")
+		s = emailRe.ReplaceAllString(s, "[redacted-email]")
+	}
 	// Trigger guards keep the wide alternation regexes
 	// off fields that cannot match them (a 8 KiB field
 	// of filler must not cost a full NFA scan per rule).
@@ -1284,4 +1303,86 @@ func scrubBearerMatch(match string) string {
 		return match
 	}
 	return parts[1] + " [redacted]"
+}
+
+// ratio is tp/(tp+other) as a float, nil when
+// undefined. Float sums: int sums of extreme counts
+// could overflow.
+func ratio(tp, other int) *float64 {
+	den := float64(tp) + float64(other)
+	if den <= 0 {
+		return nil
+	}
+	v := float64(tp) / den
+	return &v
+}
+
+func f1Ratio(tp, fp, fn int) *float64 {
+	p, r := ratio(tp, fp), ratio(tp, fn)
+	if p == nil || r == nil {
+		return nil
+	}
+	if *p+*r == 0 {
+		v := 0.0
+		return &v
+	}
+	v := 2 * *p * *r / (*p + *r)
+	return &v
+}
+
+// cleanMetric accepts only the metric spellings the CLI
+// formatter emits ("n/a", "0.714", ">0.000", "<1.000")
+// and only when the figure agrees with the counts to
+// its printed rounding. Undefined metrics must say
+// "n/a"; defined ones must not.
+func cleanMetric(s string, actual *float64) string {
+	s = strings.TrimSpace(s)
+	if actual == nil {
+		if s == "n/a" || s == "—" || s == "" {
+			if s == "" {
+				return "—"
+			}
+			return s
+		}
+		return "—"
+	}
+	prefix := ""
+	body := s
+	if strings.HasPrefix(body, "<") || strings.HasPrefix(body, ">") {
+		prefix, body = body[:1], body[1:]
+	}
+	// Plain decimal in [0,1] only: no sign, exponent,
+	// percent or claim text.
+	if body == "" || len(body) > 8 {
+		return "—"
+	}
+	for i, r := range body {
+		if r == '.' {
+			if i == 0 || i == len(body)-1 {
+				return "—"
+			}
+			continue
+		}
+		if r < '0' || r > '9' {
+			return "—"
+		}
+	}
+	v, err := strconv.ParseFloat(body, 64)
+	if err != nil || v < 0 || v > 1 {
+		return "—"
+	}
+	if prefix == ">" && !(*actual > 0 && v == 0) {
+		return "—"
+	}
+	if prefix == "<" && !(*actual < 1 && v == 1) {
+		return "—"
+	}
+	diff := v - *actual
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 0.00051 {
+		return "—"
+	}
+	return s
 }
