@@ -43,6 +43,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -357,6 +358,22 @@ func matrixOverrideValues(path string) []string {
 	return values
 }
 
+// decodePairLayers folds up to three percent-encoding
+// layers off a pair name/value for judging only (lane D
+// 2026-12-31, mirroring replay): a double-decoding stack
+// reads %255fmethod as _method, so a single decode let
+// the double-encoded carrier ride safe.
+func decodePairLayers(s string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.QueryUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return s
+}
+
 func pairOverrideValues(pairs string) []string {
 	if !mayContainOverrideCarrier(pairs) {
 		return nil
@@ -369,34 +386,58 @@ func pairOverrideValues(pairs string) []string {
 		if !found {
 			continue
 		}
-		if decoded, err := url.QueryUnescape(key); err == nil {
-			key = decoded
-		}
+		key = decodePairLayers(key)
 		if !isOverrideKey(key) {
 			continue
 		}
-		if decoded, err := url.QueryUnescape(raw); err == nil {
-			raw = decoded
-		}
+		raw = decodePairLayers(raw)
 		values = append(values, raw)
 	}
 	return values
 }
 
+// overrideCarrierAlt is every override carrier spelling
+// isOverrideKey judges, as a regex alternation for the
+// XML/YAML/multipart body scans (lane D 2026-12-31).
+const overrideCarrierAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]http[-_]method|x[-_]method|x[-_]override[-_]method|override[-_]method)`
+
+var (
+	// An override attribute on any element
+	// (<request _method="DELETE"/>).
+	xmlOverrideAttrRe = regexp.MustCompile(
+		`(?is)\b` + overrideCarrierAlt +
+			`\s*=\s*["']\s*([A-Za-z][A-Za-z-]*)\s*["']`)
+	// An override element open tag: the shape alone is
+	// unknown, never safe (the pinned XML/multipart
+	// discipline — the verb is not read out of these
+	// shapes, so even <_method>GET</_method> gates).
+	xmlOverrideOpenRe = regexp.MustCompile(
+		`(?is)<(?:[A-Za-z0-9_-]+:)?` + overrideCarrierAlt + `[\s/>]`)
+	// A YAML mapping entry, block or flow spelling
+	// (_method: DELETE, {_method: DELETE, ...}).
+	yamlOverrideRe = regexp.MustCompile(
+		`(?im)(?:^|[{,][ \t]*)["']?(` + overrideCarrierAlt +
+			`|method)["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z-]*)`)
+)
+
 // bodyHasOverrideShape reports whether a non-JSON,
 // non-form body carries an XML/multipart _method shape
-// a parser would bind: an <_method> element, or a
-// Content-Disposition part named _method /
-// method_override. The multipart check is anchored to
+// a parser would bind: an override element or attribute
+// under any spelling isOverrideKey judges (lane D
+// 2026-12-31: only the exact lower-case <_method> was
+// recognised, so <x:_method>, <_METHOD>, <_method >,
+// <request _method="DELETE"/> and <x-method> all rode
+// safe), or a Content-Disposition part named for an
+// override carrier. The multipart check is anchored to
 // disposition lines (wave 15B): a part *value* merely
 // containing the text name="_method" is data, not a
 // tunnel, and previously over-classed a generated
 // content-type-swap multipart entry destructive while
 // its form/XML siblings stayed safe.
 func bodyHasOverrideShape(body string) bool {
-	if strings.Contains(body, "<_method>") ||
-		strings.Contains(body, "<method_override>") ||
-		strings.Contains(body, "<http_method_override>") {
+	if strings.Contains(body, "<") &&
+		(xmlOverrideOpenRe.MatchString(body) ||
+			xmlOverrideAttrRe.MatchString(body)) {
 		return true
 	}
 	for _, line := range strings.Split(body, "\n") {
@@ -404,16 +445,38 @@ func bodyHasOverrideShape(body string) bool {
 		if !strings.Contains(lower, "content-disposition") {
 			continue
 		}
-		// Any _method token on a disposition line, under
+		// Any override token on a disposition line, under
 		// any quoting/spacing, is treated as the shape:
 		// over-classing a filename is fail-closed.
-		if strings.Contains(lower, "_method") ||
-			strings.Contains(lower, "method_override") ||
-			strings.Contains(lower, "http_method_override") {
-			return true
+		for _, token := range []string{
+			"_method", "method_override", "method-override",
+			"x-method", "override-method",
+		} {
+			if strings.Contains(lower, token) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// yamlOverrideValues extracts the verbs a YAML body
+// tunnels (block or flow mapping). A bare method entry
+// counts only naming a write verb, mirroring replay:
+// method: listNotes is an RPC name, not a tunnel.
+func yamlOverrideValues(body string) []string {
+	var values []string
+	for _, m := range yamlOverrideRe.FindAllStringSubmatch(body, -1) {
+		if strings.EqualFold(m[1], "method") {
+			switch strings.ToUpper(m[2]) {
+			case "POST", "PUT", "PATCH", "DELETE":
+			default:
+				continue
+			}
+		}
+		values = append(values, m[2])
+	}
+	return values
 }
 
 // bodyOverrideValues returns the override verbs a body
@@ -437,7 +500,14 @@ func bodyOverrideValues(body string) []string {
 	switch {
 	case strings.HasPrefix(trimmed, "{") ||
 		strings.HasPrefix(trimmed, "["):
-		return jsonOverrideValues(trimmed)
+		values := jsonOverrideValues(trimmed)
+		if !json.Valid([]byte(trimmed)) {
+			// A YAML flow mapping wears JSON's braces:
+			// {_method: DELETE} is not JSON, and the JSON
+			// scan reads no unquoted key (lane D).
+			values = append(values, yamlOverrideValues(trimmed)...)
+		}
+		return values
 	case strings.HasPrefix(trimmed, "<") ||
 		(strings.HasPrefix(trimmed, "--") &&
 			containsFoldASCII(body, "content-disposition")):
@@ -449,8 +519,41 @@ func bodyOverrideValues(body string) []string {
 		if bodyHasOverrideShape(body) {
 			return []string{unknownOverrideVerb}
 		}
-		return pairOverrideValues(body)
+		// A YAML mapping body (_method: DELETE) carries
+		// no '=' for the pair scan to read (lane D).
+		return append(pairOverrideValues(body),
+			yamlOverrideValues(body)...)
 	}
+}
+
+// scanJSONMembersRecursive visits JSON object members
+// at any nesting depth (capped), not only the top level
+// (lane D 2026-12-31: {"data":{"action":"delete"}} was
+// invisible to the top-level action scan while replay's
+// whole-body scan read it, so a safe entry could carry
+// the dispatch one level down; a nested _method stays
+// data by the pinned top-level-only override rule).
+// Container values are re-scanned only when they mention
+// a carrier-ish word or an escape, so a large ordinary
+// body pays no deep walk.
+func scanJSONMembersRecursive(body string, depth int,
+	visit func(key, rawValue string) bool) {
+	if depth > 8 {
+		return
+	}
+	scanTopLevelJSONMembers(body, func(key, rawValue string) bool {
+		if !visit(key, rawValue) {
+			return false
+		}
+		trimmed := strings.TrimSpace(rawValue)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') &&
+			(containsFoldASCII(trimmed, "method") ||
+				containsFoldASCII(trimmed, "action") ||
+				strings.Contains(trimmed, `\u`)) {
+			scanJSONMembersRecursive(trimmed, depth+1, visit)
+		}
+		return true
+	})
 }
 
 // jsonOverrideValues returns the top-level
@@ -598,7 +701,11 @@ func scanJSONValueEnd(body string, start int) int {
 // previously classified a GET tunnelling DELETE as safe.
 func isOverrideKey(key string) bool {
 	key = strings.TrimSpace(key)
-	key = strings.TrimSuffix(key, "[]")
+	// Bracketed spellings (_method[], _method[verb])
+	// name the same carrier (lane D).
+	if i := strings.IndexByte(key, '['); i >= 0 {
+		key = key[:i]
+	}
 	// Review 2026-12-26: http_method_override and the
 	// underscore spellings of the header carriers
 	// (x_http_method_override) tunnel the same verb;
@@ -683,7 +790,10 @@ func hasDestructiveWord(s string) bool {
 // name carries a custom action (action=delete and kin,
 // bracketed or underscore-prefixed spellings included).
 func actionCarrierName(name string) bool {
-	name = strings.TrimSuffix(strings.TrimSpace(name), "[]")
+	name = strings.TrimSpace(name)
+	if i := strings.IndexByte(name, '['); i >= 0 {
+		name = name[:i]
+	}
 	name = strings.TrimLeft(strings.ToLower(name), "_-")
 	switch name {
 	case "action", "operation", "op", "cmd", "command",
@@ -697,12 +807,8 @@ func pairActionDestructive(pairs string) bool {
 	for _, pair := range strings.FieldsFunc(pairs,
 		func(r rune) bool { return r == '&' || r == ';' }) {
 		name, value, _ := strings.Cut(pair, "=")
-		if decoded, err := url.QueryUnescape(name); err == nil {
-			name = decoded
-		}
-		if decoded, err := url.QueryUnescape(value); err == nil {
-			value = decoded
-		}
+		name = decodePairLayers(name)
+		value = decodePairLayers(value)
 		if actionCarrierName(name) && hasDestructiveWord(value) {
 			return true
 		}
@@ -816,26 +922,88 @@ func urlDestructiveAction(raw string) bool {
 	return false
 }
 
+const actionCarrierAlt = `(?:_?action|op|operation|cmd|do|verb|task|event|command|intent)`
+
+var (
+	xmlActionElementRe = regexp.MustCompile(
+		`(?is)<(?:[A-Za-z0-9_-]+:)?` + actionCarrierAlt +
+			`(?:\s[^>]*)?>\s*([A-Za-z][A-Za-z0-9_-]*)\s*</(?:[A-Za-z0-9_-]+:)?` +
+			actionCarrierAlt + `\s*>`)
+	xmlActionAttrRe = regexp.MustCompile(
+		`(?is)\b` + actionCarrierAlt +
+			`\s*=\s*["']\s*([A-Za-z][A-Za-z0-9_-]*)\s*["']`)
+	yamlActionRe = regexp.MustCompile(
+		`(?im)(?:^|[{,][ \t]*)["']?` + actionCarrierAlt +
+			`["']?[ \t]*:[ \t]*["']?([A-Za-z][A-Za-z0-9_-]*)`)
+	multipartActionRe = regexp.MustCompile(
+		`(?is)content-disposition:[^\r\n]*\bname\s*=\s*["']?` +
+			actionCarrierAlt +
+			`["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z0-9_-]*)`)
+)
+
 // bodyActionDestructive reports whether a body carries
 // an action carrier naming a destructive action
-// (form action=delete, JSON {"action":"delete"}).
+// (form action=delete, JSON {"action":"delete"}). Lane D
+// 2026-12-31: the XML element/attribute, YAML mapping
+// (block and flow) and multipart part spellings of the
+// same dispatch rode safe, though replay already judged
+// them; dispatch is on the body's shape so the same
+// words inside a JSON string or an XML note stay data.
 func bodyActionDestructive(e PlanEntry) bool {
 	body := strings.TrimSpace(strings.TrimPrefix(e.Body, "\ufeff"))
 	if body == "" {
 		return false
 	}
-	if strings.HasPrefix(body, "{") {
+	switch {
+	case strings.HasPrefix(body, "{"):
 		found := false
-		scanTopLevelJSONMembers(body, func(key, rawValue string) bool {
+		scanJSONMembersRecursive(body, 0, func(key, rawValue string) bool {
 			if actionCarrierName(key) && hasDestructiveWord(rawValue) {
 				found = true
 				return false
 			}
 			return true
 		})
-		return found
+		if found || json.Valid([]byte(body)) {
+			return found
+		}
+		// YAML flow mapping in JSON's braces.
+		for _, m := range yamlActionRe.FindAllStringSubmatch(body, -1) {
+			if hasDestructiveWord(m[1]) {
+				return true
+			}
+		}
+		return false
+	case strings.HasPrefix(body, "<"):
+		for _, re := range []*regexp.Regexp{
+			xmlActionElementRe, xmlActionAttrRe,
+		} {
+			for _, m := range re.FindAllStringSubmatch(body, -1) {
+				if hasDestructiveWord(m[1]) {
+					return true
+				}
+			}
+		}
+		return false
+	case strings.HasPrefix(body, "--") &&
+		containsFoldASCII(body, "content-disposition"):
+		for _, m := range multipartActionRe.FindAllStringSubmatch(body, -1) {
+			if hasDestructiveWord(m[1]) {
+				return true
+			}
+		}
+		return false
+	default:
+		if pairActionDestructive(body) {
+			return true
+		}
+		for _, m := range yamlActionRe.FindAllStringSubmatch(body, -1) {
+			if hasDestructiveWord(m[1]) {
+				return true
+			}
+		}
+		return false
 	}
-	return pairActionDestructive(body)
 }
 
 // graphQLMutationCarrier reports whether the entry
@@ -1730,9 +1898,11 @@ func overrideEntry(ex models.Exchange, original, target, carrier string) PlanEnt
 func queryHasKey(query, key string) bool {
 	for _, pair := range strings.Split(query, "&") {
 		name, _, _ := strings.Cut(pair, "=")
-		if decoded, err := url.QueryUnescape(name); err == nil {
-			name = decoded
-		}
+		// Every encoding layer a stack may fold (lane D
+		// 2026-12-31): %255fmethod already carries the
+		// carrier, so planning a second plain _method
+		// beside it duplicates the ambiguity.
+		name = decodePairLayers(name)
 		if strings.EqualFold(name, key) {
 			return true
 		}

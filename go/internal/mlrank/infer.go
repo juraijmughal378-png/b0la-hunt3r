@@ -166,6 +166,13 @@ func (m *Model) Score(features []float64) (float64, error) {
 			return 0, fmt.Errorf(
 				"mlrank: feature %s not finite", FeatureNames[i])
 		}
+		if checkFeatureRange(FeatureNames[i], v) != nil {
+			// Lane N2 wave2: finite out-of-schema
+			// features scored a plausible priority
+			// from a row Validate refuses.
+			return 0, fmt.Errorf(
+				"mlrank: feature %s out of schema range", FeatureNames[i])
+		}
 	}
 	sum := 0.0
 	for i := range m.Trees {
@@ -175,11 +182,25 @@ func (m *Model) Score(features []float64) (float64, error) {
 		return 0, fmt.Errorf("mlrank: score sum not finite")
 	}
 	// Numerically stable sigmoid.
+	var score float64
 	if sum >= 0 {
-		return 1 / (1 + math.Exp(-sum)), nil
+		score = 1 / (1 + math.Exp(-sum))
+	} else {
+		e := math.Exp(sum)
+		score = e / (1 + e)
 	}
-	e := math.Exp(sum)
-	return e / (1 + e), nil
+	// Never exactly 0 or 1 (lane N2 2026-12-31): a
+	// large valid leaf sum saturates the sigmoid to
+	// an endpoint in float64, and a ranking priority
+	// must not read as certainty or clearance. Order
+	// only; the oracle confirms.
+	if score >= 1 {
+		score = math.Nextafter(1, 0)
+	}
+	if score <= 0 {
+		score = math.Nextafter(0, 1)
+	}
+	return score, nil
 }
 
 // Ranked pairs a row with its priority.
@@ -210,8 +231,22 @@ func (m *Model) Rank(rows []Row) ([]Ranked, error) {
 // Undefined (k<=0, empty, any unlabelled/invalid row in
 // the top-k, non-finite score) returns NaN, never 0:
 // precision over unjudged candidates is not a claim.
+// rankedOrderValid reports descending-score order
+// (lane N2 wave3): PrecisionAtK/NDCGAtK quote top-k
+// quality, and an unsorted hand-built list could
+// place a confirmed row first on the lowest score
+// and quote perfect ranking the scores refute.
+func rankedOrderValid(ranked []Ranked) bool {
+	for i := 1; i < len(ranked); i++ {
+		if ranked[i].Score > ranked[i-1].Score {
+			return false
+		}
+	}
+	return true
+}
+
 func PrecisionAtK(ranked []Ranked, k int) float64 {
-	if k <= 0 || len(ranked) == 0 {
+	if k <= 0 || len(ranked) == 0 || !rankedOrderValid(ranked) {
 		return math.NaN()
 	}
 	if k > len(ranked) {

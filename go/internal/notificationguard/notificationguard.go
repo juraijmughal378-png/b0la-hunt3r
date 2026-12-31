@@ -46,6 +46,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -247,7 +248,7 @@ func scanCode(code string, emit func(verdict, shape string)) {
 			continue
 		}
 		end := reassignmentAt(code, name, am[1])
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 			`\s*\.\s*requestPermission\s*\(`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if m[0] >= am[1] && m[0] < end &&
@@ -255,7 +256,7 @@ func scanCode(code string, emit func(verdict, shape string)) {
 				emit(VerdictRequestPermission, "Notification:requestPermission")
 			}
 		}
-		newRe := regexp.MustCompile(`\bnew\s+` + regexp.QuoteMeta(name) + `\s*\(`)
+		newRe := regexcache.MustCompile(`\bnew\s+` + regexp.QuoteMeta(name) + `\s*\(`)
 		for _, m := range newRe.FindAllStringIndex(code, -1) {
 			if m[0] >= am[1] && m[0] < end {
 				emit(VerdictShow, "Notification:construct")
@@ -269,7 +270,7 @@ func scanCode(code string, emit func(verdict, shape string)) {
 			name = code[dm[2]:dm[3]]
 		}
 		end := reassignmentAt(code, name, dm[1])
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if m[0] >= dm[1] && m[0] < end &&
 				!precededByMember(code, m[0]) {
@@ -280,7 +281,7 @@ func scanCode(code string, emit func(verdict, shape string)) {
 }
 
 func reassignmentAt(code, name string, from int) int {
-	re := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*=(?:[^=>]|$)`)
+	re := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*=(?:[^=>]|$)`)
 	if loc := re.FindStringIndex(code[from:]); loc != nil {
 		return from + loc[0]
 	}

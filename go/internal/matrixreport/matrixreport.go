@@ -107,8 +107,19 @@ func foldRowKey(key string) string {
 // are left for json.Unmarshal to report in ParseRows.
 func rejectDuplicateRowKeys(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	return scanRowValue(dec, 0, false)
+	if err := scanRowValue(dec, 0, false); err != errStopRowScan {
+		return err
+	}
+	return nil
 }
+
+// errStopRowScan aborts the duplicate-key scan on a
+// syntax error (lane J 2026-12-31, fuzz-found): the
+// scan used to return nil on a Token error, and the
+// parent array/object loop re-entered on the same stuck
+// decoder position forever. Unmarshal still reports the
+// syntax error itself.
+var errStopRowScan = fmt.Errorf("stop row scan")
 
 func scanRowValue(dec *json.Decoder, depth int, rowObject bool) error {
 	// Real rows nest ~2 levels; cap recursion well below
@@ -118,7 +129,7 @@ func scanRowValue(dec *json.Decoder, depth int, rowObject bool) error {
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return nil // syntax/EOF: Unmarshal reports it
+		return errStopRowScan // syntax/EOF: Unmarshal reports it
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
@@ -130,7 +141,7 @@ func scanRowValue(dec *json.Decoder, depth int, rowObject bool) error {
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return nil
+				return errStopRowScan
 			}
 			key, _ := keyTok.(string)
 			folded := foldRowKey(key)
@@ -202,7 +213,34 @@ func countRows(rows []Row) counts {
 // demoted to its verdict bucket instead of promoted.
 func effectiveReportable(row Row) bool {
 	return row.Reportable && verdictIs(row.Verdict, "CONFIRMED") &&
-		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule)
+		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule) &&
+		!sameIdentity(row.Owner, row.AccessedAs)
+}
+
+// sameIdentity reports whether two recorded identities
+// are the same identity however spelled (case, padding,
+// homoglyph, invisible split). Lane J 2026-12-31: a row
+// accessed as its own owner is expected access, not
+// cross-identity proof, so it can never be a finding or
+// candidate. A blank side is unrecorded (legacy rows)
+// and binds nothing.
+func sameIdentity(a, b string) bool {
+	fold := func(s string) string {
+		s = foldDisguise(s)
+		var out []rune
+		for _, r := range s {
+			if latin, ok := lookalikeLatin[r]; ok {
+				r = latin
+			}
+			if isInvisibleRune(r) {
+				continue
+			}
+			out = append(out, r)
+		}
+		return strings.ToLower(strings.Join(strings.Fields(string(out)), " "))
+	}
+	fa, fb := fold(a), fold(b)
+	return fa != "" && fa == fb
 }
 
 // nonConfirmingRule reports whether the row's rule is a
@@ -319,7 +357,8 @@ const authenticityNote = "This report is rendered from matrix JSON rows " +
 func effectiveCandidate(row Row) bool {
 	return !effectiveReportable(row) && row.Candidate &&
 		verdictIs(row.Verdict, "CONFIRMED") &&
-		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule)
+		!nonReportableClass(row.Class) && !nonConfirmingRule(row.Rule) &&
+		!sameIdentity(row.Owner, row.AccessedAs)
 }
 
 func nonReportableClass(class string) bool {
@@ -489,7 +528,13 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 	b.WriteString("## Scope\n\n")
 	fmt.Fprintf(&b, "- Owner identity: %s\n", identityOrUnspecified(owner))
 	fmt.Fprintf(&b, "- Accessed as: %s\n", identityOrUnspecified(accessedAs))
-	fmt.Fprintf(&b, "- Checks run: %d\n\n", len(rows))
+	fmt.Fprintf(&b, "- Checks run: %d\n", len(rows))
+	if sameIdentity(owner, accessedAs) {
+		b.WriteString("- ⚠ Owner and accessed-as are the same identity: " +
+			"access by the owner is expected and is not cross-identity " +
+			"proof, so same-identity rows are never findings.\n")
+	}
+	b.WriteString("\n")
 
 	b.WriteString("## Summary\n\n")
 	fmt.Fprintf(&b, "- Reportable findings: %d\n", c.reportable)
@@ -510,7 +555,7 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 				cell(row.Name), cell(row.Method), cell(row.Verdict),
 				cell(classLabel(row)), cell(ruleOrDash(row.Rule)), effectiveReportable(row),
 				effectiveCandidate(row),
-				row.CleanupVerified, row.DurationMillis, cell(row.Detail))
+				row.CleanupVerified, durationOrZero(row.DurationMillis), cell(row.Detail))
 		}
 		b.WriteString("\n")
 	}
@@ -589,6 +634,16 @@ func Markdown(rows []Row, owner, accessedAs string) string {
 // ruleOrDash shows the recorded oracle rule verbatim
 // (scrubbed by the renderers) so shared/binding/refusal
 // reasons are visible on triage rows, "-" when unrecorded.
+// durationOrZero clamps a negative recorded duration
+// (lane J 2026-12-31): impossible accounting must not
+// render verbatim in a client table.
+func durationOrZero(ms int64) int64 {
+	if ms < 0 {
+		return 0
+	}
+	return ms
+}
+
 func ruleOrDash(rule string) string {
 	if strings.TrimSpace(rule) == "" {
 		return "-"
@@ -676,7 +731,7 @@ var (
 	// vocabulary; the camelCase alternative is
 	// case-sensitive so monkey= stays readable.
 	labelledRe = regexp.MustCompile(
-		`(?i)(^|[^A-Za-z0-9])((?:authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|password|passwd|pwd|passphrase|passcode|jwt|bearer|auth|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|jsessionid|phpsessid|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key|credentials?|csrf|xsrf|key|recovery[-_ ]?code|backup[-_ ]?code|mfa[-_ ]?code|database[-_ ]?url|connection[-_ ]?string|dsn)(?:[-_.](?:hash|value|code))*|[a-z0-9]+(?:[-_.][a-z0-9]+)*[-_.]key|(?-i:[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|AccessKey|PrivateKey|SessionId|SessionID|Credential|Credentials)(?:Value|Hash|Code|Key)?))(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+		`(?i)(^|[^A-Za-z0-9])((?:authorization|cookie|api[-_. ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|auth[-_ ]?code|verification[-_ ]?code|token|pass[-_. ]?word|passwd|pwd|pass[-_. ]?phrase|passcode|jwt|bearer|auth|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|jsessionid|phpsessid|session[-_ ]?id|session|sid|otp|totp|pin|cvv|signature|private[-_ ]?key|credentials?|csrf|xsrf|key|recovery[-_ ]?code|backup[-_ ]?code|mfa[-_ ]?code|database[-_ ]?url|connection[-_ ]?string|dsn)(?:[-_.](?:hash|value|code))*|[a-z0-9]+(?:[-_.][a-z0-9]+)*[-_.]key|(?-i:[A-Za-z][A-Za-z0-9]*?(?:Password|Passwd|Passphrase|Passcode|Secret|Token|ApiKey|APIKey|AccessKey|PrivateKey|SessionId|SessionID|Credential|Credentials)(?:Value|Hash|Code|Key)?))(["']?\s*(?:[:=]|&#0*(?:61|58);?|&#[xX]0*(?:3d|3a);?|&(?:equals|colon);|%3[da])\s*|\s+is\s+|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -703,11 +758,21 @@ var lookalikeLatin = map[rune]rune{
 	'Х': 'X', 'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p',
 	'с': 'c', 'у': 'y', 'х': 'x', 'і': 'i', 'ј': 'j',
 	'ѕ': 's', 'һ': 'h', 'к': 'k', 'н': 'h', 'т': 't',
-	'в': 'b', 'ӏ': 'l', 'Α': 'A', 'Β': 'B', 'Ε': 'E',
+	'в': 'b', 'ӏ': 'l', 'ԁ': 'd', 'Α': 'A', 'Β': 'B', 'Ε': 'E',
 	'Η': 'H', 'Ι': 'I', 'Κ': 'K', 'Μ': 'M', 'Ν': 'N',
 	'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X', 'α': 'a',
 	'ε': 'e', 'ι': 'i', 'ο': 'o', 'ρ': 'p', 'τ': 't',
-	'χ': 'x', 'κ': 'k', 'ν': 'v', 'υ': 'u', 'ω': 'w',
+	'χ': 'x', 'κ': 'k', 'ν': 'v', 'υ': 'u', 'ω': 'w', 'η': 'n',
+	'à': 'a', 'á': 'a', 'â': 'a', 'ã': 'a', 'ä': 'a', 'å': 'a',
+	'è': 'e', 'é': 'e', 'ê': 'e', 'ë': 'e', 'ì': 'i', 'í': 'i',
+	'î': 'i', 'ï': 'i', 'ò': 'o', 'ó': 'o', 'ô': 'o', 'õ': 'o',
+	'ö': 'o', 'ù': 'u', 'ú': 'u', 'û': 'u', 'ü': 'u', 'ý': 'y',
+	'ÿ': 'y', 'ñ': 'n', 'ç': 'c',
+	'À': 'A', 'Á': 'A', 'Â': 'A', 'Ã': 'A', 'Ä': 'A', 'Å': 'A',
+	'È': 'E', 'É': 'E', 'Ê': 'E', 'Ë': 'E', 'Ì': 'I', 'Í': 'I',
+	'Î': 'I', 'Ï': 'I', 'Ò': 'O', 'Ó': 'O', 'Ô': 'O', 'Õ': 'O',
+	'Ö': 'O', 'Ù': 'U', 'Ú': 'U', 'Û': 'U', 'Ü': 'U', 'Ý': 'Y',
+	'Ñ': 'N', 'Ç': 'C',
 }
 
 // redactLookalikeLabels runs re over a lookalike-folded
@@ -719,22 +784,62 @@ var lookalikeLatin = map[rune]rune{
 // plain passes in scrubText handle it.
 func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
 	accept func(sub []string) bool) string {
-	foldedRunes := []rune(s)
-	changed := false
-	for i, r := range foldedRunes {
-		switch {
-		case r >= '\uFF01' && r <= '\uFF5E':
-			foldedRunes[i] = r - 0xFEE0
-			changed = true
-		case r == '\u3000':
-			foldedRunes[i] = ' '
-			changed = true
-		default:
-			if latin, ok := lookalikeLatin[r]; ok {
-				foldedRunes[i] = latin
-				changed = true
+	// Lane J 2026-12-31: the fold also covers circled and
+	// mathematical letters, accented letters, combining
+	// marks spliced into a label (dropped, so the fold is
+	// no longer rune-for-rune and each folded rune carries
+	// its original index), and Unicode spaces — the NBSP
+	// "password\u00a0is\u00a0…" form read as the label
+	// but matched nothing.
+	orig := []rune(s)
+	// Leetspeak label spellings fold rune-for-rune at
+	// their token positions (lane J 2026-12-31).
+	leetAt := map[int]rune{}
+	if folded := leetFoldTokens(s); folded != s {
+		fr := []rune(folded)
+		for i := range orig {
+			if i < len(fr) && fr[i] != orig[i] {
+				leetAt[i] = fr[i]
 			}
 		}
+	}
+	var foldedRunes []rune
+	var origIndex []int // folded rune -> original rune index
+	changed := false
+	for i, r := range orig {
+		mapped := r
+		drop := false
+		if m, ok := leetAt[i]; ok {
+			mapped = m
+		}
+		switch {
+		case r >= '\uFF01' && r <= '\uFF5E':
+			mapped = r - 0xFEE0
+		case r >= 0x24b6 && r <= 0x24cf: // circled capitals
+			mapped = 'A' + (r - 0x24b6)
+		case r >= 0x24d0 && r <= 0x24e9: // circled small
+			mapped = 'a' + (r - 0x24d0)
+		case r >= 0x1d400 && r <= 0x1d6a5: // mathematical
+			mapped = foldMathRune(r)
+		case r >= 0x0300 && r <= 0x036f:
+			drop = true // combining mark split
+		case r == '\u3000' || r == '\u00a0' ||
+			(r >= '\u2000' && r <= '\u200a') ||
+			r == '\u202f' || r == '\u205f':
+			mapped = ' '
+		default:
+			if latin, ok := lookalikeLatin[r]; ok {
+				mapped = latin
+			}
+		}
+		if drop || mapped != r {
+			changed = true
+		}
+		if drop {
+			continue
+		}
+		foldedRunes = append(foldedRunes, mapped)
+		origIndex = append(origIndex, i)
 	}
 	if !changed {
 		return s
@@ -744,8 +849,7 @@ func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
 	if len(matches) == 0 {
 		return s
 	}
-	// Byte offset in folded -> rune index (the fold is
-	// rune-for-rune, so indices address s too).
+	// Byte offset in folded -> folded rune index.
 	runeAt := make(map[int]int, len(foldedRunes)+1)
 	n := 0
 	for i := range folded {
@@ -753,7 +857,13 @@ func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
 		n++
 	}
 	runeAt[len(folded)] = n
-	orig := []rune(s)
+	origAt := func(byteOff int) int {
+		fr := runeAt[byteOff]
+		if fr >= len(origIndex) {
+			return len(orig)
+		}
+		return origIndex[fr]
+	}
 	var b strings.Builder
 	last := 0
 	for _, m := range matches {
@@ -772,7 +882,7 @@ func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
 				continue
 			}
 		}
-		rs, reEnd := runeAt[vs], runeAt[ve]
+		rs, reEnd := origAt(vs), origAt(ve)
 		if rs < last {
 			continue
 		}
@@ -782,6 +892,34 @@ func redactLookalikeLabels(s string, re *regexp.Regexp, valueGroup int,
 	}
 	b.WriteString(string(orig[last:]))
 	return b.String()
+}
+
+// foldMathRune maps mathematical alphanumeric ranges to
+// ASCII (lane J 2026-12-31, same blocks the sibling
+// surfaces fold).
+func foldMathRune(r rune) rune {
+	blocks := []struct{ start, length rune }{
+		{0x1d400, 52}, {0x1d434, 52}, {0x1d468, 52},
+		{0x1d49c, 52}, {0x1d4d0, 52}, {0x1d504, 52},
+		{0x1d538, 52}, {0x1d56c, 52}, {0x1d5a0, 52},
+		{0x1d5d4, 52}, {0x1d608, 52}, {0x1d63c, 52},
+		{0x1d670, 52},
+	}
+	for _, block := range blocks {
+		if r >= block.start && r < block.start+block.length {
+			off := r - block.start
+			if off < 26 {
+				return 'A' + off
+			}
+			return 'a' + (off - 26)
+		}
+	}
+	for _, start := range []rune{0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6} {
+		if r >= start && r < start+10 {
+			return '0' + (r - start)
+		}
+	}
+	return r
 }
 
 // labelledSepAccept reports whether a labelledRe match's
@@ -881,3 +1019,85 @@ func scrubText(s string) string {
 	s = emailRe.ReplaceAllString(s, "[redacted-email]")
 	return s
 }
+
+// leetFoldTokens folds leetspeak spellings of sensitive
+// labels (lane J 2026-12-31: "passw0rd=", "p@ssword=",
+// "$ecret=", "t0ken=" read as the label but matched no
+// pattern; SARIF already folded these). Only a token
+// whose folded form carries a sensitive stem folds, so
+// ordinary digit-bearing text is untouched — and
+// unallocated: the scan is byte-wise and the input is
+// returned as-is when no token qualifies.
+func leetFoldTokens(s string) string {
+	isToken := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '@' || c == '$' ||
+			c == '_' || c == '-'
+	}
+	leetByte := func(c byte) (byte, bool) {
+		switch c {
+		case '0':
+			return 'o', true
+		case '1':
+			return 'i', true
+		case '3':
+			return 'e', true
+		case '4':
+			return 'a', true
+		case '5':
+			return 's', true
+		case '7':
+			return 't', true
+		case '@':
+			return 'a', true
+		case '$':
+			return 's', true
+		}
+		return c, false
+	}
+	var out []byte
+	for i := 0; i < len(s); {
+		if !isToken(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		hasLeet, hasLetter := false, false
+		for j < len(s) && isToken(s[j]) {
+			if _, ok := leetByte(s[j]); ok {
+				hasLeet = true
+			}
+			if (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') {
+				hasLetter = true
+			}
+			j++
+		}
+		if hasLeet && hasLetter {
+			folded := make([]byte, j-i)
+			for k := i; k < j; k++ {
+				folded[k-i], _ = leetByte(s[k])
+			}
+			stemCheck := strings.ToLower(strings.NewReplacer(
+				"_", "", "-", "").Replace(string(folded)))
+			for _, stem := range leetSensitiveStems {
+				if strings.Contains(stemCheck, stem) {
+					if out == nil {
+						out = []byte(s)
+					}
+					copy(out[i:j], folded)
+					break
+				}
+			}
+		}
+		i = j
+	}
+	if out == nil {
+		return s
+	}
+	return string(out)
+}
+
+var leetSensitiveStems = []string{"password", "passwd", "passphrase",
+	"secret", "token", "apikey", "session", "authorization", "cookie",
+	"credential", "bearer", "privatekey", "clientsecret",
+	"accesstoken", "authtoken"}

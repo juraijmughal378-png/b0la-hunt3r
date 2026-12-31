@@ -441,6 +441,91 @@ func tunnelProbeField(field string) bool {
 		"x_method_override":
 		return true
 	}
+	// Separator/camel spellings of the same tunnel
+	// (lane L 2026-12-31): httpMethodOverride,
+	// method-override and __method_override squashed.
+	squashed := strings.NewReplacer("-", "", "_", "").
+		Replace(strings.ToLower(field))
+	switch squashed {
+	case "methodoverride", "httpmethodoverride",
+		"xhttpmethodoverride", "xmethodoverride":
+		return true
+	}
+	return false
+}
+
+// dangerousProbeField reports whether a probe field must
+// never be injected (lane L 2026-12-31): a credential
+// carrier (planting it changes the test account's own
+// password/session), the object's identity (primary-key
+// rewrite), a prototype-pollution key, or a nested binder
+// path (user.role, role[]) that writes somewhere other
+// than the named top-level property.
+func dangerousProbeField(field string) bool {
+	if strings.ContainsAny(field, ".[]") {
+		return true
+	}
+	squashed := strings.NewReplacer("-", "", "_", "").
+		Replace(strings.ToLower(field))
+	switch squashed {
+	case "password", "passwd", "passphrase", "apikey",
+		"accesstoken", "authtoken", "refreshtoken", "token",
+		"sessionid", "session", "cookie", "authorization",
+		"secret", "clientsecret", "privatekey",
+		"csrftoken", "xsrftoken", "authenticitytoken",
+		"passwordhash", "hashedpassword", "credentialhash",
+		"tokenhash", "passhash",
+		"id", "uuid", "guid", "objectid",
+		"proto", "prototype", "constructor":
+		return true
+	}
+	return false
+}
+
+// dangerousPlantedValue reports whether an object/array
+// planted value carries a dangerous key nested inside it
+// (lane L wave 2): {"__proto__": {...}} under an ordinary
+// field is the same prototype write.
+func dangerousPlantedValue(value any, depth int) bool {
+	if depth > 8 {
+		return true
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := v[nameKey].(string); ok &&
+				dangerousProbeField(normalizeField(name)) {
+				return true
+			}
+		}
+		for key, item := range v {
+			if dangerousProbeField(normalizeField(key)) ||
+				tunnelProbeField(normalizeField(key)) ||
+				dangerousPlantedValue(item, depth+1) {
+				return true
+			}
+		}
+	case *jsonx.Object:
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := v.Values[nameKey].(string); ok &&
+				dangerousProbeField(normalizeField(name)) {
+				return true
+			}
+		}
+		for _, key := range v.Keys {
+			if dangerousProbeField(normalizeField(key)) ||
+				tunnelProbeField(normalizeField(key)) ||
+				dangerousPlantedValue(v.Values[key], depth+1) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if dangerousPlantedValue(item, depth+1) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -457,6 +542,17 @@ func lookupCandidates(value any, field string, depth int) []any {
 	var out []any
 	switch v := value.(type) {
 	case *jsonx.Object:
+		// Name/value carrier (lane L wave 17).
+		for _, nameKey := range []string{"name", "key", "field"} {
+			if name, ok := v.Values[nameKey].(string); ok &&
+				sameField(name, field) {
+				for _, valueKey := range []string{"value", "data", "content"} {
+					if item, ok := v.Values[valueKey]; ok {
+						out = append(out, item)
+					}
+				}
+			}
+		}
 		for _, key := range v.Keys {
 			if sameField(key, field) {
 				out = append(out, v.Values[key])
@@ -473,6 +569,19 @@ func lookupCandidates(value any, field string, depth int) []any {
 	case []any:
 		if depth <= 2 && len(v) > 0 {
 			out = append(out, lookupCandidates(v[0], field, depth+1)...)
+			// Later name/value elements name their field
+			// explicitly, unlike sibling objects.
+			for _, item := range v[1:] {
+				if obj, ok := item.(*jsonx.Object); ok {
+					for _, nameKey := range []string{"name", "key", "field"} {
+						if _, has := obj.Values[nameKey]; has {
+							out = append(out,
+								lookupCandidates(item, field, depth+1)...)
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -556,7 +665,11 @@ func NewMassAssignProber(r *recorder.Recorder) *MassAssignProber {
 		// (lane W 2026-12-29).
 		r.SetRedirectGuard(func(target string) bool {
 			if replay.DestructiveActionShape(target) ||
-				replay.GraphQLCarrierUnsafe(target, "") {
+				replay.GraphQLCarrierUnsafe(target, "") ||
+				// A hop to a credential carrier answers
+				// as that credential, not this identity
+				// (lane L 2026-12-31).
+				replay.RecordedCredentialCarrier(target, "") {
 				return true
 			}
 			v := replay.MethodTunnelVerb(target, "")
@@ -632,8 +745,12 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 		!replay.NonDestructive(v) {
 		return nil, fmt.Errorf("Recorded update body carries a method-override tunnel; refusing to probe.")
 	}
+	if impersonationDispatch(update.URL) {
+		return nil, fmt.Errorf("Update URL names impersonation; refusing to probe.")
+	}
 	if replay.DestructiveActionShape(rereadURL) ||
-		replay.GraphQLCarrierUnsafe(rereadURL, "") {
+		replay.GraphQLCarrierUnsafe(rereadURL, "") ||
+		impersonationDispatch(rereadURL) {
 		return nil, fmt.Errorf("Re-read URL names a destructive action or GraphQL mutation; it cannot verify this object.")
 	}
 	baseline, err := p.reread(rereadURL)
@@ -687,6 +804,15 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 			})
 			continue
 		}
+		if dangerousProbeField(probe.Field) ||
+			dangerousPlantedValue(probe.PlantedValue, 0) {
+			results = append(results, models.PropertyProbeResult{
+				Field: probe.Field, PlantedValue: probe.PlantedValue,
+				Verdict: "inconclusive",
+				Detail:  "Probe field names a credential carrier, the object identity, a prototype key or a nested binder path; no injection sent.",
+			})
+			continue
+		}
 		if contaminated {
 			results = append(results, models.PropertyProbeResult{
 				Field: probe.Field, PlantedValue: probe.PlantedValue,
@@ -715,6 +841,51 @@ func (p *MassAssignProber) Probe(update models.Exchange, rereadURL string, probe
 		results = append(results, result)
 	}
 	return results, nil
+}
+
+// impersonationDispatch reports whether a URL dispatch
+// parameter names impersonation (lane L wave 4): a
+// re-read naming switch-user would switch principal
+// instead of verifying this identity's object.
+func impersonationDispatch(rawURL string) bool {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	for _, pair := range strings.FieldsFunc(parsed.RawQuery,
+		func(r rune) bool { return r == '&' || r == ';' }) {
+		name, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		for i := 0; i < 3; i++ {
+			decoded, err := url.QueryUnescape(name)
+			if err != nil || decoded == name {
+				break
+			}
+			name = decoded
+		}
+		name = strings.TrimSuffix(name, "[]")
+		switch strings.ToLower(name) {
+		case "action", "op", "operation", "cmd", "do",
+			"verb", "task", "event", "command", "intent":
+			for i := 0; i < 3; i++ {
+				decoded, err := url.QueryUnescape(value)
+				if err != nil || decoded == value {
+					break
+				}
+				value = decoded
+			}
+			switch strings.ToLower(value) {
+			case "impersonate", "impersonation",
+				"switch-user", "switch_user", "switchuser",
+				"act-as", "act_as", "actas",
+				"login-as", "login_as":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reread GETs the object and returns it parsed; it returns an
@@ -1007,4 +1178,5 @@ func sameOrigin(a, b string) bool {
 var wrapperKeys = map[string]bool{
 	"data": true, "user": true, "result": true, "item": true,
 	"items": true, "object": true, "profile": true, "account": true,
+	"fields": true, "attributes": true, "properties": true,
 }

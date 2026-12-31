@@ -220,13 +220,24 @@ func CSVHeader() string {
 
 // CSV renders one row. Values are numbers/labels only.
 func (r Row) CSV() string {
-	parts := make([]string, 0, len(r.Features)+3)
-	for _, v := range r.Features {
-		// Non-finite values must fail loudly like an
-		// invalid label (2026-12-30az): "NaN"/"+Inf"
-		// parse back as missing/poisoned dataset
-		// values instead of an obvious error.
-		if math.IsNaN(v) || math.IsInf(v, 0) {
+	// Exactly schema width (lane N 2026-12-31): a
+	// hand-built row with fewer/more features printed
+	// that many columns, shifting label/source into
+	// feature columns under the header; and a finite
+	// but out-of-schema value (method_write=999,
+	// length_ratio=1e308) printed verbatim beside the
+	// non-finite marker rule. Missing, non-finite and
+	// out-of-range features all fail loudly as
+	// {invalid-feature}; extra features never print.
+	parts := make([]string, 0, len(FeatureNames)+3)
+	for i, name := range FeatureNames {
+		if i >= len(r.Features) {
+			parts = append(parts, "{invalid-feature}")
+			continue
+		}
+		v := r.Features[i]
+		if math.IsNaN(v) || math.IsInf(v, 0) ||
+			checkFeatureRange(name, v) != nil {
 			parts = append(parts, "{invalid-feature}")
 			continue
 		}
@@ -274,7 +285,13 @@ func Summarise(rows []Row) Stats {
 		}
 		s.ByLabel[label]++
 		s.BySource[source]++
-		s.Positives += r.Label.Binary()
+		// Only a row that could ship counts as a
+		// positive (lane N 2026-12-31 wave2): an
+		// invalid confirmed row (no features, secret
+		// provenance) inflated the dataset card.
+		if r.Validate() == nil {
+			s.Positives += r.Label.Binary()
+		}
 	}
 	return s
 }

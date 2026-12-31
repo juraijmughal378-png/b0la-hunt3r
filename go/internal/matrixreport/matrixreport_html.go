@@ -56,6 +56,11 @@ func HTML(rows []Row, owner, accessedAs string) string {
 	fmt.Fprintf(&b, "<li>Owner identity: %s</li>\n", escIdentity(owner))
 	fmt.Fprintf(&b, "<li>Accessed as: %s</li>\n", escIdentity(accessedAs))
 	fmt.Fprintf(&b, "<li>Checks run: %d</li>\n", len(rows))
+	if sameIdentity(owner, accessedAs) {
+		b.WriteString("<li>⚠ Owner and accessed-as are the same identity: " +
+			"access by the owner is expected and is not cross-identity " +
+			"proof, so same-identity rows are never findings.</li>\n")
+	}
 	b.WriteString("</ul>\n")
 	b.WriteString("</section>\n")
 
@@ -103,7 +108,7 @@ func HTML(rows []Row, owner, accessedAs string) string {
 				html.EscapeString(scrubText(ruleOrDash(row.Rule))),
 				effectiveReportable(row), effectiveCandidate(row),
 				row.CleanupVerified,
-				row.DurationMillis,
+				durationOrZero(row.DurationMillis),
 				html.EscapeString(scrubText(row.Detail)))
 		}
 		b.WriteString("</tbody>\n</table>\n</div>\n")

@@ -1,6 +1,7 @@
 package motionguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strings"
@@ -46,7 +47,7 @@ func wave7MotionRewrite(code string, literals []string) string {
 		if !isEvent && !isEval {
 			continue
 		}
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if m[0] == def.namePos || !useValid29b(code, name, def.defEnd, m[0]) {
 				continue
@@ -91,7 +92,7 @@ func wave7MotionRewrite(code string, literals []string) string {
 		default:
 			continue
 		}
-		useRe := regexp.MustCompile(`\.\.\.\s*` + regexp.QuoteMeta(name) + `\b`)
+		useRe := regexcache.MustCompile(`\.\.\.\s*` + regexp.QuoteMeta(name) + `\b`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if !useValid29b(code, name, ends[0], m[0]) {
 				continue

@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("[{\"name\":\"x\",\"method\"\x0f\x0f\x0f\x0f\x0f\x0fTE\",\"verdict\":\"not-confirmed\",\"reportable\":false,\"cleanup_verified\":false,\"detail\":\"refused\",\"duration_ms\":-5}]")

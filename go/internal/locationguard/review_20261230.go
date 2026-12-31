@@ -1,6 +1,7 @@
 package locationguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -49,11 +50,11 @@ func normalize20261230(body string) string {
 		// means later calls may not navigate; leave the
 		// alias alone rather than guess which calls do.
 		rest := body[m[1]:]
-		if regexp.MustCompile(`\b` + regexp.QuoteMeta(name) +
+		if regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) +
 			`\s*=(?:[^=>]|$)`).MatchString(rest) {
 			continue
 		}
-		callRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
+		callRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\s*\(`)
 		body = body[:m[1]] + callRe.ReplaceAllStringFunc(rest,
 			func(call string) string {
 				return "location." + kind + "("

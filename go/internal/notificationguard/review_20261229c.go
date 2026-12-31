@@ -1,6 +1,7 @@
 package notificationguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"strings"
 )
@@ -119,19 +120,19 @@ func reflectForms29c(code, prefix string) string {
 	if prefix != "" {
 		p = prefix + `\s*\.\s*`
 	}
-	code = rewrite29b(code, regexp.MustCompile(
+	code = rewrite29b(code, regexcache.MustCompile(
 		p+`Reflect\s*\.\s*get\s*\.\s*call\s*\(\s*[^,()]*\s*,\s*`),
 		func(sub []string) string { return "Reflect.get(" })
-	code = rewrite29b(code, regexp.MustCompile(
+	code = rewrite29b(code, regexcache.MustCompile(
 		p+`Reflect\s*\.\s*get\s*\.\s*apply\s*\(\s*[^,()]*\s*,\s*\[([^\]]*)\]\s*\)`),
 		func(sub []string) string {
 			return "Reflect.get(" + sub[1] + ")"
 		})
-	code = rewrite29b(code, regexp.MustCompile(
+	code = rewrite29b(code, regexcache.MustCompile(
 		p+`Reflect\s*\.\s*get\s*\.\s*bind\s*\(\s*(?:null|undefined|window|globalThis|self|this)?\s*\)`),
 		func(sub []string) string { return "Reflect.get" })
 	if prefix != "" {
-		code = rewrite29b(code, regexp.MustCompile(
+		code = rewrite29b(code, regexcache.MustCompile(
 			p+`Reflect\s*\.\s*get\b`),
 			func(sub []string) string { return "Reflect.get" })
 	}
@@ -313,7 +314,7 @@ func assign29c(code string) string {
 }
 
 func paramShadowed29c(code, name string) bool {
-	return regexp.MustCompile(
+	return regexcache.MustCompile(
 		`function\s*(?:` + ident29c + `\s*)?\([^)]*\b` + name + `\b[^)]*\)` +
 			`|\(\s*[^)]*\b` + name + `\b[^)]*\)\s*=>` +
 			`|\b` + name + `\s*=>`).MatchString(code)
@@ -367,7 +368,7 @@ func normalize20261229c(code string, literals []string) string {
 				if declared29b(code, inner) {
 					continue
 				}
-				code = rewrite29b(code, regexp.MustCompile(
+				code = rewrite29b(code, regexcache.MustCompile(
 					outer+`\s*\.\s*`+inner+`\b`),
 					func(sub []string) string { return "window" })
 			}

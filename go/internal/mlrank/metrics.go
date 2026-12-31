@@ -121,7 +121,7 @@ func ECE(scores []float64, labels []int) float64 {
 // NaN: ranking quality over unjudged candidates is
 // not a measurable claim.
 func NDCGAtK(ranked []Ranked, k int) float64 {
-	if k <= 0 || len(ranked) == 0 {
+	if k <= 0 || len(ranked) == 0 || !rankedOrderValid(ranked) {
 		return math.NaN()
 	}
 	for _, r := range ranked {
@@ -176,8 +176,14 @@ func DriftPSI(reference, current []Row) []float64 {
 			if len(r.Features) != len(FeatureNames) {
 				return out
 			}
-			for _, v := range r.Features {
-				if math.IsNaN(v) || math.IsInf(v, 0) {
+			for i, v := range r.Features {
+				// Finite but out-of-schema values
+				// (lane N2 2026-12-31) are malformed
+				// rows too: binning method_write=999
+				// quoted a PSI from data Validate
+				// would refuse to ship.
+				if math.IsNaN(v) || math.IsInf(v, 0) ||
+					checkFeatureRange(FeatureNames[i], v) != nil {
 					return out
 				}
 			}

@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -249,9 +250,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				verdict string
 				shape   string
 			}{
-				{regexp.MustCompile(`new\s*(?:\(\s*)*` + q + `\b`),
+				{regexcache.MustCompile(`new\s*(?:\(\s*)*` + q + `\b`),
 					VerdictRecorder, "new MediaRecorder"},
-				{regexp.MustCompile(q + `\s*\.\s*isTypeSupported\s*\(`),
+				{regexcache.MustCompile(q + `\s*\.\s*isTypeSupported\s*\(`),
 					VerdictIsTypeSupported, "MediaRecorder.isTypeSupported"},
 			}
 			for _, use := range useRes {
@@ -536,22 +537,22 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 	if importBindsName(code, name) {
 		return true
 	}
-	if regexp.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\b(?:class|function)\s+` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
+	if regexcache.MustCompile(`\bcatch\s*\(\s*` + q + `\b`).MatchString(code) {
 		return true
 	}
-	if regexp.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
+	if regexcache.MustCompile(`(?:^|[^\w$.])` + q + `\s*=>`).MatchString(code) {
 		return true
 	}
-	paramRe := regexp.MustCompile(
+	paramRe := regexcache.MustCompile(
 		`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + q + `\b[^)]*\)` +
 			`|\([^)]*\b` + q + `\b[^)]*\)\s*=>`)
 	if paramRe.MatchString(code) {
 		return true
 	}
-	declRe := regexp.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
+	declRe := regexcache.MustCompile(`\b(?:var|let|const)\s+` + q + `\b`)
 	for _, m := range declRe.FindAllStringIndex(code, -1) {
 		if realAssign != nil {
 			if loc := realAssign.FindStringIndex(code[m[0]:]); loc != nil && loc[0] == 0 {
@@ -563,10 +564,10 @@ func shadowedName(code, name string, realAssign *regexp.Regexp) bool {
 		}
 		return true
 	}
-	destRe := regexp.MustCompile(
+	destRe := regexcache.MustCompile(
 		`\{\s*(?:[A-Za-z_$][A-Za-z0-9_$]*\s*:\s*)?` + q + `\s*(?:[,}=])[^}]*\}\s*=`)
-	exactRe := regexp.MustCompile(`^\{\s*` + q + `\s*[,}]`)
-	globalRe := regexp.MustCompile(`^(?:window|globalThis|self)\b`)
+	exactRe := regexcache.MustCompile(`^\{\s*` + q + `\s*[,}]`)
+	globalRe := regexcache.MustCompile(`^(?:window|globalThis|self)\b`)
 	for _, m := range destRe.FindAllStringIndex(code, -1) {
 		rest := strings.TrimSpace(code[m[1]:])
 		if exactRe.MatchString(code[m[0]:]) {
@@ -589,7 +590,7 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 		return false
 	}
 	q := regexp.QuoteMeta(alias)
-	reassignRe := regexp.MustCompile(
+	reassignRe := regexcache.MustCompile(
 		`\b` + q + `\s*(=|\+=|-=|\*=|/=|%=|\+\+|--)` +
 			`|\+\+\s*` + q + `\b|--\s*` + q + `\b`)
 	segment := code[defEnd:useStart]
@@ -614,7 +615,7 @@ func aliasUseValid(code, alias string, defEnd, useStart int) bool {
 // import binds nothing. The module specifier is a
 // literal placeholder in lexed code.
 func importBindsName(code, name string) bool {
-	clauseRe := regexp.MustCompile(
+	clauseRe := regexcache.MustCompile(
 		"\\bimport\\s+(?:type\\s+)?([^\\x01;]*?)\\s+from\\s*\\x01")
 	for _, m := range clauseRe.FindAllStringSubmatch(code, -1) {
 		clause := strings.TrimSpace(m[1])

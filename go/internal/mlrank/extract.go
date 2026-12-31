@@ -115,15 +115,83 @@ func pathTemplate(path string) (string, IDType, []string) {
 	return "/" + strings.Join(out, "/"), id, segs
 }
 
+// foldSecretSpelling normalises disguised spellings
+// of a token segment (lane N2 2026-12-31): repeated
+// percent-decoding, full-width ASCII and Cyrillic/
+// Greek homoglyphs all fold to the plain spelling
+// secretSegment matches, so a token cannot ride into
+// a printed template in a decodable/visual disguise.
+// Comparison only; displayed text is never rewritten
+// by this fold (the segment redacts whole).
+func foldSecretSpelling(s string) string {
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= '！' && r <= '～' {
+			return r - '！' + '!'
+		}
+		switch r {
+		case 'а', 'А', 'α', 'Α':
+			return 'a'
+		case 'е', 'Е', 'ε', 'Ε':
+			return 'e'
+		case 'о', 'О', 'ο', 'Ο':
+			return 'o'
+		case 'р', 'Р', 'ρ', 'Ρ':
+			return 'p'
+		case 'с', 'С':
+			return 'c'
+		case 'у', 'У':
+			return 'y'
+		case 'х', 'Х', 'χ', 'Χ':
+			return 'x'
+		case 'і', 'І', 'ι', 'Ι':
+			return 'i'
+		case 'ј', 'Ј':
+			return 'j'
+		case 'ѕ', 'Ѕ':
+			return 's'
+		case 'һ', 'Н', 'Η':
+			return 'h'
+		case 'к', 'К', 'κ', 'Κ':
+			return 'k'
+		case 'м', 'М', 'Μ':
+			return 'm'
+		case 'н':
+			return 'h'
+		case 'т', 'Т', 'τ', 'Τ':
+			return 't'
+		case 'в', 'В', 'Β':
+			return 'b'
+		case 'υ', 'Υ':
+			return 'u'
+		case 'ν', 'Ν':
+			return 'n'
+		case 'ω', 'Ω':
+			return 'w'
+		case 'Ζ':
+			return 'z'
+		}
+		return r
+	}, s)
+}
+
 func secretSegment(s string) bool {
+	s = foldSecretSpelling(s)
 	lower := strings.ToLower(s)
 	if strings.Contains(s, "@") {
 		return true
 	}
 	for _, prefix := range []string{"whsec_", "sk_live_", "rk_live_",
-		"ghp_", "github_pat_", "xoxb-", "xoxp-", "npm_", "hf_",
-		"glpat-", "token-", "token_", "secret-", "secret_",
-		"password-", "password_"} {
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+		"xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "xapp-",
+		"npm_", "hf_", "glpat-", "token-", "token_", "secret-",
+		"secret_", "password-", "password_"} {
 		if strings.Contains(lower, prefix) {
 			return true
 		}
@@ -134,6 +202,8 @@ func secretSegment(s string) bool {
 	// merely containing them ("task-force") stay.
 	upper := strings.ToUpper(s)
 	if strings.HasPrefix(lower, "sk-") ||
+		(len(s) >= 20 && strings.HasPrefix(s, "AIza")) ||
+		strings.HasPrefix(lower, "ya29.") ||
 		(strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".")) ||
 		(len(s) >= 20 && (strings.HasPrefix(upper, "AKIA") ||
 			strings.HasPrefix(upper, "ASIA"))) {
@@ -493,6 +563,26 @@ func scanJSONValue(decoder *json.Decoder, depth int) error {
 	}
 }
 
+// displayMethod is the candidate method as printed
+// (lane N 2026-12-31 wave3): a token-shaped or
+// non-token method (newline, spaces) renders as
+// {redacted} instead of riding into ranking output
+// beside the redacted template. Grouping still uses
+// foldMethod, so extraction is unchanged.
+func displayMethod(m string) string {
+	folded := foldMethod(m)
+	if folded == "" || secretSegment(folded) {
+		return "{redacted}"
+	}
+	for _, r := range folded {
+		if !(r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			r == '-' || r == '_') {
+			return "{redacted}"
+		}
+	}
+	return folded
+}
+
 func foldMethod(m string) string {
 	return strings.ToUpper(proofcontract.FoldIdentityLabel(m))
 }
@@ -534,7 +624,7 @@ func ExtractCandidates(exchanges []Exchange, owner, other string) ([]Candidate, 
 			seen[key] = true
 			keys = append(keys, key)
 			byKey[key] = Candidate{
-				Method: foldMethod(ex.Method), Template: tmpl}
+				Method: displayMethod(ex.Method), Template: tmpl}
 		}
 	}
 	sort.Strings(keys)

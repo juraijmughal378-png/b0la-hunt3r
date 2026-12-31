@@ -410,10 +410,20 @@ func validShapePath(path string) bool {
 	}
 	route, _, _ := strings.Cut(path, "?")
 	for _, segment := range strings.Split(route, "/") {
-		lower := strings.ToLower(segment)
-		if lower == "." || lower == ".." ||
-			lower == "%2e" || lower == "%2e%2e" ||
-			lower == ".%2e" || lower == "%2e." {
+		// Judge the segment a decoding stack sees (lane D
+		// 2026-12-31): double-encoded dots (%252e%252e)
+		// and a matrix suffix on a dot segment (..;,
+		// %2e%2e;) name the parent object just as ".."
+		// does, and planned entries before.
+		name, _, _ := strings.Cut(segment, ";")
+		for i := 0; i < 3; i++ {
+			decoded, err := url.PathUnescape(name)
+			if err != nil || decoded == name {
+				break
+			}
+			name = decoded
+		}
+		if name == "." || name == ".." {
 			return false
 		}
 	}
