@@ -510,6 +510,27 @@ func validCaseID(id string) bool {
 	if id == "" || len(id) > MaxCaseIDLen {
 		return false
 	}
+	// Secret-shaped IDs are refused (lane N
+	// 2026-12-31 wave3): they printed in missing/
+	// extra lists and duplicate errors. Case names
+	// like "token-replay-1" carry none of these
+	// token shapes and stay legal.
+	lower := strings.ToLower(id)
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "sk-", "sk_live_", "rk_live_",
+		"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+		"glpat-",
+	} {
+		if strings.Contains(lower, prefix) {
+			return false
+		}
+	}
+	if len(id) >= 20 && (strings.HasPrefix(id, "AKIA") ||
+		strings.HasPrefix(id, "ASIA") ||
+		strings.HasPrefix(id, "AIza")) {
+		return false
+	}
 	for i, r := range id {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':

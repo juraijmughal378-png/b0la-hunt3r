@@ -99,7 +99,7 @@ func reviewContainsSecret(s string) bool {
 		"pypi-", "xoxe-", "ghp_", "gho_", "ghu_", "ghs_",
 		"ghr_", "github_pat_", "glpat-", "xoxb-", "xoxp-",
 		"xoxa-", "xoxr-", "xoxs-", "-----begin", "password=",
-		"passwd=", "token=", "secret=", "api_key=", "apikey=",
+		"passwd=", "pwd=", "token=", "secret=", "api_key=", "apikey=", "session=", "cookie=", "otp=",
 		"access_token=", "otp:", "sid=",
 	} {
 		if strings.Contains(lower, prefix) {

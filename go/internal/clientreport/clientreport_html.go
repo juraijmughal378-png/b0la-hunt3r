@@ -299,6 +299,9 @@ func HTML(r Report) string {
 	if r.FPTriage != nil {
 		b.WriteString(renderFPTriageHTML(r.FPTriage))
 	}
+	if r.NormAudit != nil {
+		b.WriteString(renderNormAuditHTML(r.NormAudit))
+	}
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}

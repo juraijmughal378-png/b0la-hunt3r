@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -128,10 +129,33 @@ func foldLabel(s string) string {
 	return strings.ToLower(strings.Join(strings.Fields(b.String()), " "))
 }
 
+// normaliseEndpoint folds endpoint spellings that
+// name one unit (lane N2 2026-12-31): trailing and
+// doubled slashes. Case stays significant, as URL
+// paths are.
+func normaliseEndpoint(s string) string {
+	s = strings.TrimSpace(s)
+	// Lane N2 wave2: percent-encoded spellings name
+	// the same unit as the plain endpoint.
+	for i := 0; i < 3; i++ {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			break
+		}
+		s = decoded
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == '/' })
+	joined := strings.Join(parts, "/")
+	if strings.HasPrefix(s, "/") {
+		return "/" + joined
+	}
+	return joined
+}
+
 func (c Case) key() string {
 	return strings.Join([]string{foldID(c.Lab),
 		strings.ToUpper(strings.TrimSpace(c.Method)),
-		strings.TrimSpace(c.EndpointTemplate),
+		normaliseEndpoint(c.EndpointTemplate),
 		strings.TrimSpace(c.ObjectRef),
 		foldID(c.Owner), foldID(c.Attacker), foldLabel(c.AccessType)}, "\x00")
 }
@@ -162,7 +186,11 @@ func foldID(id string) string {
 // letter or digit. It also makes an ID safe to quote
 // in errors and CSV cells.
 func validCaseID(id string) bool {
-	if id == "" || len(id) > maxCaseIDLen {
+	if id == "" || len(id) > maxCaseIDLen ||
+		strongSecretLabel(id) {
+		// Secret-shaped IDs never seal (lane N
+		// 2026-12-31 wave3); secretShapedLabel is
+		// defined below with Coverage.
 		return false
 	}
 	for i, r := range id {
@@ -304,6 +332,16 @@ func (m Manifest) Validate() []string {
 	} else if _, err := time.Parse(time.RFC3339, m.SealedAt); err != nil {
 		problems = append(problems, "sealed_at is not RFC3339")
 	}
+	for _, f := range []string{m.Version, m.Protocol,
+		m.LabVersions, m.ToolVersions} {
+		if strongSecretLabel(f) {
+			// Lane N2 2026-12-31: a token in a
+			// manifest-level label sealed clean.
+			problems = append(problems,
+				"manifest field is secret-shaped; labels are never secrets")
+			break
+		}
+	}
 	for _, f := range []string{m.Version, m.Protocol, m.ProtocolHash,
 		m.LabVersions, m.ToolVersions, m.SealedAt} {
 		if len(f) > maxFieldLen {
@@ -346,7 +384,7 @@ func (m Manifest) Validate() []string {
 			// Refuse it here, at seal time.
 			if !validCaseID(c.ID) {
 				problems = append(problems, at+
-					" id is not 1-128 chars of [A-Za-z0-9._-] starting with a letter or digit")
+					" id is not 1-128 chars of [A-Za-z0-9._-] starting with a letter or digit, or is secret-shaped")
 			}
 			if ids[foldID(c.ID)] {
 				problems = append(problems, at+
@@ -375,6 +413,24 @@ func (m Manifest) Validate() []string {
 			foldID(c.Owner) == foldID(c.Attacker) {
 			problems = append(problems, at+
 				" owner/attacker must be distinct named identities (or unauthenticated)")
+		}
+		for _, f := range []string{c.Lab, c.Owner, c.Attacker, c.ObjectRef} {
+			if secretShapedLabel(f) {
+				problems = append(problems, at+
+					" lab/owner/attacker/object_ref is secret-shaped; labels are never secrets")
+				break
+			}
+		}
+		// Lane N2 2026-12-31: note/endpoint/method
+		// sealed a pasted token clean. Strong shapes
+		// only, so a note mentioning token-replay
+		// stays legal prose.
+		for _, f := range []string{c.Method, c.EndpointTemplate, c.Note} {
+			if strongSecretLabel(f) {
+				problems = append(problems, at+
+					" method/endpoint_template/note is secret-shaped; labels are never secrets")
+				break
+			}
 		}
 		if strings.TrimSpace(c.Lab) == "" ||
 			strings.TrimSpace(c.Method) == "" ||
@@ -418,12 +474,88 @@ func (m Manifest) Validate() []string {
 	return problems
 }
 
+// secretShapedLabel reports a token-shaped label
+// (lane N 2026-12-31): a pasted credential where a
+// lab/identity/object label belongs.
+func secretShapedLabel(s string) bool {
+	lower := strings.ToLower(s)
+	if strings.Contains(s, "@") {
+		return true
+	}
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "sk-", "sk_live_", "rk_live_",
+		"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+		"glpat-", "xoxs-", "xoxe-", "npm_", "hf_", "ya29.",
+		"token-", "token_", "secret-",
+		"secret_", "password-", "password_",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".") {
+		return true // JWT (lane N2 wave2)
+	}
+	return len(s) >= 20 && (strings.HasPrefix(s, "AKIA") ||
+		strings.HasPrefix(s, "ASIA") ||
+		strings.HasPrefix(s, "AIza"))
+}
+
+// strongSecretLabel is secretShapedLabel without the
+// generic token-/secret-/password- prefixes: case IDs
+// and arm names like "token-replay-1" are legitimate
+// benchmark labels (autorizeimport imports them), so
+// only unmistakable token shapes refuse there. Lab/
+// owner/object labels keep the stricter check.
+func strongSecretLabel(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "sk-", "sk_live_", "rk_live_",
+		"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+		"glpat-", "xoxs-", "xoxe-", "npm_", "hf_", "ya29.",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".") {
+		return true // JWT (lane N2 wave2)
+	}
+	return len(s) >= 20 && (strings.HasPrefix(s, "AKIA") ||
+		strings.HasPrefix(s, "ASIA") ||
+		strings.HasPrefix(s, "AIza"))
+}
+
 // Coverage summarises strata for the readiness report.
 func (m Manifest) Coverage() string {
 	byAccess := map[string]int{}
 	byLab := map[string]int{}
 	vuln, safe, unlabelled := 0, 0, 0
+	// Duplicate case lines count once (lane N
+	// 2026-12-31): Coverage runs on unvalidated
+	// manifests, and a repeated case inflated the
+	// corpus and its strata. Cases with no ID yet
+	// (unsealed draft) are not merged together.
+	seenID := map[string]bool{}
+	cases := make([]Case, 0, len(m.Cases))
 	for _, c := range m.Cases {
+		if strings.TrimSpace(c.ID) != "" {
+			if seenID[foldID(c.ID)] {
+				continue
+			}
+			seenID[foldID(c.ID)] = true
+		}
+		cases = append(cases, c)
+	}
+	if len(cases) > maxCases {
+		// Lane N2: Coverage runs unvalidated, but
+		// no sealed manifest holds more than the
+		// cap Validate enforces.
+		cases = cases[:maxCases]
+	}
+	for _, c := range cases {
 		byAccess[c.AccessType]++
 		byLab[c.Lab]++
 		switch {
@@ -446,6 +578,32 @@ func (m Manifest) Coverage() string {
 	// and cap key length and the number of keys shown,
 	// since it can be called on an unvalidated manifest.
 	sanitise := func(s string) string {
+		// Secret-shaped labels never print (lane N
+		// 2026-12-31): a token pasted as a lab or
+		// access type rode into the coverage line
+		// verbatim. Distinct secrets merge under one
+		// redacted stratum, like other sanitised keys.
+		lower := strings.ToLower(s)
+		secret := strings.Contains(s, "@")
+		for _, prefix := range []string{
+			"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+			"github_pat_", "sk-", "sk_live_", "rk_live_",
+			"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+			"glpat-", "xoxs-", "xoxe-", "npm_", "hf_", "ya29.",
+			"token-", "token_", "secret-",
+			"secret_", "password-", "password_",
+		} {
+			if strings.Contains(lower, prefix) {
+				secret = true
+				break
+			}
+		}
+		if secret || strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".") || len(s) >= 20 &&
+			(strings.HasPrefix(s, "AKIA") ||
+				strings.HasPrefix(s, "ASIA") ||
+				strings.HasPrefix(s, "AIza")) {
+			return "{redacted}"
+		}
 		r := []rune(strings.Map(func(r rune) rune {
 			if r == utf8.RuneError || unicode.IsControl(r) ||
 				unicode.Is(unicode.Cf, r) ||
@@ -486,7 +644,7 @@ func (m Manifest) Coverage() string {
 		unlabelledNote = fmt.Sprintf(", %d unlabelled", unlabelled)
 	}
 	return fmt.Sprintf("%d case(s), %d vulnerable / %d not%s; labs [%s]; access [%s]",
-		len(m.Cases), vuln, safe, unlabelledNote,
+		len(cases), vuln, safe, unlabelledNote,
 		strings.Join(parts, " "), strings.Join(access, " "))
 }
 
@@ -609,6 +767,12 @@ func (s Score) MarshalJSON() ([]byte, error) {
 		if n < 0 || n > maxCases {
 			return nil, fmt.Errorf("benchmanifest: score carries impossible counts; refusing to serialise")
 		}
+	}
+	// Lane N2 wave3: counts capped alone let
+	// TP=6000+FP=6000 serialise a score over more
+	// cases than a manifest can hold.
+	if s.TP+s.FP+s.TN+s.FN > maxCases {
+		return nil, fmt.Errorf("benchmanifest: score carries impossible counts; refusing to serialise")
 	}
 	if badRatio(s.Precision) || badRatio(s.Recall) || badRatio(s.F1) ||
 		badInterval(s.PrecisionWilson95) || badInterval(s.RecallWilson95) ||
@@ -951,7 +1115,7 @@ func (m Manifest) ScoreAll(arms map[string]map[string]string) (map[string]Score,
 	seenArms := map[string]bool{}
 	for name := range arms {
 		if strings.TrimSpace(name) == "" || len(name) > maxCaseIDLen ||
-			hasBadChars(name) {
+			hasBadChars(name) || strongSecretLabel(name) {
 			return nil, nil, fmt.Errorf("benchmanifest: arm name is empty or invalid")
 		}
 		// "Autorize" and "autorize " are one arm in any

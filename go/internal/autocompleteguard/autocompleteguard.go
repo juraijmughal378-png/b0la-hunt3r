@@ -50,6 +50,7 @@ import (
 	"unicode"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -645,7 +646,7 @@ func stripNonExecutable(body string) string {
 		if name == "plaintext" {
 			return out.String()
 		}
-		closeRe := regexp.MustCompile(`(?is)</` + name + `\s*>`)
+		closeRe := regexcache.MustCompile(`(?is)</` + name + `\s*>`)
 		end := -1
 		if name == "template" {
 			depth := 1

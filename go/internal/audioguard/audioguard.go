@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -226,12 +227,12 @@ var shadowRes = func() map[string][]*regexp.Regexp {
 		"self", "Reflect", "top", "parent", "frames", "opener",
 	} {
 		out[name] = []*regexp.Regexp{
-			regexp.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b`),
-			regexp.MustCompile(`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + name + `\b`),
-			regexp.MustCompile(`\b` + name + `\s*=>`),
-			regexp.MustCompile(`\([^)]*\b` + name + `\b[^)]*\)\s*=>`),
-			regexp.MustCompile(`\b(?:const|let|var)\s*(?:\{(?:[^}]*?,)?\s*` + name + `\s*(?:[,}=])|\{[^}]*:\s*` + name + `\s*(?:[,}=])|\[(?:[^\]]*?,)?\s*` + name + `\s*(?:[,=\]]))`),
-			regexp.MustCompile(`\bcatch\s*\(\s*\{[^}]*\b` + name + `\b`),
+			regexcache.MustCompile(`\b(?:const|let|var|class|function|import|catch)\s*\(?\s*` + name + `\b`),
+			regexcache.MustCompile(`\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^)]*\b` + name + `\b`),
+			regexcache.MustCompile(`\b` + name + `\s*=>`),
+			regexcache.MustCompile(`\([^)]*\b` + name + `\b[^)]*\)\s*=>`),
+			regexcache.MustCompile(`\b(?:const|let|var)\s*(?:\{(?:[^}]*?,)?\s*` + name + `\s*(?:[,}=])|\{[^}]*:\s*` + name + `\s*(?:[,}=])|\[(?:[^\]]*?,)?\s*` + name + `\s*(?:[,=\]]))`),
+			regexcache.MustCompile(`\bcatch\s*\(\s*\{[^}]*\b` + name + `\b`),
 		}
 	}
 	return out

@@ -334,6 +334,13 @@ func (s BenchmarkScore) validateMarshal() error {
 				return true
 			}
 		}
+		// Lane N2 wave3: counts capped alone let
+		// TP=6000+FP=6000 serialise a 12000-case
+		// score; the decided+uncertain sum is
+		// Matched, itself capped by ground truth.
+		if c.TP+c.FP+c.TN+c.FN+c.Uncertain > MaxGroundTruth {
+			return true
+		}
 		return false
 	}
 	badRatio := func(v *float64) bool {
@@ -480,6 +487,33 @@ func (s BenchmarkScore) validateMarshal() error {
 			return fmt.Errorf("autorizeimport: sensitivity flags-per-TP contradicts its counts; refusing to serialise")
 		}
 	}
+	// Lane N2 2026-12-31: ByClass/sensitivity were
+	// the unbounded lists, and secret-shaped labels
+	// in a hand-built score serialised verbatim
+	// beside the honesty labels. ScoreVerdicts can
+	// produce at most MaxGroundTruth classes and
+	// three treatments, and refuses secret labels.
+	if len(s.ByClass) > MaxGroundTruth ||
+		len(s.UncertainSensitivity) > 16 {
+		return fmt.Errorf("autorizeimport: score lists more classes/treatments than a scored result can hold; refusing to serialise")
+	}
+	for _, ids := range [][]string{s.MissingIDs, s.ExtraIDs} {
+		for _, id := range ids {
+			if secretShapedText(id) {
+				return fmt.Errorf("autorizeimport: score carries a secret-shaped case ID; refusing to serialise")
+			}
+		}
+	}
+	for _, cs := range s.ByClass {
+		if secretShapedText(cs.Class) {
+			return fmt.Errorf("autorizeimport: score carries a secret-shaped class; refusing to serialise")
+		}
+	}
+	for _, r := range s.UncertainSensitivity {
+		if secretShapedText(r.Treatment) {
+			return fmt.Errorf("autorizeimport: score carries a secret-shaped treatment; refusing to serialise")
+		}
+	}
 	seenClass := map[string]bool{}
 	for _, cs := range s.ByClass {
 		// Separator/case-folded duplicates (2026-12-29d),
@@ -554,8 +588,45 @@ func metricsFor(c Confusion) Metrics {
 // charset as case IDs, so a class is always safe to
 // print in Markdown/CSV and can never smuggle a URL,
 // an email, or a pasted token into a report.
+// secretShapedText reports an unmistakable token
+// shape in a label (lane N2 2026-12-31): the class
+// check, plus the shapes a hand-built score could
+// carry in a case ID, class or treatment name into
+// Markdown/JSON. Credential-adjacent strata
+// ("jwt-none", "token-replay-1") carry none of
+// these shapes and stay legal.
+func secretShapedText(s string) bool {
+	lower := strings.ToLower(s)
+	for _, prefix := range []string{
+		"ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+		"github_pat_", "sk-", "sk_live_", "rk_live_",
+		"whsec_", "xoxb-", "xoxp-", "xoxa-", "xapp-",
+		"xoxs-", "xoxe-", "glpat-", "npm_", "hf_", "ya29.",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "eyJ") && strings.Contains(s, ".") {
+		return true // JWT
+	}
+	return len(s) >= 20 && (strings.HasPrefix(s, "AKIA") ||
+		strings.HasPrefix(s, "ASIA") ||
+		strings.HasPrefix(s, "AIza"))
+}
+
 func validClass(class string) bool {
 	if class == "" || len(class) > MaxClassLen {
+		return false
+	}
+	// Token-shaped classes (lane N 2026-12-31): the
+	// charset and credential-word checks let
+	// ghp_.../sk-.../AKIA... through, and the class
+	// then printed verbatim in per-class reports.
+	// Credential-adjacent strata ("jwt-none",
+	// "session-fixation") carry none of these shapes
+	// and stay legal.
+	if secretShapedText(class) {
 		return false
 	}
 	for i, r := range class {
@@ -1027,6 +1098,12 @@ func mdCellList(ids []string) string {
 			continue
 		}
 		seen[id] = true
+		if secretShapedText(id) {
+			// Lane N2: a token pasted as a case ID in
+			// a hand-built score must not print.
+			escaped = append(escaped, "{redacted}")
+			continue
+		}
 		escaped = append(escaped, mdCell(id))
 	}
 	return strings.Join(escaped, ", ")
@@ -1042,6 +1119,29 @@ func mdCellList(ids []string) string {
 // inject Markdown structure into the report.
 func (s BenchmarkScore) Markdown() string {
 	c := clampConfusion(s.Confusion)
+	// Lane N2 wave2 ratio recount: when ID lists are
+	// present, the printed Missing/Extra counts are
+	// the deduped list lengths a reader can verify,
+	// never a stated count beside a shorter list.
+	// Scored results always agree already.
+	missingCount, extraCount := c.Missing, clampCount(s.Extra)
+	dedupLen := func(ids []string) int {
+		seen := map[string]bool{}
+		n := 0
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				n++
+			}
+		}
+		return n
+	}
+	if len(s.MissingIDs) > 0 {
+		missingCount = dedupLen(s.MissingIDs)
+	}
+	if len(s.ExtraIDs) > 0 {
+		extraCount = dedupLen(s.ExtraIDs)
+	}
 	var b strings.Builder
 	b.WriteString("## Autorize verdicts vs ground truth\n\n")
 	b.WriteString("Labels only: verdict labels supplied by the operator, scored against " +
@@ -1051,7 +1151,7 @@ func (s BenchmarkScore) Markdown() string {
 		"authenticity; it only shows the labels match a seal recorded before the run.\n\n")
 	fmt.Fprintf(&b, "Ground truth: %d case(s) (%d vulnerable, %d safe). "+
 		"Matched verdicts: %d. Missing: %d. Extra (no ground truth, excluded): %d.\n\n",
-		c.Total, c.Vulnerable, c.Safe, c.Matched, c.Missing, clampCount(s.Extra))
+		c.Total, c.Vulnerable, c.Safe, c.Matched, missingCount, extraCount)
 
 	b.WriteString("| Outcome | Count | Meaning |\n")
 	b.WriteString("|---|---:|---|\n")
@@ -1062,15 +1162,27 @@ func (s BenchmarkScore) Markdown() string {
 	fmt.Fprintf(&b, "| Uncertain | %d | \"Is enforced??\" — neither correct nor a false positive, and not a TN/FN either (%d on vulnerable, %d on safe) |\n",
 		c.Uncertain, c.UncertainVulnerable, c.UncertainSafe)
 	fmt.Fprintf(&b, "| Missing | %d | no verdict — never judged, not counted as enforced (%d vulnerable, %d safe) |\n",
-		c.Missing, c.MissingVulnerable, c.MissingSafe)
-	fmt.Fprintf(&b, "| Extra | %d | verdict with no ground-truth case — listed below, excluded from all counts above |\n\n", clampCount(s.Extra))
+		missingCount, c.MissingVulnerable, c.MissingSafe)
+	fmt.Fprintf(&b, "| Extra | %d | verdict with no ground-truth case — listed below, excluded from all counts above |\n\n", extraCount)
 
+	// Wilson intervals are recounted from the clamped
+	// counts (lane N 2026-12-31): a stated interval
+	// narrower than its counts allow (TP=1/FP=1 with a
+	// [0.490,0.510] "95% CI") must not print as a
+	// measurement. JSON already recounts exactly.
+	precisionWilson, recallWilson := s.PrecisionWilson95, s.RecallWilson95
+	if precisionWilson != nil {
+		precisionWilson = wilson95(c.TP, c.TP+c.FP)
+	}
+	if recallWilson != nil {
+		recallWilson = wilson95(c.TP, c.Vulnerable)
+	}
 	b.WriteString("| Metric | Value | Denominator |\n")
 	b.WriteString("|---|---:|---|\n")
 	fmt.Fprintf(&b, "| Precision | %s%s | TP/(TP+FP) = %d/%d |\n",
-		fmtRatio(s.Precision), fmtWilson(s.PrecisionWilson95), c.TP, c.TP+c.FP)
+		fmtRatio(s.Precision), fmtWilson(precisionWilson), c.TP, c.TP+c.FP)
 	fmt.Fprintf(&b, "| Recall | %s%s | TP/all vulnerable = %d/%d (uncertain and missing vulnerable cases stay in the denominator: not found) |\n",
-		fmtRatio(s.Recall), fmtWilson(s.RecallWilson95), c.TP, c.Vulnerable)
+		fmtRatio(s.Recall), fmtWilson(recallWilson), c.TP, c.Vulnerable)
 	fmt.Fprintf(&b, "| Decided recall | %s | TP/(TP+FN) = %d/%d (decided verdicts only; report alongside recall, never instead of it) |\n",
 		fmtRatio(s.DecidedRecall), c.TP, c.TP+c.FN)
 	fmt.Fprintf(&b, "| F1 | %s | harmonic mean of precision and recall; exactly 0 when every positive claim is wrong, even if recall is undefined |\n", fmtRatio(s.F1))
@@ -1107,7 +1219,12 @@ func (s BenchmarkScore) Markdown() string {
 		b.WriteString("| Class | Total | Vuln | TP | FP | TN | FN | Uncertain | Missing | Precision | Recall | F1 |\n")
 		b.WriteString("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 		seenClass := map[string]bool{}
+		printedClasses := 0
 		for _, cs := range s.ByClass {
+			if printedClasses >= MaxGroundTruth {
+				break // lane N2: bounded appendix
+			}
+			printedClasses++
 			// Duplicate class rows print once (2026-12-29c).
 			if key := normaliseFieldName(cs.Class); seenClass[key] {
 				continue
@@ -1115,10 +1232,19 @@ func (s BenchmarkScore) Markdown() string {
 				seenClass[key] = true
 			}
 			cc := clampConfusion(cs.Confusion)
+			// Per-class ratios recount from the class
+			// counts (lane N 2026-12-31 wave2), as the
+			// sensitivity rows already do: stated
+			// 1.000 beside TP=0/FP=2 must not print.
+			cm := metricsFor(cc)
+			classCell := mdCell(cs.Class)
+			if secretShapedText(cs.Class) {
+				classCell = "{redacted}" // lane N2
+			}
 			fmt.Fprintf(&b, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %s | %s | %s |\n",
-				mdCell(cs.Class), cc.Total, cc.Vulnerable, cc.TP, cc.FP, cc.TN, cc.FN,
+				classCell, cc.Total, cc.Vulnerable, cc.TP, cc.FP, cc.TN, cc.FN,
 				cc.Uncertain, cc.Missing,
-				fmtRatio(cs.Precision), fmtRatio(cs.Recall), fmtRatio(cs.F1))
+				fmtRatio(cm.Precision), fmtRatio(cm.Recall), fmtRatio(cm.F1))
 		}
 		b.WriteString("\nPer-class uncertain/missing follow the same rule: neither correct nor a false positive, and never judged respectively.\n\n")
 	}

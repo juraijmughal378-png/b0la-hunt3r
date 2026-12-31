@@ -5,6 +5,7 @@ import (
 	"html"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 // CoverageDiffSummary is the perm-diff accounting
@@ -125,6 +126,9 @@ func (c *CoverageDiffSummary) validate() error {
 		if strings.TrimSpace(line) == "" {
 			return fmt.Errorf("coverage diff summary carries an empty line")
 		}
+		if len(line) > 16384 || !utf8.ValidString(line) {
+			return fmt.Errorf("coverage diff summary line exceeds the line bound")
+		}
 	}
 	if c.AddedUntested > c.Added {
 		return fmt.Errorf("coverage diff summary added-untested exceeds added")
@@ -230,7 +234,13 @@ func renderCoverageDiffMD(c *CoverageDiffSummary) string {
 		c.Added, c.AddedUntested, c.Removed)
 	fmt.Fprintf(&b, "- %s\n", inline(c.gateLine()))
 	if len(c.ChangeLines) > 0 {
-		b.WriteString("\nRow changes (priority order):\n\n")
+		if total := c.Regressions + c.Improvements + c.Ambiguous +
+			c.Drift + c.Added + c.Removed; len(c.ChangeLines) < total {
+			fmt.Fprintf(&b, "\nRow changes (priority order, showing %d of %d):\n\n",
+				len(c.ChangeLines), total)
+		} else {
+			b.WriteString("\nRow changes (priority order):\n\n")
+		}
 		for _, line := range c.ChangeLines {
 			fmt.Fprintf(&b, "- %s\n", inline(line))
 		}
@@ -260,7 +270,13 @@ func renderCoverageDiffHTML(c *CoverageDiffSummary) string {
 	fmt.Fprintf(&b, "<li>%s</li>\n", gate)
 	b.WriteString("</ul>\n")
 	if len(c.ChangeLines) > 0 {
-		b.WriteString("<p>Row changes (priority order):</p>\n<ul>\n")
+		if total := c.Regressions + c.Improvements + c.Ambiguous +
+			c.Drift + c.Added + c.Removed; len(c.ChangeLines) < total {
+			fmt.Fprintf(&b, "<p>Row changes (priority order, showing %d of %d):</p>\n<ul>\n",
+				len(c.ChangeLines), total)
+		} else {
+			b.WriteString("<p>Row changes (priority order):</p>\n<ul>\n")
+		}
 		for _, line := range c.ChangeLines {
 			fmt.Fprintf(&b, "<li>%s</li>\n", esc(line))
 		}

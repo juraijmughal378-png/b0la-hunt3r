@@ -40,6 +40,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -349,16 +350,16 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 		var patterns []usePattern
 		if a.fn {
 			patterns = []usePattern{
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\(`), false, false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\(`), false, false, false},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
 			}
 		} else {
 			patterns = []usePattern{
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`), false, false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\]\s*(?:\?\.)?\s*\(`), false, true, false},
-				{regexp.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\(`), false, false, false},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*(call|apply)\s*\(`), true, false, false},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.)?\s*\[\s*\x01([0-9]+)\x02\s*\]\s*(?:\?\.)?\s*\(`), false, true, false},
+				{regexcache.MustCompile(`\b` + name + `\s*(?:\?\.\s*|\.\s*)sendBeacon\s*(?:\?\.)?\s*\.\s*bind\s*(\([^()]*\))\s*(?:\?\.)?\s*\(`), false, false, true},
 			}
 		}
 		// Reassignments that replace the alias value.
@@ -366,13 +367,13 @@ func scanSnippet(snippet string, page *url.URL, add func(verdict string, loud bo
 		// only plain =, &&=, compound/update, destructuring
 		// and for-of/in rebinding kill it.
 		reassignRes := []*regexp.Regexp{
-			regexp.MustCompile(`\b` + name + `\s*(?:&&)?=`),
-			regexp.MustCompile(`(?:\[\s*` + name + `\s*\]|\{[^}]*:\s*` + name + `\s*\})\s*=`),
+			regexcache.MustCompile(`\b` + name + `\s*(?:&&)?=`),
+			regexcache.MustCompile(`(?:\[\s*` + name + `\s*\]|\{[^}]*:\s*` + name + `\s*\})\s*=`),
 		}
 		killRes := []*regexp.Regexp{
-			regexp.MustCompile(`\b` + name + `\s*(?:\+\+|--|[-+*/%&|^]=)`),
-			regexp.MustCompile(`(?:\+\+|--)\s*` + name + `\b`),
-			regexp.MustCompile(`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`),
+			regexcache.MustCompile(`\b` + name + `\s*(?:\+\+|--|[-+*/%&|^]=)`),
+			regexcache.MustCompile(`(?:\+\+|--)\s*` + name + `\b`),
+			regexcache.MustCompile(`\bfor\s*\(\s*` + name + `\s+(?:of|in)\b`),
 		}
 		reassignedBefore := func(useAt int) bool {
 			region := code[a.def:useAt]

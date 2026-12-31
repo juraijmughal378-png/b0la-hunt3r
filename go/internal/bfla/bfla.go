@@ -766,12 +766,8 @@ func graphqlMutationCarrier(rawURL, body string) bool {
 			if !hasValue {
 				continue
 			}
-			if un, err := url.QueryUnescape(name); err == nil {
-				name = un
-			}
-			if un, err := url.QueryUnescape(value); err == nil {
-				value = un
-			}
+			name = queryUnescapeRepeated(name)
+			value = queryUnescapeRepeated(value)
 			switch strings.ToLower(strings.TrimSpace(strings.SplitN(name, "[", 2)[0])) {
 			case "query":
 				docs = append(docs, value)
@@ -1765,6 +1761,24 @@ func verifyPresence(res replay.Result, proof string) (present, readable bool) {
 	}
 	status := res.Exchange.Status
 	present = proof != "" && oracle.ValuePresent(res.Exchange.ResponseBody, proof)
+	if status == 202 || status == 204 || status == 205 || status == 206 ||
+		status == 207 || status == 208 || status == 226 ||
+		oracle.SoftErrorEnvelope(res.Exchange.ResponseBody) ||
+		errorShellBody(res.Exchange.ResponseBody) {
+		// Partial/async/empty/soft-error read-back proves
+		// no absence (lane M): absence in an unreadable
+		// shell manufactured an ExpectAbsent effect for a
+		// refused delete, twice, into CONFIRMED.
+		return present, false
+	}
+	if present && proofOnlyInSoftDeletedRow(res.Exchange.ResponseBody, proof) {
+		// Soft-delete (lane M): the proof value survives
+		// only inside a row marked deleted — that is
+		// absence, not presence. Counting it present
+		// hid every soft-delete effect (and blocked the
+		// admin baseline before low traffic was sent).
+		present = false
+	}
 	switch {
 	case status >= 200 && status < 300:
 		return present, true
@@ -1776,6 +1790,161 @@ func verifyPresence(res replay.Result, proof string) (present, readable bool) {
 	default:
 		return present, false
 	}
+}
+
+// errorShellBody spots read-back shells that prove no
+// absence (lane M wave2): a GraphQL errors array, a
+// plain-text refusal, or a sign-in page served at 200.
+func errorShellBody(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "forbidden", "unauthorized", "access denied", "not authorized":
+		return true
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			if errs, ok := obj["errors"].([]any); ok && len(errs) > 0 {
+				return true
+			}
+		}
+	}
+	if strings.Contains(lower, "<form") &&
+		(strings.Contains(lower, "login") || strings.Contains(lower, "sign in") ||
+			strings.Contains(lower, "password")) {
+		return true
+	}
+	return false
+}
+
+// proofInString matches a proof value in its encoded
+// spellings too (lane M wave2): percent-encoded (once
+// or twice) and base64, mirroring oracle.ValuePresent.
+func proofInString(str, proof string) bool {
+	if strings.Contains(str, proof) {
+		return true
+	}
+	decoded := str
+	for i := 0; i < 2; i++ {
+		un, err := url.PathUnescape(decoded)
+		if err != nil || un == decoded {
+			break
+		}
+		decoded = un
+		if strings.Contains(decoded, proof) {
+			return true
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding,
+		base64.URLEncoding, base64.RawURLEncoding,
+	} {
+		if strings.Contains(str, enc.EncodeToString([]byte(proof))) {
+			return true
+		}
+	}
+	return false
+}
+
+// proofOnlyInSoftDeletedRow reports whether every JSON
+// object carrying the proof value is soft-deleted (its
+// own deleted_at/is_deleted/status fields, or a deleted
+// ancestor wrapper). A live copy anywhere wins; a deleted
+// sibling proves nothing.
+func proofOnlyInSoftDeletedRow(body, proof string) bool {
+	var root any
+	dec := json.NewDecoder(strings.NewReader(strings.TrimSpace(body)))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return false
+	}
+	live, deleted := false, false
+	var walk func(v any, ancestorDeleted bool)
+	walk = func(v any, ancestorDeleted bool) {
+		switch t := v.(type) {
+		case map[string]any:
+			own := ancestorDeleted || softDeletedFields(t)
+			for key, val := range t {
+				hit := proofInString(key, proof)
+				switch v := val.(type) {
+				case string:
+					hit = hit || proofInString(v, proof)
+				case json.Number:
+					hit = hit || v.String() == proof
+				}
+				if hit {
+					if own {
+						deleted = true
+					} else {
+						live = true
+					}
+				}
+				walk(val, own)
+			}
+		case []any:
+			for _, e := range t {
+				walk(e, ancestorDeleted)
+			}
+		}
+	}
+	walk(root, false)
+	return deleted && !live
+}
+
+func softDeletedFields(obj map[string]any) bool {
+	for _, k := range []string{"deleted_at", "deletedAt", "deleted_on", "trashed_at", "archived_at", "deleted_by", "deletedBy", "discarded_at", "discardedAt", "removed_at", "removedAt", "archivedAt", "archived_by", "archivedBy"} {
+		switch ts := obj[k].(type) {
+		case string:
+			t := strings.ToLower(strings.TrimSpace(ts))
+			if t != "" && t != "0" && t != "null" && t != "none" && t != "false" &&
+				!strings.HasPrefix(t, "0001-01-01") && !strings.HasPrefix(t, "1970-01-01") {
+				return true
+			}
+		case float64:
+			if ts > 0 {
+				return true
+			}
+		case bool:
+			if ts {
+				return true
+			}
+		case json.Number:
+			if n, err := ts.Float64(); err == nil && n > 0 {
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"is_deleted", "isDeleted", "deleted", "is_trashed", "is_archived", "trashed", "discarded", "archived", "isArchived", "isTrashed"} {
+		switch t := obj[k].(type) {
+		case bool:
+			if t {
+				return true
+			}
+		case string:
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "true", "1", "yes", "on":
+				return true
+			}
+		case float64:
+			if t > 0 {
+				return true
+			}
+		case json.Number:
+			if n, err := t.Float64(); err == nil && n > 0 {
+				return true
+			}
+		}
+	}
+	for _, k := range []string{"status", "state"} {
+		if str, ok := obj[k].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(str)) {
+			case "deleted", "trashed", "soft_deleted", "soft-deleted", "trash", "archived_deleted", "archived", "removed":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ambiguousJSONBody reports whether a JSON-looking body
@@ -2507,7 +2676,11 @@ func judgeStateRun(obs RunObservation, d oracle.Decision) oracle.Decision {
 // bounce it to login (wave52 boundary).
 func systematicControlStatus(status int) bool {
 	switch status {
-	case 202, 206, 407, 408, 421, 425, 429:
+	case 202, 206, 407, 408, 411, 413, 414, 415, 416, 417,
+		421, 425, 429, 431:
+		// Request-shape statuses (411/413/414/415/416/
+		// 417/431) never judge authorization either
+		// (lane M, mirroring oracle systematic set).
 		return true
 	}
 	return status != 0 && status < 200

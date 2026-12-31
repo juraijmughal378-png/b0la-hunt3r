@@ -106,6 +106,8 @@ type Input struct {
 	Telemetry *TelemetrySummary
 	// FPTriage renders fp-triage CLI 204 section.
 	FPTriage *FPTriageSummary
+	// NormAudit renders norm-audit CLI 205 section.
+	NormAudit *NormAuditSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -289,6 +291,7 @@ type Report struct {
 	CoverageTrend   *CoverageTrendSummary
 	Telemetry       *TelemetrySummary
 	FPTriage        *FPTriageSummary
+	NormAudit       *NormAuditSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -345,6 +348,7 @@ func Build(in Input) (Report, error) {
 		CoverageTrend:   copyCoverageTrend(in.CoverageTrend),
 		Telemetry:       copyTelemetry(in.Telemetry),
 		FPTriage:        copyFPTriage(in.FPTriage),
+		NormAudit:       copyNormAudit(in.NormAudit),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -370,6 +374,9 @@ func Build(in Input) (Report, error) {
 		return Report{}, err
 	}
 	if err := r.FPTriage.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.NormAudit.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -758,6 +765,10 @@ var (
 	// labels (client_secret, aws_secret_access_key)
 	// where a word boundary before the label fails.
 	labelledRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(authorization|cookie|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|auth[-_ ]?token|token|password|passwd|pwd|client[-_ ]?secret|aws[-_ ]?secret[-_ ]?access[-_ ]?key|secret[-_ ]?key|secret|session[-_ ]?id|private[-_ ]?key|reset[-_ ]?code|two[-_ ]?factor[-_ ]?code|security[-_ ]?code|mnemonic(?:[-_ ]?phrase)?|private[-_ ]?exponent|pin[-_ ]?code|set[-_ ]?cookie|passphrase|passcode|recovery[-_ ]?codes?|backup[-_ ]?codes?|confirmation[-_ ]?code|verification[-_ ]?code|otp[-_ ]?code|seed[-_ ]?phrase|access[-_ ]?code|activation[-_ ]?code|unlock[-_ ]?code|invite[-_ ]?code|pairing[-_ ]?code|totp[-_ ]?code|authenticator[-_ ]?code|derived[-_ ]?key|root[-_ ]?key|backup[-_ ]?key|vault[-_ ]?key|connection[-_ ]?string)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
+	// Lane J 2026-12-31: the prose form "password is
+	// <value>". labelledRe's whitespace separator
+	// redacted the word "is" and left the value standing.
+	labelIsRe = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(password|passwd|pwd|passphrase|passcode|secret|token|api[-_ ]?key|client[-_ ]?secret|access[-_ ]?token|auth[-_ ]?token|session[-_ ]?id|private[-_ ]?key|credentials?)(\s+is\s+)("[^"]*"|'[^']*'|[^\s,;|]+)`)
 	// Credentials embedded in a free-text URL, and
 	// secret-shaped query parameters in one.
 	urlCredRe     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
@@ -918,6 +929,32 @@ func scrub(s string) string {
 	if jsonLabelGate(s) {
 		s = jsonLabelRe.ReplaceAllString(s, "$1\"[redacted]\"")
 	}
+	if containsFoldAny(s, " is ") {
+		s = labelIsRe.ReplaceAllStringFunc(s, func(m string) string {
+			parts := labelIsRe.FindStringSubmatch(m)
+			if len(parts) != 5 {
+				return m
+			}
+			label := strings.ToLower(parts[2])
+			value := parts[4]
+			// "the token is never stored" is prose; a
+			// credential-shaped value, or a password-family
+			// label with a non-prose value, is a disclosure.
+			switch strings.ToLower(strings.Trim(value, `"'`)) {
+			case "required", "never", "not", "missing", "empty",
+				"stored", "hashed", "encrypted", "reset",
+				"changed", "valid", "invalid", "correct",
+				"incorrect", "weak", "strong", "expired":
+				return m
+			}
+			if credentialShaped(value) || label == "password" ||
+				label == "passwd" || label == "pwd" ||
+				label == "passphrase" || label == "passcode" {
+				return parts[1] + parts[2] + parts[3] + "[redacted]"
+			}
+			return m
+		})
+	}
 	if labelledGate(s) {
 		s = labelledRe.ReplaceAllStringFunc(s, func(m string) string {
 			parts := labelledRe.FindStringSubmatch(m)
@@ -966,6 +1003,16 @@ func scrub(s string) string {
 	// the contract must still reject — is untouched.
 	if hasNonASCIIByte(s) {
 		if folded := foldScrubDisguise(s); folded != s {
+			if rescanned := scrub(folded); rescanned != folded {
+				return rescanned
+			}
+		}
+	} else if strings.ContainsAny(s, "0@$13457") || separatedPassFold(s) != s {
+		// Leetspeak / separated label ("passw0rd=…",
+		// "pass-word=…"): pure ASCII, so the disguise
+		// fold above never ran. The token scan is
+		// allocation-free when nothing qualifies.
+		if folded := separatedPassFold(leetFoldTokens(s)); folded != s {
 			if rescanned := scrub(folded); rescanned != folded {
 				return rescanned
 			}
@@ -1104,6 +1151,14 @@ func sanitizeMatrix(in []matrixreport.Row) []matrixreport.Row {
 	out := make([]matrixreport.Row, len(in))
 	for i, row := range in {
 		row.Name = scrub(row.Name)
+		// Wave3 lane C: Owner/AccessedAs/Path (added
+		// 2026-12-26) were not scrubbed, so the stored
+		// Report carried raw credential-shaped text in
+		// those fields to any other consumer even though
+		// the renderers do not print them.
+		row.Owner = scrub(row.Owner)
+		row.AccessedAs = scrub(row.AccessedAs)
+		row.Path = scrub(row.Path)
 		row.Kind = scrub(row.Kind)
 		row.Method = scrub(row.Method)
 		row.Verdict = scrub(row.Verdict)
@@ -1603,6 +1658,9 @@ func Markdown(r Report) string {
 	}
 	if r.FPTriage != nil {
 		b.WriteString(renderFPTriageMD(r.FPTriage))
+	}
+	if r.NormAudit != nil {
+		b.WriteString(renderNormAuditMD(r.NormAudit))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

@@ -31,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 )
 
 const (
@@ -335,9 +336,9 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 			q := regexp.QuoteMeta(nav)
 			for _, re := range []*regexp.Regexp{
-				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\(`),
-				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*(?:call|apply)\s*\(`),
-				regexp.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*bind\s*\([^()]*\)\s*\(`),
+				regexcache.MustCompile(q + `\s*\.\s*getBattery\s*\(`),
+				regexcache.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*(?:call|apply)\s*\(`),
+				regexcache.MustCompile(q + `\s*\.\s*getBattery\s*\.\s*bind\s*\([^()]*\)\s*\(`),
 			} {
 				for _, dm := range re.FindAllStringIndex(code, -1) {
 					if boundaryBefore(code, dm[0]) {
@@ -345,7 +346,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					}
 				}
 			}
-			featureRe := regexp.MustCompile(
+			featureRe := regexcache.MustCompile(
 				"(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)" + `\s+in\s+\(?\s*` + q + `\b`)
 			for _, dm := range featureRe.FindAllStringSubmatchIndex(code, -1) {
 				if literalName(literals, code[dm[2]:dm[3]]) == "getBattery" &&
@@ -353,7 +354,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 					emit(VerdictGetBattery, "navigator.getBattery")
 				}
 			}
-			fnRe := regexp.MustCompile(
+			fnRe := regexcache.MustCompile(
 				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*` + q + `\s*\.\s*getBattery\b`)
 			for _, dm := range fnRe.FindAllStringSubmatchIndex(code, -1) {
 				if !boundaryBefore(code, dm[0]) {
@@ -371,14 +372,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			for _, alias := range destructureAliases(code, literals, q) {
 				fnAliases[alias] = true
 			}
-			battRe := regexp.MustCompile(
+			battRe := regexcache.MustCompile(
 				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:await\s*)?\(?\s*` + q + `\s*\.\s*getBattery\s*\(`)
 			for _, dm := range battRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, dm[0]) && !memberAfterCall(code, dm[1]-1) {
 					aliases[code[dm[2]:dm[3]]] = true
 				}
 			}
-			thenRe := regexp.MustCompile(q +
+			thenRe := regexcache.MustCompile(q +
 				`\s*\.\s*getBattery\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?(?:=>|\{)`)
 			for _, dm := range thenRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, dm[0]) {
@@ -398,14 +399,14 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 		// its change-event shapes still inventory.
 		for fn := range fnAliases {
 			q := regexp.QuoteMeta(fn)
-			battRe := regexp.MustCompile(
+			battRe := regexcache.MustCompile(
 				`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*(?:await\s*)?\(?\s*` + q + `\s*\(`)
 			for _, dm := range battRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, dm[0]) && !memberAfterCall(code, dm[1]-1) {
 					aliases[code[dm[2]:dm[3]]] = true
 				}
 			}
-			thenRe := regexp.MustCompile(q +
+			thenRe := regexcache.MustCompile(q +
 				`\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s*)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\)\s*)?(?:=>|\{)`)
 			for _, dm := range thenRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, dm[0]) {
@@ -414,7 +415,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 		}
 		for alias := range fnAliases {
-			callRe := regexp.MustCompile(regexp.QuoteMeta(alias) + `\s*(?:\.\s*(?:call|apply)\s*)?\(`)
+			callRe := regexcache.MustCompile(regexp.QuoteMeta(alias) + `\s*(?:\.\s*(?:call|apply)\s*)?\(`)
 			for _, m := range callRe.FindAllStringIndex(code, -1) {
 				if boundaryBefore(code, m[0]) {
 					emit(VerdictGetBattery, "navigator.getBattery")
@@ -427,7 +428,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 			}
 		}
 		for alias := range aliases {
-			eventRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+			eventRe := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 				`\s*\.\s*addEventListener\s*\(\s*` + "(\x01[0-9]+\x02(?:\\s*\\+\\s*\x01[0-9]+\x02)*)")
 			for _, m := range eventRe.FindAllStringSubmatchIndex(code, -1) {
 				if !boundaryBefore(code, m[0]) {
@@ -438,7 +439,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 				}
 				emitEvent(literalName(literals, code[m[2]:m[3]]))
 			}
-			handlerRe := regexp.MustCompile(regexp.QuoteMeta(alias) +
+			handlerRe := regexcache.MustCompile(regexp.QuoteMeta(alias) +
 				`\s*\.\s*on(levelchange|chargingchange|chargingtimechange|dischargingtimechange)\s*=`)
 			for _, m := range handlerRe.FindAllStringSubmatchIndex(code, -1) {
 				if boundaryBefore(code, m[0]) && assignmentOnly(code, m[1]) {
@@ -473,7 +474,7 @@ func scan(body string, page *url.URL, add func(verdict string, loud bool, shape 
 // ({getBattery: {level}}) and a default-value reference
 // ({x = getBattery}) bind no function and stay inert.
 func destructureAliases(code string, literals []string, qualifier string) []string {
-	rhsRe := regexp.MustCompile(`\}\s*=\s*(` + qualifier + `)\b`)
+	rhsRe := regexcache.MustCompile(`\}\s*=\s*(` + qualifier + `)\b`)
 	var out []string
 	for _, m := range rhsRe.FindAllStringSubmatchIndex(code, -1) {
 		if !receiverEndsHere(code, m[1]) || !boundaryBefore(code, m[2]) {

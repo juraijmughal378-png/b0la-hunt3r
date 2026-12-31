@@ -1,6 +1,7 @@
 package broadcastguard
 
 import (
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/regexcache"
 	"regexp"
 	"sort"
 	"strconv"
@@ -76,7 +77,7 @@ func review29bShadowed(code, name string) bool {
 	re, ok := review29bShadowCache[name]
 	if !ok {
 		q := regexp.QuoteMeta(name)
-		re = regexp.MustCompile(
+		re = regexcache.MustCompile(
 			`\b(?:const|let|var|function|class)\s+` + q + `\b` +
 				`|\bimport\s+(?:\{[^}]*\b` + q + `\b|` + q + `\b)` +
 				`|\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +
@@ -521,9 +522,9 @@ func review29bAliasChains(code string, literals []string) string {
 	}
 	var replacements []replacement
 	reassignedCache := map[string]bool{}
-	assignTailRe := regexp.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*$`)
+	assignTailRe := regexcache.MustCompile(`([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(?\s*$`)
 	for name, alias := range tracked {
-		useRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
+		useRe := regexcache.MustCompile(`\b` + regexp.QuoteMeta(name) + `\b`)
 		for _, m := range useRe.FindAllStringIndex(code, -1) {
 			if m[0] < alias.end {
 				continue
@@ -602,7 +603,7 @@ func review29bPrevWordIs(code string, prev int, word string) bool {
 // assignment, or a parameter/function/import binding.
 func review29bReassigned(code, name string, declAt, declEnd int) bool {
 	q := regexp.QuoteMeta(name)
-	assignRe := regexp.MustCompile(`\b` + q + `\s*(?:=|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|\+\+|--)`)
+	assignRe := regexcache.MustCompile(`\b` + q + `\s*(?:=|\+=|-=|\*=|/=|%=|&&=|\|\|=|\?\?=|\+\+|--)`)
 	// The declaration itself is the one allowed match;
 	// == and => are not assignments.
 	assigns := 0
@@ -619,7 +620,7 @@ func review29bReassigned(code, name string, declAt, declEnd int) bool {
 	if assigns > 1 || declAt >= 0 && assigns > 0 {
 		return true
 	}
-	other := regexp.MustCompile(
+	other := regexcache.MustCompile(
 		`(?:\+\+|--)\s*` + q + `\b` +
 			`|\bfor\s*\(\s*` + q + `\s+(?:of|in)\b` +
 			`|\bfunction\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^()]*\b` + q + `\b[^()]*\)` +

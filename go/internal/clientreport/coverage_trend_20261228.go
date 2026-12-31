@@ -5,6 +5,7 @@ import (
 	"html"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 // CoverageTrendSummary is perm-trend (CLI 202) accounting
@@ -141,6 +142,9 @@ func (c *CoverageTrendSummary) validate() error {
 		if strings.TrimSpace(line) == "" {
 			return fmt.Errorf("coverage trend summary empty line")
 		}
+		if len(line) > 16384 || !utf8.ValidString(line) {
+			return fmt.Errorf("coverage trend summary line exceeds the line bound")
+		}
 		// Trimmed comparison (lane D 2026-12-29):
 		// rendering trims padding, so a padded copy is
 		// the same line listed twice.
@@ -214,7 +218,12 @@ func renderCoverageTrendMD(c *CoverageTrendSummary) string {
 	fmt.Fprintf(&b, "- Flapping rows: %d (confirmed %d, coverage %d); ever confirmed: %d; final confirmed: %d; state-changing ever/final: %d/%d\n", c.FlappingRows, c.ConfirmedFlaps, c.CoverageFlaps, c.EverConfirmed, c.FinalConfirmed, c.StateChangingEver, c.StateChangingFinal)
 	fmt.Fprintf(&b, "- %s\n", inline(c.gateLine()))
 	if len(c.FlapLines) > 0 {
-		b.WriteString("\nFlapping rows:\n\n")
+		if len(c.FlapLines) < c.FlappingRows {
+			fmt.Fprintf(&b, "\nFlapping rows (showing %d of %d):\n\n",
+				len(c.FlapLines), c.FlappingRows)
+		} else {
+			b.WriteString("\nFlapping rows:\n\n")
+		}
 		for _, l := range c.FlapLines {
 			fmt.Fprintf(&b, "- %s\n", inline(l))
 		}
@@ -237,7 +246,12 @@ func renderCoverageTrendHTML(c *CoverageTrendSummary) string {
 	gate = strings.Replace(gate, "**tripped**", "<strong>tripped</strong>", 1)
 	fmt.Fprintf(&b, "<li>%s</li>\n</ul>\n", gate)
 	if len(c.FlapLines) > 0 {
-		b.WriteString("<p>Flapping rows:</p>\n<ul>\n")
+		if len(c.FlapLines) < c.FlappingRows {
+			fmt.Fprintf(&b, "<p>Flapping rows (showing %d of %d):</p>\n<ul>\n",
+				len(c.FlapLines), c.FlappingRows)
+		} else {
+			b.WriteString("<p>Flapping rows:</p>\n<ul>\n")
+		}
 		for _, l := range c.FlapLines {
 			fmt.Fprintf(&b, "<li>%s</li>\n", esc(l))
 		}

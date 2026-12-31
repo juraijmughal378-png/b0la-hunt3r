@@ -138,10 +138,10 @@ func ParseArgs(argv []string) (Args, error) {
 			// and "dir/../a.json" are one recording, and
 			// loading it twice would double the exchange
 			// count and halve the per-exchange figure.
-			if seenExports[filepath.Clean(arg)] {
+			if seenExports[duplicatePathKey(arg)] {
 				return Args{}, errors.New("duplicate export file (it would be loaded twice)")
 			}
-			seenExports[filepath.Clean(arg)] = true
+			seenExports[duplicatePathKey(arg)] = true
 			args.Exports = append(args.Exports, arg)
 		}
 	}
@@ -151,10 +151,89 @@ func ParseArgs(argv []string) (Args, error) {
 	// The same file as both spec and export is a duplicate
 	// field: one recording parsed as the spec and counted
 	// as an export (2026-12-29b).
-	if args.SpecPath != "" && seenExports[filepath.Clean(args.SpecPath)] {
+	if args.SpecPath != "" && seenExports[duplicatePathKey(args.SpecPath)] {
 		return Args{}, errors.New("spec file is also an export file (duplicate)")
 	}
 	return args, nil
+}
+
+// duplicatePathKey is the duplicate-detection key for
+// export/spec paths. filepath.Clean alone missed
+// spellings that name the same file on the operator's
+// platform (lane N 2026-12-31): backslash separators
+// and a trailing dot or space on any path component
+// are stripped by Windows path handling, so
+// `dir\a.json`, "a.json." and "a.json " loaded one
+// recording twice beside "dir/a.json"/"a.json".
+// Case stays significant (pinned: "a.json" and
+// "A.json" are distinct exports), and a single padded
+// name stays legal — only the duplicate pair refuses.
+func duplicatePathKey(path string) string {
+	path = strings.ReplaceAll(path, "\\", "/")
+	// Extended-length / device prefixes (lane N2
+	// 2026-12-31): \\?\C:\a.json and \\.\C:\a.json
+	// are C:\a.json on Windows.
+	for _, prefix := range []string{"//?/", "//./"} {
+		path = strings.TrimPrefix(path, prefix)
+	}
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if part != "." && part != ".." {
+			// NTFS default stream (lane N wave3,
+			// widened lane N2): "a.json::$DATA" is
+			// "a.json" on Windows in any case, with
+			// trailing dot/space stripped around it;
+			// a named stream is a different file.
+			part = strings.TrimRight(part, ". ")
+			if strings.HasSuffix(strings.ToLower(part), "::$data") {
+				part = part[:len(part)-len("::$DATA")]
+			}
+			parts[i] = strings.TrimRight(part, ". ")
+		}
+	}
+	return filepath.Clean(foldUnicodeNormalisation(strings.Join(parts, "/")))
+}
+
+// foldUnicodeNormalisation decomposes precomposed
+// Latin-1 letters to base+combining mark (lane N2
+// wave2) so NFC and NFD spellings of one filename
+// key alike, as normalisation-insensitive
+// filesystems (APFS) treat them. Accent vs no
+// accent and letter case stay distinct: "café",
+// "cafe" and "Café" are three keys.
+func foldUnicodeNormalisation(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if decomposed, ok := latin1Decomposition[r]; ok {
+			b.WriteString(decomposed)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+var latin1Decomposition = map[rune]string{
+	'à': "a\u0300", 'á': "a\u0301", 'â': "a\u0302",
+	'ã': "a\u0303", 'ä': "a\u0308", 'å': "a\u030a",
+	'ç': "c\u0327",
+	'è': "e\u0300", 'é': "e\u0301", 'ê': "e\u0302", 'ë': "e\u0308",
+	'ì': "i\u0300", 'í': "i\u0301", 'î': "i\u0302", 'ï': "i\u0308",
+	'ñ': "n\u0303",
+	'ò': "o\u0300", 'ó': "o\u0301", 'ô': "o\u0302",
+	'õ': "o\u0303", 'ö': "o\u0308",
+	'ù': "u\u0300", 'ú': "u\u0301", 'û': "u\u0302", 'ü': "u\u0308",
+	'ý': "y\u0301", 'ÿ': "y\u0308",
+	'À': "A\u0300", 'Á': "A\u0301", 'Â': "A\u0302",
+	'Ã': "A\u0303", 'Ä': "A\u0308", 'Å': "A\u030a",
+	'Ç': "C\u0327",
+	'È': "E\u0300", 'É': "E\u0301", 'Ê': "E\u0302", 'Ë': "E\u0308",
+	'Ì': "I\u0300", 'Í': "I\u0301", 'Î': "I\u0302", 'Ï': "I\u0308",
+	'Ñ': "N\u0303",
+	'Ò': "O\u0300", 'Ó': "O\u0301", 'Ô': "O\u0302",
+	'Õ': "O\u0303", 'Ö': "O\u0308",
+	'Ù': "U\u0300", 'Ú': "U\u0301", 'Û': "U\u0302", 'Ü': "U\u0308",
+	'Ý': "Y\u0301",
 }
 
 // checkSpecPath rejects an empty or flag-like --spec value:
@@ -245,11 +324,25 @@ func (r Result) clampedIterations() int {
 
 // PerIterationMs is the mean roll-up time per iteration, in
 // milliseconds.
+// clampedTotal bounds a hand-built Total (lane N2
+// 2026-12-31): MaxInt64 ns printed as billions of
+// ms. A run is bounded by the iteration cap; a day
+// is a generous ceiling.
+func (r Result) clampedTotal() time.Duration {
+	if r.Total < 0 {
+		return 0
+	}
+	if r.Total > 24*time.Hour {
+		return 24 * time.Hour
+	}
+	return r.Total
+}
+
 func (r Result) PerIterationMs() float64 {
 	if r.clampedIterations() <= 0 || r.Total < 0 {
 		return 0
 	}
-	return float64(r.Total) / float64(time.Millisecond) / float64(r.clampedIterations())
+	return float64(r.clampedTotal()) / float64(time.Millisecond) / float64(r.clampedIterations())
 }
 
 // PerExchangeMs is the mean roll-up time per recorded
@@ -259,7 +352,7 @@ func (r Result) PerExchangeMs() float64 {
 	if r.clampedIterations() <= 0 || r.Exchanges <= 0 || r.Total < 0 {
 		return 0
 	}
-	return float64(r.Total) / float64(time.Millisecond) /
+	return float64(r.clampedTotal()) / float64(time.Millisecond) /
 		float64(r.clampedIterations()) / float64(r.Exchanges)
 }
 
@@ -302,10 +395,7 @@ func (r Result) Text() string {
 	fmt.Fprintf(&b, "  iterations: %d\n", r.clampedIterations())
 	fmt.Fprintf(&b, "  exchanges per iteration: %d\n", clamp(r.Exchanges))
 	fmt.Fprintf(&b, "  signals per iteration: %d (%d loud)\n", signals, loud)
-	total := r.Total
-	if total < 0 {
-		total = 0
-	}
+	total := r.clampedTotal()
 	fmt.Fprintf(&b, "  total: %s ms\n", formatMs(float64(total)/float64(time.Millisecond)))
 	fmt.Fprintf(&b, "  per iteration: %s ms\n", formatMs(r.PerIterationMs()))
 	fmt.Fprintf(&b, "  per exchange: %s ms\n", formatMs(r.PerExchangeMs()))

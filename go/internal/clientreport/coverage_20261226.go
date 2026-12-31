@@ -5,6 +5,7 @@ import (
 	"html"
 	"math"
 	"strings"
+	"unicode/utf8"
 )
 
 // CoverageSummary is the perm-coverage accounting
@@ -89,6 +90,17 @@ func (c *CoverageSummary) validate() error {
 	// listed twice, not two rows.
 	seenRows := map[string]bool{}
 	for _, row := range c.UntestedRows {
+		// Wave3 lane C: sibling summaries (fp-triage,
+		// norm-audit, telemetry) bound lines (16384 here:
+		// permplan paths alone may reach 8192 bytes, so a
+		// 4096 cap would refuse genuine producer rows)
+		// bytes / valid UTF-8; coverage rows were
+		// unbounded, so one hand-built megabyte or
+		// invalid-UTF-8 row rendered into the client
+		// report (and was mangled by JSON/HTML).
+		if len(row) > 16384 || !utf8.ValidString(row) {
+			return fmt.Errorf("coverage summary untested row exceeds the line bound")
+		}
 		key := dupLineKey(row)
 		if key == "" {
 			return fmt.Errorf("coverage summary lists an empty untested row")
@@ -164,7 +176,14 @@ func renderCoverageMD(c *CoverageSummary) string {
 		b.WriteString("- Complete: **no** — untested, conflicting or unknown rows remain.\n")
 	}
 	if len(c.UntestedRows) > 0 {
-		b.WriteString("\nUntested planned rows (priority order):\n\n")
+		// Lane J 2026-12-31: a partial list says so, as
+		// the fp-triage section already does.
+		if len(c.UntestedRows) < c.Untested {
+			fmt.Fprintf(&b, "\nUntested planned rows (priority order, showing %d of %d):\n\n",
+				len(c.UntestedRows), c.Untested)
+		} else {
+			b.WriteString("\nUntested planned rows (priority order):\n\n")
+		}
 		for _, row := range c.UntestedRows {
 			fmt.Fprintf(&b, "- %s\n", inline(row))
 		}
@@ -200,7 +219,12 @@ func renderCoverageHTML(c *CoverageSummary) string {
 	}
 	b.WriteString("</ul>\n")
 	if len(c.UntestedRows) > 0 {
-		b.WriteString("<p>Untested planned rows (priority order):</p>\n<ul>\n")
+		if len(c.UntestedRows) < c.Untested {
+			fmt.Fprintf(&b, "<p>Untested planned rows (priority order, showing %d of %d):</p>\n<ul>\n",
+				len(c.UntestedRows), c.Untested)
+		} else {
+			b.WriteString("<p>Untested planned rows (priority order):</p>\n<ul>\n")
+		}
 		for _, row := range c.UntestedRows {
 			fmt.Fprintf(&b, "<li>%s</li>\n", esc(row))
 		}
