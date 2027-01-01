@@ -5,12 +5,13 @@ import (
 	"html"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // FPTriageSummary is fp-triage (CLI 204) accounting in
 // a client report. Caller converts after
-// fptriage.ParseReport validation.
+// fptriage.ParseReport validation. Listed lines
+// (ConfirmedLines plus GateReasons) are aggregate-
+// bounded in validate (maxSummaryListedBytes).
 type FPTriageSummary struct {
 	Total          int
 	Confirmed      int
@@ -62,19 +63,11 @@ func (c *FPTriageSummary) validate() error {
 	if len(c.GateReasons) > 8 {
 		return fmt.Errorf("fp triage too many gate reasons")
 	}
-	seen := map[string]bool{}
-	for _, line := range append(append([]string{}, c.ConfirmedLines...), c.GateReasons...) {
-		if len(line) > 4096 || !utf8.ValidString(line) {
-			return fmt.Errorf("fp triage line too long or not UTF-8")
-		}
-		// Whitespace-collapsed scrubbed key: "row one"
-		// beside "row \t one" renders as the same row
-		// twice in both MD and HTML.
-		key := strings.Join(strings.Fields(dupLineKey(line)), " ")
-		if key == "" || seen[key] {
-			return fmt.Errorf("fp triage empty or duplicated line")
-		}
-		seen[key] = true
+	// Whitespace-collapsed scrubbed key inside
+	// checkSummaryLines: "row one" beside "row \t one"
+	// renders as the same row twice in both MD and HTML.
+	if err := checkSummaryLines("fp triage", c.ConfirmedLines, c.GateReasons); err != nil {
+		return err
 	}
 	// Gate reasons the producer emits must agree with
 	// the counts beside them; a tripped gate claiming a

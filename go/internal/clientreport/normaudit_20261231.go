@@ -5,12 +5,13 @@ import (
 	"html"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // NormAuditSummary is norm-audit (CLI 205) accounting in
 // a client report. Caller converts after
-// normaudit.ParseReport validation.
+// normaudit.ParseReport validation. Listed lines
+// (DangerousLine plus GateReasons) are aggregate-
+// bounded in validate (maxSummaryListedBytes).
 type NormAuditSummary struct {
 	Total         int
 	Dangerous     int
@@ -49,16 +50,8 @@ func (c *NormAuditSummary) validate() error {
 	if len(c.GateReasons) > 8 {
 		return fmt.Errorf("norm audit too many gate reasons")
 	}
-	seen := map[string]bool{}
-	for _, line := range append(append([]string{}, c.DangerousLine...), c.GateReasons...) {
-		if len(line) > 4096 || !utf8.ValidString(line) {
-			return fmt.Errorf("norm audit line too long or not UTF-8")
-		}
-		key := strings.Join(strings.Fields(dupLineKey(line)), " ")
-		if key == "" || seen[key] {
-			return fmt.Errorf("norm audit empty or duplicated line")
-		}
-		seen[key] = true
+	if err := checkSummaryLines("norm audit", c.DangerousLine, c.GateReasons); err != nil {
+		return err
 	}
 	// Gate reasons are a closed producer set (four forms,
 	// each at most once). Lane B 2026-12-31: the check

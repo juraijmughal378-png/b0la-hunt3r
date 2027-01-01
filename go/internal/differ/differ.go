@@ -95,6 +95,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/jsonx"
@@ -2417,13 +2418,79 @@ func isCanonicalInt(s string) bool {
 	return true
 }
 
+// decodeUTF16View returns the text a UTF-16 reader
+// sees when body is a UTF-16LE/BE rendering (lane H
+// 2027-01-01), or body unchanged. Detection is strict:
+// a BOM, or at least 90% of the sampled byte pairs in
+// one consistent parity carrying a zero high byte
+// beside a printable low byte — scattered NULs in a
+// binary body never rewrite it. Without this, the same
+// error/object in UTF-16 compared unequal to its UTF-8
+// twin (false body_split / false "Not bypassed").
+func decodeUTF16View(body string) string {
+	raw := []byte(body)
+	bigEndian := false
+	// A BOM alone is not proof: binary garbage can
+	// start ff fe (fuzz wave8C prefix). The bytes after
+	// it must still show the parity pattern below.
+	bom := 0
+	if len(raw) >= 2 && raw[0] == 0xff && raw[1] == 0xfe {
+		bom = 2
+	} else if len(raw) >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
+		bom = 2
+		bigEndian = true
+	}
+	{
+		rest := raw[bom:]
+		if len(rest) < 8 || !strings.Contains(string(rest), "\x00") {
+			return body
+		}
+		sample := rest
+		if len(sample) > 512 {
+			sample = sample[:512]
+		}
+		pairs := len(sample) / 2
+		le, be := 0, 0
+		for i := 0; i < pairs; i++ {
+			lo, hi := sample[2*i], sample[2*i+1]
+			if hi == 0 && lo >= 0x09 && lo != 0x7f {
+				le++
+			}
+			if lo == 0 && hi >= 0x09 && hi != 0x7f {
+				be++
+			}
+		}
+		switch {
+		case le*10 >= pairs*9 && le > be:
+			bigEndian = false
+		case be*10 >= pairs*9 && be > le:
+			bigEndian = true
+		default:
+			return body
+		}
+		raw = rest
+	}
+	if len(raw)%2 == 1 {
+		raw = raw[:len(raw)-1]
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		if bigEndian {
+			units[i] = uint16(raw[2*i])<<8 | uint16(raw[2*i+1])
+		} else {
+			units[i] = uint16(raw[2*i+1])<<8 | uint16(raw[2*i])
+		}
+	}
+	return string(utf16.Decode(units))
+}
+
 // NormalizeBody normalises one response body and renders it
 // deterministically: canonical JSON (sorted keys, compact) for
 // JSON bodies, text-masked output for anything else. Two bodies
 // that differ only in masked content render identically. A
 // leading BOM is an encoding marker, not content.
 func NormalizeBody(body string) string {
-	body = strings.TrimPrefix(body, "\ufeff")
+	body = decodeUTF16View(strings.TrimPrefix(body, "\ufeff"))
 	if parsed, err := jsonx.Parse([]byte(body)); err == nil {
 		if canonical, err := jsonx.Canonical(NormalizeValue(parsed)); err == nil {
 			return string(canonical)
@@ -2435,8 +2502,8 @@ func NormalizeBody(body string) string {
 // Diff compares two response bodies after normalisation. Each
 // body is parsed and normalised once.
 func Diff(a, b string) Result {
-	a = strings.TrimPrefix(a, "\ufeff")
-	b = strings.TrimPrefix(b, "\ufeff")
+	a = decodeUTF16View(strings.TrimPrefix(a, "\ufeff"))
+	b = decodeUTF16View(strings.TrimPrefix(b, "\ufeff"))
 	pa, errA := jsonx.Parse([]byte(a))
 	pb, errB := jsonx.Parse([]byte(b))
 	var normA, normB any

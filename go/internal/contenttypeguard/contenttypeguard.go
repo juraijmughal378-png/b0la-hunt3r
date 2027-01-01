@@ -127,7 +127,12 @@ func (e Entry) Detail() string {
 	shapes := strings.Join(cleanShapes, ", ")
 	switch e.Verdict {
 	case VerdictHTMLBodyNonHTMLType:
-		return signalOnlyDetail(fmt.Sprintf("%s %s served an HTML-shaped body under a non-HTML content type (%s) — content sniffing can render it as a page (stored-XSS-by-upload shape); %d hit(s), identities %s, statuses %v — signal only: nosniff may already neutralise it; fix if confirmed: serve user content from a separate origin with nosniff and an attachment disposition",
+		// Neutral wording: this verdict also fires for an
+		// SVG body under text/html (html->svg), where
+		// "HTML-shaped under a non-HTML type" would state
+		// the opposite of the recorded shape (lane D
+		// 2027-01-01).
+		return signalOnlyDetail(fmt.Sprintf("%s %s served an HTML/SVG-shaped body under a mismatched content type (%s) — content sniffing can render it as a page (stored-XSS-by-upload shape); %d hit(s), identities %s, statuses %v — signal only: nosniff may already neutralise it; fix if confirmed: serve user content from a separate origin with nosniff and an attachment disposition",
 			e.Method, e.Template, shapes, e.Hits, ids, e.Statuses))
 	case VerdictNonHTMLBodyHTMLType:
 		return signalOnlyDetail(fmt.Sprintf("%s %s served a non-HTML body as text/html (%s) — API/error bytes render as markup; %d hit(s), identities %s, statuses %v — signal only; fix if confirmed: declare the real content type",
@@ -243,8 +248,18 @@ func Analyze(exchanges []models.Exchange) []Entry {
 				add(ex, template, verdict, loud, shape)
 			}
 		}
-		for _, ct := range values {
-			if seenValue[ct] {
+		// Copies folded into one record by a proxy
+		// ("application/json, text/html") are the same
+		// ambiguity as duplicate records, so each comma
+		// part is judged too; a comma inside a quoted
+		// parameter is not a fold (lane D 2027-01-01).
+		var folded []string
+		for _, value := range values {
+			folded = append(folded, splitQuotedSep(value, ',')...)
+		}
+		for _, ct := range folded {
+			ct = strings.TrimSpace(ct)
+			if ct == "" || seenValue[ct] {
 				continue
 			}
 			seenValue[ct] = true
@@ -440,25 +455,31 @@ func hasCharsetParam(contentType string) bool {
 }
 
 func splitMIMEParams(params string) []string {
+	return splitQuotedSep(params, ';')
+}
+
+// splitQuotedSep splits s on sep outside double quotes,
+// honouring backslash escapes inside them.
+func splitQuotedSep(s string, sep byte) []string {
 	var parts []string
 	inQuotes := false
 	start := 0
-	for i := 0; i < len(params); i++ {
-		switch params[i] {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
 		case '\\':
 			if inQuotes {
 				i++
 			}
 		case '"':
 			inQuotes = !inQuotes
-		case ';':
-			if !inQuotes {
-				parts = append(parts, params[start:i])
+		default:
+			if s[i] == sep && !inQuotes {
+				parts = append(parts, s[start:i])
 				start = i + 1
 			}
 		}
 	}
-	return append(parts, params[start:])
+	return append(parts, s[start:])
 }
 
 func unescapeQuoted(s string) string {

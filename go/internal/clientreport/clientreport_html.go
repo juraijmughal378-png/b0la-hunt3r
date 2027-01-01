@@ -302,6 +302,9 @@ func HTML(r Report) string {
 	if r.NormAudit != nil {
 		b.WriteString(renderNormAuditHTML(r.NormAudit))
 	}
+	if r.MutationAudit != nil {
+		b.WriteString(renderMutationAuditHTML(r.MutationAudit))
+	}
 	if r.MLRanking != nil {
 		b.WriteString(renderMLRankingHTML(r.MLRanking))
 	}
