@@ -187,7 +187,7 @@ func validMediaToken(s string) bool {
 // renders it deterministically, like NormalizeBody. Two bodies
 // that differ only in profile-masked content render identically.
 func NormalizeBodyAs(profile Profile, body string) string {
-	body = strings.TrimPrefix(body, "\ufeff")
+	body = decodeUTF16View(strings.TrimPrefix(body, "\ufeff"))
 	switch profile {
 	case ProfileJSON:
 		if _, rendered, ok := normalizeJSONProfile(body); ok {
@@ -238,8 +238,8 @@ func DiffAs(profile Profile, a, b string) Result {
 	var okA, okB bool
 	if profile == ProfileJSON {
 		var treeA, treeB any
-		treeA, renderedA, okA = normalizeJSONProfile(strings.TrimPrefix(a, "\ufeff"))
-		treeB, renderedB, okB = normalizeJSONProfile(strings.TrimPrefix(b, "\ufeff"))
+		treeA, renderedA, okA = normalizeJSONProfile(decodeUTF16View(strings.TrimPrefix(a, "\ufeff")))
+		treeB, renderedB, okB = normalizeJSONProfile(decodeUTF16View(strings.TrimPrefix(b, "\ufeff")))
 		if okA && okB {
 			if renderedA == renderedB {
 				return Result{Equal: true}

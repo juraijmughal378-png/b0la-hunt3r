@@ -26,6 +26,7 @@ package fptriage
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -315,7 +316,10 @@ func scrubPath(p string) string {
 }
 func stateChanging(m string) bool {
 	switch m {
-	case "POST", "PUT", "PATCH", "DELETE":
+	case "POST", "PUT", "PATCH", "DELETE",
+		// Rack override verbs and cache eviction are
+		// state-changing too (lane D 2027-01-01).
+		"LINK", "UNLINK", "PURGE":
 		return true
 	}
 	return false
@@ -615,6 +619,16 @@ func markerSetC(body string, markers []string) (map[string]bool, bool) {
 			base64.RawURLEncoding.EncodeToString([]byte(m)),
 			hex.EncodeToString([]byte(m)),
 			strings.ToUpper(hex.EncodeToString([]byte(m))),
+			// Base32 renderings likewise (lane D
+			// 2027-01-01).
+			base32.StdEncoding.EncodeToString([]byte(m)),
+			base32.StdEncoding.WithPadding(base32.NoPadding).
+				EncodeToString([]byte(m)),
+			strings.ToLower(base32.StdEncoding.EncodeToString([]byte(m))),
+			base32.HexEncoding.EncodeToString([]byte(m)),
+			base32.HexEncoding.WithPadding(base32.NoPadding).
+				EncodeToString([]byte(m)),
+			strings.ToLower(base32.HexEncoding.EncodeToString([]byte(m))),
 		} {
 			if strings.Contains(body, enc) {
 				found[m] = true
@@ -1283,7 +1297,8 @@ func Build(in Input, opts Options) (Report, error) {
 			return Report{}, fmt.Errorf("fptriage: case %d owner and attacker are the same identity", i)
 		}
 		switch method {
-		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+			"LINK", "UNLINK", "PURGE", "QUERY":
 		default:
 			return Report{}, fmt.Errorf("fptriage: case %d method not allowed", i)
 		}
@@ -1849,7 +1864,8 @@ func ParseReport(raw []byte) (Report, error) {
 		}
 		seenID[foldIdentity(r.ID)] = true
 		switch r.Method {
-		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+			"LINK", "UNLINK", "PURGE", "QUERY":
 		default:
 			return Report{}, fmt.Errorf("fptriage: report row method invalid")
 		}

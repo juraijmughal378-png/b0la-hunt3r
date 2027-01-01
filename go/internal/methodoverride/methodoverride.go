@@ -19,8 +19,9 @@
 //     when one was captured, else from the body shape):
 //     the target verb is recorded in the
 //     URL/body, so it is judged directly. A mutating
-//     target (PUT/PATCH/DELETE, or POST through a safe
-//     verb) tunnelled through GET or POST and served 2xx
+//     target (PUT/PATCH/DELETE/LINK/UNLINK/PURGE, or POST
+//     through a safe verb) tunnelled through GET or POST
+//     and served 2xx
 //     is the loud shape; a safe
 //     target is inventoried quiet.
 //   - override headers (X-HTTP-Method-Override,
@@ -110,10 +111,20 @@ var overrideHeaders = []string{
 
 var mutatingVerbs = map[string]bool{
 	"PUT": true, "PATCH": true, "DELETE": true,
+	// Rack's MethodOverride also honours LINK and
+	// UNLINK, and PURGE is the cache-eviction verb
+	// sibling inventories already treat as mutating;
+	// a tunnel naming one was invisible because the
+	// value was not a recognised verb at all
+	// (lane D 2027-01-01).
+	"LINK": true, "UNLINK": true, "PURGE": true,
 }
 
 var safeVerbs = map[string]bool{
 	"GET": true, "HEAD": true, "OPTIONS": true,
+	// QUERY (RFC 10008) is safe/read-judged, as sibling
+	// packages already treat it (lane D 2027-01-01).
+	"QUERY": true,
 }
 
 // Entry is one (method, template, verdict) inventory row.
@@ -165,12 +176,19 @@ func (e Entry) Detail() string {
 	if hits < 0 {
 		hits = 0
 	}
+	// The carrier actually recorded, not always _method:
+	// a header-carried tunnel was described as riding
+	// _method (lane D 2027-01-01).
+	carrier := "_method"
+	if len(carriers) > 0 {
+		carrier = strings.Join(carriers, ", ")
+	}
 	seen := fmt.Sprintf("%d hit(s), identities %s, statuses %s",
 		hits, strings.Join(identities, ", "), joinStatuses(e.Statuses))
 	switch e.Verdict {
 	case VerdictMutatingTunnel:
-		return fmt.Sprintf("%s %s tunnelled a mutating verb (%s) through _method and was served (%s) — signal only: verb-keyed authorisation, WAF and CSRF controls may have judged the outer verb, not the tunnelled one; fix if confirmed: disable method override, or authorise on the effective verb after override resolution",
-			method, template, strings.Join(targets, ", "), seen)
+		return fmt.Sprintf("%s %s tunnelled a mutating verb (%s) through %s and was served (%s) — signal only: verb-keyed authorisation, WAF and CSRF controls may have judged the outer verb, not the tunnelled one; fix if confirmed: disable method override, or authorise on the effective verb after override resolution",
+			method, template, strings.Join(targets, ", "), carrier, seen)
 	case VerdictHeaderOnSafe:
 		return fmt.Sprintf("%s %s carried a method-override header (%s) on a safe verb and was served (%s) — signal only: the target verb is not recorded, but any override on a safe verb is the bypass shape; fix if confirmed: ignore override headers on safe verbs and authorise on the effective verb",
 			method, template, strings.Join(carriers, ", "), seen)
@@ -178,8 +196,8 @@ func (e Entry) Detail() string {
 		return fmt.Sprintf("%s %s carried a method-override header (%s) on POST and was served (%s) — common REST tunnelling, inventoried quiet; confirm authorisation judges the effective verb",
 			method, template, strings.Join(carriers, ", "), seen)
 	case VerdictSafeTunnel:
-		return fmt.Sprintf("%s %s tunnelled a safe verb (%s) through _method and was served (%s) — inventoried quiet",
-			method, template, strings.Join(targets, ", "), seen)
+		return fmt.Sprintf("%s %s tunnelled a safe verb (%s) through %s and was served (%s) — inventoried quiet",
+			method, template, strings.Join(targets, ", "), carrier, seen)
 	case VerdictRefused:
 		return fmt.Sprintf("%s %s refused a method-override shape (%s) — tunnel rejected, inventoried quiet",
 			method, template, seen)
@@ -263,7 +281,7 @@ func Analyze(exchanges []models.Exchange) []Entry {
 			switch {
 			case mutatingVerbs[t]:
 				mutating = append(mutating, t)
-			case t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS"):
+			case t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "QUERY"):
 				// POST is not a safe verb: tunnelling it
 				// through GET/HEAD rides past the same
 				// safe-verb controls DELETE does.
@@ -276,21 +294,31 @@ func Analyze(exchanges []models.Exchange) []Entry {
 		mutatingHeader := []string{}
 		for _, t := range headerTargets {
 			if mutatingVerbs[t] ||
-				t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS") {
+				t == "POST" && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "QUERY") {
 				mutatingHeader = append(mutatingHeader, t)
 			}
 		}
+		// Every recorded override-header copy naming a
+		// known safe verb: the target is known and safe,
+		// so the loud presence shape must not fire. Any
+		// unrecorded or non-verb copy keeps it loud
+		// (lane D 2027-01-01).
+		headerAllSafe := overrideHeadersAllSafe(ex)
 
 		switch {
-		case served && len(mutating) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS"):
+		case served && len(mutating) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS" || method == "QUERY"):
 			add(ex, VerdictMutatingTunnel, true, []string{"_method"}, mutating)
-		case served && len(mutatingHeader) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS"):
+		case served && len(mutatingHeader) > 0 && (method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS" || method == "QUERY"):
 			// A recorded mutating verb in an override
 			// header is the tunnel itself, not mere
 			// header presence (2026-12-29 lane AX third
 			// pass).
 			add(ex, VerdictMutatingTunnel, true, headers, mutatingHeader)
-		case served && len(headers) > 0 && (method == "GET" || method == "HEAD" || method == "OPTIONS"):
+		case served && headerAllSafe && len(mutating) == 0 &&
+			(method == "GET" || method == "POST" || method == "HEAD" || method == "OPTIONS" || method == "QUERY"):
+			add(ex, VerdictSafeTunnel, false,
+				carriersOf(headers, safe), append(safe, headerTargets...))
+		case served && len(headers) > 0 && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "QUERY"):
 			add(ex, VerdictHeaderOnSafe, true, headers, targets)
 		case served && len(headers) > 0 && method == "POST":
 			add(ex, VerdictHeaderOnPost, false, headers, targets)
@@ -588,6 +616,53 @@ func carriersOf(headers, targets []string) []string {
 	return out
 }
 
+// canonicalOverrideHeader maps a recorded header name
+// to the override carrier it spells, or "" for any other
+// header. Underscore spelling is the CGI-style conversion
+// some stacks apply to header names and the HTTP_ prefix
+// is the CGI environment form of the same header
+// (2026-12-29 lane K); dots are normalised to hyphens by
+// some servers/proxies, as the replay engine already
+// assumes, so X.Http.Method.Override is the same carrier
+// (lane D 2027-01-01).
+func canonicalOverrideHeader(name string) string {
+	normalised := strings.NewReplacer("_", "-", ".", "-").
+		Replace(strings.ToLower(strings.TrimSpace(name)))
+	// Exact spellings first: a literal
+	// Http-Method-Override header is that carrier, not
+	// the CGI-prefix reading of method-override.
+	for _, canonical := range overrideHeaders {
+		if normalised == canonical {
+			return canonical
+		}
+	}
+	for _, canonical := range overrideHeaders {
+		if normalised == "http-"+canonical {
+			return canonical
+		}
+	}
+	return ""
+}
+
+// headerVerbParts splits one recorded override-header
+// value into its comma parts: duplicate copies folded by
+// a proxy or recorder arrive as "GET, DELETE", and stacks
+// disagree on first-vs-last, so every part is judged
+// (lane D 2027-01-01).
+func headerVerbParts(value string) []string {
+	folded := strings.Map(func(r rune) rune {
+		if isFormatRune(r) {
+			return -1
+		}
+		return foldLookalike(r)
+	}, value)
+	parts := strings.Split(folded, ",")
+	for i, part := range parts {
+		parts[i] = strings.ToUpper(strings.Trim(part, " \t\r\n\f\v"))
+	}
+	return parts
+}
+
 // overrideHeaderTargets reads the recorded verb values
 // of every override header copy: stacks disagree on
 // first-vs-last duplicate headers, so a mutating verb in
@@ -596,49 +671,54 @@ func carriersOf(headers, targets []string) []string {
 func overrideHeaderTargets(ex models.Exchange) []string {
 	found := map[string]bool{}
 	for _, header := range ex.RequestHeaders {
-		if !header.Present || header.Value == "" {
+		if !header.Present || header.Value == "" ||
+			canonicalOverrideHeader(header.Name) == "" {
 			continue
 		}
-		name := strings.ToLower(strings.TrimSpace(header.Name))
-		matched := false
-		for _, canonical := range overrideHeaders {
-			underscore := strings.ReplaceAll(canonical, "-", "_")
-			if name == canonical || name == underscore ||
-				name == "http_"+underscore {
-				matched = true
-				break
+		for _, verb := range headerVerbParts(header.Value) {
+			if isVerb(verb) {
+				found[verb] = true
 			}
-		}
-		if !matched {
-			continue
-		}
-		folded := strings.Map(func(r rune) rune {
-			if isFormatRune(r) {
-				return -1
-			}
-			return foldLookalike(r)
-		}, header.Value)
-		if verb := strings.ToUpper(strings.Trim(folded, " \t\r\n\f\v")); isVerb(verb) {
-			found[verb] = true
 		}
 	}
 	return sortedKeys(found)
+}
+
+// overrideHeadersAllSafe reports whether at least one
+// override header is present and every present copy
+// carries only known safe verbs. An unrecorded value or
+// a non-verb part leaves the target unknown, so the
+// shape is not known-safe (lane D 2027-01-01).
+func overrideHeadersAllSafe(ex models.Exchange) bool {
+	present := false
+	for _, header := range ex.RequestHeaders {
+		if !header.Present ||
+			canonicalOverrideHeader(header.Name) == "" {
+			continue
+		}
+		present = true
+		if header.Value == "" {
+			return false
+		}
+		for _, verb := range headerVerbParts(header.Value) {
+			if !safeVerbs[verb] {
+				return false
+			}
+		}
+	}
+	return present
 }
 
 // overrideHeaderNames names the override headers present
 // in the captured request headers.
 func overrideHeaderNames(ex models.Exchange) []string {
 	found := map[string]bool{}
-	for _, name := range overrideHeaders {
-		// Underscore spelling is the CGI-style conversion
-		// some stacks apply to header names, and the
-		// HTTP_ prefix is the CGI environment form of the
-		// same header (2026-12-29 lane K).
-		underscore := strings.ReplaceAll(name, "-", "_")
-		if models.HasHeader(ex.RequestHeaders, name) ||
-			models.HasHeader(ex.RequestHeaders, underscore) ||
-			models.HasHeader(ex.RequestHeaders, "http_"+underscore) {
-			found[name] = true
+	for _, header := range ex.RequestHeaders {
+		if !header.Present {
+			continue
+		}
+		if canonical := canonicalOverrideHeader(header.Name); canonical != "" {
+			found[canonical] = true
 		}
 	}
 	return sortedKeys(found)
@@ -651,10 +731,20 @@ var (
 	// field: its content is not a _method value any
 	// framework reads as the override verb, so such
 	// matches are rejected in code (Lane AA). The name
-	// may be quoted, single-quoted or a bare token.
-	multipartMethodRe = regexp.MustCompile("(?is)content-disposition:\\s*form-data;([^\\r\\n]*)\\bname\\s*=\\s*(?:[\"']_method[\"']|_method)([;\\s][^\\r\\n]*|)(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)([^\\r\\n]+)")
-	xmlMethodRe       = regexp.MustCompile(`(?is)<(?:[A-Za-z_][\w.-]*:)?_method(?:\s[^>]*)?>\s*(?:<!\[CDATA\[\s*)?([A-Za-z]+)\s*(?:\]\]>)?\s*</(?:[A-Za-z_][\w.-]*:)?_method>`)
-	filenameParamRe   = regexp.MustCompile(`(?i)\bfilename\s*=`)
+	// may be quoted, single-quoted or a bare token, with
+	// the array spelling (_method[], _method[0]) the
+	// query/form read already accepts (lane D
+	// 2027-01-01).
+	// The full carrier-name list the query/form/JSON
+	// reads judge, plus the PHP dot spellings, applies
+	// in multipart and XML shapes too (lane D
+	// 2027-01-01).
+	multipartMethodRe = regexp.MustCompile("(?is)content-disposition:\\s*form-data;([^\\r\\n]*)\\bname\\s*=\\s*(?:[\"'](?:x[-_]http[-_]method[-_]override|http[._]method[._]override|_method_override|method[._]override|x[-_]forwarded[-_]method|http[-_]method|_method|\\.method)(?:\\[\\]|\\[\\d+\\])?[\"']|(?:x[-_]http[-_]method[-_]override|http[._]method[._]override|_method_override|method[._]override|x[-_]forwarded[-_]method|http[-_]method|_method|\\.method)(?:\\[\\]|\\[\\d+\\])?)([;\\s][^\\r\\n]*|)(?:\\r\\n|\\n)(?:[A-Za-z-]+:[^\\r\\n]*(?:\\r\\n|\\n))*(?:\\r\\n|\\n)([^\\r\\n]+)")
+	// The element text is captured whole and decoded in
+	// code: an XML parser resolves character references
+	// (&#68;ELETE) and CDATA, and a quoted attribute
+	// value may contain '>' (lane D 2027-01-01).
+	xmlMethodRe = regexp.MustCompile(`(?is)<((?:[A-Za-z_][\w.-]*:)?(?:x[-_]http[-_]method[-_]override|http_method_override|_method_override|method_override|x[-_]forwarded[-_]method|http[-_]method|_method))(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>((?:<!\[CDATA\[.*?\]\]>|[^<])*)</((?:[A-Za-z_][\w.-]*:)?(?:x[-_]http[-_]method[-_]override|http_method_override|_method_override|method_override|x[-_]forwarded[-_]method|http[-_]method|_method))\s*>`)
 )
 
 // methodParamTargets reads _method target verbs from the
@@ -684,7 +774,17 @@ func methodParamTargets(ex models.Exchange) []string {
 			found[verb] = true
 		}
 	}
-	isCarrierField := func(name string) bool {
+	isCarrierField := func(name string, phpStyle bool) bool {
+		if phpStyle {
+			// PHP converts dots and spaces in parameter
+			// names to underscores before the framework
+			// sees them, so .method and method.override
+			// arrive as _method and method_override
+			// (lane D 2027-01-01). Query/form pairs only:
+			// JSON keys and matrix parameters are not
+			// converted.
+			name = strings.NewReplacer(".", "_", " ", "_").Replace(name)
+		}
 		// Array-notation carriers (_method[]=DELETE,
 		// _method[0]=DELETE) are the same field to
 		// PHP/Rails-style parameter parsing
@@ -701,7 +801,12 @@ func methodParamTargets(ex models.Exchange) []string {
 			// method_override is a carrier sibling
 			// inventories already honour as the
 			// effective verb (review 2026-12-28).
-			"method_override", "_method_override":
+			"method_override", "_method_override",
+			// Header-carrier spellings as parameters
+			// (lane D 2027-01-01; planlint already
+			// judges http-method as a tunnel parameter).
+			"http-method", "http_method",
+			"x-forwarded-method", "x_forwarded_method":
 			return true
 		}
 		return false
@@ -717,7 +822,7 @@ func methodParamTargets(ex models.Exchange) []string {
 					continue
 				}
 				if decoded, err := url.PathUnescape(name); err == nil &&
-					isCarrierField(decoded) {
+					isCarrierField(decoded, false) {
 					if v, err := url.QueryUnescape(value); err == nil {
 						add(v)
 					}
@@ -747,7 +852,7 @@ func methodParamTargets(ex models.Exchange) []string {
 		}) {
 			name, value, _ := strings.Cut(pair, "=")
 			if decoded, err := url.QueryUnescape(name); err == nil &&
-				isCarrierField(decoded) {
+				isCarrierField(decoded, true) {
 				if v, err := url.QueryUnescape(value); err == nil {
 					add(v)
 				}
@@ -768,77 +873,188 @@ func methodParamTargets(ex models.Exchange) []string {
 	// opaque field name. Shape inference is only for
 	// recordings with no content-type (Lane AA; the hpp
 	// inventory already routed this way).
-	switch bodyKind(ex, trimmed) {
-	case "json":
-		for _, v := range jsonMethodTargets(trimmed) {
-			add(v)
-		}
-	case "multipart":
-		for _, m := range multipartMethodRe.FindAllStringSubmatch(body, -1) {
-			if filenameParamRe.MatchString(m[1]) ||
-				filenameParamRe.MatchString(m[2]) {
-				continue // file upload, not a form field
-			}
-			add(m[3])
-		}
-	case "xml":
-		for _, m := range xmlMethodRe.FindAllStringSubmatch(body, -1) {
-			add(m[1])
-		}
-	case "form":
-		for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
-			return r == '&' || r == ';'
-		}) {
-			name, value, ok := strings.Cut(pair, "=")
-			if !ok {
-				continue
-			}
-			decodedName, err := url.QueryUnescape(strings.TrimSpace(name))
-			if err != nil || !isCarrierField(decodedName) {
-				continue
-			}
-			if v, err := url.QueryUnescape(value); err == nil {
+	for _, kind := range bodyKinds(ex, trimmed) {
+		switch kind {
+		case "json":
+			for _, v := range jsonMethodTargets(trimmed) {
 				add(v)
+			}
+		case "multipart":
+			for _, m := range multipartMethodRe.FindAllStringSubmatch(body, -1) {
+				if hasFilenameParam(m[1]) || hasFilenameParam(m[2]) {
+					continue // file upload, not a form field
+				}
+				add(m[3])
+			}
+		case "xml":
+			for _, m := range xmlMethodRe.FindAllStringSubmatch(body, -1) {
+				// Mismatched open/close names are
+				// malformed XML a parser rejects.
+				if strings.EqualFold(m[1], m[3]) {
+					add(decodeXMLText(m[2]))
+				}
+			}
+		case "form":
+			for _, pair := range strings.FieldsFunc(body, func(r rune) bool {
+				return r == '&' || r == ';'
+			}) {
+				name, value, ok := strings.Cut(pair, "=")
+				if !ok {
+					continue
+				}
+				decodedName, err := url.QueryUnescape(strings.TrimSpace(name))
+				if err != nil || !isCarrierField(decodedName, true) {
+					continue
+				}
+				if v, err := url.QueryUnescape(value); err == nil {
+					add(v)
+				}
 			}
 		}
 	}
 	return sortedKeys(found)
 }
 
-// bodyKind names how the request body was parsed:
-// "json", "form", "multipart", "xml", or "" for a body
-// kind that carries no _method field. A recorded
-// content-type wins over body shape; without one the
-// shape is inferred as before.
-func bodyKind(ex models.Exchange, trimmed string) string {
-	if ct, ok := models.HeaderValue(ex.RequestHeaders, "content-type"); ok &&
-		strings.TrimSpace(ct) != "" {
-		mediaType, _, _ := strings.Cut(strings.ToLower(ct), ";")
-		mediaType = strings.TrimSpace(mediaType)
-		switch {
-		case mediaType == "application/x-www-form-urlencoded":
-			return "form"
-		case mediaType == "multipart/form-data":
-			return "multipart"
-		case mediaType == "application/json" || mediaType == "text/json" ||
-			strings.HasSuffix(mediaType, "+json"):
-			return "json"
-		case mediaType == "application/xml" || mediaType == "text/xml" ||
-			strings.HasSuffix(mediaType, "+xml"):
-			return "xml"
-		default:
-			return ""
+// decodeXMLText resolves what an XML parser resolves in
+// element text before the framework reads the verb: a
+// CDATA wrapper and numeric character references
+// (semicolon required, as XML requires). Anything else
+// is left for add to reject as a non-verb.
+func decodeXMLText(text string) string {
+	text = strings.TrimSpace(text)
+	text = strings.TrimPrefix(text, "<![CDATA[")
+	text = strings.TrimSuffix(text, "]]>")
+	if !strings.Contains(text, "&#") {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == '&' && i+2 < len(text) && text[i+1] == '#' {
+			j := i + 2
+			base := 10
+			if j < len(text) && (text[j] == 'x' || text[j] == 'X') {
+				base = 16
+				j++
+			}
+			start := j
+			for j < len(text) && (text[j] >= '0' && text[j] <= '9' ||
+				base == 16 && (text[j] >= 'a' && text[j] <= 'f' ||
+					text[j] >= 'A' && text[j] <= 'F')) {
+				j++
+			}
+			if j > start && j < len(text) && text[j] == ';' {
+				if n, err := strconv.ParseInt(text[start:j], base, 32); err == nil &&
+					n > 0 && n < 0x110000 {
+					b.WriteRune(rune(n))
+					i = j + 1
+					continue
+				}
+			}
 		}
+		b.WriteByte(text[i])
+		i++
+	}
+	return b.String()
+}
+
+// hasFilenameParam reports whether a Content-Disposition
+// parameter run carries a real filename parameter —
+// filename, the RFC 5987 filename*, or an RFC 2231
+// continuation filename*0*/filename*1 — parsed as
+// parameters, so filename= text inside a quoted value of
+// another parameter does not count (lane D 2027-01-01).
+func hasFilenameParam(params string) bool {
+	for _, param := range splitQuoted(params, ';') {
+		name, _, ok := strings.Cut(param, "=")
+		if !ok {
+			continue
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		name = strings.TrimSuffix(name, "*")
+		if i := strings.Index(name, "*"); i >= 0 {
+			// Continuation segment: filename*0, filename*1…
+			if strings.Trim(name[i+1:], "0123456789") == "" &&
+				len(name[i+1:]) > 0 {
+				name = name[:i]
+			}
+		}
+		if name == "filename" {
+			return true
+		}
+	}
+	return false
+}
+
+// splitQuoted splits s on sep outside double quotes,
+// honouring backslash escapes inside them.
+func splitQuoted(s string, sep byte) []string {
+	var parts []string
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if inQuotes {
+				i++
+			}
+		case '"':
+			inQuotes = !inQuotes
+		default:
+			if s[i] == sep && !inQuotes {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// bodyKinds names how the request body may have been
+// parsed: "json", "form", "multipart", "xml", or "" for
+// a body kind that carries no _method field. Recorded
+// content-types win over body shape; duplicate records
+// and comma-folded copies are all judged, because stacks
+// disagree on first-vs-last (lane D 2027-01-01; the same
+// rule duplicate override headers already follow here).
+// Without a recorded value the shape is inferred.
+func bodyKinds(ex models.Exchange, trimmed string) []string {
+	values := models.HeaderValues(ex.RequestHeaders, "content-type")
+	kinds := map[string]bool{}
+	for _, ct := range values {
+		for _, part := range splitQuoted(ct, ',') {
+			mediaType, _, _ := strings.Cut(strings.ToLower(part), ";")
+			mediaType = strings.Trim(mediaType, " \t\r\n\ufeff\u200b")
+			if mediaType == "" {
+				continue // blank copy: nothing recorded
+			}
+			switch {
+			case mediaType == "application/x-www-form-urlencoded":
+				kinds["form"] = true
+			case mediaType == "multipart/form-data":
+				kinds["multipart"] = true
+			case mediaType == "application/json" || mediaType == "text/json" ||
+				strings.HasSuffix(mediaType, "+json"):
+				kinds["json"] = true
+			case mediaType == "application/xml" || mediaType == "text/xml" ||
+				strings.HasSuffix(mediaType, "+xml"):
+				kinds["xml"] = true
+			default:
+				kinds[""] = true
+			}
+		}
+	}
+	if len(kinds) > 0 {
+		return sortedKeys(kinds)
 	}
 	switch {
 	case strings.HasPrefix(trimmed, "{"):
-		return "json"
+		return []string{"json"}
 	case strings.Contains(strings.ToLower(trimmed), "content-disposition:"):
-		return "multipart"
+		return []string{"multipart"}
 	case strings.HasPrefix(trimmed, "<"):
-		return "xml"
+		return []string{"xml"}
 	default:
-		return "form"
+		return []string{"form"}
 	}
 }
 
@@ -869,7 +1085,9 @@ func jsonMethodTargets(body string) []string {
 		switch strings.ToLower(key) {
 		case "_method", "http_method_override",
 			"x_http_method_override", "x-http-method-override",
-			"method_override", "_method_override":
+			"method_override", "_method_override",
+			"http-method", "http_method",
+			"x-forwarded-method", "x_forwarded_method":
 			if text, ok := value.(string); ok {
 				out = append(out, text)
 			}

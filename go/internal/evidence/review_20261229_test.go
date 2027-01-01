@@ -85,6 +85,15 @@ func TestReview20261229WritesExcludedDerivedFromWholeLegs(t *testing.T) {
 		mutate(&in)
 		pack, err := Build(in)
 		if err != nil {
+			// Lane H 2027-01-01: a write/delete/
+			// transition class over plain GET legs
+			// with no write section is now refused
+			// outright — stronger than deriving
+			// writes_excluded=false, and the same
+			// attestation guarantee this test pins.
+			if strings.Contains(name, "class over plain GET") {
+				continue
+			}
 			t.Errorf("%s: Build refused: %v", name, err)
 			continue
 		}

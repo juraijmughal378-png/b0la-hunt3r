@@ -59,6 +59,7 @@ package existoracle
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -937,6 +938,14 @@ func foldColonSegment(seg string) string {
 // raw value repeated still groups with itself.
 func groupingDiscriminator(ex models.Exchange, template, host string) string {
 	extra := ""
+	if verb := tunnelVerb(ex); verb != "" && verb != normalizeMethod(ex.Method) {
+		// Effective verb (lane H 2027-01-01): a plain
+		// GET and a GET tunnelling DELETE are two
+		// operations; grouping them manufactures a
+		// status_split from the verb difference, not
+		// from existence. Same tunnel still groups.
+		extra += "\x00tunnel:" + verb
+	}
 	if _, err := parseBrowserURL(ex.URL); err != nil {
 		extra += "\x00url:" + shortHash(ex.URL)
 	}
@@ -1016,4 +1025,92 @@ func parseBrowserURL(raw string) (*url.URL, error) {
 		}
 	}
 	return url.Parse(clean[:i+3] + userinfo + decoded + suffix)
+}
+
+// tunnelVerb returns the verb a method tunnel in the
+// recorded request names (override header, _method
+// query/form/JSON carrier), upper-cased, or "" when no
+// carrier names one. Carrier names fold case and -_.
+// separators; a comma-folded repetition counts, a
+// mixed list is ambiguous and names nothing.
+func tunnelVerb(ex models.Exchange) string {
+	carrier := func(name string) bool {
+		switch foldCarrierKey(name) {
+		case "method", "httpmethod", "xhttpmethod",
+			"xhttpmethodoverride", "methodoverride",
+			"xmethodoverride", "forwardedmethod",
+			"xforwardedmethod":
+			return true
+		}
+		return false
+	}
+	verbOf := func(value string) string {
+		verb := ""
+		for _, part := range strings.Split(value, ",") {
+			part = normalizeMethod(strings.Trim(strings.TrimSpace(part), `"'`))
+			if part == "" || part == "{redacted}" {
+				return ""
+			}
+			if verb == "" {
+				verb = part
+			} else if part != verb {
+				return ""
+			}
+		}
+		return verb
+	}
+	for _, h := range ex.RequestHeaders {
+		if h.Present && carrier(h.Name) {
+			if v := verbOf(h.Value); v != "" {
+				return v
+			}
+		}
+	}
+	if parsed, err := parseBrowserURL(ex.URL); err == nil {
+		for key, values := range parsed.Query() {
+			if !carrier(key) {
+				continue
+			}
+			for _, v := range values {
+				if verb := verbOf(v); verb != "" {
+					return verb
+				}
+			}
+		}
+	}
+	if form, err := url.ParseQuery(ex.RequestBody); err == nil {
+		for key, values := range form {
+			if !carrier(key) {
+				continue
+			}
+			for _, v := range values {
+				if verb := verbOf(v); verb != "" {
+					return verb
+				}
+			}
+		}
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(ex.RequestBody), &obj) == nil {
+		for key, v := range obj {
+			if str, ok := v.(string); ok && carrier(key) {
+				if verb := verbOf(str); verb != "" {
+					return verb
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func foldCarrierKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			return r
+		}
+		return -1
+	}, strings.TrimSpace(key))
 }

@@ -13,23 +13,28 @@ import (
 // read: the title verb follows the oracle finding class.
 func TestBuildTitlePerFindingClass(t *testing.T) {
 	cases := []struct {
-		class oracle.Class
-		verb  string
-		title string
+		class  oracle.Class
+		method string
+		verb   string
+		title  string
 	}{
-		{oracle.ClassObjectDelete, "deleted",
+		{oracle.ClassObjectDelete, "DELETE", "deleted",
 			"BOLA: bob deleted alice's private object"},
-		{oracle.ClassObjectWrite, "modified",
+		{oracle.ClassObjectWrite, "PATCH", "modified",
 			"BOLA: bob modified alice's private object"},
-		{oracle.ClassStateTransition, "transitioned state of",
+		{oracle.ClassStateTransition, "POST", "transitioned state of",
 			"BOLA: bob transitioned state of alice's private object"},
-		{oracle.ClassObjectRead, "accessed",
+		{oracle.ClassObjectRead, "GET", "accessed",
 			"BOLA: bob accessed alice's private object"},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.class), func(t *testing.T) {
 			in, _ := confirmedInput(t)
 			in.Decision.Class = tc.class
+			// Recorded legs must show the verb the
+			// class names (lane H).
+			in.First.Exchange.Method = tc.method
+			in.Second.Exchange.Method = tc.method
 			pack, err := Build(in)
 			if err != nil {
 				t.Fatal(err)

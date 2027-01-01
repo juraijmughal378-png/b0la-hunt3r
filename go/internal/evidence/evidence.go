@@ -295,6 +295,23 @@ func Build(in Input) (Pack, error) {
 		// rather than mislabel the finding class.
 		return Pack{}, fmt.Errorf("evidence pack: function evidence requires a function_level decision, got class %q", d.Class)
 	}
+	switch d.Class {
+	case oracle.ClassObjectWrite, oracle.ClassObjectDelete,
+		oracle.ClassStateTransition:
+		// The title names a destructive verb (lane H
+		// 2027-01-01): it must be backed by write
+		// evidence or a state-changing recorded leg,
+		// or the pack attests a delete/modify its own
+		// exchanges never showed (plain GET legs
+		// built a valid "bob deleted ..." pack).
+		if in.Write == nil &&
+			(!legExchangeStateChanging(in.First.Exchange) ||
+				!legExchangeStateChanging(in.Second.Exchange)) {
+			return Pack{}, fmt.Errorf(
+				"evidence pack: %s decision requires write evidence or a state-changing recorded leg, got %s/%s legs with no write section",
+				d.Class, in.First.Exchange.Method, in.Second.Exchange.Method)
+		}
+	}
 	// A function-level decision is BFLA even when the
 	// caller supplied no Function detail block.
 	isFunction := in.Function != nil || d.Class == oracle.ClassFunctionLevel
