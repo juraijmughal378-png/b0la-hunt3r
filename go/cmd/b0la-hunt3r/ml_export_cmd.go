@@ -22,7 +22,10 @@ import (
 // oracle still confirms every finding.
 //
 // Exit 0 on success, 2 on usage errors.
-func cmdMLExport(argv []string, stdout, stderr io.Writer) int {
+func cmdMLExport(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r ml-export [--rows N] [--seed S] " +
 		"[--v2] [--out <dataset.csv>] [--export <export.json> --owner <label> --other <label>]"
 	rows, seed := 20000, int64(20261217)

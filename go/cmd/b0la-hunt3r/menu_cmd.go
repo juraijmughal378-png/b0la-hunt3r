@@ -22,17 +22,47 @@ const menuMaxLine = 8192
 // boundary. EOF without a newline returns what arrived,
 // exactly as the previous ReadString call did.
 func readMenuLine(r *bufio.Reader) string {
+	line, _ := readMenuLineBounded(r)
+	return line
+}
+
+// readMenuLineBounded is readMenuLine plus an overflow
+// signal: a line whose content (newline excluded) is
+// longer than menuMaxLine reports overflow, so callers
+// refuse it instead of acting on the retained prefix.
+// Without the signal, "16" padded past the cap with a
+// garbage suffix trimmed to a valid choice, and a real
+// path padded past the cap opened as if the suffix had
+// never been typed (lane F 2027-01-01).
+func readMenuLineBounded(r *bufio.Reader) (string, bool) {
 	var buf []byte
+	content := 0
+	var last byte
 	for {
 		chunk, err := r.ReadSlice('\n')
+		body := chunk
+		if err == nil && len(body) > 0 && body[len(body)-1] == '\n' {
+			body = body[:len(body)-1]
+		}
+		content += len(body)
+		if len(body) > 0 {
+			last = body[len(body)-1]
+		}
 		if room := menuMaxLine - len(buf); room > 0 {
-			if len(chunk) > room {
-				chunk = chunk[:room]
+			keep := chunk
+			if len(keep) > room {
+				keep = keep[:room]
 			}
-			buf = append(buf, chunk...)
+			buf = append(buf, keep...)
 		}
 		if err != bufio.ErrBufferFull {
-			return string(buf)
+			// A trailing CR (CRLF line ending) is not
+			// content: it must not shrink the usable
+			// cap by one versus LF.
+			if last == '\r' {
+				content--
+			}
+			return string(buf), content > menuMaxLine
 		}
 	}
 }
@@ -49,7 +79,7 @@ func cmdMenuArgs(argv []string, stdout, stderr io.Writer) int {
 }
 
 // cmdMenu is the interactive launcher (CLI 198): it prints the
-// [1]-[15] menu, reads one choice from stdin, and routes it. It is
+// [1]-[16] menu, reads one choice from stdin, and routes it. It is
 // single-shot (no loop), so EOF on stdin yields an empty choice
 // and the invalid-choice exit 1 rather than a hang or a re-prompt.
 func cmdMenu(stdout, stderr io.Writer) int {
@@ -57,7 +87,10 @@ func cmdMenu(stdout, stderr io.Writer) int {
 }
 
 // cmdMenuIO is cmdMenu with stdin injected for tests.
-func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
+func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	red, cyan, green, yellow, magenta, reset := "\033[31m\033[1m", "\033[36m\033[1m", "\033[32m\033[1m", "\033[33m\033[1m", "\033[35m\033[1m", "\033[0m"
 	fmt.Fprintln(stdout, red+"██████╗  ██████╗ ██╗      █████╗       ██╗  ██╗██╗   ██╗███╗   ██╗████████╗██████╗ ██████╗"+reset)
 	fmt.Fprintln(stdout, red+"██╔══██╗██╔═████╗██║     ██╔══██╗      ██║  ██║██║   ██║████╗  ██║╚══██╔══╝╚════██╗██╔══██╗"+reset)
@@ -81,19 +114,52 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, cyan+"[13] Telemetry BOLA join (telemetry-bola)"+reset)
 	fmt.Fprintln(stdout, cyan+"[14] False-positive triage (fp-triage)"+reset)
 	fmt.Fprintln(stdout, cyan+"[15] Normalisation audit (norm-audit)"+reset)
+	fmt.Fprintln(stdout, cyan+"[16] Mutation audit (mutation-audit)"+reset)
 	fmt.Fprintln(stdout, cyan+"[0] Exit"+reset)
 	fmt.Fprint(stdout, yellow+"\nEnter your choice: "+reset)
 	r := bufio.NewReader(stdin)
-	choice := strings.TrimSpace(readMenuLine(r))
+	choiceLine, choiceOverflow := readMenuLineBounded(r)
+	choice := strings.TrimSpace(choiceLine)
+	if choiceOverflow {
+		choice = ""
+	}
+	askOverflow := false
 	ask := func(p string) string {
+		if askOverflow {
+			// Already refused: do not prompt for more
+			// answers the routed command will never use.
+			return ""
+		}
 		fmt.Fprint(stdout, yellow+p+reset)
-		return strings.TrimSpace(readMenuLine(r))
+		line, overflow := readMenuLineBounded(r)
+		if overflow {
+			askOverflow = true
+		}
+		return strings.TrimSpace(line)
+	}
+	// tooLong reports (once per routed command) that a
+	// follow-up answer exceeded the line cap and was
+	// refused rather than truncated into a path.
+	tooLong := func() bool {
+		if askOverflow {
+			fmt.Fprintln(stderr, "ERROR: input line too long")
+			return true
+		}
+		return false
 	}
 	switch choice {
 	case "1":
-		return cmdAnalyze([]string{ask("Export file: ")}, stdout, stderr)
+		path := ask("Export file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdAnalyze([]string{path}, stdout, stderr)
 	case "2":
-		return cmdValidateConfig([]string{ask("Config file: ")}, stdout, stderr)
+		path := ask("Config file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdValidateConfig([]string{path}, stdout, stderr)
 	case "3":
 		return run([]string{"replay", "--help"}, stdout, stderr)
 	case "4":
@@ -112,38 +178,70 @@ func cmdMenuIO(stdin io.Reader, stdout, stderr io.Writer) int {
 	case "9":
 		// permplan (CLI 199) planning only: prompt for the
 		// request file, like [1]/[2] prompt for theirs.
-		return cmdPermplan([]string{ask("Permplan request file: ")}, stdout, stderr)
+		path := ask("Permplan request file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdPermplan([]string{path}, stdout, stderr)
 	case "10":
 		// perm-coverage (CLI 200) offline accounting:
 		// prompt for the plan and executed-record files.
 		plan := ask("Plan file (permplan --json output): ")
 		executed := ask("Executed record file: ")
+		if tooLong() {
+			return 2
+		}
 		return cmdPermCoverage([]string{plan, executed}, stdout, stderr)
 	case "11":
 		// perm-diff (CLI 201) offline regression gate:
 		// prompt for baseline and current coverage reports.
 		baseline := ask("Baseline coverage report file: ")
 		current := ask("Current coverage report file: ")
+		if tooLong() {
+			return 2
+		}
 		return cmdPermDiff([]string{baseline, current}, stdout, stderr)
 	case "12":
 		// perm-trend (CLI 202): three snapshots in order.
 		first := ask("First coverage report file: ")
 		second := ask("Second coverage report file: ")
 		third := ask("Third coverage report file: ")
+		if tooLong() {
+			return 2
+		}
 		return cmdPermTrend([]string{first, second, third}, stdout, stderr)
 	case "13":
 		// telemetry-bola (CLI 203): passive join file.
-		return cmdTelemetryBola([]string{ask("Telemetry file (access+auth+ownership JSON): ")}, stdout, stderr)
+		path := ask("Telemetry file (access+auth+ownership JSON): ")
+		if tooLong() {
+			return 2
+		}
+		return cmdTelemetryBola([]string{path}, stdout, stderr)
 	case "14":
 		// fp-triage (CLI 204): recorded cases file.
-		return cmdFPTriage([]string{ask("FP triage cases file: ")}, stdout, stderr)
+		path := ask("FP triage cases file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdFPTriage([]string{path}, stdout, stderr)
 	case "15":
 		// norm-audit (CLI 205): recorded cases file.
-		return cmdNormAudit([]string{ask("Norm audit cases file: ")}, stdout, stderr)
+		path := ask("Norm audit cases file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdNormAudit([]string{path}, stdout, stderr)
+	case "16":
+		// mutation-audit (CLI 206): recorded cases file.
+		path := ask("Mutation audit cases file: ")
+		if tooLong() {
+			return 2
+		}
+		return cmdMutationAudit([]string{path}, stdout, stderr)
 	case "0":
 		return 0
 	default:
-		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 15 (0 to exit)."+reset)
+		fmt.Fprintln(stdout, red+"Invalid choice. Please enter 1 to 16 (0 to exit)."+reset)
 		return 1
 	}
 }

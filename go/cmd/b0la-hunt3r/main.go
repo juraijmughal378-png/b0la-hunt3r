@@ -156,7 +156,7 @@
 //	plan-lint <plan.json> [...]   offline authz-matrix plan lint
 //	matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]
 //	                           matrix JSON to client Markdown report
-//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
+//	client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--mutation-audit <mutation-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]
 //	                           evidence packs + matrix JSON to one client report (confirmed only)
 //	authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]
 //	                           batch write/delete authorization matrix
@@ -468,7 +468,7 @@
 //	verify-pack [--json] [--signature <file> --pubkey <hex>] <pack-dir> | --write-manifest [--force] [--json] <pack-dir> | --sign --signature-out <file> [--force] [--json] <pack-dir> | --keygen --key-out <file> [--force] [--json]  evidence pack integrity verify/seal (CLI 195)
 //	profile-diff [--profile P] [--content-type CT] [--baseline <file> ...] [--json] <a-file> <b-file>  content-type profile body diff, triage only (CLI 196)
 //	round2-plan [--json] <export.json> [...] | --shape --method M --path P [--content-type CT] [--body-kind K] [--allowlisted] [--omit-destructive]  verb/content-type mutation plan, planning only, redacted (CLI 197)
-//	menu  interactive launcher [1]-[15] (CLI 198, 2026-12-23)
+//	menu  interactive launcher [1]-[16] (CLI 198, 2026-12-23)
 //	permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]  spec-driven role-pair permutation plan, planning only, no traffic sent (CLI 199, 2026-12-25)
 //	perm-coverage [--json] [--require-complete] [--emit-untested] <plan.json> <executed.json>  permutation plan execution-coverage accounting, untested rows explicit, offline (CLI 200, 2026-12-26)
 //	perm-diff [--json] [--fail-on-regression] [--fail-on-new-untested] [--fail-on-new-confirmed] [--min-coverage <pct>] [--max-change-percent <pct>] [--emit-worklist] <baseline-coverage.json> <current-coverage.json>  baseline-vs-current coverage diff, regression gate, offline (CLI 201, 2026-12-27)
@@ -476,6 +476,7 @@
 //	telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>  passive access+auth+ownership join, violation labels, offline (CLI 203, 2026-12-29)
 //	fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>  false-positive triage: owner/attacker/unauthenticated marker proof, offline (CLI 204, 2026-12-30)
 //	norm-audit [--json] [--fail-on-dangerous] [--fail-on-risky] [--fail-on-unexplained] [--max-dangerous <n>] <cases.json>  normalisation audit: private paths never stripped before diffing, offline (CLI 205, 2026-12-31)
+//	mutation-audit [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>  mutation confirmation audit: marker/state effect only, offline (CLI 206, 2027-01-01)
 //	                           rank candidates by ML priority (order only, oracle confirms)
 //	                           offline verdict benchmark:
 //	                           Autorize-equivalent similarity
@@ -702,7 +703,22 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+// run is the single production entry point for every
+// subcommand, so it owns the stdout write check for all
+// of them (lane I 2027-01-01): a report or gate verdict
+// that could not be written must exit 2, never 0/1/3 —
+// the same bug the audit commands fixed individually,
+// closed here for the remaining gate-bearing and
+// report-printing commands (profile-diff, report-lint,
+// verify-pack, replay, matrix, the guard inventories,
+// legacy banner, menu, ...) without touching each one.
+// Exit 2 already means failure, so it is left as-is.
 func run(argv []string, stdout, stderr io.Writer) int {
+	cw := &checkedWriter{w: stdout}
+	return checkedExit(cw, stderr, runDispatch(argv, cw, stderr))
+}
+
+func runDispatch(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) > 0 {
 		switch argv[0] {
 		case "menu":
@@ -721,6 +737,8 @@ func run(argv []string, stdout, stderr io.Writer) int {
 			return cmdFPTriage(argv[1:], stdout, stderr)
 		case "norm-audit":
 			return cmdNormAudit(argv[1:], stdout, stderr)
+		case "mutation-audit":
+			return cmdMutationAudit(argv[1:], stdout, stderr)
 		case "validate-config":
 			return cmdValidateConfig(argv[1:], stdout, stderr)
 		case "login":
@@ -1133,7 +1151,10 @@ func run(argv []string, stdout, stderr io.Writer) int {
 
 // legacyMain preserves the Python CLI's original front end: banner,
 // status with no target, scope check with a bare target.
-func legacyMain(argv []string, stdout, stderr io.Writer) int {
+func legacyMain(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	var target string
 	for _, a := range argv {
 		if strings.HasPrefix(a, "-") {
@@ -1222,7 +1243,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r plan-lint <plan.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]")
-		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
+		fmt.Fprintln(stdout, "  b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--mutation-audit <mutation-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--post-reads <1-5>] [--settle-ms <0-10000>] [--out-dir <dir>] | markerless delete: --object-token <fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)")
 		fmt.Fprintln(stdout, "  b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <m>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]")
@@ -1372,6 +1393,7 @@ func legacyMain(argv []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  b0la-hunt3r telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>")
 		fmt.Fprintln(stdout, "  b0la-hunt3r norm-audit [--json] [--fail-on-dangerous] [--fail-on-risky] [--fail-on-unexplained] [--max-dangerous <n>] <cases.json>")
+		fmt.Fprintln(stdout, "  b0la-hunt3r mutation-audit [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>")
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "Try the bundled sample:  b0la-hunt3r analyze examples/sample-export.json")
 		return 0
@@ -1463,7 +1485,10 @@ func loadSpec(path string, stderr io.Writer) map[string]any {
 // Python `analyze` subcommand). The Go-only `--sarif <path>`
 // flag additionally writes the flagged verdicts as a SARIF
 // 2.1.0 log (internal/sarif) for CI / Code Scanning ingestion.
-func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
+func cmdAnalyze(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	// --sarif <path> may appear anywhere among the export
 	// paths. Wave 12: --sarif=<path> is accepted, a
 	// duplicate --sarif or an unknown flag is a usage
@@ -1636,7 +1661,10 @@ func cmdAnalyze(argv []string, stdout, stderr io.Writer) int {
 
 // cmdCoverage diffs an OpenAPI spec's operations against recorded
 // exports (mirrors the Python `coverage` subcommand).
-func cmdCoverage(argv []string, stdout, stderr io.Writer) int {
+func cmdCoverage(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r coverage --spec <spec.json> <export.json> [...]"
 	specPath, exports, ok := parseSpecFlag(argv, usage, stderr)
 	if !ok || len(exports) == 0 {
@@ -1705,7 +1733,10 @@ func cmdCoverage(argv []string, stdout, stderr io.Writer) int {
 // cmdExposure scans recorded exports for excessive data exposure
 // (mirrors the Python `exposure` subcommand). Field paths only —
 // values are never printed.
-func cmdExposure(argv []string, stdout, stderr io.Writer) int {
+func cmdExposure(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r exposure --spec <spec.json> <export.json> [...]"
 	specPath, exports, ok := parseSpecFlag(argv, usage, stderr)
 	if !ok || len(exports) == 0 {
@@ -1755,7 +1786,10 @@ func cmdExposure(argv []string, stdout, stderr io.Writer) int {
 // from an identities file (mirrors the Python `jwt-claims`
 // subcommand). Claim names and types only — token values are never
 // printed.
-func cmdJwtClaims(argv []string, stdout, stderr io.Writer) int {
+func cmdJwtClaims(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	if len(argv) != 1 {
 		fmt.Fprintln(stderr, "usage: b0la-hunt3r jwt-claims <identities.yaml>")
 		return 2
@@ -1807,7 +1841,10 @@ func cmdJwtClaims(argv []string, stdout, stderr io.Writer) int {
 
 // cmdDepgraph infers the producer -> consumer dependency graph
 // from an OpenAPI spec (mirrors the Python `depgraph` subcommand).
-func cmdDepgraph(argv []string, stdout, stderr io.Writer) int {
+func cmdDepgraph(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r depgraph --spec <spec.json>"
 	specPath, positional, ok := parseSpecFlag(argv, usage, stderr)
 	if !ok || len(positional) != 0 {
@@ -4154,7 +4191,10 @@ func cmdSafetyPolicy(argv []string, stdout, stderr io.Writer) int {
 // optional --spec adds the spec-side shadow and bulk
 // inventories. Signals are not findings. Exit 0 whether or
 // not any signal is found.
-func cmdSignals(argv []string, stdout, stderr io.Writer) int {
+func cmdSignals(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r signals [--spec <spec.json>] [--json] [--sarif <report.sarif>] [--md <report.md>] [--html <report.html>] [--calibration <label=truth.json:signals.json>] <export.json> [...]"
 	var specPath string
 	var sarifPath string
@@ -4380,7 +4420,10 @@ func cmdSignals(argv []string, stdout, stderr io.Writer) int {
 // Contract only: nothing is replayed and no finding is
 // confirmed here. Exit 0 when valid, 1 when the pack
 // breaks the contract, 2 on usage/read/parse errors.
-func cmdProofContract(argv []string, stdout, stderr io.Writer) int {
+func cmdProofContract(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r proof-contract <pack.json>"
 	if len(argv) != 1 {
 		fmt.Fprintln(stderr, usage)
@@ -4417,7 +4460,10 @@ func cmdProofContract(argv []string, stdout, stderr io.Writer) int {
 // overall and per-module precision/recall/F1, false
 // positives, false negatives, verdict mismatches and
 // unlabelled coverage gaps. Signals are not findings.
-func cmdCalibrate(argv []string, stdout, stderr io.Writer) int {
+func cmdCalibrate(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r calibrate <truth.json> <signals.json>"
 	if len(argv) != 2 {
 		fmt.Fprintln(stderr, usage)
@@ -4498,7 +4544,10 @@ func cmdCalibrate(argv []string, stdout, stderr io.Writer) int {
 // per-exchange milliseconds. Counts are deterministic;
 // timing is local to this machine and run. File loading is
 // not timed. Exit 0 on success, 2 on usage/read errors.
-func cmdBench(argv []string, stdout, stderr io.Writer) int {
+func cmdBench(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r bench [--iterations N] [--spec <spec.json>] <export.json> [...]"
 	args, err := bench.ParseArgs(argv)
 	if err != nil {
@@ -4567,7 +4616,10 @@ func pythonFloat(value float64) string {
 	return text
 }
 
-func cmdValidateConfig(argv []string, stdout, stderr io.Writer) int {
+func cmdValidateConfig(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	if len(argv) != 1 {
 		fmt.Fprintln(stderr, "usage: b0la-hunt3r validate-config <file>")
 		return 2
@@ -4641,7 +4693,10 @@ func loadManager(flowsPath, credsPath string, stderr io.Writer) (*session.Sessio
 // identities YAML the other subcommands consume (Week 2 session
 // management). Credentials come from a separate file the operator
 // keeps gitignored; only labels and status codes are ever printed.
-func cmdLogin(argv []string, stdout, stderr io.Writer) int {
+func cmdLogin(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r login --flows <flows.yaml> --creds <creds.yaml> --out <identities.yaml>"
 	flowsPath, credsPath, outPath, ok := parseLoginFlags(argv, usage, stderr)
 	if !ok {
@@ -4683,7 +4738,10 @@ func cmdLogin(argv []string, stdout, stderr io.Writer) int {
 // starting with # are ignored), or both, in that order.
 // --workers N parallelises the crawl within each identity (default
 // 1, sequential); identities already run concurrently.
-func cmdRecord(argv []string, stdout, stderr io.Writer) int {
+func cmdRecord(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r record --flows <flows.yaml> --creds <creds.yaml> --out-dir <dir> [--seeds-file <file>] [--workers N] [--headers] <url> [...]"
 	flowsPath, credsPath, outDir, seedsFile, urls, workers, headers, ok := parseRecordFlags(argv, usage, stderr)
 	if !ok {
@@ -4895,7 +4953,10 @@ func writeIdentitiesFile(ids []models.Identity, path string) error {
 // cmdImportHar converts a HAR capture into a Recorder export for one
 // identity (mirrors the Python `import-har` subcommand): the
 // capture's headers and cookies are dropped, never stored.
-func cmdImportHar(argv []string, stdout, stderr io.Writer) int {
+func cmdImportHar(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r import-har <file.har> --as <label> --out <export.json> [--headers]"
 	argv, ok := normalizeValueFlags(argv,
 		[]string{"--as", "--out"}, usage, stderr)

@@ -19,13 +19,14 @@ func TestLaneDWave3MenuBoundedLine(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "Invalid choice") {
 		t.Fatalf("huge choice: exit = %d, want 1 invalid", code)
 	}
-	// A huge follow-up answer is truncated to the cap
-	// and handed to the routed command, which fails
-	// cleanly on the nonexistent path.
+	// A huge follow-up answer is refused as too long
+	// (lane F 2027-01-01: truncation could silently
+	// turn an overlong line into a valid path), never
+	// handed to the routed command.
 	code, _, errOut := runMenuTimeout(t,
 		"1\n"+strings.Repeat("a", 1<<20)+"\n")
-	if code != 2 || !strings.Contains(errOut, "ERROR: cannot read export") {
-		t.Fatalf("huge path: exit = %d stderr = %q, want 2 cannot-read", code, errOut)
+	if code != 2 || !strings.Contains(errOut, "ERROR: input line too long") {
+		t.Fatalf("huge path: exit = %d stderr = %q, want 2 too-long", code, errOut)
 	}
 	// Discarding the over-cap remainder keeps the reader
 	// at a line boundary: the next line reads cleanly.

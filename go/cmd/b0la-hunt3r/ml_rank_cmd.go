@@ -18,7 +18,10 @@ import (
 // Path templates are shapes ({id}), never raw URLs.
 //
 // Exit 0 on success, 2 on usage errors.
-func cmdMLRank(argv []string, stdout, stderr io.Writer) int {
+func cmdMLRank(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r ml-rank --weights <weights.json> " +
 		"--owner <label> --other <label> <export.json> [...]"
 	weightsPath, owner, other := "", "", ""

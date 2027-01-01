@@ -107,7 +107,10 @@ type matrixRow struct {
 	DurationMillis  int64  `json:"duration_ms"`
 }
 
-func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) int {
+func cmdAuthzMatrix(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r authz-matrix --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] [--marker-file <path>] --plan <plan.json> [--json-out <file>]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--plan", "--json-out", "--workers", "--md-out", "--store"},

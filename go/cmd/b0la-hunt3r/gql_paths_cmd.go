@@ -19,7 +19,10 @@ import (
 // mutations are never rendered into the read query,
 // and a served path is a signal until the oracle
 // confirms it twice.
-func cmdGQLPaths(argv []string, stdout, stderr io.Writer) int {
+func cmdGQLPaths(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	var typeName string
 	var tested map[string]bool
 	var fields []string
