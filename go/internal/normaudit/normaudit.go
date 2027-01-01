@@ -34,6 +34,9 @@ package normaudit
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -408,15 +411,48 @@ func validMarker(m string) bool {
 	return len(distinct) >= 3 && len([]rune(folded)) >= 4
 }
 
+// encodedMarkerForms are the base64/hex/base32
+// renderings of a marker: a path carrying one carries
+// the private value exactly as the plain spelling does
+// (lane D 2027-01-01; fp-triage already searches these
+// forms for marker proof).
+func encodedMarkerForms(m string) []string {
+	raw := []byte(m)
+	b32 := base32.StdEncoding.EncodeToString(raw)
+	b32Hex := base32.HexEncoding.EncodeToString(raw)
+	hexForm := hex.EncodeToString(raw)
+	return []string{
+		base64.StdEncoding.EncodeToString(raw),
+		base64.RawStdEncoding.EncodeToString(raw),
+		base64.URLEncoding.EncodeToString(raw),
+		base64.RawURLEncoding.EncodeToString(raw),
+		hexForm, strings.ToUpper(hexForm),
+		b32,
+		base32.StdEncoding.WithPadding(base32.NoPadding).
+			EncodeToString(raw),
+		strings.ToLower(b32),
+		b32Hex,
+		base32.HexEncoding.WithPadding(base32.NoPadding).
+			EncodeToString(raw),
+		strings.ToLower(b32Hex),
+	}
+}
+
 // containsMarker matches on the folded form so case,
 // fullwidth, ligature, whitespace and zero-width
-// spellings of a marker are still recognised.
+// spellings of a marker are still recognised, and on
+// the encoded renderings above.
 func containsMarker(s string, markers []string) bool {
 	folded := foldMarkerText(s)
 	for _, m := range markers {
 		fm := foldMarkerText(m)
 		if fm != "" && strings.Contains(folded, fm) {
 			return true
+		}
+		for _, form := range encodedMarkerForms(m) {
+			if strings.Contains(s, form) {
+				return true
+			}
 		}
 	}
 	return false
@@ -1073,7 +1109,8 @@ func Build(in Input, opts Options) (Report, error) {
 			return Report{}, fmt.Errorf("normaudit: case %d owner and attacker are the same identity", i)
 		}
 		switch method {
-		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+			"LINK", "UNLINK", "PURGE", "QUERY":
 		default:
 			return Report{}, fmt.Errorf("normaudit: case %d method not allowed", i)
 		}
@@ -1267,10 +1304,13 @@ func Build(in Input, opts Options) (Report, error) {
 		// is still private data normalisation must not
 		// strip. Precomputed once with folded markers.
 		foldedMarkers := make([]string, 0, len(c.PrivateMarkers))
+		var encodedMarkers []string
 		for _, m := range c.PrivateMarkers {
 			if fm := foldMarkerText(m); fm != "" {
 				foldedMarkers = append(foldedMarkers, fm)
 			}
+			encodedMarkers = append(encodedMarkers,
+				encodedMarkerForms(m)...)
 		}
 		markerPaths := map[string]bool{}
 		if len(foldedMarkers) > 0 {
@@ -1286,6 +1326,14 @@ func Build(in Input, opts Options) (Report, error) {
 						if strings.Contains(fv, fm) {
 							markerPaths[p] = true
 							break
+						}
+					}
+					if !markerPaths[p] {
+						for _, form := range encodedMarkers {
+							if strings.Contains(v, form) {
+								markerPaths[p] = true
+								break
+							}
 						}
 					}
 				}
@@ -1821,7 +1869,8 @@ func ParseReport(raw []byte) (Report, error) {
 		}
 		seenID[fold(r.ID)] = true
 		switch r.Method {
-		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+			"LINK", "UNLINK", "PURGE", "QUERY":
 		default:
 			return Report{}, fmt.Errorf("normaudit: report row %d invalid", i)
 		}

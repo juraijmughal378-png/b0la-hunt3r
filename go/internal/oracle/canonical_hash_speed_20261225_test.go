@@ -2,6 +2,7 @@ package oracle
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"math/rand"
@@ -88,7 +89,10 @@ func TestCanonicalHashSpeedCorpusUnchanged(t *testing.T) {
 }
 
 // decodeEncodedToken must return the same distinct
-// decodings as trying hex + all four base64 encodings.
+// decodings as trying hex + all four base64 encodings
+// + the four base32 encodings (lane H 2027-01-01 added
+// base32 so proof and controls decode the same set;
+// the distinct-set promise itself is unchanged).
 func TestDecodeEncodedTokenDistinctSetUnchanged(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261225))
 	alphabet := []byte("abcXYZ019+/=-_gh")
@@ -118,6 +122,15 @@ func TestDecodeEncodedTokenDistinctSetUnchanged(t *testing.T) {
 			base64.RawStdEncoding, base64.RawURLEncoding,
 		} {
 			if raw, err := enc.DecodeString(token); err == nil {
+				add(raw)
+			}
+		}
+		for _, enc := range []*base32.Encoding{
+			base32.StdEncoding, base32.HexEncoding,
+			base32.StdEncoding.WithPadding(base32.NoPadding),
+			base32.HexEncoding.WithPadding(base32.NoPadding),
+		} {
+			if raw, err := enc.DecodeString(strings.ToUpper(token)); err == nil && len(raw) > 0 {
 				add(raw)
 			}
 		}

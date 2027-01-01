@@ -238,6 +238,25 @@ func ConfirmTwiceGraphQL(first, second GraphQLBoundRun) BoundOutcome {
 			what, boundShortHash(firstBinding.Hash), boundShortHash(secondBinding.Hash)))
 	}
 
+	// The operation must be able to have done what the
+	// class claims (lane H 2027-01-01, mirroring the
+	// bound-method class fit): a delete/write/transition
+	// bound to a GraphQL query operation is a relabelled
+	// record — queries do not delete.
+	switch combined.Class {
+	case ClassObjectWrite, ClassObjectDelete, ClassStateTransition:
+		for _, run := range []struct {
+			name string
+			body string
+		}{{"first", first.RequestBody}, {"second", second.RequestBody}} {
+			if !graphQLHasMutation(run.body) {
+				return downgrade(RuleGraphQLBindingMismatch, fmt.Sprintf(
+					"confirmed twice but the %s run's GraphQL operation is not a mutation and cannot prove a %s finding; not reportable",
+					run.name, combined.Class))
+			}
+		}
+	}
+
 	firstProof, proofErr := resolveProofHash(BoundRun{
 		ProofValue: first.ProofValue, ProofValueHash: first.ProofValueHash})
 	if proofErr != "" {
@@ -2303,4 +2322,31 @@ func (c *gqlCanonicaliser) canonicalJSONObject(
 		rendered = append(rendered, gqlPart("entry", pair.key, value))
 	}
 	return gqlPart(append([]string{"object"}, rendered...)...), nil
+}
+
+// graphQLHasMutation reports whether any envelope in
+// body selects a mutation operation. operationName
+// selects among named operations; an unselected
+// mutation in the document does not execute and does
+// not count.
+func graphQLHasMutation(body string) bool {
+	envelopes, _, err := parseGraphQLBody(body)
+	if err != nil {
+		return false
+	}
+	for _, env := range envelopes {
+		doc, err := parseGraphQLDocument(env.query)
+		if err != nil {
+			continue
+		}
+		for _, op := range doc.ops {
+			if env.operationName != "" && op.name != env.operationName {
+				continue
+			}
+			if op.opType == "mutation" {
+				return true
+			}
+		}
+	}
+	return false
 }

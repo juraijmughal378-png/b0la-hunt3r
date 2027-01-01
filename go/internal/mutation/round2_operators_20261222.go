@@ -196,6 +196,10 @@ var overrideCarrierNames = map[string]bool{
 	"x-override-method":    true,
 	"override-method":      true,
 	"-method":              true,
+	// Bare/legacy spellings the methodoverride
+	// inventory already judges (lane D 2027-01-01).
+	"http-method":        true,
+	"x-forwarded-method": true,
 }
 
 // unknownOverrideVerb marks an override carrier whose
@@ -399,7 +403,7 @@ func pairOverrideValues(pairs string) []string {
 // overrideCarrierAlt is every override carrier spelling
 // isOverrideKey judges, as a regex alternation for the
 // XML/YAML/multipart body scans (lane D 2026-12-31).
-const overrideCarrierAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]http[-_]method|x[-_]method|x[-_]override[-_]method|override[-_]method)`
+const overrideCarrierAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]forwarded[-_]method|x[-_]http[-_]method|x[-_]method|x[-_]override[-_]method|override[-_]method|http[-_]method)`
 
 var (
 	// An override attribute on any element
@@ -451,6 +455,11 @@ func bodyHasOverrideShape(body string) bool {
 		for _, token := range []string{
 			"_method", "method_override", "method-override",
 			"x-method", "override-method",
+			// PHP dot spellings of the same carriers
+			// (lane D 2027-01-01): method.override and
+			// .method arrive as method_override and
+			// _method after PHP's name conversion.
+			"method.override", ".method",
 		} {
 			if strings.Contains(lower, token) {
 				return true
@@ -723,7 +732,8 @@ func isOverrideKey(key string) bool {
 		"x-http-method-override", "x-method-override",
 		"x-http-method", "x-original-http-method",
 		"x-original-method", "x-method",
-		"x-override-method", "override-method":
+		"x-override-method", "override-method",
+		"http-method", "x-forwarded-method":
 		return true
 	}
 	return false

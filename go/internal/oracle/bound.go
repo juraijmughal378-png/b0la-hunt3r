@@ -285,6 +285,22 @@ func ConfirmTwiceBound(first, second BoundRun) BoundOutcome {
 	// ConfirmTwiceFunction wave 9): omitting it twice
 	// left a body-named target object entirely unbound.
 	// The legacy no-method form stays optional.
+	// The bound verb must be able to have done what the
+	// class claims (lane H 2027-01-01): two GET runs
+	// bound a state_deleted confirmation into a
+	// reportable delete. A read class is exempt — any
+	// verb's response can leak the marker — but a
+	// write/delete/transition over a safe verb is a
+	// relabelled record, not a reproduction.
+	switch combined.Class {
+	case ClassObjectWrite, ClassObjectDelete, ClassStateTransition:
+		switch boundMethod {
+		case "GET", "HEAD", "OPTIONS", "QUERY", "TRACE", "CONNECT":
+			return downgrade(RuleRequestBindingMismatch, fmt.Sprintf(
+				"confirmed twice but the bound HTTP method %s is not state-changing and cannot prove a %s finding; not reportable",
+				boundMethod, combined.Class))
+		}
+	}
 	switch boundMethod {
 	case "POST", "PUT", "PATCH", "QUERY":
 		if !bodySupplied {
