@@ -23,7 +23,9 @@ and quickstart, then:
   [fp-triage](fp-triage.md) false-positive triage
   (CLI 204, offline) and
   [norm-audit](norm-audit.md) normalisation audit
-  (CLI 205, offline).
+  (CLI 205, offline) and
+  [mutation-audit](mutation-audit.md) mutation
+  confirmation audit (CLI 206, offline).
 - [CLI catalogue](cli-catalogue.md) — every subcommand's
   usage line, generated from the binary.
 - [Tutorial](tutorial.md) — offline walkthrough on the
@@ -38,7 +40,7 @@ and quickstart, then:
   profile-diff, calibration corpora; §28 evidence-index,
   §29 permplan, §30 perm-coverage, §31 perm-diff,
   §32 perm-trend, §33 telemetry-bola, §34 fp-triage,
-  §35 norm-audit), with
+  §35 norm-audit, §36 mutation-audit), with
   expected verdicts from the 2026-12-16 live proof and an
   honest-limits section.
 - [Security](security.md) — threat model for the tool

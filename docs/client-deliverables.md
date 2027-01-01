@@ -265,3 +265,10 @@ triage-only.
   confirms, and `client-report --norm-audit` renders
   the accounting (MD+HTML). Offline; records and rules
   operator-supplied, authenticity not verified.
+- `mutation-audit` (CLI 206, 2027-01-01) confirms
+  mutation round-2 attempts only on marker receipt or
+  verified state effect; HEAD/OPTIONS spec behaviour
+  is never a finding, and `client-report
+  --mutation-audit` renders the accounting (MD+HTML).
+  Offline; records operator-supplied, authenticity
+  not verified.

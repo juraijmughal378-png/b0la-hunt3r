@@ -1,5 +1,42 @@
 # Changelog
 
+## 2027-01-01 (Week 5 day 3, local-only) — mutation confirmation audit, adversarial waves
+
+- **mutation-audit (CLI 206)**: offline confirmation
+  audit for mutation round-2 attempts (verb swap,
+  method override, content-type swap, duplicate
+  field). `confirmed` only on private-marker receipt
+  or verified state effect (planted read-back / object
+  gone 404-410) with the unmutated baseline refused;
+  HEAD/OPTIONS spec behaviour and Allow-header recon
+  are never findings; 2xx alone is
+  `accepted_no_effect`; marker in a refusal body is
+  inconclusive. Menu [16]; client-report
+  `--mutation-audit` MD+HTML. Example 6 cases,
+  gate exit 1 verified.
+- **Wave 2**: report rows bind methods/content
+  types (ParseReport forgery), split/transformed
+  marker receipt, oracle verb-binding + base32/
+  UTF-16 proof, proofcontract/existoracle/evidence
+  verb guards, client-report render-size bound and
+  Build pre-validation, menu overlong-line refusal, central checked-writer
+guard (write failure exits 2, never silent 0/1).
+- **Adversarial waves**: encoded-marker detection
+  (percent/JSON/HTML/base64/hex/zero-width/fullwidth/
+  homoglyph/gzip-base64), no-mutation and label-echo
+  refusal, delete/planted effect forgery closed,
+  schema-exact strict parsing, ParseReport forgery
+  recount; cmd marker redaction (case/escaped/
+  cross-case, query-token scrub, convertible labels);
+  client-report gate-reason folding and honesty
+  lines; methodoverride LINK/UNLINK/PURGE/QUERY and
+  carrier spellings, contenttypeguard MathML/SVG
+  scanner, fptriage/soft200/normaudit encoded-marker
+  and verb coverage, replay/mutation override
+  carriers.
+- Tests: 11,960 Go tests, 210 fuzz, 138 benchmarks,
+  224 internal packages, CLI 206, Python 202.
+
 ## 2026-12-31 (Week 5 day 2, local-only) — normalisation audit, adversarial waves
 
 - **norm-audit (CLI 205)**: audits whether response

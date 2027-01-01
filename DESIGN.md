@@ -3542,3 +3542,25 @@ CI gates `--fail-on-dangerous`, `--fail-on-risky`,
 `client-report --norm-audit` renders MD+HTML after
 strict ParseReport recount. Offline; records and rules
 operator-supplied, authenticity not verified.
+
+## 2027-01-01 — Mutation confirmation audit (CLI 206, Week 5 day 3)
+
+`mutation-audit` (`go/internal/mutationaudit`, menu
+[16]) audits recorded mutation round-2 attempts (verb
+swap, method override, content-type swap, duplicate
+field). Research 2027-01-01: HEAD mirroring GET and
+OPTIONS Allow recon are spec behaviour, not findings;
+verb tampering and content-type parser differentials
+confirm only on guarded-data return or verified state
+change. Verdicts: `confirmed` (marker receipt or
+planted/delete read-back effect, baseline refused),
+`enforced`, `spec_behaviour`, `accepted_no_effect`
+(2xx alone never confirms), `already_accessible`,
+`inconclusive` (never clean). Report rows bind
+methods/content types so ParseReport refuses
+no-mutation/HEAD-spec/DELETE-accepted forgeries.
+CI gates `--fail-on-confirmed`,
+`--fail-on-inconclusive`, `--max-confirmed`;
+`client-report --mutation-audit` renders MD+HTML
+after strict ParseReport recount. Offline; records
+operator-supplied, authenticity not verified.
