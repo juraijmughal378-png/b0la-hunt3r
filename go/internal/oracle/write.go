@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -251,7 +252,7 @@ func hashListed(hashes []string, label string) bool {
 // result and the expected canary marker.
 func SnapshotFrom(res replay.Result, marker string) Snapshot {
 	s := Snapshot{Status: res.Exchange.Status, TransportErr: res.TransportErr}
-	body := res.Exchange.ResponseBody
+	body := decodeUTF16View(res.Exchange.ResponseBody)
 	s.BodyEmpty = strings.TrimSpace(body) == ""
 	s.Exists = res.TransportErr == "" && res.Exchange.Status >= 200 && res.Exchange.Status < 300 &&
 		strings.TrimSpace(body) != ""
@@ -316,6 +317,7 @@ func SnapshotFrom(res replay.Result, marker string) Snapshot {
 // same hash as the raw spelling: re-spelling alone is
 // not an alteration.
 func CanonicalHash(body string) string {
+	body = decodeUTF16View(body)
 	// Parser-ambiguous JSON hashes raw: canonicalising
 	// through a last-wins decode would erase the first
 	// duplicate value, so two states a first-wins
@@ -695,6 +697,23 @@ func JudgeWrite(in WriteInput) Decision {
 		!sameIdentity(recordedOwner, owner) {
 		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
 		d.Reason = fmt.Sprintf("write replay record names owner %q, not owner label %q; identity binding mismatch, no judgement", recordedOwner, owner)
+		return d
+	}
+	// The verb binds the same way (lane H 2027-01-01):
+	// Method is caller-supplied, and a claimed DELETE
+	// over a recorded GET/PUT/HEAD exchange confirmed
+	// object_delete — the record never showed the verb
+	// the finding names. A recorded method that differs
+	// judges only when a method tunnel in the recorded
+	// request (override header, _method query/form/JSON
+	// carrier) names the claimed verb, which is that
+	// verb in effect. No recorded method keeps the
+	// legacy claimed-method judging.
+	if recorded := strings.ToUpper(strings.TrimSpace(in.Write.Exchange.Method)); recorded != "" &&
+		recorded != method && !writeTunnelNamesVerb(in.Write.Exchange, method) {
+		d.Verdict, d.Rule = Inconclusive, RuleStateAmbiguous
+		d.Reason = fmt.Sprintf("write replay was recorded as %q, not claimed method %q, and no method tunnel names it; verb binding mismatch, no judgement",
+			sanitizeFieldText(recorded), method)
 		return d
 	}
 	// Owner-session / throttling / redirect post-states
@@ -1998,4 +2017,115 @@ func markerJSONPath(body, marker string) string {
 		return ""
 	}
 	return walk(v, "")
+}
+
+// writeTunnelNamesVerb reports whether the recorded
+// request carries a method tunnel naming verb: an
+// override header (X-HTTP-Method-Override and kin), a
+// _method-style query or form carrier, a top-level JSON
+// carrier field, or a multipart carrier field. Carrier
+// names fold case and -_. separators (dot-spelled and
+// PHP-mangled names are the same carrier to the servers
+// that honour them); the value must name the verb
+// exactly (a comma-folded repetition of it counts, a
+// mixed list is ambiguous and binds nothing).
+func writeTunnelNamesVerb(ex models.Exchange, verb string) bool {
+	carrier := func(name string) bool {
+		switch foldCarrierName(name) {
+		case "method", "httpmethod", "xhttpmethod",
+			"xhttpmethodoverride", "methodoverride",
+			"xmethodoverride", "forwardedmethod",
+			"xforwardedmethod":
+			return true
+		}
+		return false
+	}
+	// Every carrier present must name the claimed verb:
+	// conflicting carriers (query says PUT, header says
+	// DELETE) leave which verb the server honoured
+	// unknowable offline, so neither binds (lane H).
+	found := false
+	agree := true
+	note := func(value string) {
+		found = true
+		for _, part := range strings.Split(value, ",") {
+			if strings.ToUpper(strings.Trim(strings.TrimSpace(part), `"'`)) != verb {
+				agree = false
+			}
+		}
+	}
+	for _, h := range ex.RequestHeaders {
+		if h.Present && carrier(h.Name) {
+			note(h.Value)
+		}
+	}
+	if u, err := url.Parse(ex.URL); err == nil {
+		for key, values := range u.Query() {
+			if !carrier(key) {
+				continue
+			}
+			for _, v := range values {
+				note(v)
+			}
+		}
+	}
+	body := ex.RequestBody
+	if body != "" {
+		if form, err := url.ParseQuery(body); err == nil {
+			for key, values := range form {
+				if !carrier(key) {
+					continue
+				}
+				for _, v := range values {
+					note(v)
+				}
+			}
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(body), &obj) == nil {
+			for key, v := range obj {
+				if str, ok := v.(string); ok && carrier(key) {
+					note(str)
+				}
+			}
+		}
+		// Multipart carrier field: name="_method" then
+		// the field value after the blank line.
+		for _, key := range []string{"_method", "method", "http_method"} {
+			needle := `name="` + key + `"`
+			i := strings.Index(body, needle)
+			if i < 0 {
+				continue
+			}
+			rest := body[i+len(needle):]
+			if j := strings.Index(rest, "\r\n\r\n"); j >= 0 {
+				rest = rest[j+4:]
+			} else if j := strings.Index(rest, "\n\n"); j >= 0 {
+				rest = rest[j+2:]
+			} else {
+				continue
+			}
+			if j := strings.IndexAny(rest, "\r\n"); j >= 0 {
+				rest = rest[:j]
+			}
+			note(rest)
+		}
+	}
+	return found && agree
+}
+
+// foldCarrierName lower-cases a carrier name and drops
+// the separators servers fold (-, _, ., space), so
+// "_method", "http.method" and "X-HTTP-Method-Override"
+// compare as the carriers they are.
+func foldCarrierName(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			return r
+		}
+		return -1
+	}, strings.TrimSpace(name))
 }

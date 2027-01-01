@@ -64,6 +64,7 @@ package soft200
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -2868,6 +2869,14 @@ func foldKey(k string) string {
 // byte is present.
 func canaryVariants(body string) []string {
 	variants := []string{body}
+	// A UTF-16 rendering interleaves NUL bytes through
+	// the marker; stripping them recovers the disclosed
+	// text (lane D 2027-01-01; fptriage already folds
+	// this rendering).
+	if strings.Contains(body, "\x00") {
+		variants = append(variants,
+			strings.ReplaceAll(body, "\x00", ""))
+	}
 	// A marker split by invisible format characters or
 	// a combining mark (zero-width, soft hyphen, word
 	// joiner, braille blank) is the same leaked marker
@@ -2933,7 +2942,19 @@ func canaryVariants(body string) []string {
 func encodedCanaryForms(canary string) []string {
 	raw := []byte(canary)
 	hexForm := hex.EncodeToString(raw)
+	// Base32 renderings are the same leaked marker as
+	// the base64/hex ones (lane D 2027-01-01).
+	b32 := base32.StdEncoding.EncodeToString(raw)
+	b32Hex := base32.HexEncoding.EncodeToString(raw)
 	return []string{
+		b32,
+		base32.StdEncoding.WithPadding(base32.NoPadding).
+			EncodeToString(raw),
+		strings.ToLower(b32),
+		b32Hex,
+		base32.HexEncoding.WithPadding(base32.NoPadding).
+			EncodeToString(raw),
+		strings.ToLower(b32Hex),
 		base64.StdEncoding.EncodeToString(raw),
 		base64.RawStdEncoding.EncodeToString(raw),
 		base64.URLEncoding.EncodeToString(raw),

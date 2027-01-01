@@ -1090,8 +1090,20 @@ func Validate(pack Pack) Result {
 		if len(allowedMethods) > 0 && !allowedMethods[method] {
 			add("%s.method %q is not in safety.methods", where, ex.Method)
 		}
-		if pack.Safety.WritesExcluded && writeMethods[method] {
+		if pack.Safety.WritesExcluded && stateChangingMethod(method) {
+			// Not just POST/PUT/PATCH/DELETE (lane H
+			// 2027-01-01): PURGE/LINK/UNLINK/MOVE and
+			// every other non-safe verb change state,
+			// exactly as the evidence builder judges
+			// recorded legs. A writes_excluded pack
+			// carrying one attests the opposite of
+			// what it seals.
 			add("%s.method %q is a write but safety.writes_excluded is true", where, ex.Method)
+		}
+		if pack.Safety.WritesExcluded {
+			if verb, ok := tunnelWriteVerb(ex.URL); ok {
+				add("%s.url carries a method tunnel to %s but safety.writes_excluded is true", where, verb)
+			}
 		}
 		if u, err := url.Parse(ex.URL); err != nil || u.Host == "" {
 			add("%s.url must be an absolute URL with a host", where)
@@ -1864,4 +1876,105 @@ func containsCredentialShapePlain(s string) bool {
 		}
 		from += idx + 3
 	}
+}
+
+// safeMethods are the verbs that never change state;
+// everything else is a write for writes_excluded
+// purposes, mirroring the evidence builder's leg judge
+// (lane H). QUERY is the safe-with-body verb.
+var safeMethods = map[string]bool{
+	"GET": true, "HEAD": true, "OPTIONS": true, "QUERY": true,
+}
+
+func stateChangingMethod(method string) bool {
+	return method != "" && !safeMethods[method]
+}
+
+// tunnelWriteVerb returns the state-changing verb a
+// _method-style query carrier in rawURL tunnels to, if
+// any. Carrier names fold case and -_. separators;
+// the value must name a non-safe verb exactly (a
+// comma-folded repetition counts, a mixed list binds
+// nothing). Pack exchanges carry no body or headers,
+// so the query is the only tunnel surface a pack can
+// record.
+func tunnelWriteVerb(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	// Matrix parameters ride in the path
+	// ("/items/42;_method=DELETE"): frameworks that
+	// honour them tunnel exactly like the query form.
+	for _, seg := range strings.Split(u.EscapedPath(), "/") {
+		if i := strings.IndexByte(seg, ';'); i >= 0 {
+			if verb, ok := carrierVerb(seg[i+1:]); ok {
+				return verb, true
+			}
+		}
+	}
+	for key, values := range u.Query() {
+		switch foldCarrierKey(key) {
+		case "method", "httpmethod", "xhttpmethod",
+			"xhttpmethodoverride", "methodoverride",
+			"xmethodoverride", "forwardedmethod",
+			"xforwardedmethod":
+		default:
+			continue
+		}
+		for _, v := range values {
+			verb := ""
+			for _, part := range strings.Split(v, ",") {
+				part = strings.ToUpper(strings.Trim(strings.TrimSpace(part), `"'`))
+				if verb == "" {
+					verb = part
+				} else if part != verb {
+					verb = ""
+					break
+				}
+			}
+			if stateChangingMethod(verb) && validMethodToken(verb) {
+				return verb, true
+			}
+		}
+	}
+	return "", false
+}
+
+func foldCarrierKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			return r + ('a' - 'A')
+		case r >= 'a' && r <= 'z' || r >= '0' && r <= '9':
+			return r
+		}
+		return -1
+	}, strings.TrimSpace(key))
+}
+
+// carrierVerb scans a ;/&-separated parameter string
+// for a method carrier naming a state-changing verb.
+func carrierVerb(params string) (string, bool) {
+	for _, pair := range strings.FieldsFunc(params, func(r rune) bool {
+		return r == ';' || r == '&'
+	}) {
+		key, value, found := strings.Cut(pair, "=")
+		if !found {
+			continue
+		}
+		switch foldCarrierKey(key) {
+		case "method", "httpmethod", "xhttpmethod",
+			"xhttpmethodoverride", "methodoverride",
+			"xmethodoverride", "forwardedmethod",
+			"xforwardedmethod":
+		default:
+			continue
+		}
+		verb := strings.ToUpper(strings.Trim(strings.TrimSpace(value), `"'`))
+		if stateChangingMethod(verb) && validMethodToken(verb) {
+			return verb, true
+		}
+	}
+	return "", false
 }

@@ -67,8 +67,10 @@ func TestReview20261228SnowflakeObjectIDNotNeighbour(t *testing.T) {
 	if pre.ObjectID != "9007199254740992" || post.ObjectID != "9007199254740993" {
 		t.Fatalf("snowflake ids collapsed: pre=%q post=%q", pre.ObjectID, post.ObjectID)
 	}
+	writeRes := result(200, `{}`)
+	writeRes.Exchange.Method = "PUT" // recorded verb binds the claim (lane H)
 	d := JudgeWrite(WriteInput{OwnerLabel: "alice", AccessedAs: "bob",
-		Method: "PUT", Pre: pre, Write: result(200, `{}`), Post: post})
+		Method: "PUT", Pre: pre, Write: writeRes, Post: post})
 	if d.Verdict == Confirmed {
 		t.Fatalf("neighbour-object post-state confirmed: %+v", d)
 	}
@@ -76,7 +78,7 @@ func TestReview20261228SnowflakeObjectIDNotNeighbour(t *testing.T) {
 	postSame := SnapshotFrom(result(200,
 		`{"id":9007199254740992,"body":"pwned"}`), marker)
 	d = JudgeWrite(WriteInput{OwnerLabel: "alice", AccessedAs: "bob",
-		Method: "PUT", Pre: pre, Write: result(200, `{}`), Post: postSame})
+		Method: "PUT", Pre: pre, Write: writeRes, Post: postSame})
 	if d.Verdict != Confirmed {
 		t.Fatalf("genuine same-object alteration must confirm: %+v", d)
 	}

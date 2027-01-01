@@ -467,14 +467,18 @@ func methodTunnelVerb(rawURL, body string) string {
 // x-override-method spellings the pair form already
 // judged, so the JSON/XML/YAML/multipart shapes judge
 // the same names as the query form.
-const tunnelParamAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]http[-_]method|x[-_]override[-_]method|override[-_]method|x[-_]method)`
+const tunnelParamAlt = `(?:_method|method[-_]override|http[-_]method[-_]override|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|x[-_]original[-_]http[-_]method|x[-_]original[-_]method|x[-_]forwarded[-_]method|x[-_]http[-_]method|x[-_]override[-_]method|override[-_]method|x[-_]method|http[-_]method)`
 
 var jsonMethodOverrideRe = regexp.MustCompile(
 	`(?i)["'](` + tunnelParamAlt + `|method)["']\s*:\s*(?:\[\s*)?["']([^"']+)["']`)
 
 var (
+	// PHP converts dots in multipart field names to
+	// underscores, so method.override and .method are
+	// the same carriers in this shape (lane D
+	// 2027-01-01); the pair form already folded dots.
 	multipartMethodOverrideRe = regexp.MustCompile(
-		`(?is)name\s*=\s*["']?` + tunnelParamAlt + `["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z-]*)`)
+		`(?is)name\s*=\s*["']?(?:` + tunnelParamAlt + `|method\.override|\.method)["']?[^\r\n]*(?:\r?\n[^\r\n]*)*?\r?\n\r?\n\s*([A-Za-z][A-Za-z-]*)`)
 	xmlMethodOverrideRe = regexp.MustCompile(
 		`(?is)<(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `(?:\s[^>]*)?>\s*([A-Za-z][A-Za-z-]*)\s*</(?:[A-Za-z0-9_-]+:)?` + tunnelParamAlt + `\s*>`)
 	xmlMethodOverrideAttrRe = regexp.MustCompile(
@@ -748,7 +752,8 @@ func tunnelVerbsIn(pairs string) []string {
 					"x-http-method-override", "x-method-override",
 					"x-http-method", "x-original-http-method",
 					"x-original-method", "x-method",
-					"x-override-method", "override-method":
+					"x-override-method", "override-method",
+					"http-method", "x-forwarded-method":
 					isTunnel, bare = true, false
 				case "method":
 					if !isTunnel {
@@ -2217,7 +2222,10 @@ func methodOverrideHeader(name string) bool {
 		"x-override-method", "override-method",
 		// mutation's carrier list (2026-12-29).
 		"x-original-http-method",
-		"-method":
+		"-method",
+		// Bare/legacy spellings the methodoverride
+		// inventory already judges (lane D 2027-01-01).
+		"http-method", "x-forwarded-method":
 		return true
 	}
 	return false
@@ -2569,7 +2577,7 @@ func validMethodToken(v string) bool {
 	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE",
 		"OPTIONS", "TRACE", "CONNECT", "QUERY",
 		"PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE",
-		"LOCK", "UNLOCK", "PURGE":
+		"LOCK", "UNLOCK", "PURGE", "LINK", "UNLINK":
 		return true
 	}
 	return false

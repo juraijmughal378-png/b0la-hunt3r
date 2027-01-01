@@ -26,6 +26,7 @@ package oracle
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/canary"
@@ -281,6 +283,73 @@ func sameIdentity(a, b string) bool {
 	return fa != "" && fa == fb
 }
 
+// decodeUTF16View returns the text a UTF-16 reader
+// sees when body is a UTF-16LE/BE rendering (lane H
+// 2027-01-01), or body unchanged. Detection is strict:
+// a BOM, or at least 90% of sampled byte pairs in one
+// consistent parity with a zero high byte beside a
+// printable low byte. Judging the decoded view keeps
+// proof, sharing declarations and state hashes in the
+// charset the server actually served: a UTF-16 public
+// object confirmed as BOLA, and a charset switch
+// between pre/post reads confirmed as alteration.
+func decodeUTF16View(body string) string {
+	raw := []byte(body)
+	bigEndian := false
+	// A BOM alone is not proof: binary garbage can
+	// start ff fe (fuzz wave8C prefix). The bytes after
+	// it must still show the parity pattern below.
+	bom := 0
+	if len(raw) >= 2 && raw[0] == 0xff && raw[1] == 0xfe {
+		bom = 2
+	} else if len(raw) >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
+		bom = 2
+		bigEndian = true
+	}
+	{
+		rest := raw[bom:]
+		if len(rest) < 8 || !strings.Contains(string(rest), "\x00") {
+			return body
+		}
+		sample := rest
+		if len(sample) > 512 {
+			sample = sample[:512]
+		}
+		pairs := len(sample) / 2
+		le, be := 0, 0
+		for i := 0; i < pairs; i++ {
+			lo, hi := sample[2*i], sample[2*i+1]
+			if hi == 0 && lo >= 0x09 && lo != 0x7f {
+				le++
+			}
+			if lo == 0 && hi >= 0x09 && hi != 0x7f {
+				be++
+			}
+		}
+		switch {
+		case le*10 >= pairs*9 && le > be:
+			bigEndian = false
+		case be*10 >= pairs*9 && be > le:
+			bigEndian = true
+		default:
+			return body
+		}
+		raw = rest
+	}
+	if len(raw)%2 == 1 {
+		raw = raw[:len(raw)-1]
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		if bigEndian {
+			units[i] = uint16(raw[2*i])<<8 | uint16(raw[2*i+1])
+		} else {
+			units[i] = uint16(raw[2*i+1])<<8 | uint16(raw[2*i])
+		}
+	}
+	return string(utf16.Decode(units))
+}
+
 // Judge classifies one replay deterministically.
 func Judge(in Input) Decision {
 	ownerLabel := strings.TrimSpace(in.OwnerLabel)
@@ -372,6 +441,11 @@ func Judge(in Input) Decision {
 		d.Reason = "HEAD response carries no body, but a body was recorded; inconsistent evidence record, cannot judge"
 		return d
 	}
+
+	// Judge the charset the server served (lane H):
+	// sharing declarations and field paths parse the
+	// decoded view, not NUL-riddled bytes.
+	body = decodeUTF16View(body)
 
 	// A downgraded proof (shared/reflected/public) does not
 	// mask a second, clean proof in the same body: record
@@ -540,6 +614,42 @@ func Judge(in Input) Decision {
 
 	if downgrade != nil {
 		return *downgrade
+	}
+
+	// Header-only proof (lane H): the marker/private
+	// value rode in a recorded response header (Location,
+	// Content-Disposition, ETag) while the body stayed
+	// clean. The controls are body-only, so this cannot
+	// confirm — but judging it NOT_CONFIRMED would call
+	// a header leak enforced. INCONCLUSIVE, never clean.
+	for _, h := range res.Exchange.ResponseHeaders {
+		if !h.Present || h.Value == "" {
+			continue
+		}
+		if in.Registry != nil {
+			for _, marker := range bodyMarkers(h.Value) {
+				owner, ok := in.Registry.OwnerOf(marker)
+				if ok && sameIdentity(owner, ownerLabel) &&
+					!sameIdentity(owner, accessedAs) &&
+					!reflectedInRequest(res, marker) {
+					d.Verdict, d.Rule = Inconclusive, RuleUnproven2xx
+					d.MarkerHash = canary.Hash(marker)
+					d.Reason = "owner canary marker appears in a response header, not the body; body-only controls cannot judge a header leak — capture header controls and re-run"
+					return d
+				}
+			}
+		}
+		for _, pv := range in.PrivateValues {
+			value := strings.TrimSpace(pv.Value)
+			if len(value) >= MinPrivateValueLen &&
+				containsValue(h.Value, value) &&
+				!reflectedInRequest(res, value) {
+				d.Verdict, d.Rule = Inconclusive, RuleUnproven2xx
+				d.Field = sanitizeFieldText(strings.TrimSpace(pv.Field))
+				d.Reason = "owner private value appears in a response header, not the body; body-only controls cannot judge a header leak — capture header controls and re-run"
+				return d
+			}
+		}
 	}
 
 	if status >= 200 && status < 300 && len(in.ObjectID) >= 4 &&
@@ -983,6 +1093,29 @@ func (m valueMatcher) containsMode(haystack string, bounded bool) bool {
 }
 
 func spellingsOccur(haystack, needle string, spellings []string, bounded, email bool) bool {
+	if spellingsOccurIn(haystack, needle, spellings, bounded, email) {
+		return true
+	}
+	// MIME-wrapped encoded spelling (lane H): line
+	// breaks split the encoding, so also search the
+	// whitespace-joined text — the join the control
+	// side already applies. Only encoded spellings
+	// search the joined text, and halves separated by
+	// other content still cannot combine.
+	if strings.ContainsAny(haystack, "\r\n") && len(haystack) <= maxDecodeBytes {
+		joined := strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\n':
+				return -1
+			}
+			return r
+		}, haystack)
+		return spellingsOccurIn(joined, needle, spellings, bounded, email)
+	}
+	return false
+}
+
+func spellingsOccurIn(haystack, needle string, spellings []string, bounded, email bool) bool {
 	if len(haystack) < len(needle) {
 		return false
 	}
@@ -1303,6 +1436,16 @@ func encodedSpellings(needle string) []string {
 		base64.RawURLEncoding.EncodeToString(raw),
 		hex.EncodeToString(raw),
 		strings.ToUpper(hex.EncodeToString(raw)),
+		// Base32 (std/hex, padded or not, either case):
+		// lane D taught soft200/fptriage this spelling
+		// 2027-01-01, but the judge still missed it and
+		// called the body enforced (lane H).
+		base32.StdEncoding.EncodeToString(raw),
+		base32.HexEncoding.EncodeToString(raw),
+		base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw),
+		base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(raw),
+		strings.ToLower(base32.StdEncoding.EncodeToString(raw)),
+		strings.ToLower(base32.HexEncoding.EncodeToString(raw)),
 		fullwidthSpelling(needle),
 	}
 	percent := func(s string, upper bool) string {
@@ -1627,6 +1770,29 @@ func bodyMarkers(body string) []string {
 			out = append(out, m)
 		}
 	}
+	// MIME-wrapped encoded marker (lane H): the line
+	// breaks split the token, so also scan the
+	// whitespace-joined text — the same join the
+	// control side already applies, or a wrapped leak
+	// judges enforced while a wrapped echo downgrades.
+	// Only whitespace joins, so halves separated by
+	// other content cannot combine, and the decoded
+	// marker must still match exactly.
+	if strings.ContainsAny(body, "\r\n") && len(body) <= maxDecodeBytes {
+		joined := strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\n':
+				return -1
+			}
+			return r
+		}, body)
+		for _, m := range encodedTokenMarkers(joined) {
+			if !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
 	for _, variant := range decodedVariants(body) {
 		found := canary.FindMarkers(variant)
 		// Case-normalised spelling of the same marker.
@@ -1770,6 +1936,33 @@ func decodeEncodedToken(token string) [][]byte {
 			out = append(out, raw)
 		}
 	}
+	// Base32 wrapped tokens (lane H): a field served
+	// base32-encoded still served the value, and a
+	// control echoing it base32 must downgrade the raw
+	// proof — proof and control decode the same set.
+	// Lower-case renderings decode via the upper-case
+	// form; the alphabets reject what they cannot read,
+	// and a garbage decoding simply holds no marker.
+	upper := strings.ToUpper(token)
+	for _, b32 := range []*base32.Encoding{
+		base32.StdEncoding, base32.HexEncoding,
+		base32.StdEncoding.WithPadding(base32.NoPadding),
+		base32.HexEncoding.WithPadding(base32.NoPadding),
+	} {
+		raw, err := b32.DecodeString(upper)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		dup := false
+		for _, prev := range out {
+			if bytes.Equal(prev, raw) {
+				dup = true
+			}
+		}
+		if !dup {
+			out = append(out, raw)
+		}
+	}
 	return out
 }
 
@@ -1839,6 +2032,17 @@ func spellingTransforms(s string) []string {
 	}
 	if folded := foldSpellingVariant(s); folded != s {
 		out = append(out, folded)
+	}
+	if strings.Contains(s, "\x00") {
+		// UTF-16LE/BE rendering (charset=utf-16 bodies,
+		// lane H): ASCII rides with a NUL beside every
+		// byte, so the NUL-stripped view is the text a
+		// UTF-16 reader sees. canary.MaskMarkers already
+		// treats a NUL-split marker as the marker; the
+		// judge must see the same spelling in proof and
+		// in controls, or it calls a UTF-16 leak
+		// enforced and lets a UTF-16 echo confirm raw.
+		out = append(out, strings.ReplaceAll(s, "\x00", ""))
 	}
 	return out
 }
