@@ -17,6 +17,8 @@ import (
 // sequentiality. Offline, no traffic.
 func cmdTelemetryBola(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r telemetry-bola [--json] [--fail-on-violation] [--fail-on-state-changing] [--fail-on-enumeration] [--max-violations <n>] <telemetry.json>"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	opts := telemetrybola.Options{}
 	var positional []string
@@ -118,6 +120,10 @@ func cmdTelemetryBola(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", cw.err)
+		return 2
 	}
 	if rep.Gate.Tripped {
 		return 1

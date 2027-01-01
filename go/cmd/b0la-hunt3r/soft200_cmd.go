@@ -52,7 +52,10 @@ type soft200View struct {
 	Soft200 bool   `json:"soft200"`
 }
 
-func cmdSoft200Judge(argv []string, stdout, stderr io.Writer) int {
+func cmdSoft200Judge(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	asJSON := false
 	var files []string
 	for _, a := range argv {

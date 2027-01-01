@@ -155,7 +155,10 @@ type reportLintIssueView struct {
 	Message   string `json:"message"`
 }
 
-func cmdReportLint(argv []string, stdout, stderr io.Writer) int {
+func cmdReportLint(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	asJSON := false
 	asSARIF := false
 	var files []string

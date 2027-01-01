@@ -59,7 +59,10 @@ const taxonomyHonestyNote = "classification only: descriptors are assumed " +
 	"or signature was checked; verify packs with verify-pack and " +
 	"--signature with an out-of-band public key)."
 
-func cmdTaxonomy(argv []string, stdout, stderr io.Writer) int {
+func cmdTaxonomy(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	path := ""
 	asJSON := false
 	seenFlag := map[string]bool{}

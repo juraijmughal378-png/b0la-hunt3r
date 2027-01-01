@@ -66,7 +66,10 @@ type verifyPackWriteView struct {
 	ChainSHA256 string `json:"chain_sha256"`
 }
 
-func cmdVerifyPack(argv []string, stdout, stderr io.Writer) int {
+func cmdVerifyPack(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	writeManifest, force, asJSON, sign, keygen := false, false, false, false, false
 	signaturePath, signatureOut, pubkeyHex, keyOut := "", "", "", ""
 	seenFlag := map[string]bool{}

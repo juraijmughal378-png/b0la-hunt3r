@@ -21,7 +21,10 @@ import (
 // Autorize itself has not been run (no Burp).
 //
 // Exit 0 on success, 2 on usage errors.
-func cmdSimilarityBench(argv []string, stdout, stderr io.Writer) int {
+func cmdSimilarityBench(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r similarity-bench [--iterations N]"
 	iterations := verdictbench.DefaultIterations
 	seen := false // wave 12: duplicate --iterations is a usage error

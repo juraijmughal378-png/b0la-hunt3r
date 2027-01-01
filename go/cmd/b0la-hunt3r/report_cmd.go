@@ -14,6 +14,7 @@ import (
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/labplan"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutation"
+	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/mutationaudit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/normaudit"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packsign"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/packverify"
@@ -30,7 +31,10 @@ import (
 // matrix plan before any traffic exists, and turn a
 // matrix JSON result into a client Markdown report.
 
-func cmdPlanLint(argv []string, stdout, stderr io.Writer) int {
+func cmdPlanLint(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r plan-lint <plan.json> [...]"
 	if len(argv) == 0 {
 		fmt.Fprintln(stderr, usage)
@@ -110,7 +114,10 @@ func normalizeValueFlags(argv, valueFlags []string, usage string, stderr io.Writ
 	return out, true
 }
 
-func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
+func cmdMatrixReport(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r matrix-report --owner <label> --as <label> --in <matrix.json> [--out <report.md>]"
 	argv, ok := normalizeValueFlags(argv,
 		[]string{"--owner", "--as", "--in", "--out", "--format"}, usage, stderr)
@@ -161,7 +168,10 @@ func cmdMatrixReport(argv []string, stdout, stderr io.Writer) int {
 // gets read + PUT/PATCH/DELETE checks with restore.
 // The draft is a starting point — review it, plant a
 // canary, and plan-lint it before any traffic.
-func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
+func cmdDraftPlan(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r draft-plan --owner <label> [--peer <label>] [--out <plan.json>] <export.json> [...]"
 	// Glued forms, duplicates and empty/flag-like
 	// values refuse like every other command
@@ -232,7 +242,10 @@ func cmdDraftPlan(argv []string, stdout, stderr io.Writer) int {
 // recipes for the lab targets. Recipes are data, not
 // execution: verify endpoints against the running lab
 // before use (labs may be offline or changed).
-func cmdLabRecipes(argv []string, stdout, stderr io.Writer) int {
+func cmdLabRecipes(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r lab-recipes [--lab <name>]"
 	fs, ok := parseFlags(argv, []string{"--lab"}, nil, usage, stderr)
 	if !ok {
@@ -268,7 +281,10 @@ func cmdLabRecipes(argv []string, stdout, stderr io.Writer) int {
 
 // cmdEvidenceIndex indexes a directory of evidence
 // packs and validates each against the proof contract.
-func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
+func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r evidence-index [--out <index.md>] <packs-dir>"
 	argv, ok := normalizeValueFlags(argv,
 		[]string{"--out"}, usage, stderr)
@@ -337,7 +353,10 @@ func cmdEvidenceIndex(argv []string, stdout, stderr io.Writer) int {
 // object ID with another identity's ID at exactly one
 // location, for cross-identity replay. Offline: sends
 // no traffic.
-func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
+func cmdMutatePlan(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r mutate-plan --owner-id <id> --other-id <id> [--include-type-confusion] [--out <mutations.json>] <export.json> [...]"
 	argv, ok := normalizeValueFlags(argv,
 		[]string{"--owner-id", "--other-id", "--out"}, usage, stderr)
@@ -452,10 +471,13 @@ func cmdMutatePlan(argv []string, stdout, stderr io.Writer) int {
 // this command, so signature verification (and any
 // authenticity claim) stays with verify-pack --signature.
 // Offline; sends no traffic.
-func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
-	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
+func cmdClientReport(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
+	const usage = "usage: b0la-hunt3r client-report [--title <title>] [--client <name>] [--date <date>] [--matrix <matrix.json>] [--coverage <perm-coverage.json>] [--coverage-diff <perm-diff.json>] [--coverage-trend <perm-trend.json>] [--telemetry <telemetry-bola.json>] [--fp-triage <fp-triage.json>] [--norm-audit <norm-audit.json>] [--mutation-audit <mutation-audit.json>] [--owner <label>] [--as <label>] [--taxonomy] [--format md|html] [--out <report>] <pack.json> [...]"
 	argv, ok := normalizeValueFlags(argv,
-		[]string{"--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--owner", "--as", "--format", "--out"},
+		[]string{"--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--mutation-audit", "--owner", "--as", "--format", "--out"},
 		usage, stderr)
 	if !ok {
 		return 2
@@ -471,7 +493,7 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 				return 2
 			}
 			includeTaxonomy = true
-		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--owner", "--as", "--format", "--out":
+		case "--title", "--client", "--date", "--matrix", "--coverage", "--coverage-diff", "--coverage-trend", "--telemetry", "--fp-triage", "--norm-audit", "--mutation-audit", "--owner", "--as", "--format", "--out":
 			if i+1 >= len(argv) {
 				fmt.Fprintln(stderr, usage)
 				return 2
@@ -588,6 +610,19 @@ func cmdClientReport(argv []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		in.NormAudit = na
+	}
+	if values["--mutation-audit"] != "" {
+		raw, err := readBounded(values["--mutation-audit"], 32<<20)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: cannot read mutation-audit input: %s\n", errNoEcho(err, values["--mutation-audit"]))
+			return 2
+		}
+		ma, err := mutationAuditSummaryFromJSON(raw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		in.MutationAudit = ma
 	}
 	if values["--matrix"] != "" {
 		raw, err := readBounded(values["--matrix"], 32<<20)
@@ -844,6 +879,28 @@ func normAuditSummaryFromJSON(raw []byte) (*clientreport.NormAuditSummary, error
 		if r.Verdict == "dangerous_normalisation" && len(sum.DangerousLine) < 50 {
 			sum.DangerousLine = append(sum.DangerousLine, fmt.Sprintf("#%d %s %s owner %s attacker %s dangerous paths %s",
 				r.Index, r.Method, r.Path, r.Owner, r.Attacker, strings.Join(r.DangerousPaths, ",")))
+		}
+	}
+	return sum, nil
+}
+
+// mutationAuditSummaryFromJSON converts mutation-audit
+// --json after strict ParseReport recount (CLI 206).
+func mutationAuditSummaryFromJSON(raw []byte) (*clientreport.MutationAuditSummary, error) {
+	rep, err := mutationaudit.ParseReport(raw)
+	if err != nil {
+		return nil, fmt.Errorf("mutation-audit input refused: %w", err)
+	}
+	sum := &clientreport.MutationAuditSummary{
+		Total: rep.Total, Confirmed: rep.Confirmed, Enforced: rep.Enforced,
+		SpecBehaviour: rep.SpecBehaviour, AcceptedNoEffect: rep.AcceptedNoEffect,
+		AlreadyAccessible: rep.AlreadyAccessible, Inconclusive: rep.Inconclusive,
+		GateTripped: rep.Gate.Tripped, GateReasons: rep.Gate.Reasons,
+	}
+	for _, r := range rep.Rows {
+		if r.Verdict == "confirmed" && len(sum.ConfirmedLine) < 50 {
+			sum.ConfirmedLine = append(sum.ConfirmedLine, fmt.Sprintf("#%d %s %s owner %s attacker %s baseline %d mutated %d marker %v state_effect %v",
+				r.Index, r.Kind, r.Path, r.Owner, r.Attacker, r.BaselineStatus, r.MutatedStatus, r.MarkerInMutated, r.StateEffect))
 		}
 	}
 	return sum, nil

@@ -53,6 +53,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/matrixreport"
 	"github.com/juraijmughal378-png/b0la-hunt3r/go/internal/models"
@@ -108,6 +109,8 @@ type Input struct {
 	FPTriage *FPTriageSummary
 	// NormAudit renders norm-audit CLI 205 section.
 	NormAudit *NormAuditSummary
+	// MutationAudit renders mutation-audit CLI 206 section.
+	MutationAudit *MutationAuditSummary
 }
 
 // ManifestStatus is what the caller established about
@@ -292,6 +295,7 @@ type Report struct {
 	Telemetry       *TelemetrySummary
 	FPTriage        *FPTriageSummary
 	NormAudit       *NormAuditSummary
+	MutationAudit   *MutationAuditSummary
 
 	BySeverity map[string]int
 	ByClass    map[string]int
@@ -331,6 +335,30 @@ func Build(in Input) (Report, error) {
 			return Report{}, fmt.Errorf("evidence pack %d integrity labelling: %w", i+1, err)
 		}
 	}
+	// Validate every summary as supplied, before the
+	// scrubbing copy below (lane G 2027-01-01): scrub
+	// can shorten an over-long raw line into validity,
+	// which made Build accept what hand-built rendering
+	// omitted, and copying first meant scrubbing an
+	// unbounded summary before its size was ever
+	// checked. The stored copies are re-validated after
+	// scrubbing below, since scrub can also create
+	// duplicates.
+	if in.MLRanking != nil {
+		if err := in.MLRanking.Validate(); err != nil {
+			return Report{}, err
+		}
+	}
+	for _, validate := range []func() error{
+		in.Coverage.validate, in.CoverageDiff.validate,
+		in.CoverageTrend.validate, in.Telemetry.validate,
+		in.FPTriage.validate, in.NormAudit.validate,
+		in.MutationAudit.validate,
+	} {
+		if err := validate(); err != nil {
+			return Report{}, err
+		}
+	}
 	// Scrub stored header/matrix fields, not only at
 	// render time, so the Report value itself never
 	// carries a raw secret to another consumer
@@ -349,6 +377,7 @@ func Build(in Input) (Report, error) {
 		Telemetry:       copyTelemetry(in.Telemetry),
 		FPTriage:        copyFPTriage(in.FPTriage),
 		NormAudit:       copyNormAudit(in.NormAudit),
+		MutationAudit:   copyMutationAudit(in.MutationAudit),
 		IncludeTaxonomy: in.IncludeTaxonomy,
 		BySeverity:      map[string]int{},
 		ByClass:         map[string]int{},
@@ -377,6 +406,9 @@ func Build(in Input) (Report, error) {
 		return Report{}, err
 	}
 	if err := r.NormAudit.validate(); err != nil {
+		return Report{}, err
+	}
+	if err := r.MutationAudit.validate(); err != nil {
 		return Report{}, err
 	}
 	hosts := map[string]bool{}
@@ -1033,6 +1065,67 @@ func dupLineKey(line string) string {
 	return inlineFoldReplacer.Replace(s)
 }
 
+// maxSummaryListedBytes bounds the aggregate listed
+// lines (rows plus gate reasons) of one summary section
+// (lane G 2027-01-01). The per-line 4096 cap alone let a
+// summary list 10000 lines — ~41MB rendered per section,
+// ~123MB across fp-triage/norm-audit/mutation-audit,
+// more after HTML escaping — while the fp-triage
+// producer lists at most 50 rows and the sibling
+// sections mirror that shape. 256KiB leaves headroom
+// over it (50 rows even at the per-line cap) without
+// admitting a render blow-up.
+const maxSummaryListedBytes = 256 << 10
+
+// checkSummaryLines validates the listed lines of a
+// summary section: per-line and aggregate size, UTF-8,
+// and empty/duplicate rows under the scrubbed key. Both
+// the raw line and its scrubbed form must fit the caps
+// (lane G 2027-01-01): scrub can shorten an over-long
+// raw line into validity (zero-width padding stripped,
+// a long credential redacted) and can lengthen a line
+// at the cap (short emails become [redacted-email]), so
+// checking only one form made Build and hand-built
+// rendering disagree. The raw pass runs before any
+// scrubbing, so a hostile oversized summary is refused
+// without scrubbing megabytes first.
+func checkSummaryLines(label string, groups ...[]string) error {
+	rawTotal := 0
+	for _, group := range groups {
+		for _, line := range group {
+			if len(line) > 4096 || !utf8.ValidString(line) {
+				return fmt.Errorf("%s line too long or not UTF-8", label)
+			}
+			rawTotal += len(line)
+			if rawTotal > maxSummaryListedBytes {
+				return fmt.Errorf("%s listed lines exceed size bound", label)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	scrubbedTotal := 0
+	for _, group := range groups {
+		for _, line := range group {
+			scrubbed := scrub(strings.TrimSpace(line))
+			if len(scrubbed) > 4096 {
+				return fmt.Errorf("%s line too long or not UTF-8", label)
+			}
+			scrubbedTotal += len(scrubbed)
+			if scrubbedTotal > maxSummaryListedBytes {
+				return fmt.Errorf("%s listed lines exceed size bound", label)
+			}
+			key := strings.Join(strings.Fields(
+				inlineFoldReplacer.Replace(
+					strings.ReplaceAll(scrubbed, "\r\n", " "))), " ")
+			if key == "" || seen[key] {
+				return fmt.Errorf("%s empty or duplicated line", label)
+			}
+			seen[key] = true
+		}
+	}
+	return nil
+}
+
 func hasNonASCIIByte(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
@@ -1661,6 +1754,9 @@ func Markdown(r Report) string {
 	}
 	if r.NormAudit != nil {
 		b.WriteString(renderNormAuditMD(r.NormAudit))
+	}
+	if r.MutationAudit != nil {
+		b.WriteString(renderMutationAuditMD(r.MutationAudit))
 	}
 	if r.MLRanking != nil {
 		sec, err := RenderMLRankingSection(r.MLRanking)

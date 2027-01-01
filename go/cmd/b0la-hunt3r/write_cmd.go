@@ -161,7 +161,10 @@ func jsonExchange(label, method, url, body string) models.Exchange {
 // filled from the create response's JSON "id" field.
 // The marker file is written only after the owner
 // read-back proves the marker is stored.
-func cmdPlantCanary(argv []string, stdout, stderr io.Writer) int {
+func cmdPlantCanary(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r plant-canary --identities <f> --owner <label> --allow-writes [--allow <host,host>] --create-method <POST|PUT> --create-url <url> --create-body <json with {{marker}}> --read-url <url, may contain {{id}}> --marker-file <path> [--out-export <export.json>] [--force]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--allow", "--create-method", "--create-url", "--create-body", "--read-url", "--marker-file", "--out-export"},
@@ -340,7 +343,10 @@ func findObjectID(v any, depth int) string {
 // reportable finding (confirmed twice), 2 usage or
 // safety refusal, 3 confirmed once but not reportable
 // (no second clean run possible, or cleanup failed).
-func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) int {
+func cmdVerifyWrite(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r verify-write --identities <f> --owner <label> --as <label> --allow-writes [--allow <host,host>] --marker-file <path> --read-url <url> [--read-method <GET|POST|QUERY>] [--read-body <graphql query or QUERY filter json>] --write-method <PUT|PATCH|DELETE|POST> --write-url <url> [--write-body <json>] [--restore-method <PUT|POST|PATCH>] [--restore-url <url>] [--restore-body <json, may contain {{marker}}>] [--out-dir <dir>] [--post-reads <1-5>] [--settle-ms <0-10000>] | markerless delete: --object-token <composite-json-fragment> --control-token <fragment> [--second-write-url <url> --second-object-token <fragment>] (no --marker-file)"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--owner", "--as", "--allow", "--marker-file", "--read-url",
@@ -563,7 +569,10 @@ func parseControlURL(rawURL, marker string) (string, error) {
 // branch of verify-write (2026-12-21): composite object
 // token + surviving control token in the owner view,
 // DELETE only, second fresh object for reportable.
-func cmdVerifyWriteMarkerless(fs *flagSet, stdout, stderr io.Writer) int {
+func cmdVerifyWriteMarkerless(fs *flagSet, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	if wm := strings.ToUpper(fs.values["--write-method"]); wm != "" && wm != "DELETE" {
 		fmt.Fprintln(stderr, "ERROR: markerless mode is DELETE only")
 		return 2
