@@ -57,7 +57,10 @@ type mutationPlanReport struct {
 	Note               string                 `json:"note"`
 }
 
-func cmdMutationPlan(argv []string, stdout, stderr io.Writer) int {
+func cmdMutationPlan(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	for _, arg := range argv {
 		if arg == "--shape" {
 			return cmdMutationShapePlan(argv, stdout, stderr)
@@ -260,7 +263,10 @@ type shapeRefusalOut struct {
 	Detail string `json:"detail"`
 }
 
-func cmdMutationShapePlan(argv []string, stdout, stderr io.Writer) int {
+func cmdMutationShapePlan(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	shape := mutation.RequestShape{BodyKind: mutation.BodyNone}
 	opts := mutation.ShapePlanOptions{}
 	asJSON := false

@@ -32,6 +32,8 @@ import (
 // from a broken pipeline.
 func cmdPermDiff(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r perm-diff [--json] [--fail-on-regression] [--fail-on-new-untested] [--fail-on-new-confirmed] [--min-coverage <pct>] [--max-change-percent <pct>] [--emit-worklist] <baseline-coverage.json> <current-coverage.json>"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	emitWorklist := false
 	opts := permdiff.Options{}
@@ -196,6 +198,10 @@ func cmdPermDiff(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", cw.err)
+		return 2
 	}
 	if diff.Gate.Tripped {
 		return 1

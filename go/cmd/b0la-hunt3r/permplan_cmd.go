@@ -24,6 +24,8 @@ import (
 // unknown fields, so a pasted token fails loudly).
 func cmdPermplan(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r permplan [--json] <request.json> | --spec <spec.json> --identity <label>[=<role>] [--identity ...] [--json]"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	specPath := ""
 	specGiven := false
@@ -134,6 +136,10 @@ func cmdPermplan(argv []string, stdout, stderr io.Writer) int {
 		default:
 			fmt.Fprint(stdout, line)
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: output write failed: %v\n", cw.err)
+		return 2
 	}
 	return 0
 }

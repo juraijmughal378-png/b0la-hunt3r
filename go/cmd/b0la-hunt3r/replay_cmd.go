@@ -41,7 +41,10 @@ import (
 // each must contain exchanges labelled as that identity,
 // or the run refuses rather than silently judging
 // without the baseline the operator asked for).
-func cmdReplay(argv []string, stdout, stderr io.Writer) int {
+func cmdReplay(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r replay --identities <identities.yaml> --owner <label> --as <label> [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--baseline-export <export.json>] <owner-export.json> [...]"
 	var identitiesPath, ownerLabel, asLabel, outDir, jsonOut string
 	var allowHosts []string

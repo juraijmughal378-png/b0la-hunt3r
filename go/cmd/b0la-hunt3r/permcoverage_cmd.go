@@ -27,6 +27,8 @@ import (
 // Input errors exit 2.
 func cmdPermCoverage(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r perm-coverage [--json] [--require-complete] [--emit-untested] <plan.json> <executed.json>"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	requireComplete := false
 	emitUntested := false
@@ -119,6 +121,10 @@ func cmdPermCoverage(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: output write failed: %v\n", cw.err)
+		return 2
 	}
 	if requireComplete && !rep.Summary.Complete {
 		return 1

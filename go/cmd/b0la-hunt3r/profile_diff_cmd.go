@@ -29,7 +29,10 @@ import (
 // them.
 const profileDiffUsage = "usage: b0la-hunt3r profile-diff [--profile <auto|json|html|xml|form|text>] [--content-type <type>] [--baseline <file> ...] [--json] <a-file> <b-file>"
 
-func cmdProfileDiff(argv []string, stdout, stderr io.Writer) int {
+func cmdProfileDiff(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	profileName, contentType := "", ""
 	profileSet, contentTypeSet, asJSON := false, false, false
 	var files, baselineFiles []string

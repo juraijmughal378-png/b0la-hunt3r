@@ -17,6 +17,8 @@ import (
 // never stripped before diffing. Offline, no traffic.
 func cmdNormAudit(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r norm-audit [--json] [--fail-on-dangerous] [--fail-on-risky] [--fail-on-unexplained] [--max-dangerous <n>] <cases.json>"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	opts := normaudit.Options{}
 	var positional []string
@@ -123,6 +125,10 @@ func cmdNormAudit(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", cw.err)
+		return 2
 	}
 	if rep.Gate.Tripped {
 		return 1

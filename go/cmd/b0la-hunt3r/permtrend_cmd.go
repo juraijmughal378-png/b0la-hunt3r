@@ -17,6 +17,8 @@ import (
 // two-snapshot diff nets away. Offline, no traffic.
 func cmdPermTrend(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r perm-trend [--json] [--fail-on-flap] [--fail-on-any-regression] [--fail-on-coverage-drop] [--fail-on-final-confirmed] [--min-final-coverage <pct>] <coverage1.json> <coverage2.json> <coverage3.json> [...]"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	opts := permtrend.Options{}
 	var positional []string
@@ -129,6 +131,10 @@ func cmdPermTrend(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", cw.err)
+		return 2
 	}
 	if trend.Gate.Tripped {
 		return 1

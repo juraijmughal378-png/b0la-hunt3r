@@ -86,7 +86,10 @@ type negtestSummary struct {
 	Files     []string `json:"files"`
 }
 
-func cmdNegtest(argv []string, stdout, stderr io.Writer) int {
+func cmdNegtest(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	outDir := ""
 	force, asJSON, workflow := false, false, false
 	var files []string
