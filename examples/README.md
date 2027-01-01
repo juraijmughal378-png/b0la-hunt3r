@@ -645,3 +645,8 @@ alice's thing 42 content).
   1 enforced, 1 inconclusive. Run:
   `b0la-hunt3r fp-triage examples/fp-triage.json`
 - `norm-audit.json` — normalisation audit example (5 cases).
+- `mutation-audit.json` — mutation confirmation audit
+  example (6 cases: 1 confirmed, 1 enforced,
+  2 spec_behaviour, 1 accepted_no_effect,
+  1 inconclusive). Run:
+  `b0la-hunt3r mutation-audit examples/mutation-audit.json`

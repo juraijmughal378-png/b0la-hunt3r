@@ -719,3 +719,13 @@ above, wearing a field name.
     in replay and crawl alike; recorded credential
     material in URL query/matrix or body is refused
     rather than replayed as the other identity.
+17. Mutation confirmation needs proof, not acceptance
+    (2027-01-01): `mutation-audit` confirms a verb /
+    override / content-type / duplicate-field mutation
+    only on private-marker receipt or verified state
+    effect with the unmutated baseline refused.
+    HEAD/OPTIONS spec behaviour, Allow-header recon
+    and bare 2xx acceptance are never findings, and
+    report rows bind methods so a hand-edited report
+    cannot manufacture a confirmed row. Records are
+    operator-supplied; authenticity is not verified.

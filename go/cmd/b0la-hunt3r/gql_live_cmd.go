@@ -37,7 +37,10 @@ import (
 // GraphQL shapes, not any third-party product.
 const gqlLiveUsage = "usage: b0la-hunt3r gql-live [--mode vulnerable|defended|partial] [--json] | --serve [--port N] [--marker-file <path>] [--identities-out <path>] | --dvga-url <loopback-url> --identities <f> --owner <label> --as <label> --allow-writes --dvga-operator-ack --marker-file <path> [--json]"
 
-func cmdGQLLive(argv []string, stdout, stderr io.Writer) int {
+func cmdGQLLive(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	// Value flags accept --name=value (house rule,
 	// wave 12; glued form lane I 2026-12-31).
 	argv, ok := normalizeValueFlags(argv,
@@ -305,6 +308,11 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 		return 2
 	}
 	defer shutdown()
+	// Fail fast if the serving banner cannot be
+	// written: a lab the operator cannot see the
+	// address of must not keep serving blind.
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	sum := sha256.Sum256([]byte(srv.AliceMarker))
 	fmt.Fprintf(stdout, "GraphQL controlled lab serving (mode=%s) at %s/graphql — loopback only, self-built demo, not a third-party product\n", mode, base)
 	fmt.Fprintf(stdout, "  alice document global ID: %s (marker sha256 %s)\n", gqllab.GlobalID("1"), hex.EncodeToString(sum[:]))
@@ -315,6 +323,11 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 		fmt.Fprintln(stdout, "  identities file written (mode 0600, fixture tokens, path withheld)")
 	}
 	fmt.Fprintln(stdout, "  Ctrl-C to stop")
+	if cw.err != nil {
+		rollback()
+		fmt.Fprintf(stderr, "ERROR: output write failed: %v\n", cw.err)
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	<-ctx.Done()
@@ -327,7 +340,10 @@ func serveGQLLab(mode gqllab.Mode, port int, markerFile, identitiesOut string, s
 // never starts DVGA (command injection by design); the
 // operator runs it loopback-only. Exit 1 when any path
 // is reportable, 0 when none is, 2 on setup failure.
-func runDVGAProbe(endpoint, identitiesFile, ownerLabel, asLabel, markerFile string, asJSON bool, stdout, stderr io.Writer) int {
+func runDVGAProbe(endpoint, identitiesFile, ownerLabel, asLabel, markerFile string, asJSON bool, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	ids, err := identities.LoadIdentities(identitiesFile)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)

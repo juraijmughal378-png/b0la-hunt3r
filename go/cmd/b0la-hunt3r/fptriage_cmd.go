@@ -16,6 +16,8 @@ import (
 // unauthenticated records. Offline, no traffic.
 func cmdFPTriage(argv []string, stdout, stderr io.Writer) int {
 	const usage = "usage: b0la-hunt3r fp-triage [--json] [--fail-on-confirmed] [--fail-on-inconclusive] [--max-confirmed <n>] <cases.json>"
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
 	jsonOut := false
 	opts := fptriage.Options{}
 	var positional []string
@@ -113,6 +115,10 @@ func cmdFPTriage(argv []string, stdout, stderr io.Writer) int {
 				fmt.Fprint(stdout, line)
 			}
 		}
+	}
+	if cw.err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", cw.err)
+		return 2
 	}
 	if rep.Gate.Tripped {
 		return 1

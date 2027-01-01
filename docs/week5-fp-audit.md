@@ -437,3 +437,15 @@ false-equal/false-bypass direction was fixed first:
   not field precision. Real DVGA, a real Autorize run
   and held-out real traffic remain the FP evidence that
   does not exist yet.
+
+## Update 2027-01-01 — mutation confirmation audit
+
+- `mutation-audit` (CLI 206, menu [16]) closes the
+  mutation round-2 confirmation gap: planning existed
+  (round2-plan), confirmation now requires marker
+  receipt or verified state effect with a refused
+  baseline; HEAD/OPTIONS spec behaviour and Allow
+  recon are explicitly not findings, and bare 2xx is
+  `accepted_no_effect`. Still outstanding, honestly:
+  no round-2 entry has been executed against a live
+  lab yet; that proof remains open.

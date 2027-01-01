@@ -1638,6 +1638,23 @@ unexplained / inconclusive, plain exit 0,
 `--fail-on-dangerous` exit 1, input errors exit 2.
 See `docs/norm-audit.md`.
 
+## 36. Mutation audit: `mutation-audit` (2027-01-01)
+
+Confirm mutation round-2 attempts only on marker
+receipt or verified state effect; HEAD/OPTIONS spec
+behaviour and Allow-header recon are not findings.
+
+```text
+/tmp/b0la-hunt3r mutation-audit examples/mutation-audit.json
+/tmp/b0la-hunt3r mutation-audit --fail-on-confirmed examples/mutation-audit.json; echo $?
+```
+
+Expected for the bundled sample (verified 2027-01-01):
+6 cases, 1 confirmed, 1 enforced, 2 spec_behaviour,
+1 accepted_no_effect, 1 inconclusive, plain exit 0,
+`--fail-on-confirmed` exit 1, input errors exit 2.
+See `docs/mutation-audit.md`.
+
 ## Where next
 
 - `docs/cli-catalogue.md` — every subcommand.

@@ -55,7 +55,10 @@ const autorizeImportUsage = "usage: b0la-hunt3r autorize-import [--json|--csv] [
 // --manifest-seal checks the manifest itself and so
 // requires --truth-from-manifest. The supplied seal
 // value is never echoed.
-func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) int {
+func cmdAutorizeImport(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	asJSON, asCSV, emitTruth := false, false, false
 	truthPath, manifestPath := "", ""
 	truthSeal, manifestSeal := "", ""

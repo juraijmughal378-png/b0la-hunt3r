@@ -32,7 +32,10 @@ import (
 // Exit codes mirror verify-write: 0 not confirmed, 1
 // reportable finding (confirmed twice), 2 usage or
 // safety refusal (no traffic), 3 inconclusive.
-func cmdVerifyAction(argv []string, stdout, stderr io.Writer) int {
+func cmdVerifyAction(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	const usage = "usage: b0la-hunt3r verify-action --identities <f> --admin <label> --as <label> [--method <GET|POST|PUT|PATCH|DELETE>] --url <url> [--body <body, may contain {{marker}}>] [--header <Name: value>]... [--marker-file <path>] [--expect-contains <value>] [--expect-absent <value>] [--verify-url <url, may contain {{marker}}>] [--restore-method <m>] [--restore-url <url>] [--restore-body <body>] [--allow <host,host>] [--allow-writes] [--out-dir <dir>] [--json-out <file>]"
 	fs, ok := parseFlags(argv,
 		[]string{"--identities", "--admin", "--as", "--method", "--url", "--body", "--header",

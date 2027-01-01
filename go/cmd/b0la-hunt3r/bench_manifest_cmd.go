@@ -17,7 +17,10 @@ import (
 // NOT_CONFIRMED / INCONCLUSIVE) against the sealed
 // ground truth. Preparation only: no tool is run and
 // no result is claimed here.
-func cmdBenchManifest(argv []string, stdout, stderr io.Writer) int {
+func cmdBenchManifest(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	if len(argv) < 1 {
 		fmt.Fprintln(stderr, "usage: b0la-hunt3r bench-manifest <manifest.json> [arm=verdicts.json ...]")
 		return 2

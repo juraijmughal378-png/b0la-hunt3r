@@ -44,7 +44,10 @@ func deleteLabModeNames() []string {
 	return names
 }
 
-func cmdDeleteLive(argv []string, stdout, stderr io.Writer) int {
+func cmdDeleteLive(argv []string, stdout, stderr io.Writer) (code int) {
+	cw := &checkedWriter{w: stdout}
+	stdout = cw
+	defer func() { code = checkedExit(cw, stderr, code) }()
 	argv, ok := normalizeValueFlags(argv,
 		[]string{"--mode"}, deleteLiveUsage, stderr)
 	if !ok {
